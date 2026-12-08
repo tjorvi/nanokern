@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+for role in parent child probe; do
+    mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
+        -C opt-level=s -C panic=abort -C link-arg=-Tapp.ld -C link-arg=--oformat=binary \
+        --cfg "$role" tests/process.rs -o "$tmp/$role.bin"
+done
+./boot "parent=$tmp/parent.bin" "child=$tmp/child.bin" "probe=$tmp/probe.bin" > "$tmp/stdout"
+printf '%s\n' 'hello from nano' 'process checks passed' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/stdout"

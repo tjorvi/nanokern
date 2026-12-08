@@ -1,0 +1,1 @@
+Use mise for Rust and the platform SDK for Swift. Keep the addresses in kernel.rs, kernel.ld, runner.swift, and SPEC.md consistent. Run ./boot on Apple silicon and check guest stdout and exit status after changes.
