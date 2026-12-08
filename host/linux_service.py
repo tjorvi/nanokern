@@ -1,7 +1,6 @@
 """Linux/arm64 syscall service. fd 0 is a full-duplex socket to Nano."""
 import bisect
 import concurrent.futures
-import errno
 import heapq
 import mmap
 import os
@@ -10,12 +9,13 @@ import struct
 import threading
 import time
 
+import linux_files
+
 # Linux errno values. Python's errno module has the host's, which differ
 # (ENOSYS is 78 on macOS).
 EPERM, EINTR, EBADF, EAGAIN, ENOMEM, EFAULT, EEXIST, EINVAL, EPIPE, ENOSYS = \
     1, 4, 9, 11, 12, 14, 17, 22, 32, 38
 EIO, ESRCH, ENOTTY, ETIMEDOUT = 5, 3, 25, 110
-HOST_ERRNO = {errno.EINTR: EINTR, errno.EAGAIN: EAGAIN, errno.EPIPE: EPIPE, errno.EBADF: EBADF}
 
 # request, thread ID, number, six args, root table, thread group ID, and the
 # ID the kernel set aside for a clone's new thread.
@@ -23,11 +23,13 @@ HEADER = struct.Struct("<12Q")
 REPLY = struct.Struct("<QqQI")
 OP = struct.Struct("<IIQQ")
 EXITED = 0xFFFFFFFFFFFFFFFF  # Pseudo syscall number: the process is gone.
-NAMES = {25: "fcntl", 29: "ioctl", 66: "writev", 64: "write", 93: "exit", 94: "exit_group", 96: "set_tid_address",
+NAMES = {number: name for number, (name, _) in linux_files.SYSCALLS.items()}
+NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          98: "futex", 101: "nanosleep", 113: "clock_gettime", 115: "clock_nanosleep",
          123: "sched_getaffinity", 124: "sched_yield", 132: "sigaltstack",
          134: "rt_sigaction", 135: "rt_sigprocmask", 172: "getpid", 178: "gettid",
-         215: "munmap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise"}
+         160: "uname", 173: "getppid", 174: "getuid", 175: "geteuid", 176: "getgid", 177: "getegid", 158: "getgroups",
+         215: "munmap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise"})
 
 # Address-space operations returned to the runner, which backs MAP with
 # zeroed host pages. Flags use ELF PF_X (1), PF_W (2), PF_R (4).
@@ -54,11 +56,6 @@ RAM_BASE, RAM_SIZE = 0x40000000, 32 << 20
 HOST_BASE, HOST_SIZE = 0x1_0000_0000, 8 << 30
 ADDRESS = 0x0000_FFFF_FFFF_C000
 USER, READ_ONLY, OWNED = 1 << 6, 1 << 7, 1 << 55
-F_GETFD, F_GETFL = 1, 3
-O_RDONLY, O_WRONLY = 0, 1
-WRITE_LIMIT = 1 << 20  # Longer writes return a short count.
-IOVEC = struct.Struct("<QQ")
-IOV_MAX = 1024
 
 
 class GuestMemory:
@@ -116,6 +113,35 @@ class GuestMemory:
         pieces = self._pieces(root, va, length, False)
         data = b"".join(buffer[offset:offset + count] for buffer, offset, count in pieces)
         return data if partial or len(data) == length else None
+
+    def writable(self, root, pieces, total):
+        """Whether the first total bytes of (va, length) pieces are writable."""
+        for va, length in pieces:
+            length = min(length, total)
+            if sum(count for *_, count in self._pieces(root, va, length, True)) != length:
+                return False
+            total -= length
+            if total == 0:
+                break
+        return True
+
+    def string(self, root, va, limit):
+        """NUL-terminated bytes at va without the NUL, None if inaccessible,
+        or -ENAMETOOLONG if no NUL comes within limit bytes."""
+        data = b""
+        while len(data) < limit:
+            page = self._page(root, va, False)
+            if page is None:
+                return None
+            buffer, offset = page
+            count = min(PAGE - va % PAGE, limit - len(data))
+            chunk = buffer[offset:offset + count]
+            end = chunk.find(0)
+            if end >= 0:
+                return data + chunk[:end]
+            data += chunk
+            va += count
+        return -linux_files.ENAMETOOLONG
 
     def write(self, root, va, data):
         """Copies data to va. Fails without writing if any byte is inaccessible."""
@@ -506,7 +532,7 @@ CLONE_KNOWN = (THREAD_FLAGS | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID
 
 
 class Group:
-    """What a thread group's threads share: memory areas and signal actions.
+    """What a thread group's threads share: memory areas, signal actions, and files.
 
     The lock orders their memory decisions with the replies that carry them,
     since the kernel applies replies in the order they are sent.
@@ -516,6 +542,7 @@ class Group:
         self.lock = threading.Lock()
         self.space = AddressSpace()
         self.actions = {}
+        self.files = linux_files.Files(standard)
 
 
 class Thread:
@@ -529,6 +556,7 @@ groups = {}   # thread group ID -> Group
 threads = {}  # thread ID -> Thread
 records_lock = threading.Lock()
 memory = None
+standard = []  # Descriptions of the runner's stdin, stdout, and stderr
 futexes = Futexes()
 timers = None
 
@@ -584,54 +612,18 @@ def sleep(call, deadline):
 def dispatch(call):
     """Returns the result, or None once the call has replied or will later."""
     number, args, root = call.number, call.args, call.root
-    if number in (64, 66):
-        fd = args[0]
-        if fd not in (1, 2):
-            return -EBADF
-        if number == 64:
-            pieces = [(args[1], args[2])]
-        else:
-            count = args[2]
-            if count > IOV_MAX:
-                return -EINVAL
-            table = memory.read(root, args[1], 16 * count)
-            if table is None:
-                return -EFAULT
-            pieces = [IOVEC.unpack_from(table, 16 * i) for i in range(count)]
-        # Gather the readable prefix, as a short write would.
-        data = b""
-        for buffer, length in pieces:
-            wanted = min(length, WRITE_LIMIT - len(data))
-            if wanted <= 0:
-                break
-            chunk = memory.read(root, buffer, wanted, partial=True)
-            data += chunk
-            if len(chunk) < wanted:
-                if not data:
-                    return -EFAULT
-                break
-        if not data:
-            return 0
-        try:
-            return os.write(fd, data)
-        except OSError as exc:
-            return -HOST_ERRNO.get(exc.errno, EIO)
-    if number == 29:
-        # The standard descriptors are pipes or files to the guest, never
-        # terminals, so stdio picks full buffering for them.
-        return -EBADF if args[0] not in (0, 1, 2) else -ENOTTY
-    if number == 25:
-        # Only the standard descriptors exist so far.
-        fd, command = args[:2]
-        if fd not in (0, 1, 2):
-            return -EBADF
-        if command == F_GETFD:
-            return 0
-        if command == F_GETFL:
-            return O_RDONLY if fd == 0 else O_WRONLY
-        return -EINVAL
     if number == 172:
         return call.tgid
+    if number == 173:
+        return 0  # The parent is not a Linux process.
+    if number in (174, 175, 176, 177):
+        return 0
+    if number == 158:
+        return 0  # No supplementary groups.
+    if number == 160:
+        # struct utsname: six NUL-padded 65-byte fields.
+        fields = (b"Linux", b"nano", b"6.1.0-nano", b"#1 Nano", b"aarch64", b"(none)")
+        return 0 if memory.write(root, args[0], b"".join(f.ljust(65, b"\0") for f in fields)) else -EFAULT
     if number == 178:
         return call.tid
     if number == 124:
@@ -663,6 +655,8 @@ def dispatch(call):
     if number == 98:
         return futexes.futex(call, *args[:6])
     thread = thread_for(call)
+    if number in linux_files.SYSCALLS:
+        return linux_files.handle(call, thread.group.files)
     if number == 93:
         return exit_thread(call, thread)
     if number == 94:
@@ -722,10 +716,13 @@ class Call:
 
 def serve(channel):
     global memory, timers
-    _, fds, _, _ = socket.recv_fds(channel, 1, 2)
-    if len(fds) != 2:
-        raise RuntimeError("expected guest RAM and host memory descriptors")
-    memory = GuestMemory(*fds)
+    _, fds, _, _ = socket.recv_fds(channel, 1, 3)
+    if len(fds) != 3:
+        raise RuntimeError("expected guest RAM, host memory, and stdin descriptors")
+    memory = linux_files.memory = GuestMemory(*fds[:2])
+    standard.extend(linux_files.standard_descriptions(fds[2]))
+    if os.environ.get("NANO_ROOT"):
+        linux_files.root = os.path.realpath(os.environ["NANO_ROOT"])
     timers = Timers()
     Call.channel = channel
 
@@ -749,6 +746,8 @@ def serve(channel):
                     for gone in [t for t, thread in threads.items() if thread.group is group]:
                         del threads[gone]
                 futexes.forget(tid)
+                if group:
+                    group.files.close_all()
                 continue
             pool.submit(handle, Call(request, tid, number, args, root, tgid, reserved))
         os._exit(0)  # The VM has gone away, including any blocked callers.

@@ -1,0 +1,35 @@
+#!/bin/sh
+# Builds a static, fixed-address (non-PIE) AArch64 BusyBox in an Alpine
+# container. Needs a running Docker daemon on an arm64 host, for example
+# `colima start`. Writes $BUILD_DIR/busybox.
+set -eu
+cd "$(dirname "$0")/.."
+build=${BUILD_DIR:-build}
+mkdir -p "$build"
+version=1.37.0
+sha256=3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
+docker run --rm --platform linux/arm64 -v "$PWD/$build:/out" alpine:3.22 sh -euc "
+    apk add --no-cache build-base linux-headers perl wget >/dev/null
+    cd /tmp
+    wget -q https://busybox.net/downloads/busybox-$version.tar.bz2
+    echo '$sha256  busybox-$version.tar.bz2' | sha256sum -c -
+    tar xjf busybox-$version.tar.bz2
+    cd busybox-$version
+    make defconfig >/dev/null
+    # Static and non-PIE: Nano loads ET_EXEC images at their link addresses
+    # and uses 16 KiB pages. tc does not build against current kernel headers,
+    # and the x86 SHA acceleration options break other architectures in 1.37.
+    sed -i \
+        -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' \
+        -e 's/^CONFIG_PIE=y/# CONFIG_PIE is not set/' \
+        -e 's/^CONFIG_EXTRA_CFLAGS=.*/CONFIG_EXTRA_CFLAGS=\"-fno-pie\"/' \
+        -e 's/^CONFIG_EXTRA_LDFLAGS=.*/CONFIG_EXTRA_LDFLAGS=\"-no-pie -Wl,-z,max-page-size=16384\"/' \
+        -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
+        -e 's/^CONFIG_SHA1_HWACCEL=y/# CONFIG_SHA1_HWACCEL is not set/' \
+        -e 's/^CONFIG_SHA256_HWACCEL=y/# CONFIG_SHA256_HWACCEL is not set/' \
+        .config
+    make oldconfig </dev/null >/dev/null
+    make -j\$(nproc) >/dev/null
+    cp busybox /out/busybox
+"
+file "$build/busybox"

@@ -85,3 +85,50 @@ perl -e 'alarm 20; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bi
     > "$tmp/threads-out" 2> "$tmp/threads-trace"
 printf '%s\n' 'hello from nano' 'threads 4 counter 80000' 'back in kernel' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/threads-out"
+
+# File syscalls in a NANO_ROOT tree, with arguments and piped stdin. The
+# symlinks must resolve inside the root.
+BUILD_DIR="$tmp" ./examples/build-linux linux-files
+mkdir "$tmp/root"
+printf 'hello\n' > "$tmp/root/hello.txt"
+ln -s ../.. "$tmp/root/up"
+ln -s /hello.txt "$tmp/root/abs"
+echo 'piped in' | NANO_ROOT="$tmp/root" perl -e 'alarm 20; exec @ARGV or die $!' \
+    "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-files" -- one two \
+    > "$tmp/files-out" 2> "$tmp/files-trace"
+printf '%s\n' 'hello from nano' 'argc 3: linux-files one two' 'stdin: piped in' 'file checks passed' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/files-out"
+test "$(ls "$tmp/root")" = "$(printf '%s\n' abs hello.txt up)"
+
+# BusyBox applets, when examples/build-busybox has built one (it needs Docker).
+if [ -x "$build_dir/busybox" ]; then
+    mkdir "$tmp/bb"
+    printf 'hello\nworld\n' > "$tmp/bb/hello.txt"
+    busybox() {
+        name=$1
+        shift
+        NANO_ROOT="$tmp/bb" perl -e 'alarm 20; exec @ARGV or die $!' \
+            "$build_dir/nano" "$build_dir/kernel.bin" "$name=$build_dir/busybox" -- "$@" \
+            < /dev/null 2>> "$tmp/busybox-trace" | sed '1d;$d'
+    }
+    {
+        busybox echo hello world
+        busybox sh -c 'read l < /hello.txt; echo "first $l"; for i in 1 2; do echo "n $((i * 7))"; done'
+        busybox mkdir -p /a/b
+        busybox cp /hello.txt /a/b/copy
+        busybox mv /a/b/copy /a/moved
+        busybox find /a
+        busybox sort -r /a/moved
+        busybox sha256sum /hello.txt
+        busybox tar cf /t.tar /a
+        busybox gzip /t.tar
+        busybox gunzip /t.tar.gz
+        busybox tar tf /t.tar  # tar -z would fork a decompressor.
+        busybox rm -r /a /t.tar
+        busybox ls /
+    } > "$tmp/busybox-out"
+    printf '%s\n' 'hello world' 'first hello' 'n 7' 'n 14' /a /a/b /a/moved world hello \
+        '4a1e67f2fe1d1cc7b31d0ca2ec441da4778203a036a77da10344c85e24ff0f92  /hello.txt' \
+        a/ a/b/ a/moved hello.txt > "$tmp/expected"
+    diff -u "$tmp/expected" "$tmp/busybox-out"
+fi

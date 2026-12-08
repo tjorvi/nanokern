@@ -83,10 +83,11 @@ fn read_u64(address: usize) -> usize {
     unsafe { (address as *const u64).read_unaligned() as usize }
 }
 
-// A catalog record: the entry address (zero for a native app) and its
-// page-aligned regions, each a header followed by its file bytes.
+// A catalog record: the entry address (zero for a native app), a Linux
+// app's initial stack block, and its page-aligned regions, each a header
+// followed by its file bytes.
 #[derive(Clone, Copy)]
-struct Image { entry: usize, regions: usize, count: usize }
+struct Image { entry: usize, start: usize, start_len: usize, regions: usize, count: usize }
 
 // The trusted runner packs the catalog before boot. EL0 has no mapping for it.
 fn find_image(matches: impl Fn(&[u8]) -> bool) -> Option<Image> {
@@ -95,20 +96,24 @@ fn find_image(matches: impl Fn(&[u8]) -> bool) -> Option<Image> {
         let name_len = read_u32(cursor);
         let count = read_u32(cursor + 4);
         let entry = read_u64(cursor + 8);
-        cursor += 16;
+        let start_len = read_u32(cursor + 16);
+        cursor += 20;
         let name = unsafe { core::slice::from_raw_parts(cursor as *const u8, name_len) };
         cursor += name_len;
-        let image = Image { entry, regions: cursor, count };
+        let start = cursor;
+        cursor += start_len;
+        let image = Image { entry, start, start_len, regions: cursor, count };
         for _ in 0..count { cursor += 20 + read_u32(cursor + 16); }
         if matches(name) { return Some(image) }
     }
     None
 }
 
-const AT_NULL: usize = 0;
-const AT_PAGESZ: usize = 6;
-// Initial Linux stack words, rounded up to keep SP 16-byte aligned.
-const LINUX_START_SIZE: usize = 64;
+// Bytes the start block occupies at the stack top, keeping SP 16-byte
+// aligned. The runner limits the block to one page.
+fn start_size(image: Image) -> usize {
+    image.start_len.next_multiple_of(16)
+}
 
 // Builds a fresh address space holding the image's regions and a zeroed stack.
 fn load_image(image: Image) -> Option<usize> {
@@ -139,10 +144,10 @@ fn load_image(image: Image) -> Option<usize> {
             top_page = memory::map(root, va, memory::WRITE)?;
         }
         if image.entry != 0 {
-            // argc=0, argv and envp terminators, then the auxiliary vector.
-            let start = [0, 0, 0, AT_PAGESZ, PAGE, AT_NULL, 0];
-            let sp = (top_page + PAGE - LINUX_START_SIZE) as *mut usize;
-            unsafe { sp.copy_from_nonoverlapping(start.as_ptr(), start.len()); }
+            // argc, argv, envp, the auxiliary vector, and the strings they
+            // point to, laid out by the runner for this stack address.
+            let sp = (top_page + PAGE - start_size(image)) as *mut u8;
+            unsafe { sp.copy_from_nonoverlapping(image.start as *const u8, image.start_len); }
         }
         Some(())
     };
@@ -328,7 +333,7 @@ impl Scheduler {
         let mut frame = Frame::initial();
         if image.entry != 0 {
             frame.pc = image.entry;
-            frame.sp = memory::LINUX_STACK_TOP - LINUX_START_SIZE;
+            frame.sp = memory::LINUX_STACK_TOP - start_size(image);
         }
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         unsafe {

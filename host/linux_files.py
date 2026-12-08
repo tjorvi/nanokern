@@ -1,0 +1,824 @@
+"""Linux file syscalls over a host directory, which the guest sees as /.
+
+NANO_ROOT names the directory. Without it, no path resolves, but the
+standard descriptors still work. Paths are resolved here, one component at a
+time, with symlink targets read in the guest's namespace, so neither ".." nor
+a link leads out of the root. The final host call then works relative to a
+parent directory opened with O_NOFOLLOW_ANY, so a symlink swapped into the
+resolved path fails rather than escaping.
+
+Guests run as uid 0 and see every file owned by 0; host permissions still
+decide what succeeds.
+"""
+import contextlib
+import errno
+import fcntl
+import os
+import select
+import stat
+import struct
+import threading
+
+EPERM, ENOENT, EIO, EBADF, EAGAIN, EFAULT, EBUSY, EEXIST = 1, 2, 5, 9, 11, 14, 16, 17
+ENOTDIR, EISDIR, EINVAL, EMFILE, ENOTTY, ESPIPE, ERANGE = 20, 21, 22, 24, 25, 29, 34
+ENAMETOOLONG, ENOSYS, ELOOP, EOPNOTSUPP = 36, 38, 40, 95
+
+# Errno values 1-34 agree between macOS and Linux except 11 (EDEADLK on
+# macOS, EAGAIN on Linux). Others go by name.
+LINUX_ERRNO = {"EAGAIN": 11, "EDEADLK": 35, "ENAMETOOLONG": 36, "ENOLCK": 37, "ENOSYS": 38,
+               "ENOTEMPTY": 39, "ELOOP": 40, "ENOTSUP": 95, "EOPNOTSUPP": 95,
+               "ETIMEDOUT": 110, "EDQUOT": 122, "EILSEQ": 84, "EOVERFLOW": 75}
+
+
+def linux_errno(error):
+    code = error.errno or 0
+    if 0 < code <= 34 and code != errno.EDEADLK:
+        return code
+    return LINUX_ERRNO.get(errno.errorcode.get(code, ""), EIO)
+
+
+O_ACCMODE, O_RDONLY, O_WRONLY, O_RDWR = 3, 0, 1, 2
+O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC, O_APPEND = 0o100, 0o200, 0o400, 0o1000, 0o2000
+O_NONBLOCK, O_DSYNC, O_DIRECTORY, O_NOFOLLOW = 0o4000, 0o10000, 0o40000, 0o100000
+O_DIRECT, O_LARGEFILE, O_NOATIME, O_CLOEXEC = 0o200000, 0o400000, 0o1000000, 0o2000000
+O_SYNC, O_PATH, O_TMPFILE = 0o4010000, 0o10000000, 0o20000000
+# Flags F_GETFL reports. O_LARGEFILE is implied on 64-bit Linux.
+STATUS_FLAGS = O_ACCMODE | O_APPEND | O_NONBLOCK | O_DSYNC | O_SYNC | O_DIRECT | O_NOATIME | O_PATH
+SETFL_FLAGS = O_APPEND | O_NONBLOCK
+NOFOLLOW_ANY = getattr(os, "O_NOFOLLOW_ANY", 0x20000000)
+
+AT_FDCWD = -100
+AT_SYMLINK_NOFOLLOW, AT_REMOVEDIR, AT_EACCESS = 0x100, 0x200, 0x200
+AT_SYMLINK_FOLLOW, AT_NO_AUTOMOUNT, AT_EMPTY_PATH = 0x400, 0x800, 0x1000
+F_DUPFD, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_DUPFD_CLOEXEC = 0, 1, 2, 3, 4, 1030
+FD_CLOEXEC = 1
+
+PATH_MAX, NAME_MAX, MAX_LINKS = 4096, 255, 40
+MAX_FDS = 1024
+IO_LIMIT = 1 << 20  # Longer reads and writes return a short count.
+IOV_MAX = 1024
+IOVEC = struct.Struct("<QQ")
+# struct stat on arm64 (asm-generic layout).
+STAT = struct.Struct("<QQIIIIQQqiiqqQqQqQII")
+POLLFD = struct.Struct("<ihh")  # fd, events, revents
+POLLERR, POLLHUP, POLLNVAL = 0x8, 0x10, 0x20
+DIRENT = struct.Struct("<QqHB")  # d_ino, d_off, d_reclen, d_type; name follows
+
+memory = None  # GuestMemory, set by the service
+root = None    # Real path of the host directory, or None
+
+
+def signed(value, bits=64):
+    value &= (1 << bits) - 1
+    return value - (1 << bits) if value >> (bits - 1) else value
+
+
+class Description:
+    """An open file description, shared by dup'd descriptors.
+
+    refs counts descriptors and calls in progress, so a close never pulls the
+    host descriptor out from under another thread's read.
+    """
+    lock = threading.Lock()
+
+    def __init__(self, host, flags, path, directory, refs=1):
+        self.host, self.flags, self.path, self.directory = host, flags, path, directory
+        self.refs = refs
+        self.entries = None  # Directory listing, taken by the first getdents64.
+        self.position = 0
+        self.listing = threading.Lock()
+
+    def get(self):
+        with Description.lock:
+            self.refs += 1
+        return self
+
+    def put(self):
+        with Description.lock:
+            self.refs -= 1
+            last = self.refs == 0
+        if last:
+            os.close(self.host)
+
+
+def standard_descriptions(stdin):
+    """The runner's stdin, stdout, and stderr. An extra reference keeps them open."""
+    return [Description(stdin, O_RDONLY, None, False, 2),
+            Description(1, O_WRONLY, None, False, 2),
+            Description(2, O_WRONLY, None, False, 2)]
+
+
+class Files:
+    """A thread group's descriptor table, working directory, and umask."""
+
+    def __init__(self, standard):
+        self.lock = threading.Lock()
+        self.table = {fd: [description.get(), False] for fd, description in enumerate(standard)}
+        self.cwd = "/"
+        self.umask = 0o022
+
+    def get(self, fd):
+        """The description behind fd with a reference the caller must put, or None."""
+        with self.lock:
+            entry = self.table.get(signed(fd, 32))
+            return entry[0].get() if entry else None
+
+    def install(self, description, cloexec, lowest=0):
+        """Takes over the caller's reference to description."""
+        with self.lock:
+            fd = lowest
+            while fd in self.table:
+                fd += 1
+            if fd >= MAX_FDS:
+                description.put()
+                return -EMFILE
+            self.table[fd] = [description, cloexec]
+            return fd
+
+    def replace(self, fd, description, cloexec):
+        with self.lock:
+            old = self.table.get(fd)
+            self.table[fd] = [description, cloexec]
+        if old:
+            old[0].put()
+        return fd
+
+    def close(self, fd):
+        with self.lock:
+            entry = self.table.pop(signed(fd, 32), None)
+        if entry is None:
+            return -EBADF
+        entry[0].put()
+        return 0
+
+    def close_all(self):
+        with self.lock:
+            entries, self.table = list(self.table.values()), {}
+        for description, _ in entries:
+            description.put()
+
+
+@contextlib.contextmanager
+def described(files, fd):
+    description = files.get(fd)
+    try:
+        yield description
+    finally:
+        if description:
+            description.put()
+
+
+def host_path(parts):
+    return root + "".join("/" + part for part in parts)
+
+
+def guest_path(parts):
+    return "/" + "/".join(parts)
+
+
+def walk(base, path, follow):
+    """(components, must be a directory) for a guest path, or a negative errno.
+
+    base is the absolute guest directory a relative path starts from.
+    """
+    if not path:
+        return -ENOENT
+    if root is None:
+        return -ENOENT
+    parts = [] if path.startswith("/") else [p for p in base.split("/") if p]
+    pending = path.split("/")[::-1]
+    links = 0
+    must_dir = path.endswith("/")
+    while pending:
+        name = pending.pop()
+        if name in ("", "."):
+            continue
+        if name == "..":
+            if parts:
+                parts.pop()
+            continue
+        if len(name.encode(errors="surrogateescape")) > NAME_MAX:
+            return -ENAMETOOLONG
+        last = all(p in ("", ".") for p in pending)
+        candidate = parts + [name]
+        if not last or follow or must_dir:
+            try:
+                info = os.lstat(host_path(candidate))
+            except OSError:
+                info = None
+            if info and stat.S_ISLNK(info.st_mode):
+                links += 1
+                if links > MAX_LINKS:
+                    return -ELOOP
+                try:
+                    target = os.readlink(host_path(candidate))
+                except OSError as error:
+                    return -linux_errno(error)
+                if target.startswith("/"):
+                    parts = []
+                pending.extend(target.split("/")[::-1])
+                continue
+        parts = candidate
+    return parts, must_dir
+
+
+@contextlib.contextmanager
+def at(parts):
+    """(parent directory descriptor, name) for host calls on parts."""
+    parent, name = (parts[:-1], parts[-1]) if parts else ([], ".")
+    fd = os.open(host_path(parent), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | NOFOLLOW_ANY)
+    try:
+        yield fd, name
+    finally:
+        os.close(fd)
+
+
+def pack_stat(info):
+    def split(ns):
+        return ns // 1_000_000_000, ns % 1_000_000_000
+    return STAT.pack(info.st_dev & (2**64 - 1), info.st_ino, info.st_mode, info.st_nlink, 0, 0,
+                     info.st_rdev & (2**64 - 1), 0, info.st_size, info.st_blksize or 4096, 0,
+                     info.st_blocks, *split(info.st_atime_ns), *split(info.st_mtime_ns),
+                     *split(info.st_ctime_ns), 0, 0)
+
+
+class Calls:
+    """File syscalls for one call. Each method returns a result or a negative errno."""
+
+    def __init__(self, call, files):
+        self.call, self.files, self.root = call, files, call.root
+
+    def path(self, address):
+        data = memory.string(self.root, address, PATH_MAX)
+        if data is None:
+            return -EFAULT
+        if isinstance(data, int):
+            return data
+        return os.fsdecode(data)
+
+    def resolve(self, dirfd, address, follow, empty_ok=False):
+        """(components, must_dir), or a negative errno, for a *at path argument."""
+        path = self.path(address)
+        if isinstance(path, int):
+            return path
+        if path == "" and empty_ok:
+            return path
+        dirfd = signed(dirfd, 32)
+        if path.startswith("/") or dirfd == AT_FDCWD:
+            return walk(self.files.cwd, path, follow)
+        with described(self.files, dirfd) as description:
+            if description is None:
+                return -EBADF
+            if not description.directory:
+                return -ENOTDIR
+            return walk(description.path, path, follow)
+
+    def openat(self, dirfd, address, flags, mode):
+        flags &= 0xFFFFFFFF
+        if flags & O_TMPFILE == O_TMPFILE:
+            return -EOPNOTSUPP
+        access = flags & O_ACCMODE
+        if access == 3 and not flags & O_PATH:
+            return -EINVAL
+        found = self.resolve(dirfd, address, not flags & O_NOFOLLOW)
+        if isinstance(found, int):
+            return found
+        parts, must_dir = found
+        host = (os.O_RDONLY if flags & O_PATH else (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)[access])
+        host |= os.O_NOFOLLOW | os.O_CLOEXEC
+        if not flags & O_PATH:
+            for linux, native in ((O_CREAT, os.O_CREAT), (O_EXCL, os.O_EXCL), (O_TRUNC, os.O_TRUNC),
+                                  (O_APPEND, os.O_APPEND), (O_NONBLOCK, os.O_NONBLOCK)):
+                if flags & linux:
+                    host |= native
+        if flags & O_DIRECTORY or must_dir:
+            host |= os.O_DIRECTORY
+        try:
+            with at(parts) as (parent, name):
+                fd = os.open(name, host, mode & 0o7777 & ~self.files.umask, dir_fd=parent)
+        except OSError as error:
+            return -linux_errno(error)
+        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        description = Description(fd, flags & STATUS_FLAGS, guest_path(parts), directory)
+        return self.files.install(description, bool(flags & O_CLOEXEC))
+
+    def close(self, fd):
+        return self.files.close(fd)
+
+    def readable(self, description):
+        if description is None or description.flags & O_PATH:
+            return -EBADF
+        if description.flags & O_ACCMODE == O_WRONLY:
+            return -EBADF
+        if description.directory:
+            return -EISDIR
+        return 0
+
+    def writable(self, description):
+        if description is None or description.flags & O_PATH:
+            return -EBADF
+        if description.flags & O_ACCMODE == O_RDONLY:
+            return -EBADF
+        return 0
+
+    def gather(self, pieces):
+        """The readable prefix of (address, length) pieces, as a short write takes."""
+        data = b""
+        for address, length in pieces:
+            if len(data) == IO_LIMIT:
+                break
+            wanted = min(length, IO_LIMIT - len(data))
+            if wanted == 0:
+                continue  # musl's stdio often leads with an empty iovec.
+            chunk = memory.read(self.root, address, wanted, partial=True)
+            data += chunk
+            if len(chunk) < wanted:
+                if not data:
+                    return -EFAULT
+                break
+        return data
+
+    def iovecs(self, address, count):
+        if count > IOV_MAX:
+            return -EINVAL
+        table = memory.read(self.root, address, IOVEC.size * count)
+        if table is None:
+            return -EFAULT
+        return [IOVEC.unpack_from(table, IOVEC.size * i) for i in range(count)]
+
+    def output(self, fd, pieces, offset=None):
+        with described(self.files, fd) as description:
+            denied = self.writable(description)
+            if denied:
+                return denied
+            data = self.gather(pieces)
+            if isinstance(data, int) or not data:
+                return data or 0
+            try:
+                if offset is None:
+                    return os.write(description.host, data)
+                return os.pwrite(description.host, data, offset)
+            except OSError as error:
+                return -linux_errno(error)
+
+    def input(self, fd, pieces, offset=None):
+        """Reads into (address, length) pieces, all of which must be writable."""
+        with described(self.files, fd) as description:
+            denied = self.readable(description)
+            if denied:
+                return denied
+            total = min(sum(length for _, length in pieces), IO_LIMIT)
+            if total == 0:
+                return 0
+            if not memory.writable(self.root, pieces, total):
+                return -EFAULT
+            try:
+                if offset is None:
+                    data = os.read(description.host, total)
+                else:
+                    data = os.pread(description.host, total, offset)
+            except OSError as error:
+                return -linux_errno(error)
+        done = 0
+        for address, length in pieces:
+            if done == len(data):
+                break
+            chunk = data[done:done + length]
+            if not memory.write(self.root, address, chunk):
+                return -EFAULT  # The pages went away mid-call.
+            done += len(chunk)
+        return len(data)
+
+    def write(self, fd, address, count):
+        return self.output(fd, [(address, count)])
+
+    def writev(self, fd, address, count):
+        pieces = self.iovecs(address, count)
+        return pieces if isinstance(pieces, int) else self.output(fd, pieces)
+
+    def pwrite64(self, fd, address, count, offset):
+        if signed(offset) < 0:
+            return -EINVAL
+        return self.output(fd, [(address, count)], offset)
+
+    def read(self, fd, address, count):
+        return self.input(fd, [(address, count)])
+
+    def readv(self, fd, address, count):
+        pieces = self.iovecs(address, count)
+        return pieces if isinstance(pieces, int) else self.input(fd, pieces)
+
+    def pread64(self, fd, address, count, offset):
+        if signed(offset) < 0:
+            return -EINVAL
+        return self.input(fd, [(address, count)], offset)
+
+    def lseek(self, fd, offset, whence):
+        offset = signed(offset)
+        with described(self.files, fd) as description:
+            if description is None or description.flags & O_PATH:
+                return -EBADF
+            if description.directory:
+                if whence != os.SEEK_SET or offset < 0:
+                    return -EINVAL
+                with description.listing:
+                    description.position = offset
+                    if offset == 0:
+                        description.entries = None  # Rewinding reads the directory afresh.
+                return offset
+            # SEEK_DATA and SEEK_HOLE are 3 and 4 on Linux, swapped on macOS.
+            native = {0: os.SEEK_SET, 1: os.SEEK_CUR, 2: os.SEEK_END,
+                      3: getattr(os, "SEEK_DATA", -1), 4: getattr(os, "SEEK_HOLE", -1)}.get(whence, -1)
+            if native < 0:
+                return -EINVAL
+            try:
+                return os.lseek(description.host, offset, native)
+            except OSError as error:
+                return -linux_errno(error)
+
+    def getdents64(self, fd, address, count):
+        with described(self.files, fd) as description:
+            if description is None or description.flags & O_PATH:
+                return -EBADF
+            if not description.directory:
+                return -ENOTDIR
+            with description.listing:
+                if description.entries is None:
+                    try:
+                        description.entries = self.listing(description.host)
+                    except OSError as error:
+                        return -linux_errno(error)
+                entries, index, out = description.entries, description.position, b""
+                while index < len(entries):
+                    inode, kind, name = entries[index]
+                    size = (DIRENT.size + len(name) + 1 + 7) & ~7
+                    if len(out) + size > count:
+                        break
+                    record = DIRENT.pack(inode, index + 1, size, kind) + name
+                    out += record + bytes(size - len(record))
+                    index += 1
+                if not out:
+                    return -EINVAL if index < len(entries) else 0
+                if not memory.write(self.root, address, out):
+                    return -EFAULT
+                description.position = index
+                return len(out)
+
+    @staticmethod
+    def listing(fd):
+        """(inode, d_type, name) for ".", "..", and each entry. d_type is S_IFMT >> 12."""
+        here = os.fstat(fd)
+        entries = [(here.st_ino, 4, b"."), (here.st_ino, 4, b"..")]
+        for name in sorted(os.listdir(fd)):
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                entries.append((info.st_ino, stat.S_IFMT(info.st_mode) >> 12, os.fsencode(name)))
+            except OSError:
+                pass  # Removed since the listing.
+        return entries
+
+    def newfstatat(self, dirfd, address, buffer, flags):
+        if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT):
+            return -EINVAL
+        found = self.resolve(dirfd, address, not flags & AT_SYMLINK_NOFOLLOW, flags & AT_EMPTY_PATH)
+        if isinstance(found, int):
+            return found
+        try:
+            if found == "":
+                if signed(dirfd, 32) == AT_FDCWD:
+                    found = walk("/", self.files.cwd, True)
+                    if isinstance(found, int):
+                        return found
+                else:
+                    return self.fstat(dirfd, buffer)
+            parts, must_dir = found
+            with at(parts) as (parent, name):
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except OSError as error:
+            return -linux_errno(error)
+        if must_dir and not stat.S_ISDIR(info.st_mode):
+            return -ENOTDIR
+        return 0 if memory.write(self.root, buffer, pack_stat(info)) else -EFAULT
+
+    def fstat(self, fd, buffer):
+        with described(self.files, fd) as description:
+            if description is None:
+                return -EBADF
+            try:
+                info = os.fstat(description.host)
+            except OSError as error:
+                return -linux_errno(error)
+        return 0 if memory.write(self.root, buffer, pack_stat(info)) else -EFAULT
+
+    def faccessat2(self, dirfd, address, mode, flags=0):
+        if mode & ~7 or flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH):
+            return -EINVAL
+        found = self.resolve(dirfd, address, not flags & AT_SYMLINK_NOFOLLOW)
+        if isinstance(found, int):
+            return found
+        parts, must_dir = found
+        try:
+            with at(parts) as (parent, name):
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if must_dir and not stat.S_ISDIR(info.st_mode):
+                    return -ENOTDIR
+                allowed = os.access(name, mode, dir_fd=parent, follow_symlinks=False)
+        except OSError as error:
+            return -linux_errno(error)
+        return 0 if allowed else -13  # EACCES
+
+    def faccessat(self, dirfd, address, mode):
+        return self.faccessat2(dirfd, address, mode)
+
+    def readlinkat(self, dirfd, address, buffer, size):
+        if signed(size) <= 0:
+            return -EINVAL
+        found = self.resolve(dirfd, address, False)
+        if isinstance(found, int):
+            return found
+        try:
+            with at(found[0]) as (parent, name):
+                target = os.fsencode(os.readlink(name, dir_fd=parent))
+        except OSError as error:
+            return -linux_errno(error)
+        target = target[:size]
+        return len(target) if memory.write(self.root, buffer, target) else -EFAULT
+
+    def getcwd(self, buffer, size):
+        path = os.fsencode(self.files.cwd) + b"\0"
+        if len(path) > size:
+            return -ERANGE
+        return len(path) if memory.write(self.root, buffer, path) else -EFAULT
+
+    def chdir(self, address):
+        found = self.resolve(AT_FDCWD, address, True)
+        if isinstance(found, int):
+            return found
+        try:
+            with at(found[0]) as (parent, name):
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except OSError as error:
+            return -linux_errno(error)
+        if not stat.S_ISDIR(info.st_mode):
+            return -ENOTDIR
+        self.files.cwd = guest_path(found[0])
+        return 0
+
+    def fchdir(self, fd):
+        with described(self.files, fd) as description:
+            if description is None:
+                return -EBADF
+            if not description.directory:
+                return -ENOTDIR
+            self.files.cwd = description.path
+        return 0
+
+    def mkdirat(self, dirfd, address, mode):
+        found = self.resolve(dirfd, address, False)
+        if isinstance(found, int):
+            return found
+        if not found[0]:
+            return -EEXIST
+        try:
+            with at(found[0]) as (parent, name):
+                os.mkdir(name, mode & 0o7777 & ~self.files.umask, dir_fd=parent)
+        except OSError as error:
+            return -linux_errno(error)
+        return 0
+
+    def unlinkat(self, dirfd, address, flags):
+        if flags & ~AT_REMOVEDIR:
+            return -EINVAL
+        found = self.resolve(dirfd, address, False)
+        if isinstance(found, int):
+            return found
+        parts, must_dir = found
+        if not parts:
+            return -EBUSY
+        if must_dir and not flags & AT_REMOVEDIR:
+            return -EISDIR
+        try:
+            with at(parts) as (parent, name):
+                if flags & AT_REMOVEDIR:
+                    os.rmdir(name, dir_fd=parent)
+                else:
+                    if stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
+                        return -EISDIR  # macOS reports EPERM.
+                    os.unlink(name, dir_fd=parent)
+        except OSError as error:
+            return -linux_errno(error)
+        return 0
+
+    def renameat2(self, olddirfd, old, newdirfd, new, flags=0):
+        if flags:
+            return -EINVAL
+        source = self.resolve(olddirfd, old, False)
+        if isinstance(source, int):
+            return source
+        target = self.resolve(newdirfd, new, False)
+        if isinstance(target, int):
+            return target
+        if not source[0] or not target[0]:
+            return -EBUSY
+        try:
+            with at(source[0]) as (source_dir, source_name), at(target[0]) as (target_dir, target_name):
+                os.rename(source_name, target_name, src_dir_fd=source_dir, dst_dir_fd=target_dir)
+        except OSError as error:
+            return -linux_errno(error)
+        return 0
+
+    def renameat(self, olddirfd, old, newdirfd, new):
+        return self.renameat2(olddirfd, old, newdirfd, new)
+
+    def ftruncate(self, fd, length):
+        with described(self.files, fd) as description:
+            if self.writable(description) or description.directory:
+                return -EBADF if description is None else -EINVAL
+            try:
+                os.ftruncate(description.host, signed(length))
+            except OSError as error:
+                return -linux_errno(error)
+        return 0
+
+    def fsync(self, fd):
+        with described(self.files, fd) as description:
+            if description is None:
+                return -EBADF
+            try:
+                os.fsync(description.host)
+            except OSError as error:
+                return -linux_errno(error)
+        return 0
+
+    fdatasync = fsync
+
+    def dup(self, fd):
+        description = self.files.get(fd)
+        return -EBADF if description is None else self.files.install(description, False)
+
+    def dup3(self, old, new, flags):
+        new = signed(new, 32)
+        if flags & ~O_CLOEXEC or signed(old, 32) == new:
+            return -EINVAL
+        if not 0 <= new < MAX_FDS:
+            return -EBADF
+        description = self.files.get(old)
+        if description is None:
+            return -EBADF
+        return self.files.replace(new, description, bool(flags & O_CLOEXEC))
+
+    def fcntl(self, fd, command, argument):
+        fd = signed(fd, 32)
+        if command in (F_DUPFD, F_DUPFD_CLOEXEC):
+            if not 0 <= argument < MAX_FDS:
+                return -EINVAL
+            description = self.files.get(fd)
+            if description is None:
+                return -EBADF
+            return self.files.install(description, command == F_DUPFD_CLOEXEC, argument)
+        with self.files.lock:
+            entry = self.files.table.get(fd)
+            if entry is None:
+                return -EBADF
+            description = entry[0]
+            if command == F_GETFD:
+                return FD_CLOEXEC if entry[1] else 0
+            if command == F_SETFD:
+                entry[1] = bool(argument & FD_CLOEXEC)
+                return 0
+            if command == F_GETFL:
+                return description.flags
+            if command == F_SETFL:
+                native = os.O_APPEND if argument & O_APPEND else 0
+                native |= os.O_NONBLOCK if argument & O_NONBLOCK else 0
+                try:
+                    current = fcntl.fcntl(description.host, fcntl.F_GETFL)
+                    fcntl.fcntl(description.host, fcntl.F_SETFL,
+                                current & ~(os.O_APPEND | os.O_NONBLOCK) | native)
+                except OSError as error:
+                    return -linux_errno(error)
+                description.flags = description.flags & ~SETFL_FLAGS | argument & SETFL_FLAGS
+                return 0
+        return -EINVAL
+
+    def ioctl(self, fd, request, argument):
+        # No descriptor is a terminal, so stdio picks full buffering.
+        with described(self.files, fd) as description:
+            return -EBADF if description is None else -ENOTTY
+
+    def pipe2(self, address, flags):
+        if flags & ~(O_CLOEXEC | O_NONBLOCK):
+            return -EINVAL
+        reader, writer = os.pipe()
+        if flags & O_NONBLOCK:
+            os.set_blocking(reader, False)
+            os.set_blocking(writer, False)
+        status = flags & O_NONBLOCK
+        first = self.files.install(Description(reader, O_RDONLY | status, None, False), bool(flags & O_CLOEXEC))
+        if first < 0:
+            os.close(writer)
+            return first
+        second = self.files.install(Description(writer, O_WRONLY | status, None, False), bool(flags & O_CLOEXEC))
+        if second < 0:
+            self.files.close(first)
+            return second
+        if not memory.write(self.root, address, struct.pack("<ii", first, second)):
+            self.files.close(first)
+            self.files.close(second)
+            return -EFAULT
+        return 0
+
+    def sendfile(self, out_fd, in_fd, offset_address, count):
+        """Copies through Python, up to 1 MiB per call."""
+        count = min(count, IO_LIMIT)
+        with described(self.files, in_fd) as source, described(self.files, out_fd) as target:
+            denied = self.readable(source) or self.writable(target)
+            if denied:
+                return denied
+            offset = None
+            if offset_address:
+                data = memory.read(self.root, offset_address, 8)
+                if data is None:
+                    return -EFAULT
+                offset = struct.unpack("<q", data)[0]
+                if offset < 0:
+                    return -EINVAL
+            try:
+                data = os.read(source.host, count) if offset is None else os.pread(source.host, count, offset)
+                written = os.write(target.host, data) if data else 0
+            except OSError as error:
+                return -linux_errno(error)
+            if offset is None:
+                if written < len(data):
+                    os.lseek(source.host, written - len(data), os.SEEK_CUR)
+            elif not memory.write(self.root, offset_address, struct.pack("<q", offset + written)):
+                return -EFAULT
+            return written
+
+    def ppoll(self, address, count, timeout, sigmask, sigsetsize):
+        """Polls the host descriptors behind the guest's. POLLIN, POLLOUT, and
+        the other event bits have the same values on macOS. The signal mask
+        is ignored, since nothing delivers signals."""
+        if count > MAX_FDS:
+            return -EINVAL
+        table = memory.read(self.root, address, POLLFD.size * count)
+        if table is None:
+            return -EFAULT
+        entries = [list(POLLFD.unpack_from(table, POLLFD.size * i)) for i in range(count)]
+        milliseconds = None
+        if timeout:
+            data = memory.read(self.root, timeout, 16)
+            if data is None:
+                return -EFAULT
+            seconds, nanoseconds = struct.unpack("<qq", data)
+            if seconds < 0 or not 0 <= nanoseconds < 1_000_000_000:
+                return -EINVAL
+            milliseconds = seconds * 1000 + (nanoseconds + 999_999) // 1_000_000
+        held, poller, ready = [], select.poll(), 0
+        try:
+            for entry in entries:
+                fd, events, _ = entry
+                entry[2] = 0
+                if fd < 0:
+                    continue
+                description = self.files.get(fd)
+                if description is None:
+                    entry[2] = POLLNVAL
+                    ready += 1
+                    continue
+                held.append(description)
+                poller.register(description.host, events | POLLERR | POLLHUP)
+                entry.append(description.host)
+            if not ready:
+                results = dict(poller.poll(milliseconds))
+                for entry in entries:
+                    if len(entry) == 4 and entry[3] in results:
+                        entry[2] = results[entry[3]] & (entry[1] | POLLERR | POLLHUP | POLLNVAL)
+                        ready += bool(entry[2])
+        finally:
+            for description in held:
+                description.put()
+        out = b"".join(POLLFD.pack(*entry[:3]) for entry in entries)
+        return ready if memory.write(self.root, address, out) else -EFAULT
+
+    def umask(self, mask):
+        old, self.files.umask = self.files.umask, mask & 0o777
+        return old
+
+
+# Syscall number -> (name, Calls method, argument count).
+SYSCALLS = {
+    17: ("getcwd", 2), 23: ("dup", 1), 24: ("dup3", 3), 25: ("fcntl", 3), 29: ("ioctl", 3),
+    34: ("mkdirat", 3), 35: ("unlinkat", 3), 38: ("renameat", 4), 46: ("ftruncate", 2),
+    48: ("faccessat", 3), 49: ("chdir", 1), 50: ("fchdir", 1), 56: ("openat", 4),
+    57: ("close", 1), 59: ("pipe2", 2), 61: ("getdents64", 3), 62: ("lseek", 3), 63: ("read", 3),
+    64: ("write", 3), 65: ("readv", 3), 66: ("writev", 3), 67: ("pread64", 4),
+    68: ("pwrite64", 4), 71: ("sendfile", 4), 73: ("ppoll", 5), 78: ("readlinkat", 4), 79: ("newfstatat", 4), 80: ("fstat", 2),
+    82: ("fsync", 1), 83: ("fdatasync", 1), 166: ("umask", 1), 276: ("renameat2", 5),
+    439: ("faccessat2", 4),
+}
+
+
+def handle(call, files):
+    name, count = SYSCALLS[call.number]
+    return getattr(Calls(call, files), name)(*call.args[:count])

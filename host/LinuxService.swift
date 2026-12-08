@@ -39,8 +39,8 @@ final class LinuxService: @unchecked Sendable {
             try worker.run()
             try child.close()
         } catch { fail("starting Linux service: \(error)") }
-        // First message: guest RAM and the host memory window, in that order.
-        let shared = [ram, memory.descriptor]
+        // First message: guest RAM, the host memory window, and the runner's stdin, in that order.
+        let shared = [ram, memory.descriptor, FileHandle.standardInput.fileDescriptor]
         guard nano_send_fds(pair[0], shared, Int32(shared.count)) == 0 else { fail("sending guest memory to the Linux service") }
         DispatchQueue.global().async { self.readReplies() }
     }

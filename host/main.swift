@@ -11,7 +11,7 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-guard CommandLine.arguments.count >= 3 else { fail("usage: nano kernel.bin [name=]app.bin ...") }
+guard CommandLine.arguments.count >= 3 else { fail("usage: nano kernel.bin [name=]app [-- arg ... [--]] ...") }
 let image = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
 let ramBase: UInt64 = 0x4000_0000
 let ramSize = 32 * 1024 * 1024
@@ -32,12 +32,29 @@ sys_icache_invalidate(ram, image.count)
 var hasLinuxApp = false
 var cursor = catalogOffset + 8
 var names = Set<Data>()
-for argument in CommandLine.arguments.dropFirst(2) {
+// Words between a lone "--" and the next "--" (or the end) are extra
+// arguments for the app before them. A Linux app's argv[0] is its name.
+var specs: [(argument: String, extra: [String])] = []
+var rest = Array(CommandLine.arguments.dropFirst(2))[...]
+while let argument = rest.popFirst() {
+    guard argument != "--" else { fail("expected an app before --") }
+    var extra: [String] = []
+    if rest.first == "--" {
+        rest.removeFirst()
+        while let word = rest.first, word != "--" { extra.append(word); rest.removeFirst() }
+        if rest.first == "--" { rest.removeFirst() }
+    }
+    specs.append((argument, extra))
+}
+for (argument, extra) in specs {
     let parts = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
     let url = URL(fileURLWithPath: String(parts.last!))
-    let name = Data((parts.count == 2 ? String(parts[0]) : url.deletingPathExtension().lastPathComponent).utf8)
+    let label = parts.count == 2 ? String(parts[0]) : url.deletingPathExtension().lastPathComponent
+    let name = Data(label.utf8)
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
     let app = loadApp(try Data(contentsOf: url, options: .mappedIfSafe))
+    guard app.entry != 0 || extra.isEmpty else { fail("arguments are only for Linux apps: " + argument) }
+    let start = app.entry == 0 ? Data() : linuxStartBlock([label] + extra)
     if app.entry != 0 { hasLinuxApp = true }
     func put<T: FixedWidthInteger>(_ value: T) {
         withUnsafeBytes(of: value.littleEndian) { ram.advanced(by: cursor).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
@@ -47,14 +64,16 @@ for argument in CommandLine.arguments.dropFirst(2) {
         bytes.copyBytes(to: ram.advanced(by: cursor).assumingMemoryBound(to: UInt8.self), count: bytes.count)
         cursor += bytes.count
     }
-    let size = 16 + name.count + app.regions.reduce(0) { $0 + 20 + $1.bytes.count }
+    let size = 20 + name.count + start.count + app.regions.reduce(0) { $0 + 20 + $1.bytes.count }
     // Leave the first process room for its pages, stack, tables, and bookkeeping.
     let firstProcess = cursor == catalogOffset + 8 ? (app.pages + Int(linuxStackSize) / pageSize + 16) * pageSize : 0
     guard name.count <= UInt32.max, size + firstProcess <= ramSize - pageSize - cursor else { fail("app catalog exceeds RAM") }
     put(UInt32(name.count))
     put(UInt32(app.regions.count))
     put(app.entry)
+    put(UInt32(start.count))
     put(name)
+    put(start)
     for region in app.regions {
         put(region.address)
         put(UInt32(region.pages))

@@ -1,0 +1,120 @@
+// File syscalls against the NANO_ROOT tree tests/processes prepares:
+// /hello.txt, /up -> ../.. (must stay inside the root), /abs -> /hello.txt.
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int failures;
+
+#define CHECK(cond) do { if (!(cond)) { \
+    printf("FAIL line %d: %s (errno %d)\n", __LINE__, #cond, errno); failures++; } } while (0)
+
+static int slurp(const char *path, char *buffer, size_t size) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buffer, size - 1);
+    close(fd);
+    if (n < 0) return -1;
+    buffer[n] = 0;
+    return (int)n;
+}
+
+int main(int argc, char **argv) {
+    char buffer[256];
+
+    printf("argc %d:", argc);
+    for (int i = 0; i < argc; i++) printf(" %s", argv[i]);
+    printf("\n");
+
+    // Reading, and symlinks resolved inside the root.
+    CHECK(slurp("/hello.txt", buffer, sizeof buffer) == 6 && !strcmp(buffer, "hello\n"));
+    CHECK(slurp("/abs", buffer, sizeof buffer) == 6);
+    CHECK(slurp("/up/up/hello.txt", buffer, sizeof buffer) == 6);
+    CHECK(slurp("/../../../hello.txt", buffer, sizeof buffer) == 6);
+    CHECK(open("/missing", O_RDONLY) < 0 && errno == ENOENT);
+    CHECK(open("/hello.txt/x", O_RDONLY) < 0 && errno == ENOTDIR);
+    CHECK(open("/abs", O_RDONLY | O_NOFOLLOW) < 0 && errno == ELOOP);
+    char link[64];
+    ssize_t length = readlink("/abs", link, sizeof link);
+    CHECK(length == 10 && !memcmp(link, "/hello.txt", 10));
+
+    // Writing, seeking, and stat.
+    CHECK(mkdir("/work", 0755) == 0);
+    CHECK(mkdir("/work", 0755) < 0 && errno == EEXIST);
+    CHECK(chdir("/work") == 0);
+    CHECK(getcwd(buffer, sizeof buffer) && !strcmp(buffer, "/work"));
+    int fd = open("data", O_RDWR | O_CREAT | O_EXCL, 0644);
+    CHECK(fd >= 0);
+    CHECK(write(fd, "0123456789", 10) == 10);
+    CHECK(lseek(fd, 2, SEEK_SET) == 2);
+    CHECK(read(fd, buffer, 3) == 3 && !memcmp(buffer, "234", 3));
+    CHECK(pread(fd, buffer, 2, 8) == 2 && !memcmp(buffer, "89", 2));
+    struct stat st;
+    CHECK(fstat(fd, &st) == 0 && st.st_size == 10 && S_ISREG(st.st_mode));
+    CHECK(ftruncate(fd, 4) == 0);
+    CHECK(stat("/work/data", &st) == 0 && st.st_size == 4);
+    int copy = dup(fd);
+    CHECK(copy > fd);
+    CHECK(lseek(copy, 0, SEEK_CUR) == lseek(fd, 0, SEEK_CUR));
+    CHECK(fcntl(copy, F_GETFD) == 0);
+    CHECK(close(copy) == 0 && close(copy) < 0 && errno == EBADF);
+    CHECK(close(fd) == 0);
+    CHECK(open("data", O_CREAT | O_EXCL | O_WRONLY, 0644) < 0 && errno == EEXIST);
+    CHECK(access("data", R_OK | W_OK) == 0);
+
+    // stdio through the descriptor table.
+    FILE *f = fopen("/work/notes", "w");
+    CHECK(f != NULL);
+    fprintf(f, "line %d\n", 1);
+    fprintf(f, "line %d\n", 2);
+    CHECK(fclose(f) == 0);
+    f = fopen("/work/notes", "r");
+    int lines = 0;
+    while (fgets(buffer, sizeof buffer, f)) lines++;
+    fclose(f);
+    CHECK(lines == 2);
+
+    // Directories, relative lookups, rename, and removal.
+    int dir = open("/work", O_RDONLY | O_DIRECTORY);
+    CHECK(dir >= 0);
+    CHECK(renameat(dir, "notes", dir, "renamed") == 0);
+    CHECK(faccessat(dir, "renamed", F_OK, 0) == 0);
+    CHECK(close(dir) == 0);
+    DIR *listing = opendir("/work");
+    int seen = 0;
+    struct dirent *entry;
+    while ((entry = readdir(listing))) {
+        if (!strcmp(entry->d_name, "data") && entry->d_type == DT_REG) seen |= 1;
+        if (!strcmp(entry->d_name, "renamed")) seen |= 2;
+        if (!strcmp(entry->d_name, "notes")) seen |= 4;
+    }
+    closedir(listing);
+    CHECK(seen == 3);
+    CHECK(rmdir("/work") < 0 && errno == ENOTEMPTY);
+    CHECK(unlink("data") == 0 && unlink("renamed") == 0);
+    CHECK(chdir("..") == 0);
+    CHECK(rmdir("/work") == 0);
+    CHECK(stat("/work", &st) < 0 && errno == ENOENT);
+
+    // A pipe within the process.
+    int ends[2];
+    CHECK(pipe(ends) == 0);
+    CHECK(write(ends[1], "ping", 4) == 4);
+    CHECK(read(ends[0], buffer, 4) == 4 && !memcmp(buffer, "ping", 4));
+    close(ends[0]);
+    close(ends[1]);
+
+    // Standard input comes from the runner's.
+    ssize_t n = read(0, buffer, sizeof buffer - 1);
+    CHECK(n >= 0);
+    buffer[n > 0 ? n : 0] = 0;
+    printf("stdin: %s", buffer);
+
+    printf(failures ? "file checks failed\n" : "file checks passed\n");
+    return failures ? 1 : 0;
+}

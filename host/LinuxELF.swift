@@ -117,3 +117,36 @@ func loadApp(_ file: Data) -> App {
     }
     return App(entry: entry, regions: regions)
 }
+
+// The initial stack contents for a Linux process: argc, argv, an empty envp,
+// the auxiliary vector, then the strings and AT_RANDOM bytes they point to.
+// The kernel copies the block so it ends at linuxStackTop and sets SP to its
+// first byte, so the pointers are absolute.
+func linuxStartBlock(_ arguments: [String]) -> Data {
+    let atNull: UInt64 = 0, atPagesz: UInt64 = 6, atRandom: UInt64 = 25
+    let strings = arguments.map { Data($0.utf8) + [0] }
+    let words = 1 + arguments.count + 1 + 1 + 6
+    let stringBytes = strings.reduce(16) { $0 + $1.count }
+    let size = (words * 8 + stringBytes + 15) & ~15
+    guard size <= pageSize else { fail("Linux arguments exceed one page") }
+    let base = linuxStackTop - UInt64(size)
+    var cursor = base + UInt64(words * 8)
+    let random = cursor
+    cursor += 16
+    var block = Data()
+    func put(_ word: UInt64) { withUnsafeBytes(of: word.littleEndian) { block.append(contentsOf: $0) } }
+    put(UInt64(arguments.count))
+    for string in strings {
+        put(cursor)
+        cursor += UInt64(string.count)
+    }
+    put(0) // argv terminator
+    put(0) // empty envp
+    for word in [atPagesz, UInt64(pageSize), atRandom, random, atNull, 0] { put(word) }
+    var entropy = [UInt8](repeating: 0, count: 16)
+    arc4random_buf(&entropy, entropy.count)
+    block.append(contentsOf: entropy)
+    for string in strings { block.append(string) }
+    block.count = size
+    return block
+}
