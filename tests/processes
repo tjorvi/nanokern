@@ -53,3 +53,27 @@ perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bi
     > "$tmp/checksum-out" 2> "$tmp/checksum-trace"
 perl -e 'print "hello from nano\n", "0123456789abcdef" x 512, "\nback in kernel\n"' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/checksum-out"
+
+# musl's default static layout loads well outside the native app window.
+BUILD_DIR="$tmp" ./examples/build-linux linux-snprintf
+perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-snprintf" \
+    > "$tmp/snprintf-out" 2> "$tmp/snprintf-trace"
+printf '%s\n' 'hello from nano' 'snprintf 42 nano 0xff 3.142' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/snprintf-out"
+
+# Anonymous memory comes from the runner's host window. The last step
+# touches an unmapped page, so the VM ends with the fault status.
+BUILD_DIR="$tmp" ./examples/build-linux linux-mmap
+status=0
+perl -e 'alarm 10; exec @ARGV' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-mmap" \
+    > "$tmp/mmap-out" 2> "$tmp/mmap-trace" || status=$?
+test "$status" = 1
+printf '%s\n' 'hello from nano' 'mmap checks passed' 'touching unmapped page' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/mmap-out"
+
+# Signal setup calls, with the service reading and writing guest memory.
+BUILD_DIR="$tmp" ./examples/build-linux linux-signals
+perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-signals" \
+    > "$tmp/signals-out" 2> "$tmp/signals-trace"
+printf '%s\n' 'hello from nano' 'signal checks passed' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/signals-out"

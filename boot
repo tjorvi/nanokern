@@ -8,7 +8,7 @@ build_image kernel/kernel.ld kernel/kernel.rs -o "$build/kernel.bin"
 for image in app child; do
     build_image guest/app.ld "examples/$image.rs" -o "$build/$image.bin"
 done
-xcrun swiftc -O -module-cache-path "$build/swift-modules" host/*.swift -o "$build/nano"
+xcrun swiftc -O -module-cache-path "$build/swift-modules" -import-objc-header host/Shim.h host/*.swift -o "$build/nano"
 python=$(mise exec uv -- uv --no-cache python find --offline)
 ln -sf "$python" "$build/nano-python"
 ln -sf "$PWD/host/linux_service.py" "$build/linux_service.py"

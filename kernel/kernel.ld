@@ -5,6 +5,6 @@ SECTIONS {
     .rodata : { *(.rodata .rodata.*) } > ram
     .data : { *(.data .data.*) } > ram
     .bss (NOLOAD) : { *(.bss .bss.*) } > ram
-    __stack_top = 0x4000F000;
+    __stack_top = 0x40018000;  /* 16 KiB EL1 stack page below the console page */
     __log_buffer = __stack_top;
 }

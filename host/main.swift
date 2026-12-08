@@ -16,11 +16,15 @@ let image = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
 let ramBase: UInt64 = 0x4000_0000
 let ramSize = 32 * 1024 * 1024
 let catalogOffset = 2 * 1024 * 1024
-let logOffset = 0xf000
+let logOffset = 0x1_8000
 let logCapacity = 4096
 guard !image.isEmpty && image.count <= 32 * 1024 else { fail("invalid kernel image size") }
 
-let ram = mmap(nil, ramSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)!
+// Guest RAM is shared memory so the Linux service can read and write
+// process memory directly.
+let ramFD = nano_shared_memory(ramSize)
+guard ramFD >= 0 else { fail("creating guest RAM failed") }
+let ram = mmap(nil, ramSize, PROT_READ | PROT_WRITE, MAP_SHARED, ramFD, 0)!
 guard ram != MAP_FAILED else { fail("mmap failed") }
 image.copyBytes(to: ram.assumingMemoryBound(to: UInt8.self), count: image.count)
 sys_icache_invalidate(ram, image.count)
@@ -33,17 +37,30 @@ for argument in CommandLine.arguments.dropFirst(2) {
     let url = URL(fileURLWithPath: String(parts.last!))
     let name = Data((parts.count == 2 ? String(parts[0]) : url.deletingPathExtension().lastPathComponent).utf8)
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
-    let (app, entry) = loadApp(try Data(contentsOf: url, options: .mappedIfSafe))
-    if entry != 0 { hasLinuxApp = true }
-    guard name.count <= UInt32.max, 12 + name.count + app.count <= ramSize - 7 * 4096 - cursor else { fail("app catalog exceeds RAM") }
-    for field in [UInt32(name.count), UInt32(app.count), entry] {
-        var word = field.littleEndian
-        withUnsafeBytes(of: &word) { ram.advanced(by: cursor).copyMemory(from: $0.baseAddress!, byteCount: 4) }
-        cursor += 4
+    let app = loadApp(try Data(contentsOf: url, options: .mappedIfSafe))
+    if app.entry != 0 { hasLinuxApp = true }
+    func put<T: FixedWidthInteger>(_ value: T) {
+        withUnsafeBytes(of: value.littleEndian) { ram.advanced(by: cursor).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        cursor += MemoryLayout<T>.size
     }
-    for bytes in [name, app] {
+    func put(_ bytes: Data) {
         bytes.copyBytes(to: ram.advanced(by: cursor).assumingMemoryBound(to: UInt8.self), count: bytes.count)
         cursor += bytes.count
+    }
+    let size = 16 + name.count + app.regions.reduce(0) { $0 + 20 + $1.bytes.count }
+    // Leave the first process room for its pages, stack, tables, and bookkeeping.
+    let firstProcess = cursor == catalogOffset + 8 ? (app.pages + Int(linuxStackSize) / pageSize + 16) * pageSize : 0
+    guard name.count <= UInt32.max, size + firstProcess <= ramSize - pageSize - cursor else { fail("app catalog exceeds RAM") }
+    put(UInt32(name.count))
+    put(UInt32(app.regions.count))
+    put(app.entry)
+    put(name)
+    for region in app.regions {
+        put(region.address)
+        put(UInt32(region.pages))
+        put(region.flags)
+        put(UInt32(region.bytes.count))
+        put(region.bytes)
     }
 }
 ram.storeBytes(of: UInt64(cursor - catalogOffset).littleEndian, toByteOffset: catalogOffset, as: UInt64.self)
@@ -77,7 +94,7 @@ var incoming = [UInt8](repeating: 0, count: maxPacket + 1)
 var incomingCount = 0
 
 signal(SIGPIPE, SIG_IGN)
-let linuxService = hasLinuxApp ? LinuxService() : nil
+let linuxService = hasLinuxApp ? LinuxService(ram: ramFD) : nil
 var timerPending = false
 while true {
     check(hv_vcpu_set_pending_interrupt(cpu, HV_INTERRUPT_TYPE_IRQ, timerPending), "drive timer IRQ")
@@ -155,9 +172,11 @@ while true {
             }
         }
     case (0x1000_0014, 4):
-        linuxService?.submit(ram.advanced(by: logOffset), UInt32(truncatingIfNeeded: value))
+        linuxService?.submit(ram.advanced(by: logOffset))
     case (0x1000_0018, 4):
         linuxService?.poll(ram.advanced(by: logOffset))
+    case (0x1000_001c, 4):
+        linuxService?.released(ram.advanced(by: logOffset))
     default:
         fail("unhandled guest write at \(String(fault.physical_address, radix: 16))")
     }

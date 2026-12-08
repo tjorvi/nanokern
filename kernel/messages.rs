@@ -36,7 +36,7 @@ pub(super) fn exchange(register: *mut u32, value: u32) {
 impl Scheduler {
     fn deliver(&mut self, dest: usize, sender: usize, bytes: &[u8]) -> usize {
         if dest == 0 { return ERROR }
-        for base in (root_slot()..=RAM_END - SLOT).step_by(SLOT) {
+        for base in self.processes() {
             unsafe {
                 let p = &mut *process(base);
                 if p.id != dest || p.exit_status.is_some() { continue }
@@ -56,10 +56,9 @@ impl Scheduler {
     pub fn send_message(&mut self, frame: &Frame) -> usize {
         let [dest, address, length, ..] = frame.regs;
         if length > LIMIT { return ERROR }
-        let bytes = if length == 0 { &[] } else {
-            let Some(bytes) = user_bytes(self.current, address, length) else { return ERROR };
-            bytes
-        };
+        let mut buffer = [0u8; LIMIT];
+        let bytes = &mut buffer[..length];
+        if !copy_from_user(bytes, address) { return ERROR }
         let sender = unsafe { (*process(self.current)).id };
         if dest != 0 { return self.deliver(dest, sender, bytes) }
         unsafe {
@@ -73,10 +72,11 @@ impl Scheduler {
 
     pub fn receive_message(&mut self, frame: &mut Frame) {
         // A fixed-size output range always fits the oldest message.
-        let Some(dst) = user_pointer(self.current, frame.regs[0], LIMIT) else {
+        let dst = frame.regs[0];
+        if memory::user_chunks(dst, LIMIT, true).is_none() {
             frame.regs[0] = ERROR;
             return;
-        };
+        }
         unsafe {
             let p = &mut *process(self.current);
             if p.inbox_len == 0 {
@@ -87,7 +87,7 @@ impl Scheduler {
                 return;
             }
             let msg = &*slot(self.current, p.inbox_head);
-            dst.copy_from_nonoverlapping(msg.data.as_ptr(), msg.length);
+            copy_to_user(dst, &msg.data[..msg.length]);
             frame.regs[0] = msg.length;
             frame.regs[1] = msg.sender;
             p.inbox_head = (p.inbox_head + 1) % DEPTH;

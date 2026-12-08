@@ -4,7 +4,7 @@ SECTIONS {
     . = 0x40008000;
     .text : { *(.text*) } :image
     .rodata : { *(.rodata*) } :image
-    . = ALIGN(4096);
+    . = ALIGN(16384);
     .data : { *(.data*) } :data
     .bss : { *(.bss*) } :data
 }

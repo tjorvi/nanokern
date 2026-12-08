@@ -8,7 +8,7 @@ mod linux;
 mod messages;
 mod pipes;
 mod memory;
-use memory::{CATALOG, PAGE, RAM_END, USER, USER_SIZE};
+use memory::{CATALOG, PAGE};
 
 global_asm!(include_str!("entry.S"));
 
@@ -47,13 +47,12 @@ extern "C" fn stop_guest(status: u8) -> ! {
     loop { core::hint::spin_loop() }
 }
 
-// Each live process owns six pages of EL0 memory and one kernel-only
-// bookkeeping page. A zeroed bookkeeping page describes a free slot.
-const SLOT: usize = USER_SIZE + PAGE;
+// Each process owns one kernel-only bookkeeping page, which identifies it,
+// plus its translation tables and EL0 pages until it exits.
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Only the idle assembly routine unmasks IRQs in EL1.
-static mut SCHEDULER: Scheduler = Scheduler { current: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, last_request: 0, pending_calls: 0, last_id: 0, pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler { current: 0, processes: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, last_request: 0, pending_calls: 0, last_id: 0, pipes: pipes::Table::new() };
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -68,7 +67,7 @@ const _: () = assert!(size_of::<Frame>() == 280);
 
 impl Frame {
     fn initial() -> Self {
-        Self { regs: [0; 31], sp: USER + USER_SIZE, pc: USER, status: 0x340, thread_pointer: 0 }
+        Self { regs: [0; 31], sp: memory::NATIVE_STACK_TOP, pc: memory::NATIVE_ENTRY, status: 0x340, thread_pointer: 0 }
     }
 }
 
@@ -76,53 +75,115 @@ fn catalog_end() -> usize {
     CATALOG + unsafe { (CATALOG as *const usize).read() }
 }
 
-fn root_slot() -> usize {
-    catalog_end().next_multiple_of(PAGE)
+fn read_u32(address: usize) -> usize {
+    unsafe { (address as *const u32).read_unaligned() as usize }
 }
 
+fn read_u64(address: usize) -> usize {
+    unsafe { (address as *const u64).read_unaligned() as usize }
+}
+
+// A catalog record: the entry address (zero for a native app) and its
+// page-aligned regions, each a header followed by its file bytes.
+#[derive(Clone, Copy)]
+struct Image { entry: usize, regions: usize, count: usize }
+
 // The trusted runner packs the catalog before boot. EL0 has no mapping for it.
-fn find_image(name: Option<&[u8]>) -> Option<(&'static [u8], usize)> {
+fn find_image(matches: impl Fn(&[u8]) -> bool) -> Option<Image> {
     let mut cursor = CATALOG + 8;
     while cursor < catalog_end() {
-        unsafe {
-            let name_len = (cursor as *const u32).read_unaligned() as usize;
-            let image_len = ((cursor + 4) as *const u32).read_unaligned() as usize;
-            let entry = ((cursor + 8) as *const u32).read_unaligned() as usize;
-            cursor += 12;
-            let candidate = core::slice::from_raw_parts(cursor as *const u8, name_len);
-            cursor += name_len;
-            if name.is_none_or(|n| candidate == n) {
-                return Some((core::slice::from_raw_parts(cursor as *const u8, image_len), entry));
-            }
-            cursor += image_len;
-        }
+        let name_len = read_u32(cursor);
+        let count = read_u32(cursor + 4);
+        let entry = read_u64(cursor + 8);
+        cursor += 16;
+        let name = unsafe { core::slice::from_raw_parts(cursor as *const u8, name_len) };
+        cursor += name_len;
+        let image = Image { entry, regions: cursor, count };
+        for _ in 0..count { cursor += 20 + read_u32(cursor + 16); }
+        if matches(name) { return Some(image) }
     }
     None
 }
 
-fn load_image(base: usize, image: &[u8]) {
-    unsafe {
-        (base as *mut u8).write_bytes(0, USER_SIZE);
-        (base as *mut u8).copy_from_nonoverlapping(image.as_ptr(), image.len());
-        let ctr: usize;
-        asm!("mrs {}, ctr_el0", out(reg) ctr, options(nostack));
-        let line = 4 << ((ctr >> 16) & 15);
-        for address in (base..base + image.len()).step_by(line) {
-            asm!("dc cvau, {}", in(reg) address, options(nostack));
+const AT_NULL: usize = 0;
+const AT_PAGESZ: usize = 6;
+// Initial Linux stack words, rounded up to keep SP 16-byte aligned.
+const LINUX_START_SIZE: usize = 64;
+
+// Builds a fresh address space holding the image's regions and a zeroed stack.
+fn load_image(image: Image) -> Option<usize> {
+    let root = memory::new_space()?;
+    let map_all = || -> Option<()> {
+        let mut cursor = image.regions;
+        for _ in 0..image.count {
+            let va = read_u64(cursor);
+            let pages = read_u32(cursor + 8);
+            let flags = read_u32(cursor + 12) as u32;
+            let length = read_u32(cursor + 16);
+            cursor += 20;
+            for i in 0..pages {
+                let page = memory::map(root, va.checked_add(i * PAGE)?, flags)?;
+                let offset = i * PAGE;
+                if offset < length {
+                    let count = (length - offset).min(PAGE);
+                    unsafe { (page as *mut u8).copy_from_nonoverlapping((cursor + offset) as *const u8, count); }
+                }
+                if flags & memory::EXECUTE != 0 { memory::clean_for_execution(page); }
+            }
+            cursor += length;
         }
+        let (top, size) = if image.entry == 0 { (memory::NATIVE_STACK_TOP, PAGE) }
+                          else { (memory::LINUX_STACK_TOP, memory::LINUX_STACK_SIZE) };
+        let mut top_page = 0;
+        for va in (top - size..top).step_by(PAGE) {
+            top_page = memory::map(root, va, memory::WRITE)?;
+        }
+        if image.entry != 0 {
+            // argc=0, argv and envp terminators, then the auxiliary vector.
+            let start = [0, 0, 0, AT_PAGESZ, PAGE, AT_NULL, 0];
+            let sp = (top_page + PAGE - LINUX_START_SIZE) as *mut usize;
+            unsafe { sp.copy_from_nonoverlapping(start.as_ptr(), start.len()); }
+        }
+        Some(())
+    };
+    if map_all().is_none() {
+        memory::destroy(root);
+        return None;
     }
+    Some(root)
 }
 
-fn user_bytes(base: usize, address: usize, length: usize) -> Option<&'static [u8]> {
-    let ptr = user_pointer(base, address, length)?;
-    Some(unsafe { core::slice::from_raw_parts(ptr, length) })
+// Copies between the current process's address space and the kernel.
+// The whole range is validated before any byte moves.
+fn copy_from_user(dst: &mut [u8], address: usize) -> bool {
+    let Some(chunks) = memory::user_chunks(address, dst.len(), false) else { return false };
+    let mut offset = 0;
+    for chunk in chunks {
+        dst[offset..offset + chunk.len()].copy_from_slice(chunk);
+        offset += chunk.len();
+    }
+    true
 }
 
-fn user_pointer(base: usize, address: usize, length: usize) -> Option<*mut u8> {
-    let offset = address.checked_sub(USER)?;
-    if length > USER_SIZE.checked_sub(offset)? { return None }
-    // Read via the privileged physical alias while this process is stopped.
-    Some((base + offset) as *mut u8)
+fn copy_to_user(address: usize, src: &[u8]) -> bool {
+    let Some(chunks) = memory::user_chunks(address, src.len(), true) else { return false };
+    let mut offset = 0;
+    for chunk in chunks {
+        chunk.copy_from_slice(&src[offset..offset + chunk.len()]);
+        offset += chunk.len();
+    }
+    true
+}
+
+fn user_equals(address: usize, length: usize, expected: &[u8]) -> bool {
+    if expected.len() != length { return false }
+    let Some(chunks) = memory::user_chunks(address, length, false) else { return false };
+    let mut offset = 0;
+    for chunk in chunks {
+        if chunk != &expected[offset..offset + chunk.len()] { return false }
+        offset += chunk.len();
+    }
+    true
 }
 
 // Layout shared with save_fp and restore_fp in entry.S.
@@ -151,16 +212,33 @@ struct Process {
     receiving: bool,
     linux: bool,
     request: usize,
+    root: usize,     // Translation tables, or zero once the process has exited.
+    link: usize,     // Next process in Scheduler.processes.
 }
 
 fn process(base: usize) -> *mut Process {
-    (base + USER_SIZE) as *mut Process
+    base as *mut Process
+}
+
+// Walks the process list. The successor is read before yielding, so the
+// caller may release the yielded process.
+struct Processes(usize);
+
+impl Iterator for Processes {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        let base = self.0;
+        if base == 0 { return None }
+        self.0 = unsafe { (*process(base)).link };
+        Some(base)
+    }
 }
 
 const _: () = assert!(size_of::<Process>() <= PAGE);
 
 struct Scheduler {
     current: usize,
+    processes: usize,
     head: usize,
     tail: usize,
     sleeping: usize, // Sorted by deadline, using Process.next while asleep.
@@ -172,6 +250,21 @@ struct Scheduler {
 }
 
 impl Scheduler {
+    fn processes(&self) -> Processes { Processes(self.processes) }
+
+    // Frees a bookkeeping page after the process has exited and its status
+    // is no longer needed.
+    fn release(&mut self, base: usize) {
+        unsafe {
+            (*process(base)).id = 0;
+            let mut link = &mut self.processes;
+            while *link != base { link = &mut (*process(*link)).link; }
+            *link = (*process(base)).link;
+        }
+        if self.current == base { self.current = 0; }
+        memory::free_page(base);
+    }
+
     fn enqueue(&mut self, base: usize) {
         unsafe {
             (*process(base)).next = 0;
@@ -204,30 +297,29 @@ impl Scheduler {
         }
         if self.head == 0 { self.tail = 0; }
         self.current = next;
-        memory::activate(next);
+        memory::activate(unsafe { (*process(next)).root });
     }
 
-    fn create(&mut self, (image, entry): (&[u8], usize), owner: usize, waiter: usize) -> Option<usize> {
-        let slots = (root_slot()..=RAM_END - SLOT).step_by(SLOT);
-        for base in slots {
-            unsafe {
-                if (*process(base)).id != 0 { continue }
-                let id = self.last_id.checked_add(1).filter(|&id| id != LAUNCH_ERROR)?;
-                self.last_id = id;
-                load_image(base, image);
-                let mut frame = Frame::initial();
-                if entry != 0 {
-                    frame.pc = entry;
-                    // Zeroed stack: argc=0, argv/envp terminators and AT_NULL.
-                    frame.sp -= 48;
-                }
-                let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
-                process(base).write(Process { frame, fp, linux: entry != 0, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false });
-            }
-            self.enqueue(base);
-            return Some(base);
+    fn create(&mut self, image: Image, owner: usize, waiter: usize) -> Option<usize> {
+        let id = self.last_id.checked_add(1).filter(|&id| id != LAUNCH_ERROR)?;
+        let base = memory::alloc_page()?;
+        let Some(root) = load_image(image) else {
+            memory::free_page(base);
+            return None;
+        };
+        self.last_id = id;
+        let mut frame = Frame::initial();
+        if image.entry != 0 {
+            frame.pc = image.entry;
+            frame.sp = memory::LINUX_STACK_TOP - LINUX_START_SIZE;
         }
-        None
+        let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
+        unsafe {
+            process(base).write(Process { frame, fp, linux: image.entry != 0, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false, root, link: self.processes });
+        }
+        self.processes = base;
+        self.enqueue(base);
+        Some(base)
     }
 
     fn pipe_io(&mut self, frame: &mut Frame, end: pipes::End) {
@@ -240,21 +332,25 @@ impl Scheduler {
             frame.regs[0] = 0;
             return;
         }
-        let Some(ptr) = user_pointer(self.current, address, length) else {
+        // A blocked transfer re-enters the syscall and validates again.
+        if memory::user_chunks(address, length, end == pipes::End::Read).is_none() {
             frame.regs[0] = LAUNCH_ERROR;
             return;
-        };
+        }
+        // No transfer exceeds the pipe capacity, so bounce through the stack.
+        let mut bounce = [0u8; pipes::CAPACITY];
+        let bounce = &mut bounce[..length.min(pipes::CAPACITY)];
         let pipe = &mut self.pipes.slots[index];
-        // This physical alias is valid for this syscall only. A blocked
-        // transfer re-enters the syscall and validates the arguments again.
-        let result = unsafe {
-            match end {
-                pipes::End::Read => pipe.read(core::slice::from_raw_parts_mut(ptr, length)),
-                pipes::End::Write => pipe.write(core::slice::from_raw_parts(ptr, length)),
+        let result = match end {
+            pipes::End::Read => pipe.read(bounce),
+            pipes::End::Write => {
+                copy_from_user(bounce, address);
+                pipe.write(bounce)
             }
         };
         match result {
             Some((count, wake)) => {
+                if end == pipes::End::Read { copy_to_user(address, &bounce[..count]); }
                 frame.regs[0] = count;
                 if wake != 0 { self.enqueue(wake); }
             }
@@ -293,13 +389,13 @@ impl Scheduler {
         let id = frame.regs[0];
         frame.regs[0] = LAUNCH_ERROR;
         if id == 0 { return }
-        for base in (root_slot()..=RAM_END - SLOT).step_by(SLOT) {
+        for base in self.processes() {
             unsafe {
                 let child = process(base);
                 if (*child).id != id || (*child).owner != self.current { continue }
                 if let Some(status) = (*child).exit_status {
                     frame.regs[0] = status as usize;
-                    (*child).id = 0;
+                    self.release(base);
                 } else {
                     (*child).waiter = self.current;
                     (*process(self.current)).frame = *frame;
@@ -340,7 +436,7 @@ impl Scheduler {
     }
 
     fn retire(&mut self, exiting_base: usize, status: usize) {
-        if exiting_base == root_slot() {
+        if unsafe { (*process(exiting_base)).id } == 1 {
             log(b"back in kernel\n");
             stop_guest(if status == FAULT { 1 } else { status as u8 });
         }
@@ -356,19 +452,24 @@ impl Scheduler {
         unsafe {
             let exiting = process(exiting_base);
             let waiter = (*exiting).waiter;
+            // Leave the exiting address space before returning its pages.
+            if exiting_base == self.current { memory::kernel_space(); }
+            memory::destroy(core::mem::take(&mut (*exiting).root));
+            if (*exiting).linux { linux::released((*exiting).id); }
             // Orphan live children and release uncollected completions
-            // before this parent's slot can be reused.
-            for base in (root_slot()..=RAM_END - SLOT).step_by(SLOT) {
+            // before this parent's page can be reused.
+            for base in self.processes() {
                 let child = process(base);
-                if (*child).id != 0 && (*child).owner == exiting_base {
+                if (*child).owner == exiting_base {
                     (*child).owner = 0;
-                    if (*child).exit_status.is_some() { (*child).id = 0; }
+                    if (*child).exit_status.is_some() { self.release(base); }
                 }
             }
             if waiter == 0 && (*exiting).owner != 0 {
                 (*exiting).exit_status = Some(status as u16);
+                if exiting_base == self.current { self.current = 0; }
             } else {
-                (*exiting).id = 0;
+                self.release(exiting_base);
             }
             if waiter != 0 {
                 (*process(waiter)).frame.regs[0] = status;
@@ -416,15 +517,16 @@ extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
     }
     match syndrome & 0xffff {
         0 => {
-            frame.regs[0] = match user_bytes(base, frame.regs[0], frame.regs[1]) {
-                Some(bytes) => { log(bytes); 0 }
+            frame.regs[0] = match memory::user_chunks(frame.regs[0], frame.regs[1], false) {
+                Some(chunks) => { chunks.for_each(|chunk| log(chunk)); 0 }
                 None => 1,
             };
         }
         1 => scheduler.finish(frame, frame.regs[0] as u8 as usize),
         call @ (2 | 3 | 5 | 8) => {
-            let image = user_bytes(base, frame.regs[0], frame.regs[1])
-                .and_then(|name| find_image(Some(name)));
+            let [address, length, ..] = frame.regs;
+            let image = memory::user_chunks(address, length, false)
+                .and_then(|_| find_image(|name| user_equals(address, length, name)));
             let waiter = if call == 2 { base } else { 0 };
             let owner = if matches!(call, 5 | 8) { base } else { 0 };
             let writer = frame.regs[2];
@@ -474,9 +576,9 @@ extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
 
 #[unsafe(no_mangle)]
 extern "C" fn kernel() -> ! {
-    memory::enable();
+    memory::enable(catalog_end().next_multiple_of(PAGE));
     log(b"hello from nano\n");
-    let image = find_image(None).unwrap();
+    let image = find_image(|_| true).unwrap();
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     assert!(scheduler.create(image, 0, 0).is_some());
     let mut frame = Frame::initial();

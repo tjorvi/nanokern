@@ -7,9 +7,17 @@ final class LinuxService: @unchecked Sendable {
     private let channel: FileHandle
     private let sends = DispatchQueue(label: "nano.linux.requests")
     private let lock = NSLock()
-    private var completed: [(UInt64, Int64)] = []
+    private var completed: [Completion] = []
+    private let memory = HostMemory()
 
-    init() {
+    private struct Completion {
+        var request: UInt64
+        var result: Int64
+        var pid: UInt64
+        var ops: [(kind: UInt32, flags: UInt32, address: UInt64, pages: UInt64)]
+    }
+
+    init(ram: Int32) {
         var pair = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { fail("Linux service socketpair failed") }
         channel = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
@@ -22,6 +30,9 @@ final class LinuxService: @unchecked Sendable {
             try worker.run()
             try child.close()
         } catch { fail("starting Linux service: \(error)") }
+        // First message: guest RAM and the host memory window, in that order.
+        let shared = [ram, memory.descriptor]
+        guard nano_send_fds(pair[0], shared, Int32(shared.count)) == 0 else { fail("sending guest memory to the Linux service") }
         DispatchQueue.global().async { self.readReplies() }
     }
 
@@ -33,50 +44,97 @@ final class LinuxService: @unchecked Sendable {
         worker.waitUntilExit()
     }
 
-    func submit(_ page: UnsafeRawPointer, _ count: UInt32) {
-        guard count == UInt32.max || count <= 4096 - 72 else { fail("invalid syscall payload") }
-        var length = count.littleEndian
-        var packet = withUnsafeBytes(of: &length) { Data($0) }
-        packet.append(Data(bytes: page, count: 72 + (count == UInt32.max ? 0 : Int(count))))
-        let request = packet
+    // A request is ten u64 words from the scratch page: request ID, PID,
+    // syscall number, six arguments, and the caller's root table.
+    func submit(_ page: UnsafeRawPointer) {
+        let request = Data(bytes: page, count: 80)
         sends.async {
             do { try self.channel.write(contentsOf: request) }
             catch { fail("sending Linux syscall: \(error)") }
         }
     }
 
-    private func readReplies() {
-        var reply = Data()
-        while true {
+    // Nil once the runner is stopping and the service has closed the socket.
+    private func readExactly(_ count: Int) -> Data? {
+        var data = Data()
+        while data.count < count {
             do {
-                guard let bytes = try channel.read(upToCount: 16 - reply.count), !bytes.isEmpty else {
+                guard let bytes = try channel.read(upToCount: count - data.count), !bytes.isEmpty else {
                     lock.lock()
                     let expected = stopping
                     lock.unlock()
-                    if expected { return }
+                    if expected { return nil }
                     fail("Linux service disconnected")
                 }
-                reply.append(bytes)
+                data.append(bytes)
             } catch { fail("reading Linux syscall completion: \(error)") }
-            if reply.count == 16 {
-                let result = reply.withUnsafeBytes {
-                    ($0.loadUnaligned(as: UInt64.self), $0.loadUnaligned(fromByteOffset: 8, as: Int64.self))
-                }
-                lock.lock()
-                completed.append(result)
-                lock.unlock()
-                reply.removeAll(keepingCapacity: true)
+        }
+        return data
+    }
+
+    // Each reply is a u64 request ID, i64 result, u64 PID, and u32 operation
+    // count, followed by that many (u32 kind, u32 flags, u64 VA, u64 pages).
+    private func readReplies() {
+        while true {
+            guard let head = readExactly(28) else { return }
+            func word<T: FixedWidthInteger>(_ data: Data, _ offset: Int, _: T.Type) -> T {
+                data.withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: T.self)) }
             }
+            let count = Int(word(head, 24, UInt32.self))
+            guard let body = readExactly(count * 24) else { return }
+            let ops = (0..<count).map { i in
+                (kind: word(body, i * 24, UInt32.self), flags: word(body, i * 24 + 4, UInt32.self),
+                 address: word(body, i * 24 + 8, UInt64.self), pages: word(body, i * 24 + 16, UInt64.self))
+            }
+            let reply = Completion(request: word(head, 0, UInt64.self), result: word(head, 8, Int64.self),
+                                   pid: word(head, 16, UInt64.self), ops: ops)
+            lock.lock()
+            completed.append(reply)
+            lock.unlock()
         }
     }
 
     private var stopping = false
 
+    // Completion page: u64 request ID (zero if none), i64 result, u64
+    // operation count, then (u32 kind, u32 flags, u64 VA, u64 pages, u64
+    // physical address) per operation for the kernel to apply.
     func poll(_ page: UnsafeMutableRawPointer) {
         lock.lock()
         let reply = completed.popLast()
         lock.unlock()
-        page.storeBytes(of: reply?.0 ?? 0, as: UInt64.self)
-        page.storeBytes(of: reply?.1 ?? 0, toByteOffset: 8, as: Int64.self)
+        var result = reply?.result ?? 0
+        var ops: [KernelOp] = []
+        if let reply, !reply.ops.isEmpty {
+            if let translated = memory.translate(reply.pid, reply.ops) { ops = translated }
+            else { result = -12 } // ENOMEM: the host memory window is full.
+        }
+        guard 24 + ops.count * 32 <= pageSize else { fail("too many memory operations in one reply") }
+        page.storeBytes(of: reply?.request ?? 0, as: UInt64.self)
+        page.storeBytes(of: result, toByteOffset: 8, as: Int64.self)
+        page.storeBytes(of: UInt64(ops.count), toByteOffset: 16, as: UInt64.self)
+        for (i, op) in ops.enumerated() {
+            let base = 24 + i * 32
+            page.storeBytes(of: UInt64(op.kind) | UInt64(op.flags) << 32, toByteOffset: base, as: UInt64.self)
+            page.storeBytes(of: op.address, toByteOffset: base + 8, as: UInt64.self)
+            page.storeBytes(of: op.pages, toByteOffset: base + 16, as: UInt64.self)
+            page.storeBytes(of: op.physical, toByteOffset: base + 24, as: UInt64.self)
+        }
+    }
+
+    // The kernel has torn down a Linux address space. Reclaim its host pages
+    // and let the service forget its mappings.
+    func released(_ page: UnsafeRawPointer) {
+        let pid = page.load(as: UInt64.self)
+        memory.release(pid)
+        var notice = Data(count: 80)
+        notice.withUnsafeMutableBytes {
+            $0.storeBytes(of: pid.littleEndian, toByteOffset: 8, as: UInt64.self)
+            $0.storeBytes(of: UInt64.max, toByteOffset: 16, as: UInt64.self)
+        }
+        sends.async {
+            do { try self.channel.write(contentsOf: notice) }
+            catch { fail("sending Linux process exit: \(error)") }
+        }
     }
 }

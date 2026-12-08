@@ -1,38 +1,79 @@
-// Single vCPU, 39-bit VA, 4 KiB translation granule. Kernel mappings are
-// identical across processes. Only the six EL0 leaf entries change on switch.
+// Single vCPU, 47-bit VA, 16 KiB translation granule (three levels: L1
+// resolves VA[46:36], L2 VA[35:25], L3 VA[24:14]). Every process has its
+// own root table. Kernel mappings come from the shared tables below, which a
+// process copies only where it needs a private table to map its own pages.
 use core::arch::asm;
 
-pub const PAGE: usize = 4096;
-pub const USER: usize = 0x4000_8000;
-pub const IMAGE_SIZE: usize = 5 * PAGE;
-pub const USER_SIZE: usize = IMAGE_SIZE + PAGE;
+pub const PAGE: usize = 16 * 1024;
 pub const CATALOG: usize = 0x4020_0000;
+pub const RAM_BASE: usize = 0x4000_0000;
 pub const RAM_END: usize = 0x4200_0000;
+pub const NATIVE_ENTRY: usize = 0x4000_8000;
+pub const NATIVE_STACK_TOP: usize = 0x4001_4000;
+pub const LINUX_STACK_TOP: usize = 1 << 47;
+pub const LINUX_STACK_SIZE: usize = 128 * 1024;
+// Linux anonymous memory the runner maps into the guest physical address
+// space. The kernel identity maps it for EL1 copies; EL0 sees it only
+// through pages the runner asks the kernel to install.
+pub const HOST_MEMORY: usize = 0x1_0000_0000;
+pub const HOST_MEMORY_END: usize = 0x3_0000_0000;
+// Page permissions use the ELF PF_X, PF_W, and PF_R bits. No bits means
+// the page stays mapped but EL0 cannot touch it (PROT_NONE).
+pub const EXECUTE: u32 = 1;
+pub const WRITE: u32 = 2;
+pub const READ: u32 = 4;
 
+// Shared kernel tables: the root, the L2 table for VA 0–64 GiB (which holds
+// the MMIO block), and the L3 table for RAM.
 const ROOT: usize = 0x4010_0000;
-const DEVICES: usize = ROOT + PAGE;
-const RAM: usize = DEVICES + PAGE;
-const LOW: usize = RAM + PAGE;
+const LOW: usize = ROOT + PAGE;
+const RAM: usize = LOW + PAGE;
+const SHARED_TABLES: core::ops::Range<usize> = ROOT..RAM + PAGE;
+// RAM pages EL0 may map: the native image and stack window.
+const USER_WINDOW: core::ops::Range<usize> = NATIVE_ENTRY..NATIVE_STACK_TOP;
+const KERNEL_IMAGE_END: usize = RAM_BASE + 0x8000;
+const VALID: usize = 1;
+const TABLE: usize = 3;
 const ACCESS: usize = 1 << 10;
 const SHARED: usize = 3 << 8;
-const USER_RW: usize = 1 << 6;
+const USER: usize = 1 << 6;
+const READ_ONLY: usize = 1 << 7;
 const PXN: usize = 1 << 53;
+// Software-defined descriptor bit marking pages that belong to the process.
+const OWNED: usize = 1 << 55;
 const UXN: usize = 1 << 54;
+const ADDRESS: usize = 0x0000_ffff_ffff_c000;
+const ENTRIES: usize = PAGE / 8;
+
+// One bit per RAM page. Pages below FLOOR hold the kernel and catalog.
+const PAGES: usize = (RAM_END - RAM_BASE) / PAGE;
+static mut USED: [u64; PAGES / 64] = [0; PAGES / 64];
+static mut FLOOR: usize = PAGES;
+
+fn table(address: usize) -> *mut usize { address as *mut usize }
 
 fn entry(table: usize, index: usize, value: usize) {
     unsafe { (table as *mut usize).add(index).write_volatile(value) }
 }
 
-pub fn enable() {
-    entry(ROOT, 0, DEVICES | 3);
-    entry(ROOT, 1, RAM | 3);
-    entry(DEVICES, 128, 0x1000_0000 | ACCESS | 4 | UXN | PXN | 1);
-    entry(RAM, 0, LOW | 3);
-    for i in 1..((RAM_END - 0x4000_0000) >> 21) {
-        entry(RAM, i, (0x4000_0000 + (i << 21)) | ACCESS | SHARED | UXN | PXN | 1);
+pub fn enable(first_free: usize) {
+    unsafe { FLOOR = (first_free - RAM_BASE) / PAGE; }
+    unsafe {
+        let mmfr0: usize;
+        asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nostack));
+        if (mmfr0 >> 20) & 15 == 0 { super::stop_guest(1) } // No 16 KiB granule.
     }
-    for i in (0..8).chain(14..16).chain(256..260) {
-        entry(LOW, i, (0x4000_0000 + i * PAGE) | ACCESS | SHARED | UXN | 3);
+    entry(ROOT, 0, LOW | TABLE);
+    // A 32 MiB device block covers the MMIO registers.
+    entry(LOW, 0x1000_0000 >> 25, 0x1000_0000 | ACCESS | 4 | UXN | PXN | VALID);
+    entry(LOW, RAM_BASE >> 25, RAM | TABLE);
+    for block in (HOST_MEMORY..HOST_MEMORY_END).step_by(1 << 25) {
+        entry(LOW, block >> 25, block | ACCESS | SHARED | UXN | PXN | VALID);
+    }
+    for page in (RAM_BASE..RAM_END).step_by(PAGE) {
+        if USER_WINDOW.contains(&page) { continue }
+        let execute_never = if page < KERNEL_IMAGE_END { 0 } else { PXN };
+        entry(RAM, (page - RAM_BASE) / PAGE, page | ACCESS | SHARED | UXN | execute_never | TABLE);
     }
     unsafe {
         asm!("dsb sy", "msr mair_el1, {mair}", "msr tcr_el1, {tcr}",
@@ -40,19 +81,231 @@ pub fn enable() {
              "mrs {tmp}, sctlr_el1", "orr {tmp}, {tmp}, #1",
              "msr sctlr_el1, {tmp}", "isb",
              mair = in(reg) 0xffusize, // normal WB at index 0, device nGnRnE at 1
-             tcr = in(reg) (25usize | (0b11 << 12) | (1 << 10) | (1 << 8) | (1 << 23) | (2 << 30)),
+             // T0SZ=17 (47-bit VA), TG0=16 KiB, inner shareable write-back walks,
+             // no TTBR1 walks, and 36-bit physical addresses.
+             tcr = in(reg) (17usize | (0b10 << 14) | (0b11 << 12) | (1 << 10) | (1 << 8) | (1 << 23) | (2 << 30) | (1 << 32)),
              root = in(reg) ROOT, tmp = out(reg) _, options(nostack));
     }
 }
 
-pub fn activate(base: usize) {
-    for i in 0..6 { entry(LOW, 8 + i, 0); }
-    unsafe { asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb", options(nostack)) }
-    for i in 0..6 {
-        let stack_xn = if i == 5 { UXN } else { 0 };
-        entry(LOW, 8 + i, (base + i * PAGE) | ACCESS | SHARED | USER_RW | PXN | stack_xn | 3);
+pub fn alloc_page() -> Option<usize> {
+    unsafe {
+        let used = &mut *(&raw mut USED);
+        let mut index = FLOOR;
+        while index < PAGES {
+            let word = &mut used[index / 64];
+            if *word == u64::MAX {
+                index = (index / 64 + 1) * 64;
+                continue;
+            }
+            if *word & (1 << (index % 64)) == 0 {
+                *word |= 1 << (index % 64);
+                let page = RAM_BASE + index * PAGE;
+                (page as *mut u8).write_bytes(0, PAGE);
+                return Some(page);
+            }
+            index += 1;
+        }
     }
-    // All processes use the same virtual entry address. Discard instructions
-    // from the previous image before returning to that address.
-    unsafe { asm!("dsb sy", "ic iallu", "dsb sy", "isb", options(nostack)) }
+    None
+}
+
+pub fn free_page(page: usize) {
+    let index = (page - RAM_BASE) / PAGE;
+    unsafe { (*(&raw mut USED))[index / 64] &= !(1 << (index % 64)); }
+}
+
+fn private(descriptor: usize) -> bool {
+    descriptor & 3 == TABLE && !SHARED_TABLES.contains(&(descriptor & ADDRESS))
+}
+
+// Returns the next-level table for index, copying a shared kernel table
+// or allocating an empty one. None if a kernel block already covers it.
+fn descend(parent: usize, index: usize) -> Option<usize> {
+    let descriptor = unsafe { table(parent).add(index).read() };
+    if private(descriptor) { return Some(descriptor & ADDRESS) }
+    if descriptor & 3 == VALID { return None }
+    let child = alloc_page()?;
+    if descriptor & 3 == TABLE {
+        unsafe { table(child).copy_from_nonoverlapping(table(descriptor & ADDRESS), ENTRIES); }
+    }
+    entry(parent, index, child | TABLE);
+    Some(child)
+}
+
+pub fn new_space() -> Option<usize> {
+    let root = alloc_page()?;
+    unsafe { table(root).copy_from_nonoverlapping(table(ROOT), ENTRIES); }
+    Some(root)
+}
+
+fn leaf(page: usize, flags: u32) -> usize {
+    let mut descriptor = page | ACCESS | SHARED | OWNED | PXN | TABLE;
+    if flags & (READ | WRITE | EXECUTE) == 0 { return descriptor | UXN }
+    descriptor |= USER;
+    if flags & WRITE == 0 { descriptor |= READ_ONLY }
+    if flags & EXECUTE == 0 { descriptor |= UXN }
+    descriptor
+}
+
+// Returns a pool page to the allocator. Host memory belongs to the runner.
+fn release_leaf(descriptor: usize) {
+    let page = descriptor & ADDRESS;
+    if descriptor & OWNED != 0 && (RAM_BASE..RAM_END).contains(&page) { free_page(page) }
+}
+
+// The L3 table and index for va, creating private tables when asked.
+fn slot(root: usize, va: usize, create: bool) -> Option<(usize, usize)> {
+    if va >> 47 != 0 { return None }
+    let lookup = |parent: usize, index: usize| -> Option<usize> {
+        let descriptor = unsafe { table(parent).add(index).read() };
+        if private(descriptor) { Some(descriptor & ADDRESS) }
+        else if create { descend(parent, index) }
+        else { None }
+    };
+    let l2 = lookup(root, (va >> 36) & 2047)?;
+    let l3 = lookup(l2, (va >> 25) & 2047)?;
+    Some((l3, (va >> 14) & 2047))
+}
+
+// Maps a fresh zeroed pool page at va and returns its physical address.
+// Fails when the page is already mapped, collides with the kernel, or RAM is full.
+pub fn map(root: usize, va: usize, flags: u32) -> Option<usize> {
+    if va % PAGE != 0 { return None }
+    let (l3, index) = slot(root, va, true)?;
+    if unsafe { table(l3).add(index).read() } != 0 { return None }
+    let page = alloc_page()?;
+    entry(l3, index, leaf(page, flags));
+    Some(page)
+}
+
+// Points pages at runner-provided host memory, replacing any owned page.
+pub fn install(root: usize, va: usize, pages: usize, flags: u32, physical: usize) -> Option<()> {
+    for i in 0..pages {
+        let page = physical.checked_add(i * PAGE)?;
+        if !(HOST_MEMORY..HOST_MEMORY_END).contains(&page) { return None }
+        let (l3, index) = slot(root, va.checked_add(i * PAGE)?, true)?;
+        let old = unsafe { table(l3).add(index).read() };
+        if old != 0 && old & OWNED == 0 { return None } // A kernel mapping.
+        release_leaf(old);
+        entry(l3, index, leaf(page, flags));
+    }
+    Some(())
+}
+
+// Applies f to each owned page in [va, va + pages), skipping absent tables.
+fn each_owned(root: usize, va: usize, pages: usize, mut f: impl FnMut(usize, usize, usize)) {
+    let Some(end) = pages.checked_mul(PAGE).and_then(|n| n.checked_add(va)) else { return };
+    let mut address = va;
+    while address < end && address >> 47 == 0 {
+        let Some((l3, index)) = slot(root, address, false) else {
+            address = (address | ((1 << 25) - 1)) + 1; // Next L3 table's range.
+            continue;
+        };
+        let descriptor = unsafe { table(l3).add(index).read() };
+        if descriptor & OWNED != 0 { f(l3, index, descriptor) }
+        address += PAGE;
+    }
+}
+
+pub fn unmap(root: usize, va: usize, pages: usize) {
+    each_owned(root, va, pages, |l3, index, descriptor| {
+        release_leaf(descriptor);
+        entry(l3, index, 0);
+    });
+}
+
+pub fn protect(root: usize, va: usize, pages: usize, flags: u32) {
+    each_owned(root, va, pages, |l3, index, descriptor| entry(l3, index, leaf(descriptor & ADDRESS, flags)));
+}
+
+// Releases every pool page and private table reachable from root.
+pub fn destroy(root: usize) {
+    for i in 0..ENTRIES {
+        let l1 = unsafe { table(root).add(i).read() };
+        if !private(l1) { continue }
+        let l2 = l1 & ADDRESS;
+        for j in 0..ENTRIES {
+            let d2 = unsafe { table(l2).add(j).read() };
+            if !private(d2) { continue }
+            let l3 = d2 & ADDRESS;
+            for k in 0..ENTRIES { release_leaf(unsafe { table(l3).add(k).read() }) }
+            free_page(l3);
+        }
+        free_page(l2);
+    }
+    free_page(root);
+}
+
+// Makes page-table edits visible and drops stale translations.
+pub fn flush() {
+    unsafe { asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb", options(nostack)) }
+}
+
+pub fn activate(root: usize) {
+    // All processes may use the same virtual addresses and no ASIDs are
+    // assigned. Discard stale translations and instructions on every switch.
+    unsafe {
+        asm!("dsb ish", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1", "dsb ish",
+             "ic iallu", "dsb ish", "isb", in(reg) root, options(nostack));
+    }
+}
+
+pub fn kernel_space() {
+    activate(ROOT);
+}
+
+// Translates an EL0 access in the active address space to the kernel's
+// physical alias, or None if EL0 could not perform it.
+fn translate(va: usize, write: bool) -> Option<usize> {
+    let par: usize;
+    unsafe {
+        if write {
+            asm!("at s1e0w, {va}", "isb", "mrs {par}, par_el1", va = in(reg) va, par = out(reg) par, options(nostack));
+        } else {
+            asm!("at s1e0r, {va}", "isb", "mrs {par}, par_el1", va = in(reg) va, par = out(reg) par, options(nostack));
+        }
+    }
+    if par & 1 != 0 { return None }
+    Some((par & ADDRESS) | (va & (PAGE - 1)))
+}
+
+pub struct Chunks { address: usize, remaining: usize, write: bool }
+
+impl Iterator for Chunks {
+    type Item = &'static mut [u8];
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None }
+        let length = self.remaining.min(PAGE - self.address % PAGE);
+        let physical = translate(self.address, self.write)?;
+        self.address += length;
+        self.remaining -= length;
+        Some(unsafe { core::slice::from_raw_parts_mut(physical as *mut u8, length) })
+    }
+}
+
+// Validates a whole EL0 range in the active address space, then yields it
+// page by page through the kernel alias. Valid only during this syscall.
+// An empty range is always valid, whatever its address.
+pub fn user_chunks(address: usize, length: usize, write: bool) -> Option<Chunks> {
+    if length == 0 { return Some(Chunks { address, remaining: 0, write }) }
+    let end = address.checked_add(length)?;
+    let mut page = address & !(PAGE - 1);
+    while page < end {
+        translate(page, write)?;
+        page += PAGE;
+    }
+    Some(Chunks { address, remaining: length, write })
+}
+
+pub fn clean_for_execution(page: usize) {
+    unsafe {
+        let ctr: usize;
+        asm!("mrs {}, ctr_el0", out(reg) ctr, options(nostack));
+        let line = 4 << ((ctr >> 16) & 15);
+        for address in (page..page + PAGE).step_by(line) {
+            asm!("dc cvau, {}", in(reg) address, options(nostack));
+        }
+        asm!("dsb ish", options(nostack));
+    }
 }

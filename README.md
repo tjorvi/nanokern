@@ -3,7 +3,7 @@
 A freestanding Rust kernel and a Swift VM runner for Apple silicon. Run on macOS with Xcode command-line tools and mise.
 
 ```sh
-mise install rust@1.98.1 uv
+mise install rust@1.98.1 uv zig@0.17.0
 mise exec rust@1.98.1 -- rustup target add --toolchain 1.98.1 aarch64-unknown-none-softfloat
 ./boot
 ```
@@ -32,7 +32,7 @@ Supply your own flat binaries linked with `guest/app.ld` as a list of `name=path
 build/nano build/kernel.bin init=my-init.bin worker=my-worker.bin helper=my-helper.bin
 ```
 
-The boot script builds the example apps and kernel with mise, compiles the runner with Apple's Swift compiler, and signs it with the hypervisor entitlement. Set `BUILD_DIR` to choose a build directory. Run `./tests/processes` on Apple silicon to check nested launches, memory isolation, child fault handling, progress alongside a worker that spins forever, idle wakeup, child completion waits, and blocking pipe I/O. [Machine layout and syscall ABI](SPEC.md)
+The boot script builds the example apps and kernel with mise, compiles the runner with Apple's Swift compiler, and signs it with the hypervisor entitlement. Set `BUILD_DIR` to choose a build directory. Run `./tests/processes` on Apple silicon to check nested launches, memory isolation, child fault handling, progress alongside a worker that spins forever, idle wakeup, child completion waits, blocking pipe I/O, host messages, and Linux executables at their requested load addresses. [Machine layout and syscall ABI](SPEC.md)
 
 ## First Linux executable
 
@@ -41,8 +41,10 @@ The boot script builds the example apps and kernel with mise, compiles the runne
 ./boot build/linux-hello
 ```
 
-The same static AArch64 Linux ELF runs as a native guest instruction stream. It writes `hello` to stdout and exits with status 42. The runner traces Linux syscalls on stderr. The Swift ELF loader accepts fixed-address static executables linked into Nano's 20 KiB image window. Each Linux process has an empty initial argument and environment list. The Python host service in `host/linux_service.py` implements `getpid`, `write` to stdout/stderr, `exit`, and `exit_group`. Other calls return Linux `-ENOSYS`. See [the syscall and loader contract](SPEC.md#linux-executables).
+The same static AArch64 Linux ELF runs as a native guest instruction stream. It writes `hello` to stdout and exits with status 42. The runner traces Linux syscalls on stderr. The Swift ELF loader maps each static executable's load segments at the addresses it requests, in a private address space with its own page tables. Each Linux process has an empty initial argument and environment list, an `AT_PAGESZ` auxv entry, and a 128 KiB stack near the top of the 47-bit address space. Pages are 16 KiB, matching the host, so link Linux programs with `-z max-page-size=16384` or larger. Segments that share a 16 KiB page are merged and get both sets of permissions. The Python host service in `host/linux_service.py` implements `getpid`, `gettid`, `write` to stdout/stderr, `fcntl` on the standard descriptors, `exit`, `exit_group`, anonymous `mmap`, `munmap`, `mprotect`, and `madvise`, and the signal setup calls `rt_sigaction`, `rt_sigprocmask`, and `sigaltstack`. Signals are recorded but not yet delivered. Python reads and writes process memory directly: the runner shares guest RAM and the host memory window with it, and it walks the caller's page tables. Python decides each process's memory areas. The runner backs them with lazily committed host memory, and the kernel installs the page-table entries. Other calls return Linux `-ENOSYS`. See [the syscall and loader contract](SPEC.md#linux-executables).
 
-To exercise a larger freestanding C guest, run `./examples/build-linux linux-checksum` and `./boot build/linux-checksum`. It checks its PID, an unsupported syscall, and short writes. Edit the Python handlers and rerun the built runner directly with `build/nano build/kernel.bin build/linux-checksum`. Boot uses uv to locate Python and links the interpreter and service beside the runner.
+To exercise a larger freestanding C guest, run `./examples/build-linux linux-checksum` and `./boot build/linux-checksum`. It checks its PID, an unsupported syscall, and an 8 KiB write loop. Edit the Python handlers and rerun the built runner directly with `build/nano build/kernel.bin build/linux-checksum`. Boot uses uv to locate Python and links the interpreter and service beside the runner.
 
-To build the Go size probe, run `mise install go@1.25.5` and `./examples/build-go-hello`. This produces a stripped, statically linked Linux/arm64 executable with the standard Go runtime. Running `./boot build/go-hello` currently reaches the loader's image-window error. Its load segments start at 0x10000 and span about 1.25 MiB. Nano currently maps 20 KiB of image space at 0x40008000.
+To run a musl C program at its toolchain's default load address, run `mise install zig@0.17.0`, `./examples/build-linux linux-snprintf`, and `./boot build/linux-snprintf`. It formats with `snprintf` and writes the result.
+
+To build the Go probe, run `mise install go@1.25.5` and `./examples/build-go-hello`. This produces a stripped, statically linked Linux/arm64 executable with the standard Go runtime. Its load segments start at 0x10000 and span about 1.25 MiB. `./boot build/go-hello` loads it and gets through the runtime's memory and signal setup. It then stops with `failed to create new OS thread` because `clone` returns `-ENOSYS`, so threads are next. `tests/linux-mmap.c` and `tests/linux-signals.c` exercise these calls directly.
