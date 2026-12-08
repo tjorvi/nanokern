@@ -61,12 +61,31 @@ func readRegister(_ register: hv_reg_t) -> UInt64 {
     return value
 }
 
+var timerPending = false
 while true {
+    check(hv_vcpu_set_pending_interrupt(cpu, HV_INTERRUPT_TYPE_IRQ, timerPending), "drive timer IRQ")
     check(hv_vcpu_run(cpu), "run CPU")
     let event = report!.pointee
+    if event.reason == HV_EXIT_REASON_VTIMER_ACTIVATED {
+        timerPending = true
+        continue
+    }
     guard event.reason == HV_EXIT_REASON_EXCEPTION else { fail("unexpected VM exit: \(event.reason)") }
     let fault = event.exception
     let esr = fault.syndrome
+    if esr >> 26 == 1 { // Trapped WFI/WFE hint.
+        let kernelIdle = readRegister(HV_REG_CPSR) & 15 == 5 && esr & 1 == 0
+        if kernelIdle && !timerPending {
+            // CNTVCT = mach_absolute_time() - the vCPU's virtual timer offset.
+            var deadline: UInt64 = 0
+            var offset: UInt64 = 0
+            check(hv_vcpu_get_sys_reg(cpu, HV_SYS_REG_CNTV_CVAL_EL0, &deadline), "read idle timer deadline")
+            check(hv_vcpu_get_vtimer_offset(cpu, &offset), "read virtual timer offset")
+            mach_wait_until(deadline &+ offset)
+        }
+        check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after wait hint")
+        continue
+    }
     // Data abort with a valid instruction syndrome for a write.
     guard esr >> 26 == 0x24, esr & (1 << 24) != 0,
           esr & (1 << 6) != 0 else {
@@ -88,6 +107,9 @@ while true {
         guard fwrite(buffer, 1, count, stdout) == count, fflush(stdout) == 0 else {
             fail("write to stdout failed")
         }
+    case (0x1000_0008, 4):
+        timerPending = false
+        check(hv_vcpu_set_vtimer_mask(cpu, false), "unmask virtual timer")
     default:
         fail("unhandled guest write at \(String(fault.physical_address, radix: 16))")
     }

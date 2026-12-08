@@ -3,11 +3,33 @@ set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for role in parent child probe; do
+for role in parent child probe spinner; do
     mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
         -C opt-level=s -C panic=abort -C link-arg=-Tapp.ld -C link-arg=--oformat=binary \
         --cfg "$role" tests/process.rs -o "$tmp/$role.bin"
 done
-./boot "parent=$tmp/parent.bin" "child=$tmp/child.bin" "probe=$tmp/probe.bin" > "$tmp/stdout"
-printf '%s\n' 'hello from nano' 'process checks passed' 'back in kernel' > "$tmp/expected"
+# Bound the hang if the guest cannot interrupt the infinite spinner.
+perl -e 'alarm 60; exec @ARGV or die $!' ./boot "parent=$tmp/parent.bin" "child=$tmp/child.bin" "probe=$tmp/probe.bin" "spinner=$tmp/spinner.bin" > "$tmp/stdout"
+printf '%s\n' 'hello from nano' 'spinner running' 'process checks passed' 'back in kernel' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/stdout"
+
+for role in waits sleeper; do
+    mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
+        -C opt-level=s -C panic=abort -C link-arg=-Tapp.ld -C link-arg=--oformat=binary \
+        --cfg "$role" tests/waits.rs -o "$tmp/$role.bin"
+done
+build_dir=${BUILD_DIR:-build}
+perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
+    "$tmp/waits.bin" "$tmp/sleeper.bin" "$tmp/probe.bin" > "$tmp/waits-stdout"
+printf '%s\n' 'hello from nano' 'before sleep' 'after sleep' 'wait checks passed' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/waits-stdout"
+
+for role in parent writer; do
+    mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
+        -C opt-level=s -C panic=abort -C link-arg=-Tapp.ld -C link-arg=--oformat=binary \
+        --cfg "$role" tests/pipes.rs -o "$tmp/pipe-$role.bin"
+done
+perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
+    "$tmp/pipe-parent.bin" "writer=$tmp/pipe-writer.bin" "$tmp/probe.bin" > "$tmp/pipe-stdout"
+printf '%s\n' 'hello from nano' 'pipe checks passed' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/pipe-stdout"

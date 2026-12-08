@@ -4,6 +4,7 @@
 use core::arch::{asm, global_asm};
 use core::ptr::write_volatile;
 
+mod pipes;
 mod memory;
 use memory::{CATALOG, PAGE, RAM_END, USER, USER_SIZE};
 
@@ -14,6 +15,7 @@ const LOG_LENGTH: *mut u32 = 0x1000_0004 as *mut u32;
 const LOG_CAPACITY: usize = 4096;
 
 unsafe extern "C" {
+    fn idle_until_irq();
     fn enter_user(frame: &Frame) -> !;
     static mut __log_buffer: [u8; LOG_CAPACITY];
 }
@@ -42,11 +44,12 @@ extern "C" fn stop_guest(status: u8) -> ! {
 }
 
 // Each live process owns six pages of EL0 memory and one kernel-only
-// bookkeeping page. Synchronous launch lets us reclaim them in stack order.
+// bookkeeping page. A zeroed bookkeeping page describes a free slot.
 const SLOT: usize = USER_SIZE + PAGE;
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
-static mut CURRENT: usize = 0;
+// Only the idle assembly routine unmasks IRQs in EL1.
+static mut SCHEDULER: Scheduler = Scheduler { current: 0, head: 0, tail: 0, sleeping: 0, last_id: 0, pipes: pipes::Table::new() };
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -55,12 +58,13 @@ struct Frame {
     sp: usize,
     pc: usize,
     status: usize,
+    thread_pointer: usize,
 }
-const _: () = assert!(size_of::<Frame>() == 272);
+const _: () = assert!(size_of::<Frame>() == 280);
 
 impl Frame {
     fn initial() -> Self {
-        Self { regs: [0; 31], sp: USER + USER_SIZE, pc: USER, status: 0x3c0 }
+        Self { regs: [0; 31], sp: USER + USER_SIZE, pc: USER, status: 0x340, thread_pointer: 0 }
     }
 }
 
@@ -91,7 +95,7 @@ fn find_image(name: Option<&[u8]>) -> Option<&'static [u8]> {
     None
 }
 
-fn start(base: usize, image: &[u8]) {
+fn load_image(base: usize, image: &[u8]) {
     unsafe {
         (base as *mut u8).write_bytes(0, USER_SIZE);
         (base as *mut u8).copy_from_nonoverlapping(image.as_ptr(), image.len());
@@ -101,37 +105,262 @@ fn start(base: usize, image: &[u8]) {
         for address in (base..base + image.len()).step_by(line) {
             asm!("dc cvau, {}", in(reg) address, options(nostack));
         }
-        CURRENT = base;
     }
-    memory::activate(base);
 }
 
 fn user_bytes(base: usize, address: usize, length: usize) -> Option<&'static [u8]> {
+    let ptr = user_pointer(base, address, length)?;
+    Some(unsafe { core::slice::from_raw_parts(ptr, length) })
+}
+
+fn user_pointer(base: usize, address: usize, length: usize) -> Option<*mut u8> {
     let offset = address.checked_sub(USER)?;
     if length > USER_SIZE.checked_sub(offset)? { return None }
     // Read via the privileged physical alias while this process is stopped.
-    Some(unsafe { core::slice::from_raw_parts((base + offset) as *const u8, length) })
+    Some((base + offset) as *mut u8)
 }
 
-fn finish(frame: &mut Frame, base: usize, status: usize) {
-    if base == root_slot() {
-        log(b"back in kernel\n");
-        stop_guest(if status == FAULT { 1 } else { status as u8 });
+#[derive(Clone, Copy)]
+struct Process {
+    frame: Frame,
+    waiter: usize,
+    next: usize,
+    id: usize,       // Zero denotes a free slot.
+    owner: usize,    // Parent entitled to collect the exit status, or zero.
+    exit_status: Option<u16>,
+    deadline: usize,
+}
+
+fn process(base: usize) -> *mut Process {
+    (base + USER_SIZE) as *mut Process
+}
+
+const _: () = assert!(size_of::<Process>() <= PAGE);
+
+struct Scheduler {
+    current: usize,
+    head: usize,
+    tail: usize,
+    sleeping: usize, // Sorted by deadline, using Process.next while asleep.
+    last_id: usize,
+    pipes: pipes::Table,
+}
+
+impl Scheduler {
+    fn enqueue(&mut self, base: usize) {
+        unsafe {
+            (*process(base)).next = 0;
+            if self.tail == 0 {
+                self.head = base;
+            } else {
+                (*process(self.tail)).next = base;
+            }
+        }
+        self.tail = base;
     }
-    let parent = base - SLOT;
+
+    fn resume_next(&mut self, frame: &mut Frame) {
+        while self.head == 0 {
+            unsafe { idle_until_irq(); }
+            self.timer_elapsed();
+        }
+        let next = self.head;
+        unsafe {
+            self.head = (*process(next)).next;
+            *frame = (*process(next)).frame;
+        }
+        if self.head == 0 { self.tail = 0; }
+        self.current = next;
+        memory::activate(next);
+    }
+
+    fn create(&mut self, image: &[u8], owner: usize, waiter: usize) -> Option<usize> {
+        let slots = (root_slot()..=RAM_END - SLOT).step_by(SLOT);
+        for base in slots {
+            unsafe {
+                if (*process(base)).id != 0 { continue }
+                let id = self.last_id.checked_add(1).filter(|&id| id != LAUNCH_ERROR)?;
+                self.last_id = id;
+                load_image(base, image);
+                process(base).write(Process { frame: Frame::initial(), waiter, next: 0, id, owner, exit_status: None, deadline: 0 });
+            }
+            self.enqueue(base);
+            return Some(base);
+        }
+        None
+    }
+
+    fn pipe_io(&mut self, frame: &mut Frame, end: pipes::End) {
+        let [handle, address, length, ..] = frame.regs;
+        let Some(index) = self.pipes.lookup(handle, end, self.current) else {
+            frame.regs[0] = LAUNCH_ERROR;
+            return;
+        };
+        if length == 0 {
+            frame.regs[0] = 0;
+            return;
+        }
+        let Some(ptr) = user_pointer(self.current, address, length) else {
+            frame.regs[0] = LAUNCH_ERROR;
+            return;
+        };
+        let pipe = &mut self.pipes.slots[index];
+        // This physical alias is valid for this syscall only. A blocked
+        // transfer re-enters the syscall and validates the arguments again.
+        let result = unsafe {
+            match end {
+                pipes::End::Read => pipe.read(core::slice::from_raw_parts_mut(ptr, length)),
+                pipes::End::Write => pipe.write(core::slice::from_raw_parts(ptr, length)),
+            }
+        };
+        match result {
+            Some((count, wake)) => {
+                frame.regs[0] = count;
+                if wake != 0 { self.enqueue(wake); }
+            }
+            None => {
+                frame.pc -= 4; // ELR points to the instruction after SVC.
+                unsafe { (*process(self.current)).frame = *frame; }
+                self.resume_next(frame);
+            }
+        }
+    }
+
+    fn sleep(&mut self, frame: &mut Frame) {
+        let ms = frame.regs[0];
+        frame.regs[0] = 0;
+        if ms == 0 { return }
+        let ticks = (ms as u128 * frequency() as u128).div_ceil(1000);
+        let Some(deadline) = usize::try_from(ticks).ok().and_then(|t| now().checked_add(t)) else {
+            frame.regs[0] = LAUNCH_ERROR;
+            return;
+        };
+        unsafe {
+            let sleeper = process(self.current);
+            (*sleeper).frame = *frame;
+            (*sleeper).deadline = deadline;
+            let mut link = &mut self.sleeping;
+            while *link != 0 && (*process(*link)).deadline <= deadline {
+                link = &mut (*process(*link)).next;
+            }
+            (*sleeper).next = *link;
+            *link = self.current;
+        }
+        self.resume_next(frame);
+    }
+
+    fn wait_child(&mut self, frame: &mut Frame) {
+        let id = frame.regs[0];
+        frame.regs[0] = LAUNCH_ERROR;
+        if id == 0 { return }
+        for base in (root_slot()..=RAM_END - SLOT).step_by(SLOT) {
+            unsafe {
+                let child = process(base);
+                if (*child).id != id || (*child).owner != self.current { continue }
+                if let Some(status) = (*child).exit_status {
+                    frame.regs[0] = status as usize;
+                    (*child).id = 0;
+                } else {
+                    (*child).waiter = self.current;
+                    (*process(self.current)).frame = *frame;
+                    self.resume_next(frame);
+                }
+                return;
+            }
+        }
+    }
+
+    fn timer_elapsed(&mut self) {
+        let time = now();
+        unsafe {
+            while self.sleeping != 0 && (*process(self.sleeping)).deadline <= time {
+                let ready = self.sleeping;
+                self.sleeping = (*process(ready)).next;
+                self.enqueue(ready);
+            }
+        }
+        arm_timer();
+        unsafe { write_volatile(0x1000_0008 as *mut u32, 1); }
+    }
+
+    fn tick(&mut self, frame: &mut Frame) {
+        self.timer_elapsed();
+        if self.head != 0 {
+            unsafe { (*process(self.current)).frame = *frame; }
+            self.enqueue(self.current);
+            self.resume_next(frame);
+        }
+    }
+
+    fn finish(&mut self, frame: &mut Frame, status: usize) {
+        if self.current == root_slot() {
+            log(b"back in kernel\n");
+            stop_guest(if status == FAULT { 1 } else { status as u8 });
+        }
+        for index in 0..pipes::COUNT {
+            for end in [pipes::End::Read, pipes::End::Write] {
+                let pipe = &mut self.pipes.slots[index];
+                if pipe.owner(end) == self.current {
+                    let wake = pipe.close(end);
+                    if wake != 0 { self.enqueue(wake); }
+                }
+            }
+        }
+        unsafe {
+            let exiting = process(self.current);
+            let waiter = (*exiting).waiter;
+            // Orphan live children and release uncollected completions
+            // before this parent's slot can be reused.
+            for base in (root_slot()..=RAM_END - SLOT).step_by(SLOT) {
+                let child = process(base);
+                if (*child).id != 0 && (*child).owner == self.current {
+                    (*child).owner = 0;
+                    if (*child).exit_status.is_some() { (*child).id = 0; }
+                }
+            }
+            if waiter == 0 && (*exiting).owner != 0 {
+                (*exiting).exit_status = Some(status as u16);
+            } else {
+                (*exiting).id = 0;
+            }
+            if waiter != 0 {
+                (*process(waiter)).frame.regs[0] = status;
+                self.enqueue(waiter);
+            }
+        }
+        self.resume_next(frame);
+    }
+}
+
+fn now() -> usize {
+    let ticks;
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) ticks, options(nostack)); }
+    ticks
+}
+
+fn frequency() -> usize {
+    let hz;
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nostack)); }
+    hz
+}
+
+fn arm_timer() {
     unsafe {
-        *frame = ((parent + USER_SIZE) as *const Frame).read();
-        CURRENT = parent;
+        asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+             in(reg) (frequency() / 100).max(1), in(reg) 1usize, options(nostack));
     }
-    frame.regs[0] = status;
-    memory::activate(parent);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
-    let base = unsafe { CURRENT };
+    let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
+    if syndrome == usize::MAX {
+        scheduler.tick(frame);
+        return;
+    }
+    let base = scheduler.current;
     if syndrome >> 26 != 0x15 {
-        finish(frame, base, FAULT);
+        scheduler.finish(frame, FAULT);
         return;
     }
     match syndrome & 0xffff {
@@ -141,20 +370,51 @@ extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
                 None => 1,
             };
         }
-        1 => finish(frame, base, frame.regs[0] as u8 as usize),
-        2 => {
+        1 => scheduler.finish(frame, frame.regs[0] as u8 as usize),
+        call @ (2 | 3 | 5 | 8) => {
             let image = user_bytes(base, frame.regs[0], frame.regs[1])
                 .and_then(|name| find_image(Some(name)));
-            let child = base + SLOT;
-            if let Some(image) = image.filter(|_| child + SLOT <= RAM_END) {
-                unsafe { ((base + USER_SIZE) as *mut Frame).write(*frame) };
-                start(child, image);
-                *frame = Frame::initial();
-            } else {
+            let waiter = if call == 2 { base } else { 0 };
+            let owner = if matches!(call, 5 | 8) { base } else { 0 };
+            let writer = frame.regs[2];
+            let pipe_index = if call == 8 {
+                let Some(index) = scheduler.pipes.lookup(writer, pipes::End::Write, base) else {
+                    frame.regs[0] = LAUNCH_ERROR;
+                    return;
+                };
+                Some(index)
+            } else { None };
+            let Some(child) = image.and_then(|image| scheduler.create(image, owner, waiter)) else {
                 frame.regs[0] = LAUNCH_ERROR;
+                return;
+            };
+            if let Some(index) = pipe_index {
+                scheduler.pipes.slots[index].writer = child;
+                unsafe { (*process(child)).frame.regs[0] = writer; }
+            }
+            if call == 2 {
+                unsafe { (*process(base)).frame = *frame; }
+                scheduler.resume_next(frame);
+            } else {
+                frame.regs[0] = if owner != 0 { unsafe { (*process(child)).id } } else { 0 };
             }
         }
-        _ => finish(frame, base, FAULT),
+        4 => scheduler.sleep(frame),
+        6 => scheduler.wait_child(frame),
+        7 => frame.regs[0] = scheduler.pipes.create(base).unwrap_or(LAUNCH_ERROR),
+        9 => scheduler.pipe_io(frame, pipes::End::Read),
+        10 => scheduler.pipe_io(frame, pipes::End::Write),
+        11 => {
+            let handle = frame.regs[0];
+            let end = pipes::End::from_handle(handle);
+            frame.regs[0] = LAUNCH_ERROR;
+            if let Some(index) = scheduler.pipes.lookup(handle, end, base) {
+                let wake = scheduler.pipes.slots[index].close(end);
+                if wake != 0 { scheduler.enqueue(wake); }
+                frame.regs[0] = 0;
+            }
+        }
+        _ => scheduler.finish(frame, FAULT),
     }
 }
 
@@ -163,8 +423,12 @@ extern "C" fn kernel() -> ! {
     memory::enable();
     log(b"hello from nano\n");
     let image = find_image(None).unwrap();
-    start(root_slot(), image);
-    unsafe { enter_user(&Frame::initial()) }
+    let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
+    assert!(scheduler.create(image, 0, 0).is_some());
+    let mut frame = Frame::initial();
+    scheduler.resume_next(&mut frame);
+    arm_timer();
+    unsafe { enter_user(&frame) }
 }
 
 #[panic_handler]

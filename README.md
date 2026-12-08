@@ -8,15 +8,18 @@ mise exec rust@1.98.1 -- rustup target add --toolchain 1.98.1 aarch64-unknown-no
 ./boot
 ```
 
-The default parent calls `user::launch(b"child")`. The child prints a line and exits with 42. The parent checks that result, prints its own line, and exits with zero. Each launch gets fresh code, data, and stack pages at the same virtual addresses as the parent.
+The default parent creates a pipe with `user::pipe()`, then calls `user::spawn_child_with_writer(b"child", writer)`. The child receives the write handle as the first argument to `user_main`, sleeps for 20 ms, writes a greeting, and exits with 42. The parent reads and prints the greeting, sees EOF, closes its end, and collects the child's status.
 
 ```text
 hello from nano
-hello from userspace
 hello from child
-parent resumed after child exited with 42
+child exited with 42
 back in kernel
 ```
+
+Use `user::spawn(b"worker")` when the caller should continue immediately. A 10 ms virtual timer lets runnable processes take turns on the single vCPU, even inside a loop with no system calls. The initial process controls the VM lifetime.
+
+To collect a result later, call `let id = user::spawn_child(b"worker");` and then `user::wait_child(id)`. The parent can do other work in between. The result is available once, even if the child finished before the wait. A process can also call `user::sleep_ms(50)` to block for at least 50 ms.
 
 Supply your own flat binaries linked with `app.ld` as a list of `name=path` arguments. The first app runs at boot. Any app can launch a catalog entry by name, including itself. A bare path uses the filename without its extension as the name.
 
@@ -25,4 +28,4 @@ Supply your own flat binaries linked with `app.ld` as a list of `name=path` argu
 build/nano build/kernel.bin init=my-init.bin worker=my-worker.bin helper=my-helper.bin
 ```
 
-The boot script builds the example apps and kernel with mise, compiles the runner with Apple's Swift compiler, and signs it with the hypervisor entitlement. Set `BUILD_DIR` to choose a build directory. Run `./tests/processes` on Apple silicon to check nested launches, memory isolation, child fault handling, and parent resumption. [Machine layout and syscall ABI](SPEC.md)
+The boot script builds the example apps and kernel with mise, compiles the runner with Apple's Swift compiler, and signs it with the hypervisor entitlement. Set `BUILD_DIR` to choose a build directory. Run `./tests/processes` on Apple silicon to check nested launches, memory isolation, child fault handling, progress alongside a worker that spins forever, idle wakeup, child completion waits, and blocking pipe I/O. [Machine layout and syscall ABI](SPEC.md)

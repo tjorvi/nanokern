@@ -9,6 +9,7 @@ _start:
     adr x9, vectors         // Compute the vector table's address relative to this instruction.
     msr vbar_el1, x9        // Tell the CPU where to branch on exceptions taken to EL1.
     isb                     // Synchronize the instruction stream so the new vector base applies.
+    msr cntkctl_el1, xzr    // Only EL1 may program the timer.
     msr cpacr_el1, xzr      // Trap FP/SIMD. Process frames hold integer state only.
     isb
     bl kernel               // Branch and link to Rust. BL puts the return address in x30 (LR).
@@ -19,21 +20,52 @@ _start:
 // one branch. The assembler repeats and pads the slots when building the image.
     .balign 2048
 vectors:
-    .rept 8                 // Slots 0-7 cover exceptions originating at this EL.
+    .rept 5
+    b bad_exception
+    .balign 128
+    .endr
+    b idle_irq              // Slot 5: IRQ from EL1h, only enabled while idle.
+    .balign 128
+    .rept 2
     b bad_exception
     .balign 128
     .endr
     b user_sync             // Slot 8, offset 0x400. Synchronous exception from AArch64 EL0.
     .balign 128
-    .rept 7                 // Remaining slots cover lower-EL IRQ/FIQ/SError and AArch32.
+    b user_irq              // Slot 9, offset 0x480. Timer IRQ from AArch64 EL0.
+    .balign 128
+    .rept 6
     b bad_exception
     .balign 128
     .endr
 
-// Frame in kernel.rs holds x0..x30, SP_EL0, ELR_EL1, and SPSR_EL1.
+// An IRQ can arrive between unmasking and WFI. Return past the wait in
+// either case, with IRQs masked again before Rust touches the scheduler.
+idle_until_irq:
+    msr daifclr, #2
+1:  wfi
+    b 1b
+idle_irq:
+    adr x9, idle_return
+    msr elr_el1, x9
+    mrs x9, spsr_el1
+    orr x9, x9, #0x80
+    msr spsr_el1, x9
+    eret
+idle_return:
+    ret
+
+// Save scratch registers before using them to distinguish the two vectors.
 user_sync:
-    sub sp, sp, #272
+    sub sp, sp, #288
     stp x0, x1, [sp, #0]
+    mrs x1, esr_el1
+    b save_user
+user_irq:
+    sub sp, sp, #288
+    stp x0, x1, [sp, #0]
+    mov x1, #-1             // IRQ sentinel, outside the ESR encoding.
+save_user:
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
     stp x6, x7, [sp, #48]
@@ -53,14 +85,18 @@ user_sync:
     mrs x9, elr_el1
     mrs x10, spsr_el1
     stp x9, x10, [sp, #256]
+    mrs x9, tpidr_el0
+    str x9, [sp, #272]
+    clrex
     mov x0, sp
-    mrs x1, esr_el1
     bl dispatch
     mov x0, sp
-    add sp, sp, #272
+    add sp, sp, #288
 
 enter_user:
     mov x30, x0
+    ldr x9, [x30, #272]
+    msr tpidr_el0, x9
     ldp x9, x10, [x30, #256]
     msr elr_el1, x9
     msr spsr_el1, x10
