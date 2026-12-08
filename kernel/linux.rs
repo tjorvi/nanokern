@@ -70,7 +70,6 @@ impl Scheduler {
             p.reserved = reserved;
             p.frame = *frame;
             p.request = request;
-            self.pending_calls += 1;
             let page = (&raw mut __log_buffer).cast::<usize>();
             page.write(request);
             page.add(1).write(p.id);
@@ -87,8 +86,10 @@ impl Scheduler {
     }
 
     pub fn poll_linux(&mut self) {
+        // Poll even with nothing outstanding: replies to threads that an
+        // exit_group ended still have to be drained, or the runner would keep
+        // raising the IRQ for them.
         for _ in 0..8 {
-            if self.pending_calls == 0 { return }
             messages::exchange(POLL, 0);
             unsafe {
                 let page = (&raw mut __log_buffer).cast::<usize>();
@@ -99,7 +100,6 @@ impl Scheduler {
                     let p = &mut *process(base);
                     if p.id == 0 || p.request != request { continue }
                     p.request = 0;
-                    self.pending_calls -= 1;
                     let applied = self.apply(base, page);
                     memory::flush();
                     let p = &mut *process(base);

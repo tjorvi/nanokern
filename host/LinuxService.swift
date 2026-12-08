@@ -9,6 +9,15 @@ final class LinuxService: @unchecked Sendable {
     private let lock = NSLock()
     private var completed: [Completion] = []
     private let memory = HostMemory()
+    // Called on the reader thread after each reply is queued, so the runner
+    // can interrupt the guest instead of waiting for the next tick.
+    var onReply: (() -> Void)?
+
+    var hasReplies: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !completed.isEmpty
+    }
 
     private struct Completion {
         var request: UInt64
@@ -94,6 +103,7 @@ final class LinuxService: @unchecked Sendable {
             lock.lock()
             completed.append(reply)
             lock.unlock()
+            onReply?()
         }
     }
 

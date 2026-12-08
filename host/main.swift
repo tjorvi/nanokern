@@ -94,28 +94,44 @@ var incoming = [UInt8](repeating: 0, count: maxPacket + 1)
 var incomingCount = 0
 
 signal(SIGPIPE, SIG_IGN)
+// A Linux reply raises the IRQ at once. The kernel takes any IRQ as a tick,
+// which polls for completions, so a woken thread need not wait 10 ms.
+let wake = DispatchSemaphore(value: 0)
 let linuxService = hasLinuxApp ? LinuxService(ram: ramFD) : nil
+linuxService?.onReply = {
+    var target = cpu
+    _ = hv_vcpus_exit(&target, 1)  // Ends a running hv_vcpu_run early.
+    wake.signal()                  // Ends an idle wait early.
+}
 var timerPending = false
+var replyPending = false
 while true {
-    check(hv_vcpu_set_pending_interrupt(cpu, HV_INTERRUPT_TYPE_IRQ, timerPending), "drive timer IRQ")
+    if linuxService?.hasReplies == true { replyPending = true }
+    check(hv_vcpu_set_pending_interrupt(cpu, HV_INTERRUPT_TYPE_IRQ, timerPending || replyPending), "drive IRQ")
     check(hv_vcpu_run(cpu), "run CPU")
     let event = report!.pointee
     if event.reason == HV_EXIT_REASON_VTIMER_ACTIVATED {
         timerPending = true
         continue
     }
+    if event.reason == HV_EXIT_REASON_CANCELED { continue }
     guard event.reason == HV_EXIT_REASON_EXCEPTION else { fail("unexpected VM exit: \(event.reason)") }
     let fault = event.exception
     let esr = fault.syndrome
     if esr >> 26 == 1 { // Trapped WFI/WFE hint.
         let kernelIdle = readRegister(HV_REG_CPSR) & 15 == 5 && esr & 1 == 0
-        if kernelIdle && !timerPending {
+        if kernelIdle && !timerPending && !replyPending && linuxService?.hasReplies != true {
             // CNTVCT = mach_absolute_time() - the vCPU's virtual timer offset.
             var deadline: UInt64 = 0
             var offset: UInt64 = 0
             check(hv_vcpu_get_sys_reg(cpu, HV_SYS_REG_CNTV_CVAL_EL0, &deadline), "read idle timer deadline")
             check(hv_vcpu_get_vtimer_offset(cpu, &offset), "read virtual timer offset")
-            mach_wait_until(deadline &+ offset)
+            // DispatchTime counts mach_absolute_time in nanoseconds.
+            var timebase = mach_timebase_info_data_t()
+            mach_timebase_info(&timebase)
+            let ticks = (deadline &+ offset).multipliedFullWidth(by: UInt64(timebase.numer))
+            let nanoseconds = UInt64(timebase.denom).dividingFullWidth(ticks).quotient
+            _ = wake.wait(timeout: DispatchTime(uptimeNanoseconds: nanoseconds))
         }
         check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after wait hint")
         continue
@@ -144,6 +160,8 @@ while true {
         }
     case (0x1000_0008, 4):
         timerPending = false
+        // Replies left after the kernel's polls keep the line raised.
+        replyPending = linuxService?.hasReplies ?? false
         check(hv_vcpu_set_vtimer_mask(cpu, false), "unmask virtual timer")
     case (0x1000_000c, 4):
         let buffer = ram.advanced(by: logOffset)
@@ -174,7 +192,8 @@ while true {
     case (0x1000_0014, 4):
         linuxService?.submit(ram.advanced(by: logOffset))
     case (0x1000_0018, 4):
-        linuxService?.poll(ram.advanced(by: logOffset))
+        if let linuxService { linuxService.poll(ram.advanced(by: logOffset)) }
+        else { ram.advanced(by: logOffset).storeBytes(of: UInt64(0), as: UInt64.self) }
     case (0x1000_001c, 4):
         linuxService?.released(ram.advanced(by: logOffset))
     default:

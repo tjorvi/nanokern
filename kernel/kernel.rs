@@ -52,7 +52,7 @@ extern "C" fn stop_guest(status: u8) -> ! {
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Only the idle assembly routine unmasks IRQs in EL1.
-static mut SCHEDULER: Scheduler = Scheduler { current: 0, processes: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, last_request: 0, pending_calls: 0, last_id: 0, pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler { current: 0, processes: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, last_request: 0, last_id: 0, pipes: pipes::Table::new() };
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -249,7 +249,6 @@ struct Scheduler {
     sleeping: usize, // Sorted by deadline, using Process.next while asleep.
     retry_host: bool,
     last_request: usize,
-    pending_calls: usize,
     last_id: usize,
     pipes: pipes::Table,
 }
@@ -492,10 +491,7 @@ impl Scheduler {
     fn drop_thread(&mut self, base: usize) {
         unsafe {
             let p = &mut *process(base);
-            if p.request != 0 {
-                p.request = 0;
-                self.pending_calls -= 1;
-            }
+            p.request = 0;
             self.dequeue(base);
             if p.id == p.group {
                 p.zombie = true;
@@ -553,10 +549,7 @@ impl Scheduler {
         unsafe {
             let exiting = process(exiting_base);
             let waiter = (*exiting).waiter;
-            if (*exiting).request != 0 {
-                (*exiting).request = 0;
-                self.pending_calls -= 1;
-            }
+            (*exiting).request = 0;
             self.dequeue(exiting_base);
             // Leave the exiting address space before returning its pages.
             // No current process means a thread of this group was running.
