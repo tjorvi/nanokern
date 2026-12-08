@@ -44,10 +44,13 @@ final class LinuxService: @unchecked Sendable {
         worker.waitUntilExit()
     }
 
-    // A request is ten u64 words from the scratch page: request ID, PID,
-    // syscall number, six arguments, and the caller's root table.
+    // A request is twelve u64 words from the scratch page: request ID,
+    // thread ID, syscall number, six arguments, the caller's root table, its
+    // thread group ID, and the ID reserved for a clone's new thread.
+    static let requestSize = 96
+
     func submit(_ page: UnsafeRawPointer) {
-        let request = Data(bytes: page, count: 80)
+        let request = Data(bytes: page, count: Self.requestSize)
         sends.async {
             do { try self.channel.write(contentsOf: request) }
             catch { fail("sending Linux syscall: \(error)") }
@@ -101,7 +104,9 @@ final class LinuxService: @unchecked Sendable {
     // physical address) per operation for the kernel to apply.
     func poll(_ page: UnsafeMutableRawPointer) {
         lock.lock()
-        let reply = completed.popLast()
+        // Replies apply in the order the service sent them, so memory
+        // operations from threads sharing an address space stay ordered.
+        let reply = completed.isEmpty ? nil : completed.removeFirst()
         lock.unlock()
         var result = reply?.result ?? 0
         var ops: [KernelOp] = []
@@ -127,7 +132,7 @@ final class LinuxService: @unchecked Sendable {
     func released(_ page: UnsafeRawPointer) {
         let pid = page.load(as: UInt64.self)
         memory.release(pid)
-        var notice = Data(count: 80)
+        var notice = Data(count: Self.requestSize)
         notice.withUnsafeMutableBytes {
             $0.storeBytes(of: pid.littleEndian, toByteOffset: 8, as: UInt64.self)
             $0.storeBytes(of: UInt64.max, toByteOffset: 16, as: UInt64.self)

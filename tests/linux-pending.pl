@@ -39,8 +39,8 @@ while ($filled) {
 }
 my $write = <$logs>;
 my $exit = <$logs>;
-die "write trace: $write" unless $write =~ /pid=2 req=1 write\[64\].* -> 6/;
-die "exit trace: $exit" unless $exit =~ /pid=2 req=2 exit\[93\]\(42,/;
+die "write trace: $write" unless $write =~ /pid=2 tid=2 req=1 write\[64\].* -> 6/;
+die "exit trace: $exit" unless $exit =~ /pid=2 tid=2 req=2 exit\[93\]\(42,/;
 die "guest shutdown" unless <$console> eq "back in kernel\n";
 waitpid($child, 0);
 die "guest failed: $?" if $?;

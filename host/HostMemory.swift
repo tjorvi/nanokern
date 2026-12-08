@@ -10,7 +10,7 @@ let hostMemorySize = 8 << 30
 
 // Operation kinds shared by the Python reply and the kernel completion.
 enum MemoryOp: UInt32 {
-    case unmap = 1, map = 2, protect = 3
+    case unmap = 1, map = 2, protect = 3, spawn = 4
 }
 
 // What the kernel applies: install points pages at host memory.
@@ -88,6 +88,7 @@ final class HostMemory {
         owners[pid] = owned
     }
 
+    // Pages belong to the thread group (pid), which all its threads share.
     // Turns Python's operations into kernel operations, backing fresh mappings
     // with zeroed host pages. Nil means host memory ran out; nothing changed
     // that the kernel can see, and the caller should fail the syscall.
@@ -101,7 +102,8 @@ final class HostMemory {
             case .unmap:
                 drop(pid, first, op.pages)
                 result.append(KernelOp(kind: op.kind, flags: 0, address: op.address, pages: op.pages, physical: 0))
-            case .protect:
+            case .protect, .spawn:
+                // Spawn carries the new thread's stack and thread pointer.
                 result.append(KernelOp(kind: op.kind, flags: op.flags, address: op.address, pages: op.pages, physical: 0))
             case .map:
                 drop(pid, first, op.pages)

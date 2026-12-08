@@ -2,30 +2,39 @@
 import bisect
 import concurrent.futures
 import errno
+import heapq
 import mmap
 import os
 import socket
 import struct
 import threading
+import time
 
 # Linux errno values. Python's errno module has the host's, which differ
 # (ENOSYS is 78 on macOS).
 EPERM, EINTR, EBADF, EAGAIN, ENOMEM, EFAULT, EEXIST, EINVAL, EPIPE, ENOSYS = \
     1, 4, 9, 11, 12, 14, 17, 22, 32, 38
-EIO = 5
+EIO, ESRCH, ENOTTY, ETIMEDOUT = 5, 3, 25, 110
 HOST_ERRNO = {errno.EINTR: EINTR, errno.EAGAIN: EAGAIN, errno.EPIPE: EPIPE, errno.EBADF: EBADF}
 
-HEADER = struct.Struct("<10Q")  # request, pid, number, six args, root table
+# request, thread ID, number, six args, root table, thread group ID, and the
+# ID the kernel set aside for a clone's new thread.
+HEADER = struct.Struct("<12Q")
 REPLY = struct.Struct("<QqQI")
 OP = struct.Struct("<IIQQ")
 EXITED = 0xFFFFFFFFFFFFFFFF  # Pseudo syscall number: the process is gone.
-NAMES = {25: "fcntl", 64: "write", 93: "exit", 94: "exit_group", 132: "sigaltstack",
+NAMES = {25: "fcntl", 29: "ioctl", 66: "writev", 64: "write", 93: "exit", 94: "exit_group", 96: "set_tid_address",
+         98: "futex", 101: "nanosleep", 113: "clock_gettime", 115: "clock_nanosleep",
+         123: "sched_getaffinity", 124: "sched_yield", 132: "sigaltstack",
          134: "rt_sigaction", 135: "rt_sigprocmask", 172: "getpid", 178: "gettid",
-         215: "munmap", 222: "mmap", 226: "mprotect", 233: "madvise"}
+         215: "munmap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise"}
 
 # Address-space operations returned to the runner, which backs MAP with
 # zeroed host pages. Flags use ELF PF_X (1), PF_W (2), PF_R (4).
 UNMAP, MAP, PROTECT = 1, 2, 3
+# Starts the clone's thread: stack as the address, thread pointer as the page
+# count, and SET_TLS in the flags.
+SPAWN, SET_TLS = 4, 1
 
 PAGE = 16384
 STACK_TOP = 1 << 47
@@ -48,6 +57,8 @@ USER, READ_ONLY, OWNED = 1 << 6, 1 << 7, 1 << 55
 F_GETFD, F_GETFL = 1, 3
 O_RDONLY, O_WRONLY = 0, 1
 WRITE_LIMIT = 1 << 20  # Longer writes return a short count.
+IOVEC = struct.Struct("<QQ")
+IOV_MAX = 1024
 
 
 class GuestMemory:
@@ -255,9 +266,11 @@ UNBLOCKABLE = (1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1))
 
 
 class Signals:
-    def __init__(self):
-        self.mask = 0
-        self.actions = {}  # signal number -> packed sigaction
+    """One thread's mask and alternate stack, plus its group's actions."""
+
+    def __init__(self, actions, mask=0):
+        self.mask = mask
+        self.actions = actions  # signal number -> packed sigaction, shared
         self.altstack = STACK_T.pack(0, SS_DISABLE, 0, 0)
 
     def sigaction(self, memory, root, sig, act, oact, size):
@@ -318,88 +331,409 @@ class Signals:
         return 0
 
 
-class Process:
+# A thread's sleep ends when the service sends its reply. Timers holds
+# those replies until their deadline, on one thread.
+class Timers:
     def __init__(self):
+        self.ready = threading.Condition()
+        self.heap = []
+        self.count = 0
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def add(self, deadline, action):
+        with self.ready:
+            self.count += 1
+            heapq.heappush(self.heap, (deadline, self.count, action))
+            self.ready.notify()
+
+    def run(self):
+        while True:
+            with self.ready:
+                while not self.heap or self.heap[0][0] > time.monotonic_ns():
+                    wait = (self.heap[0][0] - time.monotonic_ns()) / 1e9 if self.heap else None
+                    self.ready.wait(wait)
+                _, _, action = heapq.heappop(self.heap)
+            action()
+
+
+TIMESPEC = struct.Struct("<qq")
+CLOCK_REALTIME, CLOCK_MONOTONIC = 0, 1
+CLOCKS = {0: time.time_ns, 1: time.monotonic_ns, 4: time.monotonic_ns,
+          5: time.time_ns, 6: time.monotonic_ns, 7: time.monotonic_ns}
+TIMER_ABSTIME = 1
+
+
+def read_timespec(root, address):
+    """Nanoseconds in a timespec, or a negative errno."""
+    data = memory.read(root, address, TIMESPEC.size)
+    if data is None:
+        return -EFAULT
+    seconds, nanoseconds = TIMESPEC.unpack(data)
+    if seconds < 0 or not 0 <= nanoseconds < 1_000_000_000:
+        return -EINVAL
+    return seconds * 1_000_000_000 + nanoseconds
+
+
+def monotonic_deadline(clock, nanoseconds, absolute):
+    if not absolute:
+        return time.monotonic_ns() + nanoseconds
+    return nanoseconds - CLOCKS[clock]() + time.monotonic_ns()
+
+
+FUTEX_WAIT, FUTEX_WAKE, FUTEX_REQUEUE, FUTEX_CMP_REQUEUE = 0, 1, 3, 4
+FUTEX_WAIT_BITSET, FUTEX_WAKE_BITSET = 9, 10
+FUTEX_PRIVATE, FUTEX_CLOCK_REALTIME = 128, 256
+BITSET_ANY = 0xFFFFFFFF
+
+
+class Futexes:
+    """Threads blocked in FUTEX_WAIT, keyed by (thread group, address).
+
+    A waiter's syscall stays pending: waking it sends the reply. Every check
+    and change happens under one lock, so a wake that follows the store
+    which changed the futex word cannot miss a waiter that saw the old value.
+    No memory is shared between thread groups, so private and shared futexes
+    behave alike.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.waiters = {}  # key -> [[call, bitset]]
+
+    def wait(self, call, address, expected, deadline, bitset):
+        if address % 4:
+            return -EINVAL
+        if bitset == 0:
+            return -EINVAL
+        key = (call.tgid, address)
+        with self.lock:
+            data = memory.read(call.root, address, 4)
+            if data is None:
+                return -EFAULT
+            if struct.unpack("<I", data)[0] != expected:
+                return -EAGAIN
+            waiter = [call, bitset]
+            self.waiters.setdefault(key, []).append(waiter)
+        if deadline is not None:
+            timers.add(deadline, lambda: self.expire(key, waiter))
+        return None
+
+    def expire(self, key, waiter):
+        with self.lock:
+            queue = self.waiters.get(key, [])
+            if waiter not in queue:
+                return
+            queue.remove(waiter)
+            if not queue:
+                del self.waiters[key]
+        waiter[0].reply(-ETIMEDOUT)
+
+    def _take(self, key, count, bitset=BITSET_ANY):
+        queue = self.waiters.get(key, [])
+        taken = [w for w in queue if w[1] & bitset][:max(count, 0)]
+        for waiter in taken:
+            queue.remove(waiter)
+        if not queue:
+            self.waiters.pop(key, None)
+        return taken
+
+    def wake(self, tgid, address, count, bitset=BITSET_ANY):
+        with self.lock:
+            taken = self._take((tgid, address), count, bitset)
+        for call, _ in taken:
+            call.reply(0)
+        return len(taken)
+
+    def requeue(self, call, address, count, moved, target, expected):
+        key = (call.tgid, address)
+        with self.lock:
+            if expected is not None:
+                data = memory.read(call.root, address, 4)
+                if data is None:
+                    return -EFAULT
+                if struct.unpack("<I", data)[0] != expected:
+                    return -EAGAIN
+            taken = self._take(key, count)
+            shifted = self._take(key, moved)
+            if shifted:
+                self.waiters.setdefault((call.tgid, target), []).extend(shifted)
+        for waiter, _ in taken:
+            waiter.reply(0)
+        return len(taken) + len(shifted)
+
+    def forget(self, tgid):
+        """Drops the waiters of a thread group the kernel has torn down."""
+        with self.lock:
+            for key in [key for key in self.waiters if key[0] == tgid]:
+                del self.waiters[key]
+
+    def futex(self, call, address, op, value, timeout, target, value3):
+        # The kernel takes these as 32-bit ints; the upper register bits are
+        # unspecified.
+        op, value, value3 = op & 0xFFFFFFFF, value & 0xFFFFFFFF, value3 & 0xFFFFFFFF
+        command = op & ~(FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME)
+        if command in (FUTEX_WAIT, FUTEX_WAIT_BITSET):
+            deadline = None
+            if timeout:
+                nanoseconds = read_timespec(call.root, timeout)
+                if nanoseconds < 0:
+                    return nanoseconds
+                # FUTEX_WAIT takes a relative timeout on CLOCK_MONOTONIC;
+                # the bitset form an absolute one on the chosen clock.
+                clock = CLOCK_REALTIME if op & FUTEX_CLOCK_REALTIME else CLOCK_MONOTONIC
+                deadline = monotonic_deadline(clock, nanoseconds, command == FUTEX_WAIT_BITSET)
+            bitset = BITSET_ANY if command == FUTEX_WAIT else value3
+            return self.wait(call, address, value, deadline, bitset)
+        if command in (FUTEX_WAKE, FUTEX_WAKE_BITSET):
+            bitset = BITSET_ANY if command == FUTEX_WAKE else value3
+            if bitset == 0:
+                return -EINVAL
+            return self.wake(call.tgid, address, value, bitset)
+        if command in (FUTEX_REQUEUE, FUTEX_CMP_REQUEUE):
+            # The timeout argument carries the requeue count here.
+            expected = value3 if command == FUTEX_CMP_REQUEUE else None
+            return self.requeue(call, address, value, timeout, target, expected)
+        return -ENOSYS
+
+
+CLONE_VM, CLONE_FS, CLONE_FILES, CLONE_SIGHAND = 0x100, 0x200, 0x400, 0x800
+CLONE_THREAD, CLONE_SYSVSEM, CLONE_SETTLS = 0x10000, 0x40000, 0x80000
+CLONE_PARENT_SETTID, CLONE_CHILD_CLEARTID, CLONE_DETACHED = 0x100000, 0x200000, 0x400000
+CLONE_CHILD_SETTID = 0x1000000
+THREAD_FLAGS = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
+CLONE_KNOWN = (THREAD_FLAGS | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID
+               | CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_CHILD_SETTID)
+
+
+class Group:
+    """What a thread group's threads share: memory areas and signal actions.
+
+    The lock orders their memory decisions with the replies that carry them,
+    since the kernel applies replies in the order they are sent.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
         self.space = AddressSpace()
-        self.signals = Signals()
+        self.actions = {}
 
 
-processes = {}
-processes_lock = threading.Lock()
+class Thread:
+    def __init__(self, group, mask=0):
+        self.group = group
+        self.signals = Signals(group.actions, mask)
+        self.clear_child_tid = 0
+
+
+groups = {}   # thread group ID -> Group
+threads = {}  # thread ID -> Thread
+records_lock = threading.Lock()
 memory = None
+futexes = Futexes()
+timers = None
 
 
-def dispatch(pid, number, args, root):
-    """Returns (result, address-space operations)."""
-    if number == 64:
-        fd, buffer, count = args[:3]
+def thread_for(call):
+    with records_lock:
+        thread = threads.get(call.tid)
+        if thread is None:
+            group = groups.setdefault(call.tgid, Group())
+            thread = threads[call.tid] = Thread(group)
+        return thread
+
+
+def clone(call, thread):
+    flags, stack, parent_tid, tls, child_tid = call.args[:5]
+    if flags & 0xFF or flags & ~CLONE_KNOWN & ~0xFF:
+        return -EINVAL if flags & 0xFF and flags & CLONE_THREAD else -ENOSYS
+    if flags & THREAD_FLAGS != THREAD_FLAGS:
+        return -ENOSYS  # Only threads; no fork yet.
+    tid = call.reserved
+    if tid == 0:
+        return -EAGAIN
+    packed = struct.pack("<i", tid)
+    if flags & CLONE_PARENT_SETTID and not memory.write(call.root, parent_tid, packed):
+        return -EFAULT
+    if flags & CLONE_CHILD_SETTID and not memory.write(call.root, child_tid, packed):
+        return -EFAULT
+    child = Thread(thread.group, thread.signals.mask)
+    if flags & CLONE_CHILD_CLEARTID:
+        child.clear_child_tid = child_tid
+    with records_lock:
+        threads[tid] = child
+    call.reply(tid, [(SPAWN, SET_TLS if flags & CLONE_SETTLS else 0, stack, tls)])
+    return None
+
+
+def exit_thread(call, thread):
+    # Linux clears the registered word and wakes one waiter, which is how
+    # pthread_join learns the thread is gone.
+    address = thread.clear_child_tid
+    if address and memory.write(call.root, address, bytes(4)):
+        futexes.wake(call.tgid, address, 1)
+    with records_lock:
+        threads.pop(call.tid, None)
+    return 0
+
+
+def sleep(call, deadline):
+    timers.add(deadline, lambda: call.reply(0))
+    return None
+
+
+def dispatch(call):
+    """Returns the result, or None once the call has replied or will later."""
+    number, args, root = call.number, call.args, call.root
+    if number in (64, 66):
+        fd = args[0]
         if fd not in (1, 2):
-            return -EBADF, []
-        if count == 0:
-            return 0, []
-        data = memory.read(root, buffer, min(count, WRITE_LIMIT), partial=True)
+            return -EBADF
+        if number == 64:
+            pieces = [(args[1], args[2])]
+        else:
+            count = args[2]
+            if count > IOV_MAX:
+                return -EINVAL
+            table = memory.read(root, args[1], 16 * count)
+            if table is None:
+                return -EFAULT
+            pieces = [IOVEC.unpack_from(table, 16 * i) for i in range(count)]
+        # Gather the readable prefix, as a short write would.
+        data = b""
+        for buffer, length in pieces:
+            wanted = min(length, WRITE_LIMIT - len(data))
+            if wanted <= 0:
+                break
+            chunk = memory.read(root, buffer, wanted, partial=True)
+            data += chunk
+            if len(chunk) < wanted:
+                if not data:
+                    return -EFAULT
+                break
         if not data:
-            return -EFAULT, []
+            return 0
         try:
-            return os.write(fd, data), []
+            return os.write(fd, data)
         except OSError as exc:
-            return -HOST_ERRNO.get(exc.errno, EIO), []
+            return -HOST_ERRNO.get(exc.errno, EIO)
+    if number == 29:
+        # The standard descriptors are pipes or files to the guest, never
+        # terminals, so stdio picks full buffering for them.
+        return -EBADF if args[0] not in (0, 1, 2) else -ENOTTY
     if number == 25:
         # Only the standard descriptors exist so far.
         fd, command = args[:2]
         if fd not in (0, 1, 2):
-            return -EBADF, []
+            return -EBADF
         if command == F_GETFD:
-            return 0, []
+            return 0
         if command == F_GETFL:
-            return O_RDONLY if fd == 0 else O_WRONLY, []
-        return -EINVAL, []
-    if number in (93, 94):
-        return 0, []
-    if number in (172, 178):
-        return pid, []  # One thread per process, so the TID is the PID.
-    with processes_lock:
-        process = processes.setdefault(pid, Process())
+            return O_RDONLY if fd == 0 else O_WRONLY
+        return -EINVAL
+    if number == 172:
+        return call.tgid
+    if number == 178:
+        return call.tid
+    if number == 124:
+        return 0  # The kernel's timer preempts; yielding early is optional.
+    if number == 113:
+        clock = CLOCKS.get(args[0])
+        if clock is None:
+            return -EINVAL
+        now = clock()
+        if not memory.write(root, args[1], TIMESPEC.pack(*divmod(now, 1_000_000_000))):
+            return -EFAULT
+        return 0
+    if number in (101, 115):
+        clock, flags, request = (CLOCK_MONOTONIC, 0, args[0]) if number == 101 else args[:3]
+        if clock not in CLOCKS:
+            return -EINVAL
+        nanoseconds = read_timespec(root, request)
+        if nanoseconds < 0:
+            return nanoseconds
+        return sleep(call, monotonic_deadline(clock, nanoseconds, flags & TIMER_ABSTIME))
+    if number == 123:
+        # One virtual CPU.
+        size, mask = args[1], args[2]
+        if size < 8 or size % 8:
+            return -EINVAL
+        if not memory.write(root, mask, struct.pack("<Q", 1)):
+            return -EFAULT
+        return 8
+    if number == 98:
+        return futexes.futex(call, *args[:6])
+    thread = thread_for(call)
+    if number == 93:
+        return exit_thread(call, thread)
+    if number == 94:
+        return 0
+    if number == 96:
+        thread.clear_child_tid = args[0]
+        return call.tid
+    if number == 220:
+        return clone(call, thread)
     if number in (132, 134, 135):
-        signals = process.signals
+        signals = thread.signals
         if number == 132:
-            return signals.sigaltstack(memory, root, args[0], args[1]), []
-        if number == 134:
-            return signals.sigaction(memory, root, *args[:4]), []
-        return signals.sigprocmask(memory, root, *args[:4]), []
+            return signals.sigaltstack(memory, root, args[0], args[1])
+        with thread.group.lock:  # Actions are shared by the group.
+            if number == 134:
+                return signals.sigaction(memory, root, *args[:4])
+        return signals.sigprocmask(memory, root, *args[:4])
     if number in (215, 222, 226, 233):
-        space = process.space
-        space.ops = []
-        if number == 222:
-            result = space.mmap(args[0], args[1], args[2], args[3], args[4])
-        elif number == 215:
-            result = space.munmap(args[0], args[1])
-        elif number == 226:
-            result = space.mprotect(args[0], args[1], args[2])
-        else:
-            result = space.madvise(args[0], args[1], args[2])
-        return result, space.ops
-    return -ENOSYS, []
+        group = thread.group
+        with group.lock:
+            space = group.space
+            space.ops = []
+            if number == 222:
+                result = space.mmap(args[0], args[1], args[2], args[3], args[4])
+            elif number == 215:
+                result = space.munmap(args[0], args[1])
+            elif number == 226:
+                result = space.mprotect(args[0], args[1], args[2])
+            else:
+                result = space.madvise(args[0], args[1], args[2])
+            call.reply(result, space.ops)
+        return None
+    return -ENOSYS
+
+
+class Call:
+    """One pending syscall. reply() sends its completion exactly once."""
+    channel = None
+    lock = threading.Lock()
+
+    def __init__(self, request, tid, number, args, root, tgid, reserved):
+        self.request, self.tid, self.number, self.args = request, tid, number, args
+        self.root, self.tgid, self.reserved = root, tgid, reserved
+
+    def reply(self, result, ops=()):
+        name = NAMES.get(self.number, "unknown")
+        values = ",".join(map(str, self.args))
+        shown = hex(result) if self.number == 222 and result > 0 else result
+        os.write(2, f"linux pid={self.tgid} tid={self.tid} req={self.request} "
+                    f"{name}[{self.number}]({values}) -> {shown}\n".encode())
+        # Memory pages belong to the thread group, so the reply names it.
+        packet = REPLY.pack(self.request, result, self.tgid, len(ops))
+        packet += b"".join(OP.pack(*op) for op in ops)
+        with Call.lock:
+            Call.channel.sendall(packet)
 
 
 def serve(channel):
-    global memory
+    global memory, timers
     _, fds, _, _ = socket.recv_fds(channel, 1, 2)
     if len(fds) != 2:
         raise RuntimeError("expected guest RAM and host memory descriptors")
     memory = GuestMemory(*fds)
-    replies = threading.Lock()
+    timers = Timers()
+    Call.channel = channel
 
-    def handle(request, pid, number, args, root):
+    def handle(call):
         try:
-            result, ops = dispatch(pid, number, args, root)
-            name = NAMES.get(number, "unknown")
-            values = ",".join(map(str, args))
-            shown = hex(result) if number == 222 and result > 0 else result
-            os.write(2, f"linux pid={pid} req={request} {name}[{number}]({values}) -> {shown}\n".encode())
-            packet = REPLY.pack(request, result, pid, len(ops)) + b"".join(OP.pack(*op) for op in ops)
-            with replies:
-                channel.sendall(packet)
+            result = dispatch(call)
+            if result is not None:
+                call.reply(result)
         except Exception:
             os._exit(1)  # Disconnect the runner instead of stranding a pending call.
 
@@ -407,12 +741,16 @@ def serve(channel):
         while header := stream.read(HEADER.size):
             if len(header) != HEADER.size:
                 raise EOFError("truncated syscall request")
-            request, pid, number, *args, root = HEADER.unpack(header)
+            request, tid, number, *args, root, tgid, reserved = HEADER.unpack(header)
             if number == EXITED:
-                with processes_lock:
-                    processes.pop(pid, None)
+                # The kernel tore down this thread group's address space.
+                with records_lock:
+                    group = groups.pop(tid, None)
+                    for gone in [t for t, thread in threads.items() if thread.group is group]:
+                        del threads[gone]
+                futexes.forget(tid)
                 continue
-            pool.submit(handle, request, pid, number, args, root)
+            pool.submit(handle, Call(request, tid, number, args, root, tgid, reserved))
         os._exit(0)  # The VM has gone away, including any blocked callers.
 
 

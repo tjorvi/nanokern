@@ -77,3 +77,11 @@ perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bi
     > "$tmp/signals-out" 2> "$tmp/signals-trace"
 printf '%s\n' 'hello from nano' 'signal checks passed' 'back in kernel' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/signals-out"
+
+# musl pthreads: clone, futex waits and wakes, joins through the cleared
+# child TID, nanosleep and clock_gettime.
+BUILD_DIR="$tmp" ./examples/build-linux linux-threads
+perl -e 'alarm 20; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-threads" \
+    > "$tmp/threads-out" 2> "$tmp/threads-trace"
+printf '%s\n' 'hello from nano' 'threads 4 counter 80000' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/threads-out"

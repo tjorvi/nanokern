@@ -214,6 +214,11 @@ struct Process {
     request: usize,
     root: usize,     // Translation tables, or zero once the process has exited.
     link: usize,     // Next process in Scheduler.processes.
+    // Linux thread group ID: the leader's ID, shared by every thread on the
+    // same translation tables. Native processes are their own group.
+    group: usize,
+    reserved: usize, // ID set aside for the thread a pending clone creates.
+    zombie: bool,    // A Linux leader that exited while its threads run on.
 }
 
 fn process(base: usize) -> *mut Process {
@@ -277,6 +282,19 @@ impl Scheduler {
         self.tail = base;
     }
 
+    fn dequeue(&mut self, base: usize) {
+        let mut previous = 0;
+        let mut cursor = self.head;
+        while cursor != 0 && cursor != base {
+            previous = cursor;
+            cursor = unsafe { (*process(cursor)).next };
+        }
+        if cursor == 0 { return }
+        let next = unsafe { (*process(base)).next };
+        if previous == 0 { self.head = next } else { unsafe { (*process(previous)).next = next } }
+        if self.tail == base { self.tail = previous; }
+    }
+
     fn resume_next(&mut self, frame: &mut Frame) {
         while self.head == 0 {
             unsafe { idle_until_irq(); }
@@ -315,7 +333,7 @@ impl Scheduler {
         }
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         unsafe {
-            process(base).write(Process { frame, fp, linux: image.entry != 0, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false, root, link: self.processes });
+            process(base).write(Process { frame, fp, linux: image.entry != 0, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false, root, link: self.processes, group: id, reserved: 0, zombie: false });
         }
         self.processes = base;
         self.enqueue(base);
@@ -423,7 +441,10 @@ impl Scheduler {
 
     fn tick(&mut self, frame: &mut Frame) {
         self.timer_elapsed();
-        if self.head != 0 {
+        // A completed exit_group may have ended the interrupted thread.
+        if self.current == 0 {
+            self.resume_next(frame);
+        } else if self.head != 0 {
             unsafe { (*process(self.current)).frame = *frame; }
             self.enqueue(self.current);
             self.resume_next(frame);
@@ -431,8 +452,88 @@ impl Scheduler {
     }
 
     fn finish(&mut self, frame: &mut Frame, status: usize) {
-        self.retire(self.current, status);
+        let current = self.current;
+        // A fault in any Linux thread ends its whole thread group.
+        if unsafe { (*process(current)).linux } { self.exit_linux(current, status, true) }
+        else { self.retire(current, status) }
         self.resume_next(frame);
+    }
+
+    // Live threads of a Linux thread group, the leader included unless it
+    // has already exited.
+    fn members(&self, group: usize) -> impl Iterator<Item = usize> + use<> {
+        self.processes().filter(move |&base| unsafe {
+            let p = &*process(base);
+            p.linux && p.id != 0 && p.root != 0 && p.group == group && !p.zombie
+        })
+    }
+
+    // Ends one Linux thread, or with whole set, its entire thread group.
+    // The group's status goes to the leader's owner once no thread is left.
+    fn exit_linux(&mut self, base: usize, status: usize, whole: bool) {
+        let group = unsafe { (*process(base)).group };
+        let leader = self.processes()
+            .find(|&b| unsafe { let p = &*process(b); p.linux && p.id == group && p.root != 0 })
+            .unwrap_or(base);
+        if whole {
+            for member in self.members(group) {
+                if member != leader { self.drop_thread(member); }
+            }
+        } else {
+            self.drop_thread(base);
+            if self.members(group).next().is_some() { return }
+        }
+        unsafe { (*process(leader)).zombie = false; }
+        self.retire(leader, status);
+    }
+
+    // Stops a thread whose translation tables other threads still use.
+    // A leader stays behind as a zombie so its owner can collect the status.
+    fn drop_thread(&mut self, base: usize) {
+        unsafe {
+            let p = &mut *process(base);
+            if p.request != 0 {
+                p.request = 0;
+                self.pending_calls -= 1;
+            }
+            self.dequeue(base);
+            if p.id == p.group {
+                p.zombie = true;
+                if self.current == base { self.current = 0; }
+            } else {
+                p.root = 0;
+                self.release(base);
+            }
+        }
+    }
+
+    // Starts the thread a completed clone asked for: a copy of the parent's
+    // registers on the same tables, with x0 zero and optionally a new stack
+    // and thread pointer.
+    fn spawn(&mut self, parent: usize, stack: usize, tls: usize, flags: u32) -> Option<()> {
+        let id = core::mem::take(unsafe { &mut (*process(parent)).reserved });
+        if id == 0 { return None }
+        let base = memory::alloc_page()?;
+        unsafe {
+            if parent == self.current { save_fp(&raw mut (*process(parent)).fp); }
+            let mut child = *process(parent);
+            child.frame.regs[0] = 0;
+            if stack != 0 { child.frame.sp = stack; }
+            if flags & linux::SET_TLS != 0 { child.frame.thread_pointer = tls; }
+            child.id = id;
+            child.owner = 0;
+            child.waiter = 0;
+            child.exit_status = None;
+            child.inbox_head = 0;
+            child.inbox_len = 0;
+            child.receiving = false;
+            child.request = 0;
+            child.link = self.processes;
+            process(base).write(child);
+        }
+        self.processes = base;
+        self.enqueue(base);
+        Some(())
     }
 
     fn retire(&mut self, exiting_base: usize, status: usize) {
@@ -452,8 +553,14 @@ impl Scheduler {
         unsafe {
             let exiting = process(exiting_base);
             let waiter = (*exiting).waiter;
+            if (*exiting).request != 0 {
+                (*exiting).request = 0;
+                self.pending_calls -= 1;
+            }
+            self.dequeue(exiting_base);
             // Leave the exiting address space before returning its pages.
-            if exiting_base == self.current { memory::kernel_space(); }
+            // No current process means a thread of this group was running.
+            if exiting_base == self.current || self.current == 0 { memory::kernel_space(); }
             memory::destroy(core::mem::take(&mut (*exiting).root));
             if (*exiting).linux { linux::released((*exiting).id); }
             // Orphan live children and release uncollected completions
