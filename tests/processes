@@ -1,12 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+. ./build-rust.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for role in parent child probe spinner; do
-    mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
-        -C opt-level=s -C panic=abort -C link-arg=-Tapp.ld -C link-arg=--oformat=binary \
-        --cfg "$role" tests/process.rs -o "$tmp/$role.bin"
+    build_image guest/app.ld --cfg "$role" tests/process.rs -o "$tmp/$role.bin"
 done
 # Bound the hang if the guest cannot interrupt the infinite spinner.
 perl -e 'alarm 60; exec @ARGV or die $!' ./boot "parent=$tmp/parent.bin" "child=$tmp/child.bin" "probe=$tmp/probe.bin" "spinner=$tmp/spinner.bin" > "$tmp/stdout"
@@ -14,9 +13,7 @@ printf '%s\n' 'hello from nano' 'spinner running' 'process checks passed' 'back 
 diff -u "$tmp/expected" "$tmp/stdout"
 
 for role in waits sleeper; do
-    mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
-        -C opt-level=s -C panic=abort -C link-arg=-Tapp.ld -C link-arg=--oformat=binary \
-        --cfg "$role" tests/waits.rs -o "$tmp/$role.bin"
+    build_image guest/app.ld --cfg "$role" tests/waits.rs -o "$tmp/$role.bin"
 done
 build_dir=${BUILD_DIR:-build}
 perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
@@ -25,9 +22,7 @@ printf '%s\n' 'hello from nano' 'before sleep' 'after sleep' 'wait checks passed
 diff -u "$tmp/expected" "$tmp/waits-stdout"
 
 for role in parent writer; do
-    mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
-        -C opt-level=s -C panic=abort -C link-arg=-Tapp.ld -C link-arg=--oformat=binary \
-        --cfg "$role" tests/pipes.rs -o "$tmp/pipe-$role.bin"
+    build_image guest/app.ld --cfg "$role" tests/pipes.rs -o "$tmp/pipe-$role.bin"
 done
 perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/pipe-parent.bin" "writer=$tmp/pipe-writer.bin" "$tmp/probe.bin" > "$tmp/pipe-stdout"
@@ -35,9 +30,7 @@ printf '%s\n' 'hello from nano' 'pipe checks passed' 'back in kernel' > "$tmp/ex
 diff -u "$tmp/expected" "$tmp/pipe-stdout"
 
 for role in router peer; do
-    mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
-        -C opt-level=s -C panic=abort -C link-arg=-Tapp.ld -C link-arg=--oformat=binary \
-        --cfg "$role" tests/messages.rs -o "$tmp/$role.bin"
+    build_image guest/app.ld --cfg "$role" tests/messages.rs -o "$tmp/$role.bin"
 done
 perl tests/host-messages.pl "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/router.bin" "$tmp/peer.bin" > "$tmp/router-stdout"
@@ -51,8 +44,12 @@ perl -e 'alarm 10; exec @ARGV' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/l
 test "$status" = 42
 printf '%s\n' 'hello from nano' 'hello' 'back in kernel' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/linux-stdout"
-mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
-    -C opt-level=s -C panic=abort -C link-arg=-Tapp.ld -C link-arg=--oformat=binary \
-    tests/linux-parent.rs -o "$tmp/linux-parent.bin"
+build_image guest/app.ld tests/linux-parent.rs -o "$tmp/linux-parent.bin"
 perl tests/linux-pending.pl "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/linux-parent.bin" "hello=$tmp/linux-hello"
+
+BUILD_DIR="$tmp" ./examples/build-linux linux-checksum
+perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-checksum" \
+    > "$tmp/checksum-out" 2> "$tmp/checksum-trace"
+perl -e 'print "hello from nano\n", "0123456789abcdef" x 512, "\nback in kernel\n"' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/checksum-out"

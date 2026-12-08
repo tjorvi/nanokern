@@ -25,6 +25,7 @@ guard ram != MAP_FAILED else { fail("mmap failed") }
 image.copyBytes(to: ram.assumingMemoryBound(to: UInt8.self), count: image.count)
 sys_icache_invalidate(ram, image.count)
 
+var hasLinuxApp = false
 var cursor = catalogOffset + 8
 var names = Set<Data>()
 for argument in CommandLine.arguments.dropFirst(2) {
@@ -33,6 +34,7 @@ for argument in CommandLine.arguments.dropFirst(2) {
     let name = Data((parts.count == 2 ? String(parts[0]) : url.deletingPathExtension().lastPathComponent).utf8)
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
     let (app, entry) = loadApp(try Data(contentsOf: url, options: .mappedIfSafe))
+    if entry != 0 { hasLinuxApp = true }
     guard name.count <= UInt32.max, 12 + name.count + app.count <= ramSize - 7 * 4096 - cursor else { fail("app catalog exceeds RAM") }
     for field in [UInt32(name.count), UInt32(app.count), entry] {
         var word = field.littleEndian
@@ -75,7 +77,7 @@ var incoming = [UInt8](repeating: 0, count: maxPacket + 1)
 var incomingCount = 0
 
 signal(SIGPIPE, SIG_IGN)
-let linuxService = LinuxService()
+let linuxService = hasLinuxApp ? LinuxService() : nil
 var timerPending = false
 while true {
     check(hv_vcpu_set_pending_interrupt(cpu, HV_INTERRUPT_TYPE_IRQ, timerPending), "drive timer IRQ")
@@ -114,6 +116,7 @@ while true {
     case (0x1000_0000, 1):
         guard putchar(Int32(value & 0xff)) != EOF else { fail("write to stdout failed") }
     case (0x1000_0001, 1):
+        linuxService?.stop()
         exit(Int32(value & 0xff))
     case (0x1000_0004, 4):
         let count = Int(UInt32(truncatingIfNeeded: value))
@@ -152,9 +155,9 @@ while true {
             }
         }
     case (0x1000_0014, 4):
-        linuxService.submit(ram.advanced(by: logOffset), UInt32(truncatingIfNeeded: value))
+        linuxService?.submit(ram.advanced(by: logOffset), UInt32(truncatingIfNeeded: value))
     case (0x1000_0018, 4):
-        linuxService.poll(ram.advanced(by: logOffset))
+        linuxService?.poll(ram.advanced(by: logOffset))
     default:
         fail("unhandled guest write at \(String(fault.physical_address, radix: 16))")
     }

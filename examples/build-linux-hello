@@ -1,9 +1,2 @@
 #!/bin/sh
-set -eu
-cd "$(dirname "$0")/.."
-build=${BUILD_DIR:-build}
-mkdir -p "$build"
-sysroot=$(mise exec rust@1.98.1 -- rustc --print sysroot)
-xcrun clang --target=aarch64-linux-gnu -c examples/linux-hello.S -o "$build/linux-hello.o"
-DYLD_LIBRARY_PATH="$sysroot/lib" "$sysroot/lib/rustlib/aarch64-apple-darwin/bin/rust-lld" -flavor gnu \
-    -z max-page-size=4096 -T examples/linux-hello.ld "$build/linux-hello.o" -o "$build/linux-hello"
+exec "$(dirname "$0")/build-linux" linux-hello

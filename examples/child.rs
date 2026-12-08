@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 #[allow(dead_code)]
+#[path = "../guest/user.rs"]
 mod user;
 
 #[unsafe(no_mangle)]

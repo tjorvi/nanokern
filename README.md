@@ -3,10 +3,12 @@
 A freestanding Rust kernel and a Swift VM runner for Apple silicon. Run on macOS with Xcode command-line tools and mise.
 
 ```sh
-mise install rust@1.98.1
+mise install rust@1.98.1 uv
 mise exec rust@1.98.1 -- rustup target add --toolchain 1.98.1 aarch64-unknown-none-softfloat
 ./boot
 ```
+
+Kernel sources live in `kernel/`, the macOS VM runner in `host/`, and the native app syscall wrappers and linker script in `guest/`. The bootable sample programs live in `examples/`.
 
 The default parent creates a pipe with `user::pipe()`, then calls `user::spawn_child_with_writer(b"child", writer)`. The child receives the write handle as the first argument to `user_main`, sleeps for 20 ms, writes a greeting, and exits with 42. The parent reads and prints the greeting, sees EOF, closes its end, and collects the child's status.
 
@@ -23,7 +25,7 @@ To collect a result later, call `let id = user::spawn_child(b"worker");` and the
 
 Apps can also exchange discrete messages. `user::send(pid, bytes)` returns immediately and reports `SendError::WouldBlock` for a full inbox. `user::receive(&mut buf)` waits for a message and returns its sender and bytes. Use a 256-byte buffer. `user::pid()` returns your own ID, and `user::HOST` addresses the host. The host can initiate conversations or reply to the sender PID. To connect a host program, pass the runner one end of a Unix datagram socket pair in `NANO_MESSAGE_FD`. The console stays on stdout. [Working host example](tests/host-messages.pl)
 
-Supply your own flat binaries linked with `app.ld` as a list of `name=path` arguments. The first app runs at boot. Any app can launch a catalog entry by name, including itself. A bare path uses the filename without its extension as the name.
+Supply your own flat binaries linked with `guest/app.ld` as a list of `name=path` arguments. The first app runs at boot. Any app can launch a catalog entry by name, including itself. A bare path uses the filename without its extension as the name.
 
 ```sh
 ./boot parent=build/app.bin child=build/child.bin
@@ -39,4 +41,8 @@ The boot script builds the example apps and kernel with mise, compiles the runne
 ./boot build/linux-hello
 ```
 
-The same static AArch64 Linux ELF runs as a native guest instruction stream. It writes `hello` to stdout and exits with status 42. The runner traces Linux syscalls on stderr. The Swift ELF loader accepts fixed-address static executables linked into Nano's 20 KiB image window. Each Linux process has an empty initial argument and environment list. The host service currently implements `write` to stdout/stderr, `exit`, and `exit_group`. Other calls return Linux `-ENOSYS`. See [the syscall and loader contract](SPEC.md#linux-executables).
+The same static AArch64 Linux ELF runs as a native guest instruction stream. It writes `hello` to stdout and exits with status 42. The runner traces Linux syscalls on stderr. The Swift ELF loader accepts fixed-address static executables linked into Nano's 20 KiB image window. Each Linux process has an empty initial argument and environment list. The Python host service in `host/linux_service.py` implements `getpid`, `write` to stdout/stderr, `exit`, and `exit_group`. Other calls return Linux `-ENOSYS`. See [the syscall and loader contract](SPEC.md#linux-executables).
+
+To exercise a larger freestanding C guest, run `./examples/build-linux linux-checksum` and `./boot build/linux-checksum`. It checks its PID, an unsupported syscall, and short writes. Edit the Python handlers and rerun the built runner directly with `build/nano build/kernel.bin build/linux-checksum`. Boot uses uv to locate Python and links the interpreter and service beside the runner.
+
+To build the Go size probe, run `mise install go@1.25.5` and `./examples/build-go-hello`. This produces a stripped, statically linked Linux/arm64 executable with the standard Go runtime. Running `./boot build/go-hello` currently reaches the loader's image-window error. Its load segments start at 0x10000 and span about 1.25 MiB. Nano currently maps 20 KiB of image space at 0x40008000.

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+build=${BUILD_DIR:-build}
+mkdir -p "$build"
+name=${1:-linux-hello}
+case "$name" in
+    linux-hello) source=examples/linux-hello.S ;;
+    linux-checksum) source=examples/linux-checksum.c ;;
+    *) echo "expected linux-hello or linux-checksum" >&2; exit 2 ;;
+esac
+sysroot=$(mise exec rust@1.98.1 -- rustc --print sysroot)
+xcrun clang --target=aarch64-linux-gnu -Oz -ffreestanding -fno-stack-protector -mgeneral-regs-only -c "$source" -o "$build/$name.o"
+DYLD_LIBRARY_PATH="$sysroot/lib" "$sysroot/lib/rustlib/aarch64-apple-darwin/bin/rust-lld" -flavor gnu \
+    -z max-page-size=4096 -T examples/linux-hello.ld "$build/$name.o" -o "$build/$name"

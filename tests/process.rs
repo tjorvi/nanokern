@@ -1,8 +1,18 @@
 #![no_std]
 #![no_main]
 #[allow(dead_code)]
-#[path = "../user.rs"]
+#[path = "../guest/user.rs"]
 mod user;
+
+#[cfg(any(child, spinner))]
+core::arch::global_asm!(include_str!("fp.S"));
+
+unsafe extern "C" {
+    #[cfg(child)]
+    fn fp_check(iterations: usize) -> usize;
+    #[cfg(spinner)]
+    fn fp_spin() -> !;
+}
 
 // All test processes use the same virtual address in the image's unused RAM.
 #[cfg(not(any(probe, spinner)))]
@@ -13,7 +23,7 @@ extern "C" fn user_main() -> usize {
     #[cfg(spinner)]
     {
         user::user_log(b"spinner running\n");
-        loop { core::hint::spin_loop(); }
+        unsafe { fp_spin() }
     }
     #[cfg(probe)]
     {
@@ -29,6 +39,7 @@ extern "C" fn user_main() -> usize {
         {
             // Keep live registers across timer ticks while the spinner runs.
             let count = 80_000_000usize;
+            if fp_check(count) != 0 { return 10 }
             let sum: usize;
             let thread_pointer: usize;
             core::arch::asm!(

@@ -18,6 +18,8 @@ const LOG_CAPACITY: usize = 4096;
 
 unsafe extern "C" {
     fn idle_until_irq();
+    fn save_fp(state: *mut FpState);
+    fn restore_fp(state: *const FpState);
     fn enter_user(frame: &Frame) -> !;
     static mut __log_buffer: [u8; LOG_CAPACITY];
 }
@@ -123,9 +125,21 @@ fn user_pointer(base: usize, address: usize, length: usize) -> Option<*mut u8> {
     Some((base + offset) as *mut u8)
 }
 
+// Layout shared with save_fp and restore_fp in entry.S.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct FpState {
+    vectors: [[u64; 2]; 32],
+    control: u64,
+    status: u64,
+}
+const _: () = assert!(core::mem::offset_of!(FpState, control) == 512);
+const _: () = assert!(core::mem::offset_of!(FpState, status) == 520);
+
 #[derive(Clone, Copy)]
 struct Process {
     frame: Frame,
+    fp: FpState,
     waiter: usize,
     next: usize,
     id: usize,       // Zero denotes a free slot.
@@ -177,6 +191,14 @@ impl Scheduler {
         }
         let next = self.head;
         unsafe {
+            // EL1 Rust uses the soft-float target, so hardware retains the
+            // outgoing process's FP state until we select a different one.
+            if self.current != next {
+                if self.current != 0 {
+                    save_fp(&raw mut (*process(self.current)).fp);
+                }
+                restore_fp(&raw const (*process(next)).fp);
+            }
             self.head = (*process(next)).next;
             *frame = (*process(next)).frame;
         }
@@ -199,7 +221,8 @@ impl Scheduler {
                     // Zeroed stack: argc=0, argv/envp terminators and AT_NULL.
                     frame.sp -= 48;
                 }
-                process(base).write(Process { frame, linux: entry != 0, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false });
+                let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
+                process(base).write(Process { frame, fp, linux: entry != 0, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false });
             }
             self.enqueue(base);
             return Some(base);
