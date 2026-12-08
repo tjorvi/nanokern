@@ -21,6 +21,8 @@ Use `user::spawn(b"worker")` when the caller should continue immediately. A 10 m
 
 To collect a result later, call `let id = user::spawn_child(b"worker");` and then `user::wait_child(id)`. The parent can do other work in between. The result is available once, even if the child finished before the wait. A process can also call `user::sleep_ms(50)` to block for at least 50 ms.
 
+Apps can also exchange discrete messages. `user::send(pid, bytes)` returns immediately and reports `SendError::WouldBlock` for a full inbox. `user::receive(&mut buf)` waits for a message and returns its sender and bytes. Use a 256-byte buffer. `user::pid()` returns your own ID, and `user::HOST` addresses the host. The host can initiate conversations or reply to the sender PID. To connect a host program, pass the runner one end of a Unix datagram socket pair in `NANO_MESSAGE_FD`. The console stays on stdout. [Working host example](tests/host-messages.pl)
+
 Supply your own flat binaries linked with `app.ld` as a list of `name=path` arguments. The first app runs at boot. Any app can launch a catalog entry by name, including itself. A bare path uses the filename without its extension as the name.
 
 ```sh
@@ -29,3 +31,12 @@ build/nano build/kernel.bin init=my-init.bin worker=my-worker.bin helper=my-help
 ```
 
 The boot script builds the example apps and kernel with mise, compiles the runner with Apple's Swift compiler, and signs it with the hypervisor entitlement. Set `BUILD_DIR` to choose a build directory. Run `./tests/processes` on Apple silicon to check nested launches, memory isolation, child fault handling, progress alongside a worker that spins forever, idle wakeup, child completion waits, and blocking pipe I/O. [Machine layout and syscall ABI](SPEC.md)
+
+## First Linux executable
+
+```sh
+./examples/build-linux-hello
+./boot build/linux-hello
+```
+
+The same static AArch64 Linux ELF runs as a native guest instruction stream. It writes `hello` to stdout and exits with status 42. The runner traces Linux syscalls on stderr. The Swift ELF loader accepts fixed-address static executables linked into Nano's 20 KiB image window. Each Linux process has an empty initial argument and environment list. The host service currently implements `write` to stdout/stderr, `exit`, and `exit_group`. Other calls return Linux `-ENOSYS`. See [the syscall and loader contract](SPEC.md#linux-executables).

@@ -113,3 +113,39 @@ pub fn pipe_close(end: usize) -> usize {
     unsafe { asm!("svc #11", inlateout("x0") end => result, clobber_abi("C")); }
     result
 }
+
+pub const HOST: usize = 0;
+pub const MESSAGE_LIMIT: usize = 256;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendError { WouldBlock, InvalidOrUnavailable }
+
+pub fn send(to: usize, bytes: &[u8]) -> Result<(), SendError> {
+    let status: usize;
+    unsafe {
+        asm!("svc #12", inlateout("x0") to => status, in("x1") bytes.as_ptr(),
+             in("x2") bytes.len(), clobber_abi("C"));
+    }
+    match status {
+        0 => Ok(()),
+        1 => Err(SendError::WouldBlock),
+        _ => Err(SendError::InvalidOrUnavailable),
+    }
+}
+
+/// Wait for the oldest message, then return its sender and payload.
+pub fn receive(buf: &mut [u8; MESSAGE_LIMIT]) -> (usize, &[u8]) {
+    let length: usize;
+    let sender: usize;
+    unsafe {
+        asm!("svc #13", inlateout("x0") buf.as_mut_ptr() => length,
+             lateout("x1") sender, clobber_abi("C"));
+    }
+    (sender, &buf[..length])
+}
+
+pub fn pid() -> usize {
+    let id;
+    unsafe { asm!("svc #14", lateout("x0") id, clobber_abi("C")); }
+    id
+}

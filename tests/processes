@@ -33,3 +33,26 @@ perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bi
     "$tmp/pipe-parent.bin" "writer=$tmp/pipe-writer.bin" "$tmp/probe.bin" > "$tmp/pipe-stdout"
 printf '%s\n' 'hello from nano' 'pipe checks passed' 'back in kernel' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/pipe-stdout"
+
+for role in router peer; do
+    mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
+        -C opt-level=s -C panic=abort -C link-arg=-Tapp.ld -C link-arg=--oformat=binary \
+        --cfg "$role" tests/messages.rs -o "$tmp/$role.bin"
+done
+perl tests/host-messages.pl "$build_dir/nano" "$build_dir/kernel.bin" \
+    "$tmp/router.bin" "$tmp/peer.bin" > "$tmp/router-stdout"
+printf '%s\n' 'hello from nano' 'router checks passed' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/router-stdout"
+
+BUILD_DIR="$tmp" ./examples/build-linux-hello
+status=0
+perl -e 'alarm 10; exec @ARGV' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-hello" \
+    > "$tmp/linux-stdout" 2> "$tmp/linux-trace" || status=$?
+test "$status" = 42
+printf '%s\n' 'hello from nano' 'hello' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/linux-stdout"
+mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
+    -C opt-level=s -C panic=abort -C link-arg=-Tapp.ld -C link-arg=--oformat=binary \
+    tests/linux-parent.rs -o "$tmp/linux-parent.bin"
+perl tests/linux-pending.pl "$build_dir/nano" "$build_dir/kernel.bin" \
+    "$tmp/linux-parent.bin" "hello=$tmp/linux-hello"

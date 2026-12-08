@@ -4,6 +4,8 @@
 use core::arch::{asm, global_asm};
 use core::ptr::write_volatile;
 
+mod linux;
+mod messages;
 mod pipes;
 mod memory;
 use memory::{CATALOG, PAGE, RAM_END, USER, USER_SIZE};
@@ -49,7 +51,7 @@ const SLOT: usize = USER_SIZE + PAGE;
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Only the idle assembly routine unmasks IRQs in EL1.
-static mut SCHEDULER: Scheduler = Scheduler { current: 0, head: 0, tail: 0, sleeping: 0, last_id: 0, pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler { current: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, last_request: 0, pending_calls: 0, last_id: 0, pipes: pipes::Table::new() };
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -77,17 +79,18 @@ fn root_slot() -> usize {
 }
 
 // The trusted runner packs the catalog before boot. EL0 has no mapping for it.
-fn find_image(name: Option<&[u8]>) -> Option<&'static [u8]> {
+fn find_image(name: Option<&[u8]>) -> Option<(&'static [u8], usize)> {
     let mut cursor = CATALOG + 8;
     while cursor < catalog_end() {
         unsafe {
             let name_len = (cursor as *const u32).read_unaligned() as usize;
             let image_len = ((cursor + 4) as *const u32).read_unaligned() as usize;
-            cursor += 8;
+            let entry = ((cursor + 8) as *const u32).read_unaligned() as usize;
+            cursor += 12;
             let candidate = core::slice::from_raw_parts(cursor as *const u8, name_len);
             cursor += name_len;
             if name.is_none_or(|n| candidate == n) {
-                return Some(core::slice::from_raw_parts(cursor as *const u8, image_len));
+                return Some((core::slice::from_raw_parts(cursor as *const u8, image_len), entry));
             }
             cursor += image_len;
         }
@@ -129,6 +132,11 @@ struct Process {
     owner: usize,    // Parent entitled to collect the exit status, or zero.
     exit_status: Option<u16>,
     deadline: usize,
+    inbox_head: usize,
+    inbox_len: usize,
+    receiving: bool,
+    linux: bool,
+    request: usize,
 }
 
 fn process(base: usize) -> *mut Process {
@@ -142,6 +150,9 @@ struct Scheduler {
     head: usize,
     tail: usize,
     sleeping: usize, // Sorted by deadline, using Process.next while asleep.
+    retry_host: bool,
+    last_request: usize,
+    pending_calls: usize,
     last_id: usize,
     pipes: pipes::Table,
 }
@@ -174,7 +185,7 @@ impl Scheduler {
         memory::activate(next);
     }
 
-    fn create(&mut self, image: &[u8], owner: usize, waiter: usize) -> Option<usize> {
+    fn create(&mut self, (image, entry): (&[u8], usize), owner: usize, waiter: usize) -> Option<usize> {
         let slots = (root_slot()..=RAM_END - SLOT).step_by(SLOT);
         for base in slots {
             unsafe {
@@ -182,7 +193,13 @@ impl Scheduler {
                 let id = self.last_id.checked_add(1).filter(|&id| id != LAUNCH_ERROR)?;
                 self.last_id = id;
                 load_image(base, image);
-                process(base).write(Process { frame: Frame::initial(), waiter, next: 0, id, owner, exit_status: None, deadline: 0 });
+                let mut frame = Frame::initial();
+                if entry != 0 {
+                    frame.pc = entry;
+                    // Zeroed stack: argc=0, argv/envp terminators and AT_NULL.
+                    frame.sp -= 48;
+                }
+                process(base).write(Process { frame, linux: entry != 0, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false });
             }
             self.enqueue(base);
             return Some(base);
@@ -271,6 +288,8 @@ impl Scheduler {
     }
 
     fn timer_elapsed(&mut self) {
+        self.poll_linux();
+        self.poll_host();
         let time = now();
         unsafe {
             while self.sleeping != 0 && (*process(self.sleeping)).deadline <= time {
@@ -293,27 +312,32 @@ impl Scheduler {
     }
 
     fn finish(&mut self, frame: &mut Frame, status: usize) {
-        if self.current == root_slot() {
+        self.retire(self.current, status);
+        self.resume_next(frame);
+    }
+
+    fn retire(&mut self, exiting_base: usize, status: usize) {
+        if exiting_base == root_slot() {
             log(b"back in kernel\n");
             stop_guest(if status == FAULT { 1 } else { status as u8 });
         }
         for index in 0..pipes::COUNT {
             for end in [pipes::End::Read, pipes::End::Write] {
                 let pipe = &mut self.pipes.slots[index];
-                if pipe.owner(end) == self.current {
+                if pipe.owner(end) == exiting_base {
                     let wake = pipe.close(end);
                     if wake != 0 { self.enqueue(wake); }
                 }
             }
         }
         unsafe {
-            let exiting = process(self.current);
+            let exiting = process(exiting_base);
             let waiter = (*exiting).waiter;
             // Orphan live children and release uncollected completions
             // before this parent's slot can be reused.
             for base in (root_slot()..=RAM_END - SLOT).step_by(SLOT) {
                 let child = process(base);
-                if (*child).id != 0 && (*child).owner == self.current {
+                if (*child).id != 0 && (*child).owner == exiting_base {
                     (*child).owner = 0;
                     if (*child).exit_status.is_some() { (*child).id = 0; }
                 }
@@ -328,7 +352,6 @@ impl Scheduler {
                 self.enqueue(waiter);
             }
         }
-        self.resume_next(frame);
     }
 }
 
@@ -361,6 +384,11 @@ extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
     let base = scheduler.current;
     if syndrome >> 26 != 0x15 {
         scheduler.finish(frame, FAULT);
+        return;
+    }
+    if unsafe { (*process(base)).linux } {
+        if syndrome & 0xffff == 0 { scheduler.forward_linux(frame); }
+        else { scheduler.finish(frame, FAULT); }
         return;
     }
     match syndrome & 0xffff {
@@ -414,6 +442,9 @@ extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
                 frame.regs[0] = 0;
             }
         }
+        12 => frame.regs[0] = scheduler.send_message(frame),
+        13 => scheduler.receive_message(frame),
+        14 => frame.regs[0] = unsafe { (*process(base)).id },
         _ => scheduler.finish(frame, FAULT),
     }
 }

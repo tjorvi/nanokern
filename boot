@@ -10,7 +10,8 @@ for image in kernel app child; do
     -C opt-level=s -C panic=abort -C link-arg="-T$linker" -C link-arg=--oformat=binary \
     "$image.rs" -o "$build/$image.bin"
 done
-xcrun swiftc -O -module-cache-path "$build/swift-modules" runner.swift -o "$build/nano"
+cp runner.swift "$build/main.swift"
+xcrun swiftc -O -module-cache-path "$build/swift-modules" "$build/main.swift" LinuxELF.swift LinuxService.swift -o "$build/nano"
 codesign --force --sign - --entitlements hypervisor.plist "$build/nano"
 if [ "$#" -eq 0 ]; then set -- "parent=$build/app.bin" "child=$build/child.bin"; fi
 exec "$build/nano" "$build/kernel.bin" "$@"

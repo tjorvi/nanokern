@@ -32,12 +32,10 @@ for argument in CommandLine.arguments.dropFirst(2) {
     let url = URL(fileURLWithPath: String(parts.last!))
     let name = Data((parts.count == 2 ? String(parts[0]) : url.deletingPathExtension().lastPathComponent).utf8)
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
-    let app = try Data(contentsOf: url, options: .mappedIfSafe)
-    guard !app.isEmpty && app.count <= 20 * 1024 else { fail("invalid app size in " + argument) }
-    guard 8 + name.count + app.count <= ramSize - 7 * 4096 - cursor else { fail("app catalog exceeds RAM") }
-    // Two little-endian lengths followed by the exact name and flat image.
-    for length in [name.count, app.count] {
-        var word = UInt32(length).littleEndian
+    let (app, entry) = loadApp(try Data(contentsOf: url, options: .mappedIfSafe))
+    guard name.count <= UInt32.max, 12 + name.count + app.count <= ramSize - 7 * 4096 - cursor else { fail("app catalog exceeds RAM") }
+    for field in [UInt32(name.count), UInt32(app.count), entry] {
+        var word = field.littleEndian
         withUnsafeBytes(of: &word) { ram.advanced(by: cursor).copyMemory(from: $0.baseAddress!, byteCount: 4) }
         cursor += 4
     }
@@ -61,6 +59,23 @@ func readRegister(_ register: hv_reg_t) -> UInt64 {
     return value
 }
 
+// Optional connected datagram socket inherited from the host application.
+// One datagram is an 8-byte little-endian guest PID followed by its payload.
+let messageFD: Int32? = ProcessInfo.processInfo.environment["NANO_MESSAGE_FD"].map { text in
+    guard let fd = Int32(text), fd >= 0 else { fail("invalid NANO_MESSAGE_FD") }
+    var kind: Int32 = 0
+    var size = socklen_t(MemoryLayout.size(ofValue: kind))
+    guard getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &size) == 0, kind == SOCK_DGRAM else {
+        fail("NANO_MESSAGE_FD must name a datagram socket")
+    }
+    return fd
+}
+let maxPacket = 8 + 256
+var incoming = [UInt8](repeating: 0, count: maxPacket + 1)
+var incomingCount = 0
+
+signal(SIGPIPE, SIG_IGN)
+let linuxService = LinuxService()
 var timerPending = false
 while true {
     check(hv_vcpu_set_pending_interrupt(cpu, HV_INTERRUPT_TYPE_IRQ, timerPending), "drive timer IRQ")
@@ -110,6 +125,36 @@ while true {
     case (0x1000_0008, 4):
         timerPending = false
         check(hv_vcpu_set_vtimer_mask(cpu, false), "unmask virtual timer")
+    case (0x1000_000c, 4):
+        let buffer = ram.advanced(by: logOffset)
+        var status = UInt64.max
+        if let fd = messageFD, value <= 256 {
+            let length = 8 + Int(value)
+            let sent = send(fd, buffer, length, MSG_DONTWAIT)
+            if sent == length { status = 0 }
+            else if sent < 0 && [EAGAIN, ENOBUFS, EINTR].contains(errno) { status = 1 }
+        }
+        buffer.storeBytes(of: status, as: UInt64.self)
+    case (0x1000_0010, 4):
+        let buffer = ram.advanced(by: logOffset)
+        buffer.storeBytes(of: UInt64.max, as: UInt64.self)
+        if let fd = messageFD {
+            if value == 0 {
+                incomingCount = incoming.withUnsafeMutableBytes {
+                    recv(fd, $0.baseAddress!, $0.count, MSG_DONTWAIT)
+                }
+            }
+            if (8...maxPacket).contains(incomingCount) {
+                buffer.storeBytes(of: UInt64(incomingCount - 8), as: UInt64.self)
+                incoming.withUnsafeBytes {
+                    buffer.advanced(by: 8).copyMemory(from: $0.baseAddress!, byteCount: incomingCount)
+                }
+            }
+        }
+    case (0x1000_0014, 4):
+        linuxService.submit(ram.advanced(by: logOffset), UInt32(truncatingIfNeeded: value))
+    case (0x1000_0018, 4):
+        linuxService.poll(ram.advanced(by: logOffset))
     default:
         fail("unhandled guest write at \(String(fault.physical_address, radix: 16))")
     }
