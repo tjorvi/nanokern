@@ -151,6 +151,22 @@ class Files:
         entry[0].put()
         return 0
 
+    def fork(self):
+        """A copy for a forked child, sharing every open description."""
+        copy = Files(())
+        with self.lock:
+            copy.table = {fd: [description.get(), cloexec] for fd, (description, cloexec) in self.table.items()}
+            copy.cwd, copy.umask = self.cwd, self.umask
+        return copy
+
+    def exec(self):
+        """Closes the descriptors marked close-on-exec."""
+        with self.lock:
+            closing = [fd for fd, (_, cloexec) in self.table.items() if cloexec]
+            entries = [self.table.pop(fd) for fd in closing]
+        for description, _ in entries:
+            description.put()
+
     def close_all(self):
         with self.lock:
             entries, self.table = list(self.table.values()), {}

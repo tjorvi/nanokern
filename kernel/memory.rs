@@ -237,6 +237,69 @@ pub fn destroy(root: usize) {
     free_page(root);
 }
 
+// Host window pages a fork copies per round trip to the runner.
+pub const BATCH: usize = 64;
+
+// A fresh address space holding a copy of every page root owns. Pool pages
+// are copied here. Host window pages go to duplicate in batches of
+// [va, physical] pairs, which it rewrites with the copies' physical
+// addresses, returning false if the runner could not back them all. On
+// failure the partial copy is destroyed; host copies already made stay
+// with the runner.
+pub fn copy_space(source: usize, duplicate: &mut dyn FnMut(&mut [[usize; 2]]) -> bool) -> Option<usize> {
+    let root = new_space()?;
+    let mut pending = [[0usize; 2]; BATCH];
+    let mut attributes = [0usize; BATCH];
+    let mut count = 0;
+    let mut flush = |pending: &mut [[usize; 2]], attributes: &[usize]| -> Option<()> {
+        if !duplicate(pending) { return None }
+        for (&[va, physical], &attrs) in pending.iter().zip(attributes) {
+            if !(HOST_MEMORY..HOST_MEMORY_END).contains(&physical) { return None }
+            let (l3, index) = slot(root, va, true)?;
+            entry(l3, index, attrs | physical);
+        }
+        Some(())
+    };
+    let mut copy = || -> Option<()> {
+        for i in 0..ENTRIES {
+            let d1 = unsafe { table(source).add(i).read() };
+            if !private(d1) { continue }
+            for j in 0..ENTRIES {
+                let d2 = unsafe { table(d1 & ADDRESS).add(j).read() };
+                if !private(d2) { continue }
+                for k in 0..ENTRIES {
+                    let leaf = unsafe { table(d2 & ADDRESS).add(k).read() };
+                    if leaf & OWNED == 0 { continue }
+                    let va = i << 36 | j << 25 | k << 14;
+                    let page = leaf & ADDRESS;
+                    if (RAM_BASE..RAM_END).contains(&page) {
+                        let (l3, index) = slot(root, va, true)?;
+                        let copy = alloc_page()?;
+                        unsafe { (copy as *mut u8).copy_from_nonoverlapping(page as *const u8, PAGE); }
+                        if leaf & UXN == 0 { clean_for_execution(copy); }
+                        entry(l3, index, (leaf & !ADDRESS) | copy);
+                    } else {
+                        pending[count] = [va, page];
+                        attributes[count] = leaf & !ADDRESS;
+                        count += 1;
+                        if count == BATCH {
+                            flush(&mut pending, &attributes)?;
+                            count = 0;
+                        }
+                    }
+                }
+            }
+        }
+        if count > 0 { flush(&mut pending[..count], &attributes[..count])?; }
+        Some(())
+    };
+    if copy().is_none() {
+        destroy(root);
+        return None;
+    }
+    Some(root)
+}
+
 // Makes page-table edits visible and drops stale translations.
 pub fn flush() {
     unsafe { asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb", options(nostack)) }

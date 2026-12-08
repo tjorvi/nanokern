@@ -23,7 +23,7 @@ final class LinuxService: @unchecked Sendable {
         var request: UInt64
         var result: Int64
         var pid: UInt64
-        var ops: [(kind: UInt32, flags: UInt32, address: UInt64, pages: UInt64)]
+        var ops: [ServiceOp]
     }
 
     init(ram: Int32) {
@@ -86,17 +86,32 @@ final class LinuxService: @unchecked Sendable {
 
     // Each reply is a u64 request ID, i64 result, u64 PID, and u32 operation
     // count, followed by that many (u32 kind, u32 flags, u64 VA, u64 pages).
+    // A load operation is followed by a u64 byte offset into its pages, a u64
+    // length, and that many bytes.
     private func readReplies() {
+        func word<T: FixedWidthInteger>(_ data: Data, _ offset: Int, _: T.Type) -> T {
+            data.withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: T.self)) }
+        }
         while true {
             guard let head = readExactly(28) else { return }
-            func word<T: FixedWidthInteger>(_ data: Data, _ offset: Int, _: T.Type) -> T {
-                data.withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: T.self)) }
-            }
             let count = Int(word(head, 24, UInt32.self))
-            guard let body = readExactly(count * 24) else { return }
-            let ops = (0..<count).map { i in
-                (kind: word(body, i * 24, UInt32.self), flags: word(body, i * 24 + 4, UInt32.self),
-                 address: word(body, i * 24 + 8, UInt64.self), pages: word(body, i * 24 + 16, UInt64.self))
+            var ops: [ServiceOp] = []
+            for _ in 0..<count {
+                guard let body = readExactly(24) else { return }
+                var op = ServiceOp(kind: word(body, 0, UInt32.self), flags: word(body, 4, UInt32.self),
+                                   address: word(body, 8, UInt64.self), pages: word(body, 16, UInt64.self))
+                if op.kind == MemoryOp.load.rawValue {
+                    guard let extent = readExactly(16) else { return }
+                    let offset = word(extent, 0, UInt64.self), length = word(extent, 8, UInt64.self)
+                    guard op.pages <= UInt64(hostMemorySize / pageSize),
+                          offset <= op.pages * UInt64(pageSize), length <= op.pages * UInt64(pageSize) - offset else {
+                        fail("Linux service load exceeds its pages")
+                    }
+                    op.offset = Int(offset)
+                    guard let data = readExactly(Int(length)) else { return }
+                    op.data = data
+                }
+                ops.append(op)
             }
             let reply = Completion(request: word(head, 0, UInt64.self), result: word(head, 8, Int64.self),
                                    pid: word(head, 16, UInt64.self), ops: ops)
@@ -137,15 +152,34 @@ final class LinuxService: @unchecked Sendable {
         }
     }
 
+    // A fork is copying its parent's host pages: the page holds the child
+    // PID, a count, and [VA, physical] pairs. Each physical address becomes
+    // the copy's, or zero when the window is full.
+    func duplicate(_ page: UnsafeMutableRawPointer) {
+        let pid = page.load(as: UInt64.self)
+        let count = Int(page.load(fromByteOffset: 8, as: UInt64.self))
+        guard count <= (pageSize - 16) / 16 else { fail("too many pages in one fork batch") }
+        for i in 0..<count {
+            let pair = 16 + i * 16
+            let copy = memory.duplicate(pid, page.load(fromByteOffset: pair, as: UInt64.self),
+                                        page.load(fromByteOffset: pair + 8, as: UInt64.self))
+            page.storeBytes(of: copy, toByteOffset: pair + 8, as: UInt64.self)
+        }
+    }
+
     // The kernel has torn down a Linux address space. Reclaim its host pages
     // and let the service forget its mappings.
+    // The page holds the PID and its exit status, which the notice carries
+    // in the first argument word.
     func released(_ page: UnsafeRawPointer) {
         let pid = page.load(as: UInt64.self)
+        let status = page.load(fromByteOffset: 8, as: UInt64.self)
         memory.release(pid)
         var notice = Data(count: Self.requestSize)
         notice.withUnsafeMutableBytes {
             $0.storeBytes(of: pid.littleEndian, toByteOffset: 8, as: UInt64.self)
             $0.storeBytes(of: UInt64.max, toByteOffset: 16, as: UInt64.self)
+            $0.storeBytes(of: status.littleEndian, toByteOffset: 24, as: UInt64.self)
         }
         sends.async {
             do { try self.channel.write(contentsOf: notice) }

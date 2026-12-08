@@ -1,4 +1,5 @@
 import Darwin
+import Foundation
 import Hypervisor
 
 // Guest-physical window backing Linux anonymous memory. One lazily committed
@@ -9,8 +10,20 @@ let hostMemoryBase: UInt64 = 0x1_0000_0000
 let hostMemorySize = 8 << 30
 
 // Operation kinds shared by the Python reply and the kernel completion.
+// Load is the service's alone: a map whose pages start with given bytes.
 enum MemoryOp: UInt32 {
-    case unmap = 1, map = 2, protect = 3, spawn = 4
+    case unmap = 1, map = 2, protect = 3, spawn = 4, fork = 5, exec = 6, load = 7
+}
+
+// One operation in a service reply. A load carries the byte offset into its
+// pages where its data starts.
+struct ServiceOp {
+    var kind: UInt32
+    var flags: UInt32
+    var address: UInt64
+    var pages: UInt64
+    var offset = 0
+    var data = Data()
 }
 
 // What the kernel applies: install points pages at host memory.
@@ -92,8 +105,11 @@ final class HostMemory {
     // Turns Python's operations into kernel operations, backing fresh mappings
     // with zeroed host pages. Nil means host memory ran out; nothing changed
     // that the kernel can see, and the caller should fail the syscall.
-    func translate(_ pid: UInt64, _ ops: [(kind: UInt32, flags: UInt32, address: UInt64, pages: UInt64)]) -> [KernelOp]? {
-        let needed = ops.filter { $0.kind == MemoryOp.map.rawValue }.reduce(0) { $0 + Int($1.pages) }
+    // Exec drops every page the process had before its loads fill the new
+    // space; nothing runs in the guest between here and the kernel applying it.
+    func translate(_ pid: UInt64, _ ops: [ServiceOp]) -> [KernelOp]? {
+        let needed = ops.filter { $0.kind == MemoryOp.map.rawValue || $0.kind == MemoryOp.load.rawValue }
+            .reduce(0) { $0 + Int($1.pages) }
         guard needed <= pages - nextFresh + recycled.count else { return nil }
         var result: [KernelOp] = []
         for op in ops {
@@ -102,16 +118,34 @@ final class HostMemory {
             case .unmap:
                 drop(pid, first, op.pages)
                 result.append(KernelOp(kind: op.kind, flags: 0, address: op.address, pages: op.pages, physical: 0))
-            case .protect, .spawn:
-                // Spawn carries the new thread's stack and thread pointer.
+            case .protect, .spawn, .fork:
+                // Spawn and fork carry the new thread's stack and thread pointer.
                 result.append(KernelOp(kind: op.kind, flags: op.flags, address: op.address, pages: op.pages, physical: 0))
-            case .map:
+            case .exec:
+                release(pid)
+                result.append(KernelOp(kind: op.kind, flags: 0, address: op.address, pages: op.pages, physical: 0))
+            case .map, .load:
                 drop(pid, first, op.pages)
                 var va = op.address
+                var index = 0  // Page index within the operation.
                 for run in allocate(Int(op.pages))! {
-                    for i in 0..<run.count { owners[pid, default: [:]][va / UInt64(pageSize) + UInt64(i)] = run.first + i }
-                    result.append(KernelOp(kind: op.kind, flags: op.flags, address: va, pages: UInt64(run.count),
-                                           physical: physical(run.first)))
+                    for i in 0..<run.count {
+                        owners[pid, default: [:]][va / UInt64(pageSize) + UInt64(i)] = run.first + i
+                        // Copy this page's share of the load's bytes.
+                        let start = (index + i) * pageSize, end = start + pageSize
+                        let from = max(start, op.offset), to = min(end, op.offset + op.data.count)
+                        if from < to {
+                            let target = host.advanced(by: (run.first + i) * pageSize + from - start)
+                            op.data.withUnsafeBytes {
+                                target.copyMemory(from: $0.baseAddress!.advanced(by: from - op.offset), byteCount: to - from)
+                            }
+                        }
+                    }
+                    // Instruction fetches must see the bytes just written.
+                    if op.flags & 1 != 0 { sys_icache_invalidate(host.advanced(by: run.first * pageSize), run.count * pageSize) }
+                    index += run.count
+                    result.append(KernelOp(kind: MemoryOp.map.rawValue, flags: op.flags, address: va,
+                                           pages: UInt64(run.count), physical: physical(run.first)))
                     va += UInt64(run.count * pageSize)
                 }
             case nil:
@@ -119,6 +153,19 @@ final class HostMemory {
             }
         }
         return result
+    }
+
+    // Copies the window page at physical for a forked child's page at va.
+    // Returns the copy's physical address, or zero when the window is full.
+    func duplicate(_ pid: UInt64, _ va: UInt64, _ source: UInt64) -> UInt64 {
+        guard source >= hostMemoryBase, source - hostMemoryBase < UInt64(hostMemorySize),
+              let run = allocate(1)?.first else { return 0 }
+        let from = Int(source - hostMemoryBase) & ~(pageSize - 1)
+        host.advanced(by: run.first * pageSize).copyMemory(from: host.advanced(by: from), byteCount: pageSize)
+        sys_icache_invalidate(host.advanced(by: run.first * pageSize), pageSize)  // It may hold code.
+        drop(pid, va / UInt64(pageSize), 1)
+        owners[pid, default: [:]][va / UInt64(pageSize)] = run.first
+        return physical(run.first)
     }
 
     func release(_ pid: UInt64) {

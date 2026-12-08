@@ -9,13 +9,14 @@ import struct
 import threading
 import time
 
+import linux_exec
 import linux_files
 
 # Linux errno values. Python's errno module has the host's, which differ
 # (ENOSYS is 78 on macOS).
 EPERM, EINTR, EBADF, EAGAIN, ENOMEM, EFAULT, EEXIST, EINVAL, EPIPE, ENOSYS = \
     1, 4, 9, 11, 12, 14, 17, 22, 32, 38
-EIO, ESRCH, ENOTTY, ETIMEDOUT = 5, 3, 25, 110
+EIO, ESRCH, ENOTTY, ETIMEDOUT, ECHILD = 5, 3, 25, 110, 10
 
 # request, thread ID, number, six args, root table, thread group ID, and the
 # ID the kernel set aside for a clone's new thread.
@@ -23,25 +24,31 @@ HEADER = struct.Struct("<12Q")
 REPLY = struct.Struct("<QqQI")
 OP = struct.Struct("<IIQQ")
 EXITED = 0xFFFFFFFFFFFFFFFF  # Pseudo syscall number: the process is gone.
+NOT_STARTED = 0xFFFFFFFFFFFFFFFF  # Its exit status when a fork failed in the kernel.
 NAMES = {number: name for number, (name, _) in linux_files.SYSCALLS.items()}
 NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          98: "futex", 101: "nanosleep", 113: "clock_gettime", 115: "clock_nanosleep",
          123: "sched_getaffinity", 124: "sched_yield", 132: "sigaltstack",
          134: "rt_sigaction", 135: "rt_sigprocmask", 172: "getpid", 178: "gettid",
          160: "uname", 173: "getppid", 174: "getuid", 175: "geteuid", 176: "getgid", 177: "getegid", 158: "getgroups",
-         215: "munmap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise"})
+         215: "munmap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise",
+         129: "kill", 154: "setpgid", 155: "getpgid", 156: "getsid", 157: "setsid",
+         214: "brk", 221: "execve", 260: "wait4"})
 
 # Address-space operations returned to the runner, which backs MAP with
 # zeroed host pages. Flags use ELF PF_X (1), PF_W (2), PF_R (4).
 UNMAP, MAP, PROTECT = 1, 2, 3
 # Starts the clone's thread: stack as the address, thread pointer as the page
-# count, and SET_TLS in the flags.
-SPAWN, SET_TLS = 4, 1
+# count, and SET_TLS in the flags. FORK starts a child the same way on a copy
+# of the address space. EXEC and LOAD come from linux_exec.
+SPAWN, SET_TLS, FORK = 4, 1, 5
+LOAD = linux_exec.LOAD
 
 PAGE = 16384
 STACK_TOP = 1 << 47
 STACK = (STACK_TOP - 128 * 1024, STACK_TOP)
 MMAP_BASE = 1 << 36  # Executables load below; mmap without MAP_FIXED stays above.
+BRK_BASE = MMAP_BASE  # The program break grows up from here.
 # Virtual ranges a process cannot map (see SPEC.md).
 RESERVED = [(0x10000000, 0x12000000), (0x40000000, 0x42000000),
             (0x1_0000_0000, 0x3_0000_0000), STACK]
@@ -171,6 +178,31 @@ class AddressSpace:
     def __init__(self):
         self.areas = []
         self.ops = []
+        self.brk_end = BRK_BASE
+
+    def copy(self):
+        """The areas of a forked child, whose pages the kernel copies."""
+        space = AddressSpace()
+        space.areas = [list(area) for area in self.areas]
+        space.brk_end = self.brk_end
+        return space
+
+    def brk(self, addr):
+        """Moves the break to addr if it can; returns the break either way."""
+        if addr < BRK_BASE:
+            return self.brk_end
+        old = (self.brk_end + PAGE - 1) & ~(PAGE - 1)
+        new = (addr + PAGE - 1) & ~(PAGE - 1)
+        if new > old:
+            if new > STACK[0] or any(a < new and b > old for a, b, *_ in self.areas):
+                return self.brk_end
+            self.insert(old, new, PROT_READ | PROT_WRITE, True)
+            self.emit(MAP, old, new, PROT_READ | PROT_WRITE)
+        elif new < old:
+            self.carve(new, old)
+            self.emit(UNMAP, new, old)
+        self.brk_end = addr
+        return addr
 
     def carve(self, start, end):
         """Removes [start, end) from the list and returns the removed pieces."""
@@ -526,23 +558,38 @@ CLONE_VM, CLONE_FS, CLONE_FILES, CLONE_SIGHAND = 0x100, 0x200, 0x400, 0x800
 CLONE_THREAD, CLONE_SYSVSEM, CLONE_SETTLS = 0x10000, 0x40000, 0x80000
 CLONE_PARENT_SETTID, CLONE_CHILD_CLEARTID, CLONE_DETACHED = 0x100000, 0x200000, 0x400000
 CLONE_CHILD_SETTID = 0x1000000
+CLONE_VFORK = 0x4000
 THREAD_FLAGS = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
 CLONE_KNOWN = (THREAD_FLAGS | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID
                | CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_CHILD_SETTID)
 
 
 class Group:
-    """What a thread group's threads share: memory areas, signal actions, and files.
+    """What a thread group's threads share: memory areas, signal actions, and
+    files, plus its place among processes.
 
     The lock orders their memory decisions with the replies that carry them,
-    since the kernel applies replies in the order they are sent.
+    since the kernel applies replies in the order they are sent. Family
+    fields (parent, children, waiters, status) change under records_lock.
     """
 
-    def __init__(self):
+    def __init__(self, tgid, parent=None):
         self.lock = threading.Lock()
-        self.space = AddressSpace()
-        self.actions = {}
-        self.files = linux_files.Files(standard)
+        self.tgid = tgid
+        if parent is None:
+            self.space = AddressSpace()
+            self.actions = {}
+            self.files = linux_files.Files(standard)
+            self.parent, self.pgid, self.sid = 0, tgid, tgid
+        else:
+            with parent.lock:
+                self.space = parent.space.copy()
+                self.actions = dict(parent.actions)
+            self.files = parent.files.fork()
+            self.parent, self.pgid, self.sid = parent.tgid, parent.pgid, parent.sid
+        self.children = {}  # pid -> Group, kept after exit until reaped
+        self.waiters = []   # pending wait4 calls
+        self.status = None  # wait status once the process has exited
 
 
 class Thread:
@@ -565,17 +612,43 @@ def thread_for(call):
     with records_lock:
         thread = threads.get(call.tid)
         if thread is None:
-            group = groups.setdefault(call.tgid, Group())
+            group = groups.get(call.tgid)
+            if group is None:
+                group = groups[call.tgid] = Group(call.tgid)
             thread = threads[call.tid] = Thread(group)
         return thread
 
 
+def fork(call, thread, flags, stack, tls):
+    """Starts a child process on a copy of the caller's memory and state.
+    vfork runs as fork: the parent does not wait for the child's exec."""
+    pid = call.reserved
+    if pid == 0:
+        return -EAGAIN
+    parent = thread.group
+    child = Group(pid, parent)
+    leader = Thread(child, thread.signals.mask)
+    leader.signals.altstack = thread.signals.altstack
+    with records_lock:
+        groups[pid] = child
+        threads[pid] = leader
+        parent.children[pid] = child
+    call.reply(pid, [(FORK, SET_TLS if flags & CLONE_SETTLS else 0, stack, tls)])
+    return None
+
+
 def clone(call, thread):
     flags, stack, parent_tid, tls, child_tid = call.args[:5]
+    if not flags & CLONE_THREAD:
+        # The exit signal is accepted; nothing delivers it yet.
+        allowed = CLONE_VFORK | CLONE_SETTLS | (CLONE_VM if flags & CLONE_VFORK else 0)
+        if flags & ~0xFF & ~allowed:
+            return -ENOSYS
+        return fork(call, thread, flags, stack, tls)
     if flags & 0xFF or flags & ~CLONE_KNOWN & ~0xFF:
         return -EINVAL if flags & 0xFF and flags & CLONE_THREAD else -ENOSYS
     if flags & THREAD_FLAGS != THREAD_FLAGS:
-        return -ENOSYS  # Only threads; no fork yet.
+        return -ENOSYS
     tid = call.reserved
     if tid == 0:
         return -EAGAIN
@@ -604,6 +677,172 @@ def exit_thread(call, thread):
     return 0
 
 
+SIG_IGN = 1
+
+
+def execve(call, thread):
+    """Replaces the caller's program. Only a group's leader may exec."""
+    if call.tid != call.tgid:
+        return -ENOSYS
+    group = thread.group
+    path = linux_files.Calls(call, group.files).path(call.args[0])
+    if isinstance(path, int):
+        return path
+    argv = linux_exec.strings(memory, call.root, call.args[1])
+    if isinstance(argv, int):
+        return argv
+    envp = linux_exec.strings(memory, call.root, call.args[2])
+    if isinstance(envp, int):
+        return envp
+    ops = linux_exec.prepare(group.files.cwd, os.fsencode(path), argv, envp)
+    if isinstance(ops, int):
+        return ops
+    # Past this point the old program is gone, as on Linux. The kernel ends
+    # the group's other threads.
+    with records_lock:
+        for tid in [t for t, other in threads.items() if other.group is group and t != call.tid]:
+            del threads[tid]
+    with group.lock:
+        group.space = AddressSpace()
+        # Handlers point into the old image; ignored signals stay ignored.
+        for sig in [sig for sig, action in group.actions.items() if SIGACTION.unpack(action)[0] != SIG_IGN]:
+            del group.actions[sig]
+        group.files.exec()
+        thread.signals.altstack = STACK_T.pack(0, SS_DISABLE, 0, 0)
+        thread.clear_child_tid = 0
+        call.reply(0, ops)
+    return None
+
+
+WNOHANG, WUNTRACED, WCONTINUED = 1, 2, 8
+WAIT_OPTIONS = WNOHANG | WUNTRACED | WCONTINUED | 0x20000000 | 0x40000000 | 0x80000000
+RUSAGE_SIZE = 144
+SIGSEGV = 11
+
+
+def wait_status(status):
+    """A kernel exit status as a wait status: an exit code, or a fault as SIGSEGV."""
+    return (status & 0xFF) << 8 if status < 256 else SIGSEGV
+
+
+class Waiter:
+    def __init__(self, call, pid, status, rusage):
+        self.call, self.pid, self.status, self.rusage = call, pid, status, rusage
+
+
+def matches(group, child, pid):
+    if pid > 0:
+        return child.tgid == pid
+    if pid == -1:
+        return True
+    return child.pgid == (group.pgid if pid == 0 else -pid)
+
+
+def reap(group, waiter):
+    """Collects an exited child for waiter: its PID, -ECHILD when nothing can
+    match, or None to keep waiting. Hold records_lock."""
+    candidates = [child for child in group.children.values() if matches(group, child, waiter.pid)]
+    if not candidates:
+        return -ECHILD
+    for child in candidates:
+        if child.status is None:
+            continue
+        root = waiter.call.root
+        if waiter.status and not memory.write(root, waiter.status, struct.pack("<i", child.status)):
+            return -EFAULT
+        if waiter.rusage and not memory.write(root, waiter.rusage, bytes(RUSAGE_SIZE)):
+            return -EFAULT
+        del group.children[child.tgid]
+        return child.tgid
+    return None
+
+
+def wait4(call, group):
+    pid = linux_files.signed(call.args[0], 32)
+    status, options, rusage = call.args[1], call.args[2] & 0xFFFFFFFF, call.args[3]
+    if options & ~WAIT_OPTIONS:
+        return -EINVAL
+    waiter = Waiter(call, pid, status, rusage)
+    with records_lock:
+        result = reap(group, waiter)
+        if result is None:
+            if options & WNOHANG:
+                return 0
+            group.waiters.append(waiter)
+    return result
+
+
+def exited(tgid, status):
+    """The kernel tore down tgid's address space after it exited with status."""
+    replies = []
+    with records_lock:
+        group = groups.pop(tgid, None)
+        for gone in [t for t, thread in threads.items() if thread.group is group]:
+            del threads[gone]
+        if group:
+            parent = groups.get(group.parent)
+            if status == NOT_STARTED:
+                if parent:
+                    parent.children.pop(tgid, None)
+            elif parent and tgid in parent.children:
+                group.status = wait_status(status)
+                for waiter in list(parent.waiters):
+                    result = reap(parent, waiter)
+                    if result is not None:
+                        parent.waiters.remove(waiter)
+                        replies.append((waiter.call, result))
+            # Orphans are nobody's to wait for; their zombies go now.
+            for child in group.children.values():
+                child.parent = 0
+            group.children.clear()
+            group.waiters.clear()
+    futexes.forget(tgid)
+    if group:
+        group.files.close_all()
+    for call, result in replies:
+        call.reply(result)
+
+
+def processes(call, group):
+    """getppid, process groups, sessions, and kill's existence check."""
+    number, args = call.number, call.args
+    if number == 173:
+        with records_lock:
+            return group.parent if group.parent in groups else 0
+    if number == 157:
+        with records_lock:
+            if group.pgid == group.tgid:
+                return -EPERM
+            group.pgid = group.sid = group.tgid
+            return group.tgid
+    pid = linux_files.signed(args[0], 32)
+    with records_lock:
+        if number == 129:
+            sig = args[1] & 0xFFFFFFFF
+            if sig > 64:
+                return -EINVAL
+            if pid > 0:
+                targets = [groups[pid]] if pid in groups else []
+            else:
+                targets = [g for g in groups.values()
+                           if pid == -1 or g.pgid == (group.pgid if pid == 0 else -pid)]
+            if not targets:
+                return -ESRCH
+            return 0 if sig == 0 else -ENOSYS  # Nothing delivers signals yet.
+        target = group if pid in (0, group.tgid) else groups.get(pid)
+        if number == 154:
+            pgid = linux_files.signed(args[1], 32)
+            if pgid < 0:
+                return -EINVAL
+            if target is None or target is not group and target.tgid not in group.children:
+                return -ESRCH
+            target.pgid = pgid or target.tgid
+            return 0
+        if target is None:
+            return -ESRCH
+        return target.pgid if number == 155 else target.sid
+
+
 def sleep(call, deadline):
     timers.add(deadline, lambda: call.reply(0))
     return None
@@ -614,8 +853,6 @@ def dispatch(call):
     number, args, root = call.number, call.args, call.root
     if number == 172:
         return call.tgid
-    if number == 173:
-        return 0  # The parent is not a Linux process.
     if number in (174, 175, 176, 177):
         return 0
     if number == 158:
@@ -666,6 +903,12 @@ def dispatch(call):
         return call.tid
     if number == 220:
         return clone(call, thread)
+    if number == 221:
+        return execve(call, thread)
+    if number == 260:
+        return wait4(call, thread.group)
+    if number in (129, 154, 155, 156, 157, 173):
+        return processes(call, thread.group)
     if number in (132, 134, 135):
         signals = thread.signals
         if number == 132:
@@ -674,7 +917,7 @@ def dispatch(call):
             if number == 134:
                 return signals.sigaction(memory, root, *args[:4])
         return signals.sigprocmask(memory, root, *args[:4])
-    if number in (215, 222, 226, 233):
+    if number in (214, 215, 222, 226, 233):
         group = thread.group
         with group.lock:
             space = group.space
@@ -685,6 +928,8 @@ def dispatch(call):
                 result = space.munmap(args[0], args[1])
             elif number == 226:
                 result = space.mprotect(args[0], args[1], args[2])
+            elif number == 214:
+                result = space.brk(args[0])
             else:
                 result = space.madvise(args[0], args[1], args[2])
             call.reply(result, space.ops)
@@ -709,7 +954,10 @@ class Call:
                     f"{name}[{self.number}]({values}) -> {shown}\n".encode())
         # Memory pages belong to the thread group, so the reply names it.
         packet = REPLY.pack(self.request, result, self.tgid, len(ops))
-        packet += b"".join(OP.pack(*op) for op in ops)
+        for op in ops:
+            packet += OP.pack(*op[:4])
+            if op[0] == LOAD:  # Byte offset, length, and the bytes.
+                packet += struct.pack("<QQ", op[4], len(op[5])) + op[5]
         with Call.lock:
             Call.channel.sendall(packet)
 
@@ -734,20 +982,13 @@ def serve(channel):
         except Exception:
             os._exit(1)  # Disconnect the runner instead of stranding a pending call.
 
-    with channel.makefile("rb") as stream, concurrent.futures.ThreadPoolExecutor() as pool:
+    with channel.makefile("rb") as stream, concurrent.futures.ThreadPoolExecutor(64) as pool:
         while header := stream.read(HEADER.size):
             if len(header) != HEADER.size:
                 raise EOFError("truncated syscall request")
             request, tid, number, *args, root, tgid, reserved = HEADER.unpack(header)
             if number == EXITED:
-                # The kernel tore down this thread group's address space.
-                with records_lock:
-                    group = groups.pop(tid, None)
-                    for gone in [t for t, thread in threads.items() if thread.group is group]:
-                        del threads[gone]
-                futexes.forget(tid)
-                if group:
-                    group.files.close_all()
+                exited(tid, args[0])
                 continue
             pool.submit(handle, Call(request, tid, number, args, root, tgid, reserved))
         os._exit(0)  # The VM has gone away, including any blocked callers.

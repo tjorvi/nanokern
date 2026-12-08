@@ -3,6 +3,7 @@ use super::*;
 const SUBMIT: *mut u32 = 0x1000_0014 as *mut u32;
 const POLL: *mut u32 = 0x1000_0018 as *mut u32;
 const RELEASED: *mut u32 = 0x1000_001c as *mut u32;
+const DUPLICATE: *mut u32 = 0x1000_0020 as *mut u32;
 const OPS: usize = 3; // Completion word index of the operation count.
 
 // Address-space operations the runner attaches to a completion.
@@ -13,24 +14,49 @@ const PROTECT: usize = 3;
 // pointer in the pages word, SET_TLS in flags.
 const SPAWN: usize = 4;
 pub const SET_TLS: u32 = 1;
+// Starts a forked child on a copy of the caller's address space, with the
+// same stack and thread pointer words as SPAWN.
+const FORK: usize = 5;
+// Replaces the caller's address space with an empty one and restarts it at
+// the entry in the VA word with SP from the pages word. INSTALL operations
+// after it fill the new space.
+const EXEC: usize = 6;
+// Release status for a forked child that never ran.
+pub const NOT_STARTED: usize = usize::MAX;
 const CLONE: usize = 220;
 const EAGAIN: usize = (-11isize) as usize;
 
 // Tells the runner a Linux process's address space is gone, so it can
-// reclaim the host memory behind it.
-pub fn released(id: usize) {
+// reclaim the host memory behind it, and the service its exit status.
+pub fn released(id: usize, status: usize) {
     unsafe {
-        (&raw mut __log_buffer).cast::<usize>().write(id);
+        let page = (&raw mut __log_buffer).cast::<usize>();
+        page.write(id);
+        page.add(1).write(status);
         messages::exchange(RELEASED, 0);
     }
+}
+
+// Asks the runner to copy host window pages for a forked child: the page
+// holds the child's ID, a count, then [va, physical] pairs, and the runner
+// replaces each physical address with its copy's, or zero if full.
+pub fn duplicate(child: usize, pairs: &mut [[usize; 2]]) -> bool {
+    unsafe {
+        let page = (&raw mut __log_buffer).cast::<usize>();
+        page.write(child);
+        page.add(1).write(pairs.len());
+        page.add(2).cast::<[usize; 2]>().copy_from_nonoverlapping(pairs.as_ptr(), pairs.len());
+        messages::exchange(DUPLICATE, 0);
+        page.add(2).cast::<[usize; 2]>().copy_to_nonoverlapping(pairs.as_mut_ptr(), pairs.len());
+    }
+    pairs.iter().all(|&[_, physical]| physical != 0)
 }
 
 impl Scheduler {
     // Applies a completion's operations to the caller's address space. Each
     // is four words: kind | flags << 32, va, pages, physical. Some(false)
-    // means a requested thread could not be started.
+    // means a requested thread or child could not be started.
     unsafe fn apply(&mut self, caller: usize, page: *const usize) -> Option<bool> {
-        let root = unsafe { (*process(caller)).root };
         let count = unsafe { page.add(OPS - 1).read_volatile() };
         if count > (PAGE - 8 * OPS) / 32 { return None }
         let mut spawned = true;
@@ -38,11 +64,15 @@ impl Scheduler {
             let op = unsafe { page.add(OPS + 4 * i) };
             let [word, va, pages, physical] = unsafe { [0, 1, 2, 3].map(|j| op.add(j).read_volatile()) };
             let flags = (word >> 32) as u32;
+            // EXEC replaces the root, so look it up for every operation.
+            let root = unsafe { (*process(caller)).root };
             match word as u32 as usize {
                 UNMAP => memory::unmap(root, va, pages),
                 INSTALL => memory::install(root, va, pages, flags, physical)?,
                 PROTECT => memory::protect(root, va, pages, flags),
                 SPAWN => spawned &= self.spawn(caller, va, pages, flags).is_some(),
+                FORK => spawned &= self.fork(caller, va, pages, flags).is_some(),
+                EXEC => self.exec(caller, va, pages)?,
                 _ => return None,
             }
         }

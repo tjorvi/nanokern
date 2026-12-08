@@ -13,6 +13,7 @@ python=$(mise exec uv -- uv --no-cache python find --offline)
 ln -sf "$python" "$build/nano-python"
 ln -sf "$PWD/host/linux_service.py" "$build/linux_service.py"
 ln -sf "$PWD/host/linux_files.py" "$build/linux_files.py"
+ln -sf "$PWD/host/linux_exec.py" "$build/linux_exec.py"
 codesign --force --sign - --entitlements host/hypervisor.plist "$build/nano"
 if [ "$#" -eq 0 ]; then set -- "parent=$build/app.bin" "child=$build/child.bin"; fi
 exec "$build/nano" "$build/kernel.bin" "$@"

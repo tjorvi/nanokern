@@ -100,6 +100,20 @@ printf '%s\n' 'hello from nano' 'argc 3: linux-files one two' 'stdin: piped in' 
 diff -u "$tmp/expected" "$tmp/files-out"
 test "$(ls "$tmp/root")" = "$(printf '%s\n' abs hello.txt up)"
 
+# fork, execve, wait4, process groups, and brk. The program finds itself in
+# the root at /bin/procs to exec.
+BUILD_DIR="$tmp" ./examples/build-linux linux-processes
+mkdir -p "$tmp/proot/bin"
+cp "$tmp/linux-processes" "$tmp/proot/bin/procs"
+printf '#!/bin/procs script-arg\n' > "$tmp/proot/script"
+chmod +x "$tmp/proot/script"
+touch "$tmp/proot/notexec"
+NANO_ROOT="$tmp/proot" perl -e 'alarm 30; exec @ARGV or die $!' \
+    "$build_dir/nano" "$build_dir/kernel.bin" "procs=$tmp/linux-processes" \
+    < /dev/null > "$tmp/procs-out" 2> "$tmp/procs-trace"
+printf '%s\n' 'hello from nano' 'process checks passed' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/procs-out"
+
 # BusyBox applets, when examples/build-busybox has built one (it needs Docker).
 if [ -x "$build_dir/busybox" ]; then
     mkdir "$tmp/bb"
@@ -126,9 +140,15 @@ if [ -x "$build_dir/busybox" ]; then
         busybox tar tf /t.tar  # tar -z would fork a decompressor.
         busybox rm -r /a /t.tar
         busybox ls /
+        # The shell forks and execs applets from /bin through PATH.
+        mkdir "$tmp/bb/bin"
+        cp "$build_dir/busybox" "$tmp/bb/bin/busybox"
+        for applet in sh ls sort tr wc head cat; do ln -s busybox "$tmp/bb/bin/$applet"; done
+        busybox sh -c 'echo hi | tr a-z A-Z; sort -r /hello.txt | head -1; ls /bin | wc -l
+            sh -c "exit 3"; echo "status $?"; cat /missing 2>&1 | wc -l; false || echo or'
     } > "$tmp/busybox-out"
     printf '%s\n' 'hello world' 'first hello' 'n 7' 'n 14' /a /a/b /a/moved world hello \
         '4a1e67f2fe1d1cc7b31d0ca2ec441da4778203a036a77da10344c85e24ff0f92  /hello.txt' \
-        a/ a/b/ a/moved hello.txt > "$tmp/expected"
+        a/ a/b/ a/moved hello.txt HI world 8 'status 3' 1 or > "$tmp/expected"
     diff -u "$tmp/expected" "$tmp/busybox-out"
 fi

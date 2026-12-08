@@ -215,6 +215,9 @@ while true {
         else { ram.advanced(by: logOffset).storeBytes(of: UInt64(0), as: UInt64.self) }
     case (0x1000_001c, 4):
         linuxService?.released(ram.advanced(by: logOffset))
+    case (0x1000_0020, 4):
+        guard let linuxService else { fail("fork without a Linux service") }
+        linuxService.duplicate(ram.advanced(by: logOffset))
     default:
         fail("unhandled guest write at \(String(fault.physical_address, radix: 16))")
     }

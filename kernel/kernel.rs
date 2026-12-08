@@ -537,6 +537,71 @@ impl Scheduler {
         Some(())
     }
 
+    // Starts the child a completed fork asked for: a copy of the parent's
+    // registers on a copy of its address space, in a thread group of its
+    // own. Nothing waits for it in the kernel; the service learns its exit
+    // status when its address space is released.
+    fn fork(&mut self, parent: usize, stack: usize, tls: usize, flags: u32) -> Option<()> {
+        let id = core::mem::take(unsafe { &mut (*process(parent)).reserved });
+        if id == 0 { return None }
+        let source = unsafe { (*process(parent)).root };
+        let base = memory::alloc_page();
+        let root = base.and_then(|_| memory::copy_space(source, &mut |pairs| linux::duplicate(id, pairs)));
+        let (Some(base), Some(root)) = (base, root) else {
+            if let Some(base) = base { memory::free_page(base); }
+            linux::released(id, linux::NOT_STARTED);
+            return None;
+        };
+        unsafe {
+            if parent == self.current { save_fp(&raw mut (*process(parent)).fp); }
+            let mut child = *process(parent);
+            child.frame.regs[0] = 0;
+            if stack != 0 { child.frame.sp = stack; }
+            if flags & linux::SET_TLS != 0 { child.frame.thread_pointer = tls; }
+            child.id = id;
+            child.group = id;
+            child.root = root;
+            child.owner = 0;
+            child.waiter = 0;
+            child.exit_status = None;
+            child.inbox_head = 0;
+            child.inbox_len = 0;
+            child.receiving = false;
+            child.request = 0;
+            child.zombie = false;
+            child.link = self.processes;
+            process(base).write(child);
+        }
+        self.processes = base;
+        self.enqueue(base);
+        Some(())
+    }
+
+    // Gives a Linux process an empty address space for a completed execve.
+    // Its other threads end. It restarts at entry with SP at stack, zeroed
+    // registers, FP state, and thread pointer.
+    fn exec(&mut self, caller: usize, entry: usize, stack: usize) -> Option<()> {
+        let group = unsafe { (*process(caller)).group };
+        for member in self.members(group) {
+            if member != caller { self.drop_thread(member); }
+        }
+        let fresh = memory::new_space()?;
+        unsafe {
+            let p = &mut *process(caller);
+            let old = core::mem::replace(&mut p.root, fresh);
+            // Leave the old tables before freeing them if they are active.
+            if self.current == 0 || (*process(self.current)).root == old || self.current == caller {
+                memory::kernel_space();
+            }
+            memory::destroy(old);
+            p.frame = Frame { regs: [0; 31], sp: stack, pc: entry, status: Frame::initial().status, thread_pointer: 0 };
+            p.fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
+            // The caller's FP registers may still be live in hardware.
+            if self.current == caller { restore_fp(&raw const p.fp); }
+        }
+        Some(())
+    }
+
     fn retire(&mut self, exiting_base: usize, status: usize) {
         if unsafe { (*process(exiting_base)).id } == 1 {
             log(b"back in kernel\n");
@@ -560,7 +625,7 @@ impl Scheduler {
             // No current process means a thread of this group was running.
             if exiting_base == self.current || self.current == 0 { memory::kernel_space(); }
             memory::destroy(core::mem::take(&mut (*exiting).root));
-            if (*exiting).linux { linux::released((*exiting).id); }
+            if (*exiting).linux { linux::released((*exiting).id, status); }
             // Orphan live children and release uncollected completions
             // before this parent's page can be reused.
             for base in self.processes() {
