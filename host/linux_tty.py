@@ -120,14 +120,14 @@ def _lookup(number):
 
 
 def attach_console(in_fd, out_fd):
-    """Creates /dev/pts/0 backed by the interactive launcher's raw byte stream."""
+    """Creates /dev/pts/0 backed by the runner's raw terminal stream."""
     global console
     signal.signal(signal.SIGTTOU, signal.SIG_IGN)
     signal.signal(signal.SIGTTIN, signal.SIG_IGN)
     try:
-        if os.getpgrp() != os.getpid():
-            os.setpgid(0, 0)
-        os.tcsetpgrp(in_fd, os.getpgrp())
+        fg = os.tcgetpgrp(in_fd)
+        if fg > 0 and fg != os.getpgrp():
+            os.setpgid(0, fg)
     except OSError:
         pass
     try:

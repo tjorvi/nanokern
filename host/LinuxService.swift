@@ -46,7 +46,7 @@ final class LinuxService: @unchecked Sendable {
         var ops: [ServiceOp]
     }
 
-    init(ram: Int32, apps: [LinuxApp], mounts: [MountSpec] = []) {
+    init(ram: Int32, apps: [LinuxApp], mounts: [MountSpec] = [], interactive: Bool = false) {
         var pair = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { fail("Linux service socketpair failed") }
         channel = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
@@ -72,6 +72,7 @@ final class LinuxService: @unchecked Sendable {
         let table = apps.map { ["name": $0.name, "path": $0.path, "argv": $0.arguments, "guest": $0.guest] as [String: Any] }
         var payload: [String: Any] = ["apps": table]
         if !mounts.isEmpty { payload["mounts"] = mounts.map(\.json) }
+        if interactive { payload["tty"] = true }
         let json = try! JSONSerialization.data(withJSONObject: payload)
         do {
             try channel.write(contentsOf: withUnsafeBytes(of: UInt32(json.count).littleEndian) { Data($0) } + json)
@@ -89,6 +90,7 @@ final class LinuxService: @unchecked Sendable {
         lock.lock()
         stopping = true
         lock.unlock()
+        _ = shutdown(channel.fileDescriptor, SHUT_RDWR)
         if worker.isRunning { worker.terminate() }
         worker.waitUntilExit()
     }
@@ -120,7 +122,13 @@ final class LinuxService: @unchecked Sendable {
                     fail("Linux service disconnected")
                 }
                 data.append(bytes)
-            } catch { fail("reading Linux syscall completion: \(error)") }
+            } catch {
+                lock.lock()
+                let expected = stopping
+                lock.unlock()
+                if expected { return nil }
+                fail("reading Linux syscall completion: \(error)")
+            }
         }
         return data
     }

@@ -3,6 +3,7 @@ import Foundation
 import Hypervisor
 
 func fail(_ message: String) -> Never {
+    restoreTerminal()
     FileHandle.standardError.write(Data(("nano: " + message + "\n").utf8))
     exit(1)
 }
@@ -11,9 +12,10 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
+var interactive = false
 
 func takeValue(_ flag: String, _ inline: Substring?) -> String {
     if let inline = inline { return String(inline) }
@@ -45,8 +47,12 @@ func parseMount(_ op: String, _ spec: String, alwaysReadOnly: Bool) -> MountSpec
     return MountSpec(op: op, source: source, target: target, readOnly: ro)
 }
 
-while let arg = cliArgs.first, arg.hasPrefix("--"), arg != "--" {
+while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     cliArgs.removeFirst()
+    if arg == "-it" {
+        interactive = true
+        continue
+    }
     let eq = arg.firstIndex(of: "=")
     let flag = eq.map { String(arg[..<$0]) } ?? arg
     let inline = eq.map { arg[arg.index(after: $0)...] }
@@ -65,6 +71,7 @@ while let arg = cliArgs.first, arg.hasPrefix("--"), arg != "--" {
 }
 
 guard let kernelPath = cliArgs.popFirst(), !cliArgs.isEmpty else { fail(usage) }
+if interactive { enableInteractiveTerminal() }
 let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
 let ramBase: UInt64 = 0x4000_0000
 let ramSize = 32 * 1024 * 1024
@@ -174,7 +181,7 @@ signal(SIGPIPE, SIG_IGN)
 // A Linux reply raises the IRQ at once. The kernel takes any IRQ as a tick,
 // which polls for completions, so a woken thread need not wait 10 ms.
 let wake = DispatchSemaphore(value: 0)
-let linuxService = linuxApps.isEmpty ? nil : LinuxService(ram: ramFD, apps: linuxApps, mounts: mounts)
+let linuxService = linuxApps.isEmpty ? nil : LinuxService(ram: ramFD, apps: linuxApps, mounts: mounts, interactive: interactive)
 linuxService?.onReply = {
     var target = cpu
     _ = hv_vcpus_exit(&target, 1)  // Ends a running hv_vcpu_run early.
@@ -224,15 +231,17 @@ while true {
     let width = 1 << Int((esr >> 22) & 3)
     switch (fault.physical_address, width) {
     case (0x1000_0000, 1):
-        guard putchar(Int32(value & 0xff)) != EOF else { fail("write to stdout failed") }
+        var byte = UInt8(value & 0xff)
+        guard writeKernelLog(&byte, count: 1) else { fail("write to stdout failed") }
     case (0x1000_0001, 1):
         linuxService?.stop()
+        restoreTerminal()
         exit(Int32(value & 0xff))
     case (0x1000_0004, 4):
         let count = Int(UInt32(truncatingIfNeeded: value))
         guard count <= logCapacity else { fail("guest log length exceeds buffer") }
         let buffer = ram.advanced(by: logOffset)
-        guard fwrite(buffer, 1, count, stdout) == count, fflush(stdout) == 0 else {
+        guard writeKernelLog(buffer, count: count) else {
             fail("write to stdout failed")
         }
     case (0x1000_0008, 4):

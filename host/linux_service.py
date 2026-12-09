@@ -2159,10 +2159,10 @@ LAUNCH_ERRORS = {linux_exec.ENOEXEC: "not a static AArch64 Linux executable",
                  linux_files.ENOENT: "no such file, or its interpreter is missing from NANO_ROOT", linux_exec.EACCES: "permission denied"}
 
 
-def load_catalog(channel):
-    """Reads the runner's startup payload (root mount config and Linux apps),
-    mounts the root filesystem, and checks that each app can start. Returns an
-    error message, empty if all can."""
+def load_catalog(channel, stdin_fd):
+    """Reads the runner's startup payload (root mount config, tty flag, and
+    Linux apps), mounts the root filesystem, and checks that each app can start.
+    Returns an error message, empty if all can."""
     def exactly(count):
         data = b""
         while len(data) < count:
@@ -2174,9 +2174,18 @@ def load_catalog(channel):
     length = struct.unpack("<I", exactly(4))[0]
     payload = json.loads(exactly(length))
     if isinstance(payload, list):
-        apps, mount_specs = payload, []
+        apps, mount_specs, interactive = payload, [], False
     else:
-        apps, mount_specs = payload.get("apps", []), payload.get("mounts", [])
+        apps = payload.get("apps", [])
+        mount_specs = payload.get("mounts", [])
+        interactive = bool(payload.get("tty", False))
+    if interactive or os.environ.get("NANO_TTY") == "1":
+        console = linux_tty.attach_console(stdin_fd, 1)
+        tty_desc = linux_tty.make_slave_description(console, linux_files.O_RDWR, refs=2)
+        for i, description in enumerate(standard):
+            if os.isatty(description.host):
+                standard[i] = tty_desc
+        linux_exec.LAUNCH_ENV.append(b"TERM=" + os.fsencode(os.environ.get("TERM") or "xterm"))
     if mount_specs:
         table = linux_fs.MountTable()
         for spec in mount_specs:
@@ -2257,15 +2266,8 @@ def serve(channel):
     linux_files.block = block_poll
     linux_locks.block = block
     standard.extend(linux_files.standard_descriptions(fds[2]))
-    if os.environ.get("NANO_TTY") == "1":
-        console = linux_tty.attach_console(fds[2], 1)
-        tty_desc = linux_tty.make_slave_description(console, linux_files.O_RDWR, refs=2)
-        for i, description in enumerate(standard):
-            if os.isatty(description.host):
-                standard[i] = tty_desc
-        linux_exec.LAUNCH_ENV.append(b"TERM=" + os.fsencode(os.environ.get("TERM") or "xterm"))
     timers = Timers()
-    error = load_catalog(channel)
+    error = load_catalog(channel, fds[2])
     channel.sendall(struct.pack("<I", len(error.encode())) + error.encode())
     if error:
         return
