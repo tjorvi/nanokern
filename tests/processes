@@ -231,3 +231,7 @@ if [ -d "$build_dir/alpine" ]; then
     printf '%s\n' HI world 9 'job 0' > "$tmp/expected"
     diff -u "$tmp/expected" "$tmp/alpine-out"
 fi
+
+if [ -x "$build_dir/interactive/bin/bash" ]; then
+    "$build_dir/nano-python" tests/interactive.py
+fi

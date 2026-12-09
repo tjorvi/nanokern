@@ -105,6 +105,9 @@ def signed(value, bits=64):
     return value - (1 << bits) if value >> (bits - 1) else value
 
 
+terminal = None
+
+
 class Description:
     """An open file description, shared by dup'd descriptors.
 
@@ -115,6 +118,7 @@ class Description:
 
     def __init__(self, host, flags, path, directory, refs=1, virtual=None, anon=None):
         self.host, self.flags, self.path, self.directory = host, flags, path, directory
+        self.tty = None
         self.virtual = virtual  # The /proc node it was opened from, if any.
         self.anon = anon  # An eventfd or epoll the service implements, if any.
         self.net = None  # A socket's linux_net.Socket, if any.
@@ -493,6 +497,14 @@ class Calls:
         if isinstance(found, int):
             return found
         parts, must_dir = found
+        if terminal and parts == ["dev", "tty"]:
+            if must_dir or flags & O_DIRECTORY:
+                return -ENOTDIR
+            if not terminal.controls(self.call):
+                return -6  # ENXIO
+            description = Description(os.dup(terminal.fd), flags & STATUS_FLAGS, "/dev/tty", False)
+            description.tty = terminal
+            return self.files.install(description, bool(flags & O_CLOEXEC))
         if linux_proc.inside(parts):
             return self.open_proc(parts, flags, must_dir)
         host = (os.O_RDONLY if flags & O_PATH else (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)[access])
@@ -624,6 +636,10 @@ class Calls:
         description is blocking. Pipes the service creates are nonblocking on
         the host; inherited ones are polled first. A signal ends the wait, and
         so does a socket's SO_RCVTIMEO or SO_SNDTIMEO, with EAGAIN."""
+        if description.tty:
+            result = description.tty.check_io(self.call, events == select.POLLIN)
+            if result:
+                return result
         nonblocking = nonblocking or description.flags & O_NONBLOCK
         timeout = description.net.timeout(events) if description.net else None
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -1264,8 +1280,7 @@ class Calls:
             return linux_locks.flock(self, description, operation & 0xFFFFFFFF)
 
     def ioctl(self, fd, request, argument):
-        """The generic file ioctls. No descriptor is a terminal, so stdio
-        picks full buffering."""
+        """Generic file ioctls and the interactive console."""
         request &= 0xFFFFFFFF
         if request in (FIOCLEX, FIONCLEX):
             with self.files.lock:
@@ -1290,6 +1305,11 @@ class Calls:
                 except OSError as error:
                     return -linux_errno(error)
                 return 0 if memory.write(self.root, argument, struct.pack("<i", count)) else -EFAULT
+            if description.tty:
+                try:
+                    return description.tty.ioctl(self.call, request, argument)
+                except (OSError, termios.error) as error:
+                    return -linux_errno(OSError(*error.args))
             return -ENOTTY
 
     def pipe2(self, address, flags):
@@ -1322,6 +1342,12 @@ class Calls:
             denied = self.readable(source) or self.writable(target)
             if denied:
                 return denied
+            if source.tty:
+                return -EINVAL  # sendfile needs a seekable input.
+            if target.tty:
+                denied = target.tty.check_io(self.call, False)
+                if denied:
+                    return denied
             offset = None
             if offset_address:
                 data = memory.read(self.root, offset_address, 8)
@@ -1342,6 +1368,59 @@ class Calls:
                 return -EFAULT
             return written
 
+    def poll_timeout(self, timeout):
+        milliseconds = None
+        if timeout:
+            data = memory.read(self.root, timeout, 16)
+            if data is None:
+                return -EFAULT
+            seconds, nanoseconds = struct.unpack("<qq", data)
+            if seconds < 0 or not 0 <= nanoseconds < 1_000_000_000:
+                return -EINVAL
+            milliseconds = seconds * 1000 + (nanoseconds + 999_999) // 1_000_000
+        return milliseconds
+
+    def pselect6(self, count, reads, writes, exceptions, timeout, mask):
+        count = signed(count, 32)
+        if count < 0:
+            return -EINVAL
+        count = min(count, MAX_FDS)
+        size = (count + 63) // 64 * 8
+        addresses = reads, writes, exceptions
+        sets = []
+        for address in addresses:
+            data = memory.read(self.root, address, size) if address else b""
+            if data is None:
+                return -EFAULT
+            sets.append(int.from_bytes(data, "little"))
+        milliseconds = self.poll_timeout(timeout)
+        if milliseconds is not None and milliseconds < 0:
+            return milliseconds
+        events = select.POLLIN, select.POLLOUT, select.POLLPRI
+        ready = events[0] | POLLERR | POLLHUP, events[1] | POLLERR, events[2]
+        with contextlib.ExitStack() as stack:
+            items, bits = [], []
+            for fd in range(count):
+                bit = 1 << fd
+                wanted = sum(event for event, mask in zip(events, sets) if mask & bit)
+                if wanted:
+                    description = stack.enter_context(described(self.files, fd))
+                    if description is None:
+                        return -EBADF
+                    items.append((description, wanted))
+                    bits.append(bit)
+            results = wait_ready(self.call, items, milliseconds)
+            if results is None:
+                return -ERESTARTNOHAND
+            total = 0
+            for address, mask, event in zip(addresses, sets, ready):
+                if address:
+                    value = sum(bit for bit, result in zip(bits, results) if result & event) & mask
+                    if not memory.write(self.root, address, value.to_bytes(size, "little")):
+                        return -EFAULT
+                    total += value.bit_count()
+            return total
+
     def ppoll(self, address, count, timeout, sigmask, sigsetsize):
         """Polls the host descriptors behind the guest's. POLLIN, POLLOUT, and
         the other event bits have the same values on macOS. The service
@@ -1352,15 +1431,9 @@ class Calls:
         if table is None:
             return -EFAULT
         entries = [list(POLLFD.unpack_from(table, POLLFD.size * i)) for i in range(count)]
-        milliseconds = None
-        if timeout:
-            data = memory.read(self.root, timeout, 16)
-            if data is None:
-                return -EFAULT
-            seconds, nanoseconds = struct.unpack("<qq", data)
-            if seconds < 0 or not 0 <= nanoseconds < 1_000_000_000:
-                return -EINVAL
-            milliseconds = seconds * 1000 + (nanoseconds + 999_999) // 1_000_000
+        milliseconds = self.poll_timeout(timeout)
+        if milliseconds is not None and milliseconds < 0:
+            return milliseconds
         held, items = [], []
         try:
             for entry in entries:
@@ -1472,7 +1545,7 @@ SYSCALLS = {
     48: ("faccessat", 3), 49: ("chdir", 1), 50: ("fchdir", 1), 56: ("openat", 4),
     57: ("close", 1), 59: ("pipe2", 2), 61: ("getdents64", 3), 62: ("lseek", 3), 63: ("read", 3),
     64: ("write", 3), 65: ("readv", 3), 66: ("writev", 3), 67: ("pread64", 4),
-    68: ("pwrite64", 4), 71: ("sendfile", 4), 73: ("ppoll", 5), 78: ("readlinkat", 4), 79: ("newfstatat", 4), 80: ("fstat", 2),
+    68: ("pwrite64", 4), 71: ("sendfile", 4), 72: ("pselect6", 6), 73: ("ppoll", 5), 78: ("readlinkat", 4), 79: ("newfstatat", 4), 80: ("fstat", 2),
     52: ("fchmod", 2), 53: ("fchmodat", 3), 54: ("fchownat", 5), 55: ("fchown", 3),
     82: ("fsync", 1), 83: ("fdatasync", 1), 88: ("utimensat", 4), 223: ("fadvise64", 4), 166: ("umask", 1), 276: ("renameat2", 5),
     291: ("statx", 5), 43: ("statfs", 2), 44: ("fstatfs", 2), 439: ("faccessat2", 4), 452: ("fchmodat2", 4),

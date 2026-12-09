@@ -42,7 +42,8 @@ NUDGE = 0xFFFFFFFFFFFFFFFF  # Reply request ID that asks the kernel for a CHECK.
 FAULT_STATUS = 256  # Kernel exit statuses from here up are deaths by signal.
 NAMES = {number: name for number, (name, _) in linux_files.SYSCALLS.items()}
 NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
-         98: "futex", 101: "nanosleep", 113: "clock_gettime", 115: "clock_nanosleep",
+         98: "futex", 101: "nanosleep", 107: "timer_create", 108: "timer_gettime",
+         109: "timer_getoverrun", 110: "timer_settime", 111: "timer_delete", 113: "clock_gettime", 115: "clock_nanosleep",
          123: "sched_getaffinity", 124: "sched_yield", 132: "sigaltstack",
          134: "rt_sigaction", 135: "rt_sigprocmask", 172: "getpid", 178: "gettid",
          160: "uname", 173: "getppid", 174: "getuid", 175: "geteuid", 176: "getgid", 177: "getegid", 158: "getgroups",
@@ -454,9 +455,9 @@ SA_NOCLDWAIT, SA_SIGINFO, SA_RESTORER, SA_ONSTACK = 2, 4, 0x04000000, 0x08000000
 SA_RESTART, SA_NODEFER, SA_RESETHAND = 0x10000000, 0x40000000, 0x80000000
 SI_USER, SI_TKILL, CLD_EXITED, CLD_KILLED = 0, -6, 1, 2
 ERESTARTSYS, ERESTARTNOHAND = linux_files.ERESTARTSYS, linux_files.ERESTARTNOHAND
-# Signals whose default action is to do nothing. Stopping is not supported,
-# so the stop signals are among them.
-DEFAULT_IGNORE = {SIGCHLD, SIGCONT, SIGSTOP, 20, 21, 22, 23, 28}
+STOP_SIGNALS = {SIGSTOP, 20, 21, 22}
+DEFAULT_IGNORE = {SIGCHLD, SIGCONT, 23, 28}
+SA_NOCLDSTOP, CLD_STOPPED, CLD_CONTINUED = 1, 5, 6
 # Taken before others, so a fault is handled before a queued signal.
 URGENT = [SIGKILL, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGSYS]
 SS_ONSTACK, SS_DISABLE = 1, 2
@@ -573,7 +574,7 @@ class Timers:
             with self.ready:
                 while not self.heap or self.heap[0][0] > time.monotonic_ns():
                     wait = (self.heap[0][0] - time.monotonic_ns()) / 1e9 if self.heap else None
-                    self.ready.wait(wait)
+                    self.ready.wait(min(wait, threading.TIMEOUT_MAX) if wait is not None else None)
                 _, _, action = heapq.heappop(self.heap)
             action()
 
@@ -776,6 +777,10 @@ class Group:
         self.start = time.monotonic_ns()
         self.children = {}  # pid -> Group, kept after exit until reaped
         self.waiters = []   # pending wait4 calls
+        self.timers, self.next_timer = {}, 0
+        self.stopped = False
+        self.transition = None  # Uncollected stop or continuation for wait4.
+        self.parked = []        # CHECK calls held until SIGCONT or SIGKILL.
         self.status = None  # wait status once the process has exited
         self.pending = 0    # process-directed signals, and their siginfo
         self.info = {}
@@ -870,6 +875,8 @@ def deliverable(thread):
     process has gone. Holds records_lock."""
     if thread.dead:
         return True
+    if thread.group.stopped:
+        return False
     s = thread.signals
     bits = (s.pending | thread.group.pending) & ~s.mask
     return any(bits & bit(sig) and not ignored(thread.group, sig) for sig in range(1, 65))
@@ -910,7 +917,52 @@ def kick(thread):
     return [thread.wake.ring] if thread.wake else []
 
 
+def job_change(group, sig):
+    """Change the whole job's state under records_lock. A nudge forces
+    each sibling through CHECK before it can return to user space, even
+    when its current syscall has yet to finish."""
+    group.stopped = sig in STOP_SIGNALS
+    actions = []
+    if group.stopped:
+        actions = [lambda t=t: nudge(t.tid, group.tgid) for t in members(group)]
+    else:
+        actions, group.parked = group.parked, []
+        if sig == SIGKILL:
+            return actions
+    group.transition = (sig << 8 | 0x7f) if group.stopped else 0xffff
+    parent = groups.get(group.parent)
+    if parent:
+        for waiter in list(parent.waiters):
+            result = reap(parent, waiter)
+            if result is not None:
+                parent.waiters.remove(waiter)
+                actions.append(lambda w=waiter, r=result: w.call.reply(r))
+        action = parent.actions.get(SIGCHLD)
+        if not action or not SIGACTION.unpack(action)[1] & SA_NOCLDSTOP:
+            code = CLD_STOPPED if group.stopped else CLD_CONTINUED
+            actions += send_group(parent, SIGCHLD, siginfo(
+                SIGCHLD, code, group.tgid, 0, sig, form="<iIi"))
+    return actions
+
+
+def job_signal(group, sig):
+    # Generation cancels opposing pending signals, even for blocked CONT.
+    if sig in STOP_SIGNALS or sig == SIGCONT:
+        discard = STOP_SIGNALS if sig == SIGCONT else {SIGCONT}
+        for target in [group] + [t.signals for t in members(group)]:
+            for other in discard:
+                target.pending &= ~bit(other)
+                target.info.pop(other, None)
+    if group.stopped and sig in (SIGCONT, SIGKILL):
+        return job_change(group, sig)
+    return []
+
+
 def send_thread(thread, sig, info):
+    return job_signal(thread.group, sig) + queue_thread(thread, sig, info)
+
+
+def queue_thread(thread, sig, info):
     """Queues a thread-directed signal. Holds records_lock; returns the
     follow-up actions."""
     s = thread.signals
@@ -924,6 +976,10 @@ def send_thread(thread, sig, info):
 
 
 def send_group(group, sig, info):
+    return job_signal(group, sig) + queue_group(group, sig, info)
+
+
+def queue_group(group, sig, info):
     """Queues a process-directed signal for the first thread that does not
     block it. Holds records_lock; returns the follow-up actions."""
     if sig == 0 or group.pending & bit(sig):
@@ -1054,7 +1110,10 @@ def on_return(call, result, ops):
         if call.number == 94 or any(op[0] in (EXEC, KILL) for op in ops):
             return result, ops
         s = thread.signals
-        picked = take(thread)
+        picked = None if thread.group.stopped else take(thread)
+        if picked and picked[0] in STOP_SIGNALS and s.handler(picked[0]) == SIG_DFL:
+            call.actions = job_change(thread.group, picked[0])
+            picked = None
         saved_mask, s.saved_mask = s.saved_mask, None
         if picked is None:
             if saved_mask is not None:
@@ -1281,6 +1340,7 @@ def execve(call, thread):
         for sig in [sig for sig, action in group.actions.items() if SIGACTION.unpack(action)[0] != SIG_IGN]:
             del group.actions[sig]
         group.files.exec()
+        group.timers.clear()
         thread.signals.altstack = STACK_T.pack(0, SS_DISABLE, 0, 0)
         thread.signals.saved_mask = None
         thread.clear_child_tid = 0
@@ -1318,20 +1378,27 @@ def matches(group, child, pid):
 
 
 def reap(group, waiter):
-    """Collects an exited child for waiter: its PID, -ECHILD when nothing can
+    """Collects a child state change for waiter: its PID, -ECHILD when nothing can
     match, or None to keep waiting. Hold records_lock."""
     candidates = [child for child in group.children.values() if matches(group, child, waiter.pid)]
     if not candidates:
         return -ECHILD
     for child in candidates:
-        if child.status is None:
-            continue
+        status = child.status
+        if status is None:
+            status = child.transition
+            option = WCONTINUED if status == 0xffff else WUNTRACED
+            if status is None or not waiter.call.args[2] & option:
+                continue
         root = waiter.call.root
-        if waiter.status and not memory.write(root, waiter.status, struct.pack("<i", child.status)):
+        if waiter.status and not memory.write(root, waiter.status, struct.pack("<i", status)):
             return -EFAULT
         if waiter.rusage and not memory.write(root, waiter.rusage, bytes(RUSAGE_SIZE)):
             return -EFAULT
-        del group.children[child.tgid]
+        if child.status is None:
+            child.transition = None
+        else:
+            del group.children[child.tgid]
         return child.tgid
     return None
 
@@ -1625,6 +1692,90 @@ def sysinfo(call):
     return 0 if memory.write(call.root, call.args[0], out) else -EFAULT
 
 
+class PosixTimer:
+    """A process timer. Stale heap entries from rearming, exec or exit
+    carry only the timer, never a reference to a dead address space."""
+    def __init__(self, pid, identifier, clock, sig, value, tid):
+        self.pid, self.identifier, self.clock = pid, identifier, clock
+        self.sig, self.value, self.tid = sig, value, tid
+        self.interval = self.deadline = self.overrun = 0
+
+    def schedule(self, deadline):
+        self.deadline = deadline
+        timers.add(deadline, lambda: self.expire(deadline))
+
+    def expire(self, deadline):
+        with records_lock:
+            group = groups.get(self.pid)
+            if not group or group.timers.get(self.identifier) is not self or deadline != self.deadline:
+                return
+            self.deadline = self.overrun = 0
+            if self.interval:
+                self.overrun = min(0x7fffffff, max(0, time.monotonic_ns() - deadline) // self.interval)
+                self.schedule(deadline + (self.overrun + 1) * self.interval)
+            if not self.sig:
+                return
+            info = siginfo(self.sig, -2, self.identifier, self.overrun, self.value, form="<iiQ")
+            if self.tid is None:
+                actions = send_group(group, self.sig, info)
+            else:
+                thread = threads.get(self.tid)
+                actions = send_thread(thread, self.sig, info) if thread and thread.group is group else []
+        run(actions)
+
+
+def posix_timer(call, group):
+    number = call.number
+    identifier, arg, new, old = call.args[:4]
+    if number == 107:
+        clock = identifier
+        if clock not in (CLOCK_REALTIME, CLOCK_MONOTONIC):
+            return -EINVAL
+        identifier = group.next_timer
+        sig, value, tid = SIGALRM, identifier, None
+        if arg:
+            data = memory.read(call.root, arg, 64)
+            if data is None:
+                return -EFAULT
+            value, sig, notify = struct.unpack_from("<Qii", data)
+            if notify == 1:  # SIGEV_NONE
+                sig = 0
+            elif notify not in (0, 4) or not 1 <= sig <= 64:
+                return -EINVAL
+            elif notify == 4:  # SIGEV_THREAD_ID, used by musl for SIGEV_THREAD
+                tid, = struct.unpack_from("<i", data, 16)
+                if tid not in threads or threads[tid].group is not group:
+                    return -EINVAL
+        if not memory.write(call.root, new, struct.pack("<i", identifier)):
+            return -EFAULT
+        group.timers[identifier] = PosixTimer(group.tgid, identifier, clock, sig, value, tid)
+        group.next_timer += 1
+        return 0
+    timer = group.timers.get(identifier)
+    if timer is None:
+        return -EINVAL
+    if number == 111:
+        del group.timers[identifier]
+        return 0
+    if number == 109:
+        return timer.overrun
+    if number == 110:
+        interval = read_timespec(call.root, new)
+        value = read_timespec(call.root, new + 16)
+        if min(interval, value) < 0:
+            return min(interval, value)
+    if number == 108 or old:
+        remaining = max(0, timer.deadline - time.monotonic_ns())
+        data = b"".join(TIMESPEC.pack(*divmod(n, 10**9)) for n in (timer.interval, remaining))
+        if not memory.write(call.root, arg if number == 108 else old, data):
+            return -EFAULT
+    if number == 110:
+        timer.interval, timer.deadline = interval, 0
+        if value:
+            timer.schedule(monotonic_deadline(timer.clock, value, arg & TIMER_ABSTIME))
+    return 0
+
+
 def sleep(call, deadline, remaining):
     """Replies at the deadline, or early with -EINTR for a signal, storing
     the time left at remaining if that is nonzero."""
@@ -1681,6 +1832,9 @@ def dispatch(call):
         if not memory.write(root, args[1], TIMESPEC.pack(*divmod(now, 1_000_000_000))):
             return -EFAULT
         return 0
+    if 107 <= number <= 111:
+        with records_lock:
+            return posix_timer(call, thread_for(call).group)
     if number in (101, 115):
         clock, flags, request = (CLOCK_MONOTONIC, 0, args[0]) if number == 101 else args[:3]
         if clock not in CLOCKS:
@@ -1709,7 +1863,12 @@ def dispatch(call):
         return sysinfo(call)
     thread = thread_for(call)
     if number == CHECK:
-        return linux_files.signed(memory.frame(call.base)[0])
+        result = linux_files.signed(memory.frame(call.base)[0])
+        with records_lock:
+            if thread.group.stopped:
+                thread.group.parked.append(lambda: call.reply(result))
+                return None
+        return result
     if number == FAULTED:
         return fault(call, thread)
     if number == 139:
@@ -1723,11 +1882,16 @@ def dispatch(call):
     module = FILE_MODULES.get(number)
     if module:
         mask_at = WAIT_MASKS.get(number)
-        if mask_at and call.args[mask_at]:
-            # A ppoll or epoll_pwait mask applies while it waits, as rt_sigsuspend's does.
-            if call.args[mask_at + 1] != 8:
+        mask, size = args[mask_at:mask_at + 2] if mask_at else (0, 0)
+        if number == 72 and args[5]:  # pselect6 packs both in its last argument.
+            pair = memory.read(root, args[5], 16)
+            if pair is None:
+                return -EFAULT
+            mask, size = struct.unpack("<QQ", pair)
+        if mask:
+            if size != 8:
                 return -EINVAL
-            data = memory.read(root, call.args[mask_at], 8)
+            data = memory.read(root, mask, 8)
             if data is None:
                 return -EFAULT
             with records_lock:
@@ -1901,6 +2065,7 @@ class Call:
         self.request, self.tid, self.number, self.args = request, tid, number, args
         self.root, self.tgid, self.reserved, self.base = root, tgid, reserved, base
         self.done = False
+        self.actions = []
 
     @staticmethod
     def send(packet):
@@ -1914,7 +2079,8 @@ class Call:
                 return
             self.done = True
         result, ops = on_return(self, result, ops)
-        if trace:
+        run(self.actions)
+        if trace and (not linux_files.terminal or os.environ.get("NANO_TRACE")):
             name = NAMES.get(self.number, "unknown")
             values = ",".join(map(str, self.args))
             shown = hex(result) if self.number == 222 and result > 0 else result
@@ -2013,6 +2179,13 @@ def serve(channel):
     standard.extend(linux_files.standard_descriptions(fds[2]))
     if os.environ.get("NANO_ROOT"):
         linux_files.root = os.path.realpath(os.environ["NANO_ROOT"])
+    if os.environ.get("NANO_TTY") == "1":
+        import linux_tty
+        linux_files.terminal = linux_tty.Terminal(sys.modules[__name__], fds[2])
+        for description in standard:
+            if os.isatty(description.host):
+                description.tty = linux_files.terminal
+        linux_exec.LAUNCH_ENV.append(b"TERM=" + os.fsencode(os.environ.get("TERM") or "xterm"))
     timers = Timers()
     error = load_catalog(channel)
     channel.sendall(struct.pack("<I", len(error.encode())) + error.encode())

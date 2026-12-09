@@ -4,15 +4,14 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Next
 
-Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, Perl, Python (including `asyncio`), git, GNU coreutils, gcc (compiling and running its output), Node (timers, `fs`, `child_process`, worker threads, signals, `net`, `http`, and `fetch`), curl (including HTTPS), Python sockets, `http.server`, and `asyncio` streams, SQLite databases shared between processes (rollback and WAL journals), and Python's `multiprocessing` (fork, spawn, and forkserver, with locks, values, queues, pools, managers, and `shared_memory`) already run from an Alpine root.
+Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, Perl, Python (including `asyncio`), git, GNU coreutils, gcc (compiling and running its output), Node (timers, `fs`, `child_process`, worker threads, signals, `net`, `http`, and `fetch`), curl (including HTTPS), Python sockets, `http.server`, and `asyncio` streams, SQLite databases shared between processes (rollback and WAL journals), and Python's `multiprocessing` (fork, spawn, and forkserver, with locks, values, queues, pools, managers, and `shared_memory`) already run from an Alpine root. Interactive Bash can run Vim, GCC, and less with job control.
 
-- **Interactive terminals.** No pty or tty, window size, or foreground process group, so vim, an interactive shell prompt, and `less` as a pager cannot run. Needs job control (below).
+- **Guest-created terminals.** The launcher supplies one controlling terminal. Add /dev/ptmx, /dev/pts, and controlling terminal acquisition for nested shells, tmux, and Python pty users.
 
 ## Signals
 
-- **Job control.** Stop signals (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) are ignored and SIGCONT does nothing. Stopping needs the kernel to park a thread group, plus `WUNTRACED` and `WCONTINUED` in wait4. There is no terminal, so no foreground process group either.
 - **Interval timers.** `setitimer` and `getitimer` are missing, so `alarm` never fires.
-- **Signal queueing and waiting calls.** Each signal is pending at most once, so real-time signals do not queue. `rt_sigtimedwait`, `rt_sigqueueinfo`, `pselect6`, `signalfd`, and `timerfd` are missing.
+- **Signal queueing and waiting calls.** Each signal is pending at most once, so real-time signals do not queue. `rt_sigtimedwait`, `rt_sigqueueinfo`, `signalfd`, and `timerfd` are missing.
 - **Uninterruptible waits.** `sendfile` and opening a FIFO block without watching for signals. A restarted call starts its full timeout again, where Linux would use `restart_syscall` with the time left, but that only happens when no handler ran.
 - **Parent-death signal timing.** `PR_SET_PDEATHSIG` fires when the whole parent process exits. Linux fires it when the parent thread exits.
 
@@ -22,7 +21,7 @@ Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, 
 - **exec from a non-leader thread.** It returns `-ENOSYS`. Linux makes the caller take over the leader's PID.
 - **exec running out of window memory.** If the host window cannot hold the new image, the call returns `-ENOMEM`, but Python has already reset the process's signal actions, areas, and close-on-exec descriptors. Either check capacity before committing or end the process, as Linux does past the point of no return.
 - **vfork** runs as fork: the parent does not wait for the child's exec or exit.
-- **waitid**, `WUNTRACED`, `WCONTINUED`, and real rusage are not implemented. Only `wait4` exists, and it zeroes rusage.
+- **waitid** and real rusage are not implemented. Only `wait4` exists, and it zeroes rusage.
 
 ## Files and memory
 

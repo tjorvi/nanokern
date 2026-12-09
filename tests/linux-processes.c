@@ -14,6 +14,7 @@
 #include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
+#include <sys/select.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -347,6 +348,21 @@ int main(int argc, char **argv) {
     CHECK(kill(self, SIGTERM) == 0 && kill(self, SIGKILL) == 0 && raise(SIGUSR1) == 0);
     signal(SIGUSR1, on_usr1);
     CHECK(raise(SIGUSR1) == 0 && usr1_seen);
+    // A process timer interrupts pselect under its temporary signal mask.
+    sigset_t blocked, previous;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR1);
+    CHECK(sigprocmask(SIG_BLOCK, &blocked, &previous) == 0);
+    usr1_seen = 0;
+    struct sigevent event = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR1};
+    timer_t timer;
+    CHECK(timer_create(CLOCK_MONOTONIC, &event, &timer) == 0);
+    struct itimerspec spec = {.it_value = {.tv_nsec = 10000000}};
+    CHECK(timer_settime(timer, 0, &spec, NULL) == 0);
+    struct timespec timeout = {.tv_sec = 2};
+    CHECK(pselect(0, NULL, NULL, NULL, &timeout, &previous) == -1 && errno == EINTR);
+    CHECK(usr1_seen && timer_delete(timer) == 0);
+    CHECK(sigprocmask(SIG_SETMASK, &previous, NULL) == 0);
     signal(SIGUSR1, SIG_DFL);
 
     // Exit statuses, and the child's own view of its parent.
@@ -355,6 +371,22 @@ int main(int argc, char **argv) {
     CHECK(pid > self);
     int status = status_of(pid);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 3);
+
+    // Stop and continue reports are consumed once and never reap the child.
+    pid = fork();
+    if (pid == 0) {
+        raise(SIGSTOP);
+        for (;;) {}
+    }
+    CHECK(waitpid(pid, &status, WUNTRACED) == pid && WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    CHECK(waitpid(pid, &status, WUNTRACED | WNOHANG) == 0);
+    CHECK(kill(pid, SIGCONT) == 0);
+    CHECK(waitpid(pid, &status, WCONTINUED) == pid && WIFCONTINUED(status));
+    CHECK(kill(pid, SIGTSTP) == 0);
+    CHECK(waitpid(pid, &status, WUNTRACED) == pid && WSTOPSIG(status) == SIGTSTP);
+    CHECK(kill(pid, SIGKILL) == 0);
+    status = status_of(pid);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
 
     // The child writes to a copy of memory, heap included, and reports
     // through a shared pipe.

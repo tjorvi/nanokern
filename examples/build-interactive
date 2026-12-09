@@ -1,0 +1,19 @@
+#!/bin/sh
+# Build a writable Alpine development root without replacing guest files.
+set -eu
+cd "$(dirname "$0")/.."
+build=${BUILD_DIR:-build}
+mkdir -p "$build"
+root=$(cd "$build" && pwd)/interactive
+if [ -e "$root" ]; then
+    echo "$root already exists. Choose another BUILD_DIR to build a fresh root." >&2
+    exit 1
+fi
+stage=$(mktemp -d "$build/interactive.XXXXXX")
+stage=$(cd "$stage" && pwd)
+docker run --rm --platform linux/arm64 -v "$stage:/out" alpine:3.22 sh -ec '
+    apk add --no-cache bash vim less gcc musl-dev ncurses-terminfo-base
+    cp -R /bin /usr /lib /etc /out/
+    mkdir -p /out/dev /out/tmp /out/root
+'
+mv "$stage" "$root"

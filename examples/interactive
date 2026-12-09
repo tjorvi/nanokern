@@ -1,0 +1,9 @@
+#!/bin/sh
+# Give the runner a private controlling terminal and restore the user's
+# terminal even if the guest leaves it in raw mode.
+set -eu
+cd "$(dirname "$0")/.."
+build=${BUILD_DIR:-build}
+export NANO_ROOT=${NANO_ROOT:-"$build/interactive"}
+if [ "$#" = 0 ]; then set -- "bash=$NANO_ROOT/bin/bash" -- --norc -i; fi
+exec "$build/nano-python" host/interactive.py "$build/nano" "$build/kernel.bin" "$@"

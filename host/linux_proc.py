@@ -143,6 +143,8 @@ def state(thread):
     """R while running or handling the caller's call, S while in another call."""
     if thread is None:
         return "Z", "zombie"
+    if thread.group.stopped:
+        return "T", "stopped"
     call = thread.call
     if call is None or call.done or call is getattr(caller, "call", None):
         return "R", "running"
@@ -220,7 +222,9 @@ def stat_line(group, tid):
     used = Memory(group)
     pending, shared, blocked, ignored, caught = signal_sets(group, thread)
     started = (group.start - service.BOOT) // (1_000_000_000 // HZ)
-    fields = [tid, f"({comm(group, tid)})", state(thread)[0], group.parent, group.pgid, group.sid, 0, -1,
+    tty = linux_files.terminal
+    device, foreground = (136 << 8, tty.foreground) if tty and tty.sid == group.sid else (0, -1)
+    fields = [tid, f"({comm(group, tid)})", state(thread)[0], group.parent, group.pgid, group.sid, device, foreground,
               0x400040, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, len(members(group)), 0, started, used.size,
               used.rss // service.PAGE, group.limits[5][0], 0, 0, 0, 0, 0, pending | shared, blocked,
               ignored, caught, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, service.BRK_BASE, 0, 0, 0, 0, 0]
