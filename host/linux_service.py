@@ -18,7 +18,7 @@ import linux_files
 # (ENOSYS is 78 on macOS).
 EPERM, EINTR, EBADF, EAGAIN, ENOMEM, EFAULT, EEXIST, EINVAL, EPIPE, ENOSYS = \
     1, 4, 9, 11, 12, 14, 17, 22, 32, 38
-EIO, ESRCH, ENOTTY, ETIMEDOUT, ECHILD = 5, 3, 25, 110, 10
+EIO, ESRCH, ENOTTY, ETIMEDOUT, ECHILD, EACCES = 5, 3, 25, 110, 10, 13
 
 # request, thread ID, number, six args, root table, thread group ID, the ID
 # the kernel set aside for a clone's new thread, and the guest address of the
@@ -70,6 +70,7 @@ PROT_READ, PROT_WRITE, PROT_EXEC = 1, 2, 4
 MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS = 0x1, 0x2, 0x10, 0x20
 MAP_FIXED_NOREPLACE = 0x100000
 MADV_DONTNEED = 4
+ANONYMOUS, FILE_PRIVATE, FILE_SHARED = 0, 1, 2  # Kinds of mmap area.
 
 
 RAM_BASE, RAM_SIZE = 0x40000000, 32 << 20
@@ -206,11 +207,15 @@ def page_flags(prot):
 
 
 class AddressSpace:
-    """Areas a process created with mmap, as sorted [start, end, prot, backed].
+    """Areas a process created with mmap, as sorted [start, end, prot, backed,
+    kind], kind being ANONYMOUS, FILE_PRIVATE, or FILE_SHARED.
 
-    An unbacked area (PROT_NONE since creation) has no pages; the first
-    mprotect that grants access maps fresh ones. Executable images are not
-    listed here: they live below MMAP_BASE and the kernel owns their pages.
+    An unbacked area (anonymous and PROT_NONE since creation) has no pages;
+    the first mprotect that grants access maps fresh ones. A file mapping is
+    backed from the start: its pages hold a copy of the file. A MAP_SHARED
+    file mapping may never become writable, since writes would not reach the
+    file. Executable images are not listed here: they
+    live below MMAP_BASE and the kernel owns their pages.
     """
 
     def __init__(self):
@@ -234,7 +239,7 @@ class AddressSpace:
         if new > old:
             if new > AREA_TOP or any(a < new and b > old for a, b, *_ in self.areas):
                 return self.brk_end
-            self.insert(old, new, PROT_READ | PROT_WRITE, True)
+            self.insert(old, new, PROT_READ | PROT_WRITE, True, ANONYMOUS)
             self.emit(MAP, old, new, PROT_READ | PROT_WRITE)
         elif new < old:
             self.carve(new, old)
@@ -246,20 +251,20 @@ class AddressSpace:
         """Removes [start, end) from the list and returns the removed pieces."""
         kept, removed = [], []
         for area in self.areas:
-            a, b, prot, backed = area
+            a, b, *rest = area
             if b <= start or a >= end:
                 kept.append(area)
                 continue
             if a < start:
-                kept.append([a, start, prot, backed])
+                kept.append([a, start, *rest])
             if b > end:
-                kept.append([end, b, prot, backed])
-            removed.append([max(a, start), min(b, end), prot, backed])
+                kept.append([end, b, *rest])
+            removed.append([max(a, start), min(b, end), *rest])
         self.areas = sorted(kept)
         return removed
 
-    def insert(self, start, end, prot, backed):
-        bisect.insort(self.areas, [start, end, prot, backed])
+    def insert(self, start, end, prot, backed, kind):
+        bisect.insort(self.areas, [start, end, prot, backed, kind])
 
     def emit(self, kind, start, end, prot=0):
         self.ops.append((kind, page_flags(prot), start, (end - start) // PAGE))
@@ -279,11 +284,11 @@ class AddressSpace:
             top = min(top, a)
         return top - length if top - length >= MMAP_BASE else None
 
-    def mmap(self, addr, length, prot, flags, fd):
+    def mmap(self, addr, length, prot, flags, data=None):
+        """data is a file mapping's bytes from its offset, which may be
+        shorter than the mapping; the rest reads as zero."""
         if length == 0 or flags & 3 not in (MAP_SHARED, MAP_PRIVATE) or prot & ~7:
             return -EINVAL
-        if not flags & MAP_ANONYMOUS:
-            return -EBADF  # No files yet.
         length = (length + PAGE - 1) & ~(PAGE - 1)
         if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE):
             if addr % PAGE:
@@ -300,9 +305,12 @@ class AddressSpace:
             addr = self.free_range(length, addr & ~(PAGE - 1))
             if addr is None:
                 return -ENOMEM
-        backed = prot != 0
-        self.insert(addr, addr + length, prot, backed)
-        if backed:
+        backed = prot != 0 or data is not None
+        kind = ANONYMOUS if data is None else FILE_SHARED if flags & 3 == MAP_SHARED else FILE_PRIVATE
+        self.insert(addr, addr + length, prot, backed, kind)
+        if data is not None:
+            self.ops.append((LOAD, page_flags(prot), addr, length // PAGE, 0, data[:length]))
+        elif backed:
             self.emit(MAP, addr, addr + length, prot)
         return addr
 
@@ -318,16 +326,19 @@ class AddressSpace:
         if addr % PAGE or prot & ~7:
             return -EINVAL
         end = addr + ((length + PAGE - 1) & ~(PAGE - 1))
+        if prot & PROT_WRITE and any(a < end and b > addr and kind == FILE_SHARED
+                                     for a, b, _, _, kind in self.areas):
+            return -EACCES
         pieces = self.carve(addr, end)
         covered = 0
-        for a, b, _, backed in pieces:
+        for a, b, _, backed, kind in pieces:
             covered += b - a
             if backed:
                 self.emit(PROTECT, a, b, prot)
             elif prot:
                 self.emit(MAP, a, b, prot)
                 backed = True
-            self.insert(a, b, prot, backed)
+            self.insert(a, b, prot, backed, kind)
         if covered < end - addr:
             # Image pages (or nothing) outside listed areas.
             self.emit(PROTECT, addr, end, prot)
@@ -337,16 +348,17 @@ class AddressSpace:
         if addr % PAGE:
             return -EINVAL
         if advice == MADV_DONTNEED:
-            # Private anonymous pages read back as zero afterwards.
+            # Private anonymous pages read back as zero afterwards. File
+            # pages keep their contents, where Linux would reread the file.
             end = addr + ((length + PAGE - 1) & ~(PAGE - 1))
-            for a, b, prot, backed in self.carve(addr, end):
-                if backed:
+            for a, b, prot, backed, kind in self.carve(addr, end):
+                if backed and kind == ANONYMOUS:
                     self.emit(UNMAP, a, b)
                     if prot:
                         self.emit(MAP, a, b, prot)
                     else:
                         backed = False
-                self.insert(a, b, prot, backed)
+                self.insert(a, b, prot, backed, kind)
         return 0
 
 
@@ -1497,7 +1509,7 @@ def dispatch(call):
             space = group.space
             space.ops = []
             if number == 222:
-                result = space.mmap(args[0], args[1], args[2], args[3], args[4])
+                result = map_call(call, space, group.files, args)
             elif number == 215:
                 result = space.munmap(args[0], args[1])
             elif number == 226:
@@ -1509,6 +1521,18 @@ def dispatch(call):
             call.reply(result, space.ops)
         return None
     return -ENOSYS
+
+
+def map_call(call, space, files, args):
+    """mmap (222), reading a file mapping's bytes through the descriptor."""
+    addr, length, prot, flags, fd, offset = args
+    if flags & MAP_ANONYMOUS:
+        return space.mmap(addr, length, prot, flags)
+    if length == 0 or offset % PAGE:
+        return -EINVAL
+    data = linux_files.Calls(call, files).map_source(
+        fd, offset, (length + PAGE - 1) & ~(PAGE - 1), prot, flags & 3 == MAP_SHARED)
+    return data if isinstance(data, int) else space.mmap(addr, length, prot, flags, data)
 
 
 class Call:
@@ -1552,9 +1576,9 @@ class Call:
 
 catalog = {}  # Linux app name -> (host path, argv)
 LAUNCH_ERRORS = {linux_exec.ENOEXEC: "not a static AArch64 Linux executable",
-                 linux_exec.ELIBBAD: "dynamic and position-independent executables are unsupported",
+                 linux_exec.ELIBBAD: "its interpreter is not a usable ELF file",
                  linux_exec.E2BIG: "arguments exceed 64 KiB", linux_exec.ENOMEM: "file too large",
-                 linux_files.ENOENT: "no such file", linux_exec.EACCES: "permission denied"}
+                 linux_files.ENOENT: "no such file, or its interpreter is missing from NANO_ROOT", linux_exec.EACCES: "permission denied"}
 
 
 def load_catalog(channel):

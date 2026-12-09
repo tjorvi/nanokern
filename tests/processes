@@ -61,6 +61,13 @@ perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bi
 printf '%s\n' 'hello from nano' 'snprintf 42 nano 0xff 3.142' 'back in kernel' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/snprintf-out"
 
+# The same program as a static position-independent executable, which the
+# service loads at its program base and which relocates itself.
+BUILD_DIR="$tmp" ./examples/build-linux linux-pie
+perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-pie" \
+    > "$tmp/pie-out" 2> "$tmp/pie-trace"
+diff -u "$tmp/expected" "$tmp/pie-out"
+
 # Anonymous memory comes from the runner's host window. The last step
 # touches an unmapped page, so SIGSEGV ends the VM with status 128 + 11.
 BUILD_DIR="$tmp" ./examples/build-linux linux-mmap
@@ -165,4 +172,27 @@ if [ -x "$build_dir/busybox" ]; then
         '4a1e67f2fe1d1cc7b31d0ca2ec441da4778203a036a77da10344c85e24ff0f92  /hello.txt' \
         a/ a/b/ a/moved hello.txt HI world 8 'status 3' 1 or 'job 7' trapped 'killed 143' > "$tmp/expected"
     diff -u "$tmp/expected" "$tmp/busybox-out"
+fi
+
+# Dynamically linked programs, when examples/build-alpine has collected them
+# (it needs Docker): musl's loader maps the program's libraries from the root
+# with file-backed mmap.
+if [ -d "$build_dir/alpine" ]; then
+    cp -R "$build_dir/alpine" "$tmp/alpine"
+    mkdir "$tmp/alpine/dev"
+    : > "$tmp/alpine/dev/null"
+    printf 'hello\nworld\n' > "$tmp/alpine/hello.txt"
+    for applet in sh tr sort head ls wc sleep; do ln -s busybox "$tmp/alpine/bin/$applet"; done
+    NANO_ROOT="$tmp/alpine" perl -e 'alarm 20; exec @ARGV or die $!' \
+        "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/alpine/bin/dynamic" \
+        < /dev/null > "$tmp/dynamic-out" 2> "$tmp/dynamic-trace"
+    printf '%s\n' 'hello from nano' 'dynamic checks passed' 'back in kernel' > "$tmp/expected"
+    diff -u "$tmp/expected" "$tmp/dynamic-out"
+    # Alpine's own BusyBox, forking and execing more dynamic programs.
+    NANO_ROOT="$tmp/alpine" perl -e 'alarm 30; exec @ARGV or die $!' \
+        "$build_dir/nano" "$build_dir/kernel.bin" "sh=$tmp/alpine/bin/busybox" -- -c \
+        'echo hi | tr a-z A-Z; sort -r /hello.txt | head -1; ls /bin | wc -l; sleep 0.1 & wait $!; echo "job $?"' \
+        < /dev/null 2> "$tmp/alpine-trace" | sed '1d;$d' > "$tmp/alpine-out"
+    printf '%s\n' HI world 9 'job 0' > "$tmp/expected"
+    diff -u "$tmp/expected" "$tmp/alpine-out"
 fi

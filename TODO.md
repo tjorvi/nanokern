@@ -4,8 +4,7 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Next
 
-- **Dynamic and position-independent executables.** `PT_INTERP`, `PT_DYNAMIC`, and `ET_DYN` are rejected by the service's loader, at startup for catalog apps and with `-ELIBBAD` from exec. Catalog apps already load through `linux_exec.launch()`, so supporting them in `image_ops()` covers both.
-- **File-backed `mmap`.** Only anonymous mappings exist, and file requests return `-EBADF`. Dynamically linked programs and larger runtimes need this.
+- **`/proc`.** Nothing exists, so BusyBox `df` and `ps` fail, and there is no `/proc/self/exe`, which `busybox --install` reads.
 
 ## Signals
 
@@ -24,7 +23,9 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Files and memory
 
-- **`/proc`.** Nothing exists, so BusyBox `df` and `ps` fail, and there is no `/proc/self/exe`, which `busybox --install` reads.
+- **Shared writable file mappings.** `MAP_SHARED` with `PROT_WRITE` on a file returns `-ENODEV`, because file mappings are private copies read at `mmap` time. Writes through the file are not seen by an existing mapping either.
+- **Lazy file mappings.** Every file mapping is read in full when it is made, up to 256 MiB, and `MADV_DONTNEED` keeps its pages rather than rereading the file.
+- **`membarrier`** returns `-ENOSYS`; musl's loader falls back without it.
 - **Environment for catalog launches.** The initial process always gets an empty envp, and its thread name starts empty.
 - **`linkat` with `AT_EMPTY_PATH`** returns `-ENOENT`, so a descriptor cannot be given a name.
 

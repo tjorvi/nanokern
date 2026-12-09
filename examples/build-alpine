@@ -1,0 +1,20 @@
+#!/bin/sh
+# Collects dynamically linked programs from an Alpine container: musl's
+# loader, Alpine's own (dynamic, position-independent) BusyBox, and
+# tests/linux-dynamic.c with its shared library. Needs a running Docker
+# daemon on an arm64 host, for example `colima start`. Writes a root tree to
+# $BUILD_DIR/alpine for NANO_ROOT.
+set -eu
+cd "$(dirname "$0")/.."
+build=${BUILD_DIR:-build}
+rm -rf "$build/alpine"
+mkdir -p "$build/alpine"
+docker run --rm --platform linux/arm64 -v "$PWD/$build/alpine:/out" -v "$PWD/tests:/tests:ro" alpine:3.22 sh -euc '
+    apk add --no-cache gcc musl-dev >/dev/null
+    mkdir -p /out/lib /out/bin
+    cp /lib/ld-musl-aarch64.so.1 /out/lib/
+    cp /bin/busybox /out/bin/busybox
+    cd /tmp
+    gcc -O2 -shared -fPIC /tests/libnano-dynamic.c -o /out/lib/libnano-dynamic.so
+    gcc -O2 /tests/linux-dynamic.c -L/out/lib -lnano-dynamic -o /out/bin/dynamic
+'

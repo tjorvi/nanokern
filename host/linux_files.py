@@ -21,7 +21,7 @@ import threading
 
 EPERM, ENOENT, EIO, EBADF, EAGAIN, EFAULT, EBUSY, EEXIST = 1, 2, 5, 9, 11, 14, 16, 17
 ENOTDIR, EISDIR, EINVAL, EMFILE, ENOTTY, ESPIPE, ERANGE = 20, 21, 22, 24, 25, 29, 34
-ENAMETOOLONG, ENOSYS, ELOOP, EOPNOTSUPP = 36, 38, 40, 95
+ENAMETOOLONG, ENOSYS, ELOOP, EOPNOTSUPP, ENODEV, ENOMEM, EACCES = 36, 38, 40, 95, 19, 12, 13
 # Kernel-internal: a signal interrupted the call. The service turns these
 # into a restart or EINTR, depending on the handler.
 ERESTARTSYS, ERESTARTNOHAND = 512, 514
@@ -59,6 +59,7 @@ FD_CLOEXEC = 1
 PATH_MAX, NAME_MAX, MAX_LINKS = 4096, 255, 40
 MAX_FDS = 1024
 IO_LIMIT = 1 << 20  # Longer reads and writes return a short count.
+MAP_LIMIT = 256 << 20  # File bytes one mmap may copy.
 IOV_MAX = 1024
 IOVEC = struct.Struct("<QQ")
 # struct stat on arm64 (asm-generic layout).
@@ -626,7 +627,7 @@ class Calls:
                 allowed = os.access(name, mode, dir_fd=parent, follow_symlinks=False)
         except OSError as error:
             return -linux_errno(error)
-        return 0 if allowed else -13  # EACCES
+        return 0 if allowed else -EACCES
 
     def faccessat(self, dirfd, address, mode):
         return self.faccessat2(dirfd, address, mode)
@@ -974,6 +975,37 @@ class Calls:
                 description.put()
         out = b"".join(POLLFD.pack(*entry[:3]) for entry in entries)
         return ready if memory.write(self.root, address, out) else -EFAULT
+
+    def map_source(self, fd, offset, length, prot, shared):
+        """A file mapping's bytes from offset, up to length and the end of
+        the file, or a negative errno. The mapping is a copy, so a shared one
+        must not be writable."""
+        with described(self.files, fd) as description:
+            if description is None or description.flags & O_PATH:
+                return -EBADF
+            access = description.flags & O_ACCMODE
+            if access == O_WRONLY:
+                return -EACCES
+            if shared and prot & 2:  # PROT_WRITE
+                return -EACCES if access != O_RDWR else -ENODEV
+            try:
+                info = os.fstat(description.host)
+                if not stat.S_ISREG(info.st_mode):
+                    return -ENODEV
+                length = max(0, min(length, info.st_size - offset))
+                if length > MAP_LIMIT:
+                    return -ENOMEM
+                chunks = []
+                while length:
+                    chunk = os.pread(description.host, min(length, 1 << 24), offset)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    offset += len(chunk)
+                    length -= len(chunk)
+                return b"".join(chunks)
+            except OSError as error:
+                return -linux_errno(error)
 
     def umask(self, mask):
         old, self.files.umask = self.files.umask, mask & 0o777

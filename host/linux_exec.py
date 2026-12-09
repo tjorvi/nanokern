@@ -2,10 +2,11 @@
 
 prepare() returns the reply operations that replace a process's address
 space: one EXEC with the entry point and stack pointer, then a LOAD per run of
-pages, whose bytes the runner copies into fresh host pages. Images are static
-little-endian AArch64 ET_EXEC files whose PT_LOAD segments sit below the mmap
-area and avoid the kernel's addresses. Scripts starting with #! run their
-interpreter. launch() does the same for a catalog app's host file, which is
+pages, whose bytes the runner copies into fresh host pages. Images are
+little-endian AArch64 ELF files: fixed-address ones (ET_EXEC) load where they
+ask, position-independent ones (ET_DYN) at PROGRAM_BASE, and PT_INTERP's
+interpreter at INTERPRETER_BASE, all below the mmap area and clear of the
+kernel's addresses. Scripts starting with #! run their interpreter. launch() does the same for a catalog app's host file, which is
 how every Linux app the kernel launches gets its first image.
 """
 import os
@@ -21,6 +22,11 @@ PAGE = 16384
 STACK_TOP = 1 << 47
 STACK_SIZE = 128 * 1024
 MMAP_BASE = 1 << 36
+# Where position-independent programs and their interpreters load: below the
+# mmap area, clear of the kernel's ranges, far enough apart for either to
+# grow to 16 GiB.
+PROGRAM_BASE = 0x4_0000_0000
+INTERPRETER_BASE = 0x8_0000_0000
 EXEC, LOAD = 6, 7
 PF_X, PF_W, PF_R = 1, 2, 4
 START_LIMIT = 64 * 1024  # Arguments, environment, and their pointers.
@@ -32,7 +38,7 @@ TRAMPOLINE = STACK_TOP - STACK_SIZE - PAGE
 TRAMPOLINE_CODE = bytes.fromhex("681180d2010000d4")
 SCRIPT_DEPTH = 4
 SHEBANG_LIMIT = 256
-AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_ENTRY = 0, 3, 4, 5, 6, 9
+AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_ENTRY = 0, 3, 4, 5, 6, 7, 9
 AT_UID, AT_EUID, AT_GID, AT_EGID, AT_HWCAP, AT_CLKTCK = 11, 12, 13, 14, 16, 17
 AT_SECURE, AT_RANDOM, AT_HWCAP2, AT_EXECFN = 23, 25, 26, 31
 # Features every Apple silicon guest has, which the delivery test exercises:
@@ -108,38 +114,52 @@ def read_program(cwd, path):
         os.close(fd)
 
 
-def load_elf(data):
-    """(entry, phdr, phnum, [(va, pages, flags, bytes)]) for a static
-    executable, or a negative errno. phdr is the program headers' address in
-    the image, or 0 when no segment loads them. Segments sharing a page merge
-    bytes and permissions."""
+class Image:
+    """A loaded ELF file: its entry point and program headers' address after
+    the load bias, its PT_INTERP path or None, and its regions as
+    (va, pages, flags, bytes), segments sharing a page merged."""
+
+    def __init__(self, entry, phdr, phnum, interpreter, regions):
+        self.entry, self.phdr, self.phnum = entry, phdr, phnum
+        self.interpreter, self.regions = interpreter, regions
+
+
+def load_elf(data, base):
+    """The Image for an ELF file, or a negative errno. A fixed-address
+    (ET_EXEC) file loads where it asks; a position-independent (ET_DYN) one
+    loads with its lowest page at base."""
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4:7] != b"\x02\x01\x01":
         return -ENOEXEC
     (kind, machine, version, entry, table, _, _, _, entsize, count, *_) = ELF_HEADER.unpack_from(data, 16)
-    if machine != 183 or version != 1 or entsize != PROGRAM_HEADER.size:
+    if machine != 183 or version != 1 or entsize != PROGRAM_HEADER.size or kind not in (2, 3):
         return -ENOEXEC
-    if kind != 2:
-        return -ELIBBAD  # Position-independent images need a loader.
     if table > len(data) or count > (len(data) - table) // entsize:
         return -ENOEXEC
+    headers = [PROGRAM_HEADER.unpack_from(data, table + i * entsize) for i in range(count)]
+    loads = [h for h in headers if h[0] == 1 and h[6]]
+    if not loads:
+        return -ENOEXEC
+    bias = base - min(h[3] for h in loads) // PAGE * PAGE if kind == 3 else 0
     pages = {}  # page number -> [flags, bytearray]
     executable_entry = False
-    phdr = 0
-    for i in range(count):
-        p_type, flags, offset, va, _, size, memsz, _ = PROGRAM_HEADER.unpack_from(data, table + i * entsize)
-        if p_type in (2, 3):
-            return -ELIBBAD  # PT_DYNAMIC or PT_INTERP.
-        if p_type == 6:
-            phdr = va  # PT_PHDR
+    phdr = interpreter = None
+    for p_type, flags, offset, va, _, size, memsz, _ in headers:
+        if p_type == 3:  # PT_INTERP
+            if interpreter is not None or offset + size > len(data) or not 1 < size <= linux_files.PATH_MAX:
+                return -ENOEXEC
+            interpreter = data[offset:offset + size].split(b"\0", 1)[0]
+        if p_type == 6:  # PT_PHDR
+            phdr = va
         if p_type != 1:
             continue
-        if not phdr and offset <= table and table + count * entsize <= offset + size:
+        if phdr is None and offset <= table and table + count * entsize <= offset + size:
             phdr = va + table - offset
         flags &= 7
-        if size > memsz or offset + size > len(data) or va + memsz > STACK_TOP:
+        if size > memsz or offset + size > len(data) or va + bias + memsz > STACK_TOP:
             return -ENOEXEC
         if memsz == 0:
             continue
+        va += bias
         for page in range(va // PAGE, (va + memsz - 1) // PAGE + 1):
             if reserved(page * PAGE):
                 return -ENOEXEC
@@ -151,7 +171,7 @@ def load_elf(data):
             length = min(PAGE - within, size - copied)
             pages[address // PAGE][1][within:within + length] = data[offset + copied:offset + copied + length]
             copied += length
-        if flags & PF_X and va <= entry < va + size:
+        if flags & PF_X and va <= entry + bias < va + size:
             executable_entry = True
     if not executable_entry or entry % 4:
         return -ENOEXEC
@@ -164,14 +184,14 @@ def load_elf(data):
             last[1] += 1
         else:
             regions.append([page * PAGE, 1, flags, bytearray(contents)])
-    return entry, phdr, count, [(va, pages, flags, bytes(contents.rstrip(b"\0")))
-                                for va, pages, flags, contents in regions]
+    return Image(entry + bias, phdr + bias if phdr is not None else 0, count, interpreter,
+                 [(va, n, flags, bytes(contents.rstrip(b"\0"))) for va, n, flags, contents in regions])
 
 
-def start_block(argv, envp, execfn, entry, phdr, phnum):
+def start_block(argv, envp, execfn, image, interpreter_base):
     """(stack pointer, block) for the top of the stack: argc, argv, envp, the
     auxiliary vector, then the random bytes and strings they point to."""
-    words = 1 + len(argv) + 1 + len(envp) + 1 + 2 * 16
+    words = 1 + len(argv) + 1 + len(envp) + 1 + 2 * 17
     text = [s + b"\0" for s in argv + envp + [execfn]]
     size = (words * 8 + 16 + sum(map(len, text)) + 15) & ~15
     if size > START_LIMIT:
@@ -184,8 +204,8 @@ def start_block(argv, envp, execfn, entry, phdr, phnum):
     for s in text:
         pointers.append(cursor)
         cursor += len(s)
-    auxv = [AT_PHDR, phdr, AT_PHENT, PROGRAM_HEADER.size, AT_PHNUM, phnum, AT_PAGESZ, PAGE,
-            AT_ENTRY, entry, AT_UID, 0, AT_EUID, 0, AT_GID, 0, AT_EGID, 0, AT_HWCAP, HWCAP,
+    auxv = [AT_PHDR, image.phdr, AT_PHENT, PROGRAM_HEADER.size, AT_PHNUM, image.phnum, AT_PAGESZ, PAGE,
+            AT_BASE, interpreter_base, AT_ENTRY, image.entry, AT_UID, 0, AT_EUID, 0, AT_GID, 0, AT_EGID, 0, AT_HWCAP, HWCAP,
             AT_HWCAP2, 0, AT_CLKTCK, 100, AT_SECURE, 0, AT_RANDOM, random,
             AT_EXECFN, pointers[-1], AT_NULL, 0]
     head = [len(argv), *pointers[:len(argv)], 0, *pointers[len(argv):-1], 0, *auxv]
@@ -229,11 +249,25 @@ def image_ops(cwd, data, path, argv, envp, depth=0):
         argument = argument.strip()
         new_argv = [interpreter] + ([argument] if argument else []) + [path] + argv[1:]
         return prepare(cwd, interpreter, new_argv, envp, depth + 1)
-    image = load_elf(data)
+    image = load_elf(data, PROGRAM_BASE)
     if isinstance(image, int):
         return image
-    entry, phdr, phnum, regions = image
-    start = start_block(argv, envp, path, entry, phdr, phnum)
+    regions, entry, interpreter_base = image.regions, image.entry, 0
+    if image.interpreter is not None:
+        # The interpreter (musl's libc.so, say) maps the program's libraries
+        # with mmap and then jumps to AT_ENTRY.
+        loader = read_program(cwd, os.fsdecode(image.interpreter))
+        if isinstance(loader, int):
+            return loader
+        loaded = load_elf(loader, INTERPRETER_BASE)
+        if isinstance(loaded, int) or loaded.interpreter is not None:
+            return -ELIBBAD
+        taken = {va // PAGE + i for va, n, *_ in regions for i in range(n)}
+        if any(va // PAGE + i in taken for va, n, *_ in loaded.regions for i in range(n)):
+            return -ENOMEM
+        regions = regions + loaded.regions
+        entry, interpreter_base = loaded.entry, INTERPRETER_BASE
+    start = start_block(argv, envp, path, image, interpreter_base)
     if isinstance(start, int):
         return start
     sp, block = start

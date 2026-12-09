@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -131,6 +132,41 @@ int main(int argc, char **argv) {
     close(fd);
     const char *made[] = {"/sym", "/rel", "/hard", "/hardsym", "/hardfollow", "/fifo", "/plain"};
     for (size_t i = 0; i < sizeof made / sizeof *made; i++) CHECK(unlink(made[i]) == 0);
+
+    // File-backed mmap: private copies, offsets, the zeroed tail past the
+    // end of the file, PROT_NONE opened later, and the errors.
+    fd = open("/mapped", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0);
+    static char page[16384 + 5];
+    memset(page, 'a', 16384);
+    memcpy(page + 16384, "tail!", 5);
+    CHECK(write(fd, page, sizeof page) == (ssize_t)sizeof page);
+    char *map = mmap(0, 32768, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    CHECK(map != MAP_FAILED && map[0] == 'a' && !memcmp(map + 16384, "tail!", 5) && map[16389] == 0);
+    map[0] = 'z';  // Private: the file keeps its byte.
+    CHECK(pread(fd, buffer, 1, 0) == 1 && buffer[0] == 'a');
+    CHECK(munmap(map, 32768) == 0);
+    map = mmap(0, 16384, PROT_READ, MAP_PRIVATE, fd, 16384);
+    CHECK(map != MAP_FAILED && !memcmp(map, "tail!", 5));
+    munmap(map, 16384);
+    map = mmap(0, 16384, PROT_NONE, MAP_PRIVATE, fd, 0);
+    CHECK(map != MAP_FAILED && mprotect(map, 16384, PROT_READ) == 0 && map[100] == 'a');
+    munmap(map, 16384);
+    map = mmap(0, 16384, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(map != MAP_FAILED && map[1] == 'a');
+    CHECK(mprotect(map, 16384, PROT_READ | PROT_WRITE) < 0 && errno == EACCES);
+    munmap(map, 16384);
+    CHECK(mmap(0, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENODEV);
+    CHECK(mmap(0, 16384, PROT_READ, MAP_PRIVATE, fd, 100) == MAP_FAILED && errno == EINVAL);
+    close(fd);
+    fd = open("/mapped", O_WRONLY);
+    CHECK(mmap(0, 16384, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == EACCES);
+    close(fd);
+    fd = open("/", O_RDONLY | O_DIRECTORY);
+    CHECK(mmap(0, 16384, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == ENODEV);
+    close(fd);
+    CHECK(mmap(0, 16384, PROT_READ, MAP_PRIVATE, 99, 0) == MAP_FAILED && errno == EBADF);
+    CHECK(unlink("/mapped") == 0);
 
     // A pipe within the process.
     int ends[2];
