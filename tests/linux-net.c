@@ -5,6 +5,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -391,6 +393,25 @@ static int peercred_and_netlink(void) {
     unsigned short rtype = (unsigned short)(buf[4] | (buf[5] << 8));
     CHECK(rtype == 16);  // RTM_NEWLINK
     close(nl);
+
+    // getifaddrs lists lo's 127.0.0.1, and host interfaces' addresses come
+    // without macOS's scope ID embedded in IPv6 link-local ones.
+    struct ifaddrs *list, *item;
+    int loopback = 0;
+    CHECK(getifaddrs(&list) == 0);
+    for (item = list; item; item = item->ifa_next) {
+        if (!item->ifa_addr) continue;
+        if (item->ifa_addr->sa_family == AF_INET) {
+            struct sockaddr_in *in = (struct sockaddr_in *)item->ifa_addr;
+            if (in->sin_addr.s_addr == htonl(INADDR_LOOPBACK))
+                loopback += !strcmp(item->ifa_name, "lo") && (item->ifa_flags & IFF_LOOPBACK);
+        } else if (item->ifa_addr->sa_family == AF_INET6) {
+            unsigned char *a = ((struct sockaddr_in6 *)item->ifa_addr)->sin6_addr.s6_addr;
+            CHECK(!(a[0] == 0xfe && (a[1] & 0xc0) == 0x80) || (a[2] == 0 && a[3] == 0));
+        }
+    }
+    freeifaddrs(list);
+    CHECK(loopback == 1);
     return 0;
 }
 

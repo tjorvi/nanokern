@@ -58,7 +58,15 @@ class Waiter:
 
 
 def key_of(description):
-    info = os.fstat(description.host)
+    """The locked file's identity. A file with no host descriptor, such as an
+    image or merged overlay directory, goes by the device and inode the
+    guest sees."""
+    if description.host >= 0:
+        info = os.fstat(description.host)
+    else:
+        info = linux_files.Calls.description_stat(description)
+        if isinstance(info, int):
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
     return (info.st_dev, info.st_ino)
 
 

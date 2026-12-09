@@ -30,6 +30,7 @@ import linux_shared
 EPERM, ENOENT, EIO, EBADF, EAGAIN, EFAULT, EBUSY, EEXIST = 1, 2, 5, 9, 11, 14, 16, 17
 ENOTDIR, EISDIR, EINVAL, EMFILE, ENOTTY, ESPIPE, ERANGE = 20, 21, 22, 24, 25, 29, 34
 ENAMETOOLONG, ENOSYS, ELOOP, EOPNOTSUPP, ENODEV, ENOMEM, EACCES = 36, 38, 40, 95, 19, 12, 13
+ENODATA = 61
 # Kernel-internal: a signal interrupted the call. The service turns these
 # into a restart or EINTR, depending on the handler.
 ERESTARTSYS, ERESTARTNOHAND = 512, 514
@@ -930,6 +931,28 @@ class Calls:
                          os.major(info.st_dev), os.minor(info.st_dev), 0)
         return 0 if memory.write(self.root, buffer, out.ljust(STATX_SIZE, b"\0")) else -EFAULT
 
+    # Extended attributes: guest files have none, and none can be added, as on
+    # a file system mounted without user_xattr. Each call still checks that
+    # its file exists, so a missing path fails the way it would on Linux.
+    def xattr_target(self, number, target):
+        if number % 3 == 1:  # fsetxattr, fgetxattr, flistxattr, fremovexattr
+            info = self.stat_fd(signed(target, 32))
+        else:  # The l* calls do not follow a final symlink.
+            info = self.stat_at(AT_FDCWD, target, AT_SYMLINK_NOFOLLOW if number % 3 == 0 else 0)
+        return info if isinstance(info, int) else 0
+
+    def setxattr(self, target, name, value, size, flags):
+        return self.xattr_target(self.call.number, target) or -EOPNOTSUPP
+
+    def getxattr(self, target, name, value, size):
+        return self.xattr_target(self.call.number, target) or -ENODATA
+
+    def listxattr(self, target, names, size):
+        return self.xattr_target(self.call.number, target) or 0
+
+    def removexattr(self, target, name):
+        return self.xattr_target(self.call.number, target) or -ENODATA
+
     def faccessat2(self, dirfd, address, mode, flags=0):
         if mode & ~7 or flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH):
             return -EINVAL
@@ -1263,7 +1286,7 @@ class Calls:
             if (description.image_file is not None or description.host < 0) and fs is not None and description.path:
                 return fs.chown([p for p in description.path.split("/") if p], uid, gid)
             if description.host >= 0:
-                linux_fs.set_owner_fd(description.host, uid, gid)
+                return linux_fs.set_owner_fd(description.host, uid, gid)
         return 0
 
     def fchownat(self, dirfd, address, owner, group, flags):
@@ -1707,6 +1730,9 @@ SYSCALLS = {
     68: ("pwrite64", 4), 69: ("preadv", 5), 70: ("pwritev", 5), 71: ("sendfile", 4), 72: ("pselect6", 6), 73: ("ppoll", 5), 78: ("readlinkat", 4), 79: ("newfstatat", 4), 80: ("fstat", 2),
     52: ("fchmod", 2), 53: ("fchmodat", 3), 54: ("fchownat", 5), 55: ("fchown", 3),
     82: ("fsync", 1), 83: ("fdatasync", 1), 88: ("utimensat", 4), 223: ("fadvise64", 4), 166: ("umask", 1), 276: ("renameat2", 5),
+    5: ("setxattr", 5), 6: ("setxattr", 5), 7: ("setxattr", 5), 8: ("getxattr", 4), 9: ("getxattr", 4),
+    10: ("getxattr", 4), 11: ("listxattr", 3), 12: ("listxattr", 3), 13: ("listxattr", 3),
+    14: ("removexattr", 2), 15: ("removexattr", 2), 16: ("removexattr", 2),
     291: ("statx", 5), 43: ("statfs", 2), 44: ("fstatfs", 2), 439: ("faccessat2", 4), 452: ("fchmodat2", 4),
 }
 

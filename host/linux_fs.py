@@ -105,12 +105,40 @@ def get_owner_path(path):
     return OWNER_PACK.unpack(buf.raw) if n == 8 else None
 
 
-def set_owner_path(path, uid, gid):
-    cur = get_owner_path(path) or (0, 0)
+def _write_owner(setter, chmod, mode, data):
+    """Stores the owner xattr; 0 or a negative Linux errno. macOS refuses
+    xattr writes to a file without write permission, even for its owner,
+    where Linux lets chown ignore the mode, so lend the owner write bit."""
+    if setter(data) == 0:
+        return 0
+    error = ctypes.get_errno()
+    if error == errno.EACCES and not stat.S_ISLNK(mode) and not mode & stat.S_IWUSR:
+        try:
+            chmod(stat.S_IMODE(mode) | stat.S_IWUSR)
+        except OSError as failure:
+            return -linux_errno(failure)
+        try:
+            if setter(data) == 0:
+                return 0
+            error = ctypes.get_errno()
+        finally:
+            chmod(stat.S_IMODE(mode))
+    return -linux_errno(OSError(error, os.strerror(error)))
+
+
+def _owner_data(cur, uid, gid):
+    cur = cur or (0, 0)
     new_uid = cur[0] if uid == NO_OWNER else (uid & NO_OWNER)
     new_gid = cur[1] if gid == NO_OWNER else (gid & NO_OWNER)
-    data = OWNER_PACK.pack(new_uid, new_gid)
-    _libc.setxattr(os.fsencode(path), OWNER_XATTR, data, 8, 0, XATTR_NOFOLLOW)
+    return OWNER_PACK.pack(new_uid, new_gid)
+
+
+def set_owner_path(path, uid, gid):
+    """0, or a negative Linux errno."""
+    raw = os.fsencode(path)
+    data = _owner_data(get_owner_path(path), uid, gid)
+    return _write_owner(lambda d: _libc.setxattr(raw, OWNER_XATTR, d, 8, 0, XATTR_NOFOLLOW),
+                        lambda m: os.chmod(path, m), os.lstat(path).st_mode, data)
 
 
 def get_owner_fd(fd):
@@ -120,11 +148,10 @@ def get_owner_fd(fd):
 
 
 def set_owner_fd(fd, uid, gid):
-    cur = get_owner_fd(fd) or (0, 0)
-    new_uid = cur[0] if uid == NO_OWNER else (uid & NO_OWNER)
-    new_gid = cur[1] if gid == NO_OWNER else (gid & NO_OWNER)
-    data = OWNER_PACK.pack(new_uid, new_gid)
-    _libc.fsetxattr(fd, OWNER_XATTR, data, 8, 0, 0)
+    """0, or a negative Linux errno."""
+    data = _owner_data(get_owner_fd(fd), uid, gid)
+    return _write_owner(lambda d: _libc.fsetxattr(fd, OWNER_XATTR, d, 8, 0, 0),
+                        lambda m: os.fchmod(fd, m), os.fstat(fd).st_mode, data)
 
 
 def _apply_utimens(path, pairs, follow_symlinks=True):
@@ -602,8 +629,7 @@ class HostFS(FS):
             os.lstat(path)
         except OSError as error:
             return -linux_errno(error)
-        set_owner_path(path, uid, gid)
-        return 0
+        return set_owner_path(path, uid, gid)
 
     def utimens(self, parts, pairs):
         if self.read_only:
@@ -1321,8 +1347,7 @@ class OverlayFS(FS):
         upath = self._copy_up(parts)
         if isinstance(upath, int):
             return upath
-        set_owner_path(upath, uid, gid)
-        return 0
+        return set_owner_path(upath, uid, gid)
 
     def utimens(self, parts, pairs):
         if self.read_only:

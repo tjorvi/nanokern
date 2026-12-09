@@ -47,7 +47,9 @@ NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          98: "futex", 101: "nanosleep", 102: "getitimer", 103: "setitimer", 107: "timer_create", 108: "timer_gettime",
          109: "timer_getoverrun", 110: "timer_settime", 111: "timer_delete", 113: "clock_gettime", 115: "clock_nanosleep",
          123: "sched_getaffinity", 124: "sched_yield", 132: "sigaltstack",
-         134: "rt_sigaction", 135: "rt_sigprocmask", 172: "getpid", 178: "gettid",
+         5: "setxattr", 6: "lsetxattr", 7: "fsetxattr", 8: "getxattr", 9: "lgetxattr", 10: "fgetxattr",
+         11: "listxattr", 12: "llistxattr", 13: "flistxattr", 14: "removexattr", 15: "lremovexattr",
+         16: "fremovexattr", 134: "rt_sigaction", 135: "rt_sigprocmask", 172: "getpid", 178: "gettid",
          160: "uname", 169: "gettimeofday", 173: "getppid", 174: "getuid", 175: "geteuid", 176: "getgid", 177: "getegid",
          140: "setpriority", 141: "getpriority",
          143: "setregid", 144: "setgid", 145: "setreuid", 146: "setuid", 147: "setresuid",
@@ -57,7 +59,7 @@ NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          215: "munmap", 216: "mremap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise",
          129: "kill", 154: "setpgid", 155: "getpgid", 156: "getsid", 157: "setsid",
          214: "brk", 221: "execve", 260: "wait4", 130: "tkill", 131: "tgkill",
-         133: "rt_sigsuspend", 136: "rt_sigpending", 139: "rt_sigreturn", 167: "prctl",
+         133: "rt_sigsuspend", 136: "rt_sigpending", 137: "rt_sigtimedwait", 139: "rt_sigreturn", 167: "prctl",
          163: "getrlimit", 164: "setrlimit", 165: "getrusage", 179: "sysinfo",
          261: "prlimit64", 278: "getrandom", 90: "capget", 114: "clock_getres",
          19: "eventfd2", 20: "epoll_create1", 21: "epoll_ctl", 22: "epoll_pwait", 74: "signalfd4", 441: "epoll_pwait2",
@@ -621,6 +623,9 @@ class Signals:
         self.pending = 0
         self.info = {}  # signal number -> siginfo, while pending
         self.saved_mask = None
+        # The mask before rt_sigtimedwait unblocked its set, as Linux's
+        # real_blocked: ignored signals in it stay pending for the wait.
+        self.real_blocked = 0
 
     def sigaction(self, memory, root, sig, act, oact, size):
         if size != 8 or not 1 <= sig <= 64:
@@ -1108,7 +1113,7 @@ def queue_thread(thread, sig, info):
     s = thread.signals
     if sig == 0 or s.pending & bit(sig):
         return []
-    if ignored(thread.group, sig) and not s.mask & bit(sig):
+    if ignored(thread.group, sig) and not (s.mask | s.real_blocked) & bit(sig):
         return []
     s.pending |= bit(sig)
     s.info[sig] = info
@@ -1126,7 +1131,10 @@ def queue_group(group, sig, info):
         return []
     found = members(group)
     open_to = [thread for thread in found if not thread.signals.mask & bit(sig)]
-    if ignored(group, sig) and (open_to or not found):
+    # A thread in rt_sigtimedwait for sig takes it first, even when ignored.
+    open_to.sort(key=lambda thread: not thread.signals.real_blocked & bit(sig))
+    if ignored(group, sig) and (open_to or not found) \
+            and not (open_to and open_to[0].signals.real_blocked & bit(sig)):
         return []
     group.pending |= bit(sig)
     group.info[sig] = info
@@ -1351,6 +1359,86 @@ def suspend(call, thread):
     return None
 
 
+def timed_wait(call, thread):
+    """rt_sigtimedwait: takes a pending signal from the set, or waits for one.
+    As on Linux, the set is unblocked for the wait, so a signal in it wakes
+    the thread and is taken here instead of being handled. Any other signal
+    ends the wait with -EINTR, and its handler runs on return."""
+    set_, info_at, timeout, size = call.args[:4]
+    if size != 8:
+        return -EINVAL
+    data = memory.read(call.root, set_, 8)
+    if data is None:
+        return -EFAULT
+    wanted = struct.unpack("<Q", data)[0] & ~UNBLOCKABLE
+    nanoseconds = read_timespec(call.root, timeout) if timeout else None
+    if nanoseconds is not None and nanoseconds < 0:
+        return nanoseconds
+
+    def taken():
+        """The first pending signal in the set, dequeued. Holds records_lock."""
+        s, group = thread.signals, thread.group
+        for pending, info in ((s.pending, s.info), (group.pending, group.info)):
+            bits = pending & wanted
+            if bits:
+                sig = (bits & -bits).bit_length()
+                if pending is s.pending:
+                    s.pending &= ~bit(sig)
+                else:
+                    group.pending &= ~bit(sig)
+                return sig, info.pop(sig)
+        return None
+
+    def answer(picked):
+        if picked is None:
+            return -EAGAIN
+        sig, info = picked
+        if info_at and not memory.write(call.root, info_at, info):
+            return -EFAULT
+        return sig
+
+    with records_lock:
+        picked = taken()
+        if picked is not None or nanoseconds == 0:
+            return answer(picked)
+        s = thread.signals
+        s.saved_mask, s.mask = s.mask, s.mask & ~wanted
+        s.real_blocked = s.saved_mask & wanted
+    done = []
+
+    def finish(timed_out):
+        with records_lock:
+            if done:
+                return
+            done.append(True)
+            s.real_blocked = 0
+            if thread.cancel is woken:
+                thread.cancel = None
+            picked = None if timed_out else taken()
+            if timed_out or picked is not None:
+                s.mask, s.saved_mask = s.saved_mask, None
+        if timed_out or picked is not None:
+            call.reply(answer(picked))
+        else:
+            call.reply(-EINTR)  # on_return runs the handler and restores the mask.
+
+    def woken():
+        finish(False)
+    if nanoseconds is not None:
+        timers.add(time.monotonic_ns() + nanoseconds, lambda: finish(True))
+    block(call, woken)
+    return None
+
+
+def may_signal(sender, target, sig):
+    """Linux's kill permission: root, a matching real or effective uid
+    against the target's real or saved uid, or SIGCONT within a session.
+    Holds records_lock."""
+    if sender.euid == 0 or sig == SIGCONT and sender.sid == target.sid:
+        return True
+    return bool({sender.ruid, sender.euid} & {target.ruid, target.suid})
+
+
 def signal_calls(call, thread):
     """kill, tkill, tgkill, and rt_sigpending."""
     number, args = call.number, call.args
@@ -1377,7 +1465,19 @@ def signal_calls(call, thread):
                 pgid = group.pgid if pid == 0 else -pid
                 targets = [g for g in groups.values() if g.pgid == pgid]
             if not targets:
-                return -ESRCH
+                # A zombie keeps its PID and process group until it is
+                # reaped: signalling it succeeds and does nothing.
+                zombies = [c for g in groups.values() for c in g.children.values() if c.status is not None]
+                if pid > 0:
+                    zombies = [c for c in zombies if c.tgid == pid]
+                elif pid == -1:
+                    zombies = []
+                else:
+                    zombies = [c for c in zombies if c.pgid == pgid]
+                return 0 if zombies else -ESRCH
+            targets = [target for target in targets if may_signal(group, target, sig)]
+            if not targets:
+                return -EPERM
             info = siginfo(sig, SI_USER, call.tgid, 0)
             for target in targets:
                 actions += send_group(target, sig, info)
@@ -1388,6 +1488,8 @@ def signal_calls(call, thread):
                 return -EINVAL
             if target is None or number == 131 and target.group.tgid != args[0] & 0xFFFFFFFF:
                 return -ESRCH
+            if not may_signal(thread.group, target.group, sig):
+                return -EPERM
             actions = send_thread(target, sig, siginfo(sig, SI_TKILL, call.tgid, 0))
     run(actions)
     return 0
@@ -2248,6 +2350,8 @@ def dispatch(call):
         return sigreturn(call, thread)
     if number == 133:
         return suspend(call, thread)
+    if number == 137:
+        return timed_wait(call, thread)
     if number in (129, 130, 131, 136):
         return signal_calls(call, thread)
     if number == 167:

@@ -45,6 +45,17 @@ The first command builds a writable Alpine root in `build/interactive` once. The
 
 The launcher uses a private pseudo-terminal, forwards window changes and sets the guest's `TERM`. Inside the service, all terminals are self-contained Unix98 PTYs (`/dev/ptmx`, `/dev/pts/N`, and `/dev/tty`, with the interactive console attached to `/dev/pts/0`). It hides syscall traces unless you set `NANO_TRACE=1`. Set `NANO_ROOT` to use an existing Alpine tree or pass a different command, for example `./examples/interactive sh=build/interactive/bin/busybox -- -i`. The ordinary runner keeps its original redirected I/O. With the development root installed, `./tests/processes` also runs `tests/interactive.py` to edit, compile, stop and resume a program through Bash.
 
+## Nix
+
+After `./boot`, start Docker on arm64 and run:
+
+```sh
+./examples/build-nix
+./examples/nix 'nix run nixpkgs#hello'
+```
+
+The first command saves the `nixos/nix` image and mounts a case-sensitive APFS volume at `build/images/nix-cs`, since store paths hold names that differ only in case. The store's changes go to an overlay there and persist between runs. `nix-build`, `nix build`, and `nix run` work as root with build users, fetch from cache.nixos.org, and build with the nixpkgs stdenv. The launcher turns off Nix's sandbox and syscall filter, which need namespaces and seccomp ([Known gaps](TODO.md#nix)). After a reboot, run `./examples/build-nix` again to remount the volume.
+
 ## First Linux executable
 
 ```sh

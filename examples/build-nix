@@ -1,0 +1,22 @@
+#!/bin/sh
+# Save the nixos/nix image and make a case-sensitive volume for the store's
+# writable overlay. APFS volumes are case-insensitive by default, and store
+# paths such as linux-headers hold names that differ only in case.
+set -eu
+cd "$(dirname "$0")/.."
+build=${BUILD_DIR:-build}
+image=${NIX_IMAGE:-nixos/nix:2.33.0}
+mkdir -p "$build/images"
+if [ ! -e "$build/images/nix.tar" ]; then
+    docker pull --platform linux/arm64 "$image"
+    docker save "$image" -o "$build/images/nix.tar"
+fi
+if [ ! -e "$build/images/nix-cs.sparseimage" ]; then
+    hdiutil create -size 40g -fs 'Case-sensitive APFS' -type SPARSE -volname nano-nix \
+        "$build/images/nix-cs.sparseimage"
+fi
+mkdir -p "$build/images/nix-cs"
+if ! mount | grep -q " on $(cd "$build/images/nix-cs" && pwd) "; then
+    hdiutil attach -nobrowse -mountpoint "$build/images/nix-cs" "$build/images/nix-cs.sparseimage"
+fi
+mkdir -p "$build/images/nix-cs/ovl"

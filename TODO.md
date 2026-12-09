@@ -6,10 +6,18 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, Perl, Python (including `asyncio`), git, GNU coreutils, gcc (compiling and running its output), Node (timers, `fs`, `child_process`, worker threads, signals, `net`, `http`, and `fetch`), curl (including HTTPS), Python sockets, `http.server`, and `asyncio` streams, SQLite databases shared between processes (rollback and WAL journals), Python's `multiprocessing` (fork, spawn, and forkserver, with locks, values, queues, pools, managers, and `shared_memory`), `tmux` (detached and interactive split panes), `redis-server` (including COW `BGSAVE` and RDB reload), and Go (`go run` compiling and running goroutines, `net/http`, `os/exec`, and `net.Interfaces`) already run from an Alpine root. Alpine 3.22 and Ubuntu 24.04 (glibc) also boot directly from OCI/Docker images using composable mounts and stackable overlays (`--image`, `--mount`, `--overlay`, `--overlay-image`, with `:ro`/`:rw`). Interactive Bash can run Vim, GCC, and less with job control, and guest programs can allocate Unix98 PTYs through `/dev/ptmx` and `/dev/pts`.
 
+## Nix
+
+The `nixos/nix` image runs `nix-build` as root with build users and fetches from the binary cache. Its sandbox and syscall filter need what is missing here, so set `sandbox = false` and `filter-syscalls = false`.
+
+- **seccomp.** `seccomp` and `prctl(PR_SET_SECCOMP)` are missing, so there is no BPF filter to run guest calls through.
+- **Namespaces.** `unshare`, `setns`, `pivot_root`, `mount`, and `clone`'s `CLONE_NEW*` flags are missing, which Nix's sandbox, and anything like systemd, needs.
+- **Case-insensitive host volumes.** An overlay on APFS's default case-insensitive volume cannot hold store paths that differ only in case; put the upper directory on a case-sensitive volume.
+
 ## Signals
 
 - **Interval timers.** `setitimer` and `getitimer` are missing, so `alarm` never fires.
-- **Signal queueing and waiting calls.** Each signal is pending at most once, so real-time signals do not queue. `rt_sigtimedwait`, `rt_sigqueueinfo`, `signalfd`, and `timerfd` are missing.
+- **Signal queueing and waiting calls.** Each signal is pending at most once, so real-time signals do not queue. `rt_sigqueueinfo`, `signalfd`, and `timerfd` are missing.
 - **Uninterruptible waits.** `sendfile` and opening a FIFO block without watching for signals. A restarted call starts its full timeout again, where Linux would use `restart_syscall` with the time left, but that only happens when no handler ran.
 - **Parent-death signal timing.** `PR_SET_PDEATHSIG` fires when the whole parent process exits. Linux fires it when the parent thread exits.
 
@@ -35,7 +43,7 @@ Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, 
 
 ## Networking
 
-- **Netlink only reports loopback.** `AF_NETLINK` (`NETLINK_ROUTE`) answers `RTM_GETLINK` and `RTM_GETADDR` for `lo` (`127.0.0.1/8`, `::1/128`), not the host's non-loopback interfaces.
+- **Netlink is a snapshot.** `AF_NETLINK` (`NETLINK_ROUTE`) answers `RTM_GETLINK` and `RTM_GETADDR` dumps with fixed link types and MTUs, has no routes (`RTM_GETROUTE`), and never sends multicast change notifications.
 - **Missing socket calls and options.** `sendmmsg` and `recvmmsg` return `-ENOSYS`. There is no SCM_CREDENTIALS, IP_PKTINFO control message, multicast membership, or IP raw/ICMP socket. Socket ioctls such as `SIOCGIFCONF` return `-ENOTTY`, and `/proc/net` does not exist.
 - **Unix socket paths bind by absolute host path.** macOS's `bindat` and `connectat` are not reachable from Python, so a resolved path is used whole: it must fit in 103 bytes, and a symlink swapped into it between resolution and bind is followed. Binding through a parent descriptor, as other path calls do, would close that gap.
 - **Blocking connect** ends with `-EINTR` on any signal, where Linux restarts it under SA_RESTART.

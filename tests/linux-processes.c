@@ -22,6 +22,7 @@
 #include <sys/sysinfo.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -328,6 +329,86 @@ static void cow_checks(void) {
     close(gate[1]);
 }
 
+// rt_sigtimedwait, kill permissions and zombies, and extended attributes,
+// as Nix uses them when it builds as an unprivileged build user.
+static void nix_checks(void) {
+    sigset_t set, old;
+    siginfo_t info;
+    struct timespec brief = {0, 50 * 1000 * 1000};
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigaddset(&set, SIGCHLD);
+    CHECK(sigprocmask(SIG_BLOCK, &set, &old) == 0);
+    // A pending signal is taken at once; with none, the timeout ends the wait.
+    raise(SIGUSR1);
+    CHECK(sigtimedwait(&set, &info, &brief) == SIGUSR1 && info.si_signo == SIGUSR1);
+    CHECK(sigtimedwait(&set, &info, &brief) == -1 && errno == EAGAIN);
+    // Another process's signal wakes the wait and is taken, not handled.
+    pid_t parent = getpid(), pid = fork();
+    if (pid == 0) {
+        nanosleep(&brief, 0);
+        kill(parent, SIGUSR1);
+        _exit(0);
+    }
+    CHECK(sigtimedwait(&set, &info, 0) == SIGUSR1 && info.si_pid == pid);
+    // SIGCHLD is ignored by default, yet a wait that had it blocked gets it.
+    CHECK(sigwaitinfo(&set, &info) == SIGCHLD && info.si_pid == pid);
+    CHECK(status_of(pid) == 0);
+    CHECK(sigprocmask(SIG_SETMASK, &old, 0) == 0);
+
+    // An unprivileged process signals only its own uid's processes, so
+    // kill(-1) skips the root-owned sleeper.
+    pid_t sleeper = fork();
+    if (sleeper == 0) {
+        pause();
+        _exit(0);
+    }
+    pid = fork();
+    if (pid == 0) {
+        if (setuid(30001) != 0) _exit(1);
+        if (kill(parent, 0) != -1 || errno != EPERM) _exit(2);
+        if (kill(-1, SIGKILL) != -1 || errno != EPERM) _exit(3);
+        if (kill(getpid(), 0) != 0) _exit(4);
+        _exit(0);
+    }
+    CHECK(status_of(pid) == 0);
+    CHECK(kill(sleeper, SIGKILL) == 0);
+    int status = status_of(sleeper);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    // A zombie, and its process group, can still be signalled.
+    pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0);
+        _exit(0);
+    }
+    nanosleep(&brief, 0);
+    CHECK(kill(pid, 0) == 0);
+    CHECK(kill(-pid, SIGKILL) == 0);
+    CHECK(status_of(pid) == 0);
+    CHECK(kill(pid, 0) == -1 && errno == ESRCH);
+
+    // Files carry no extended attributes and take none.
+    char names[64];
+    CHECK(llistxattr("/bin/procs", names, sizeof names) == 0);
+    CHECK(listxattr("/bin/procs", names, sizeof names) == 0);
+    CHECK(lgetxattr("/bin/procs", "user.x", names, sizeof names) == -1 && errno == ENODATA);
+    CHECK(setxattr("/bin/procs", "user.x", "v", 1, 0) == -1 && errno == EOPNOTSUPP);
+    CHECK(lremovexattr("/bin/procs", "user.x") == -1 && errno == ENODATA);
+    CHECK(llistxattr("/missing", names, sizeof names) == -1 && errno == ENOENT);
+    int fd = open("/bin/procs", O_RDONLY);
+    CHECK(fd >= 0 && flistxattr(fd, names, sizeof names) == 0);
+    close(fd);
+    // Root changes the owner of a read-only file, leaving its mode alone.
+    struct stat st;
+    fd = open("/readonly", O_CREAT | O_WRONLY | O_TRUNC, 0444);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(lchown("/readonly", 123, 456) == 0);
+    CHECK(lstat("/readonly", &st) == 0 && st.st_uid == 123 && st.st_gid == 456);
+    CHECK((st.st_mode & 07777) == 0444);
+    CHECK(unlink("/readonly") == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "exec-child")) return exec_child();
     // The kernel runs /script as /bin/procs script-arg /script x.
@@ -478,11 +559,11 @@ int main(int argc, char **argv) {
     CHECK(status_of(pid) == 0);
     close(fds[0]);
 
-    // A child that is already gone stays collectable.
+    // A child that is already gone stays collectable, and signalable.
     pid = fork();
     if (pid == 0) _exit(4);
     nanosleep(&(struct timespec){0, 50000000}, NULL);
-    CHECK(kill(pid, 0) == -1 && errno == ESRCH);
+    CHECK(kill(pid, 0) == 0);
     status = status_of(pid);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 4);
     CHECK(wait(NULL) == -1 && errno == ECHILD);
@@ -586,6 +667,7 @@ int main(int argc, char **argv) {
     memset((void *)base, 0x5a, 100000);
     CHECK(syscall(SYS_brk, base + 10) == base + 10);
     cow_checks();
+    nix_checks();
 
     if (failures) return 1;
     printf("process checks passed\n");

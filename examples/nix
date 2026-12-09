@@ -1,0 +1,17 @@
+#!/bin/sh
+# Run a shell command in the nixos/nix image, with the store's changes kept
+# on the case-sensitive volume examples/build-nix mounts. Nix's sandbox and
+# syscall filter need namespaces and seccomp, which the service lacks.
+set -eu
+cd "$(dirname "$0")/.."
+build=${BUILD_DIR:-build}
+profile=/nix/var/nix/profiles/default
+command=${1:-'nix --version'}
+exec "$build/nano" --image "$build/images/nix.tar:/" --overlay "$build/images/nix-cs/ovl:/" \
+    "$build/kernel.bin" "sh=$profile/bin/bash" -- -c "
+export HOME=/root USER=root PATH=/root/.nix-profile/bin:$profile/bin
+export NIX_SSL_CERT_FILE=$profile/etc/ssl/certs/ca-bundle.crt
+export NIX_CONFIG='filter-syscalls = false
+sandbox = false
+extra-experimental-features = nix-command flakes'
+$command"

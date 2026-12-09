@@ -6,6 +6,7 @@ nonblocking, as pipes are, so a wait can be interrupted (see
 linux_files.Calls.transfer)."""
 import array
 import collections
+import ctypes
 import hashlib
 import os
 import secrets
@@ -39,6 +40,80 @@ RTM_NEWLINK, RTM_GETLINK, RTM_NEWADDR, RTM_GETADDR = 16, 18, 20, 22
 IFLA_IFNAME, IFLA_MTU = 3, 4
 IFA_ADDRESS, IFA_LOCAL, IFA_LABEL = 1, 2, 3
 IFF_UP, IFF_LOOPBACK, IFF_RUNNING, ARPHRD_LOOPBACK = 1, 8, 0x40, 772
+IFF_BROADCAST, IFF_MULTICAST, ARPHRD_ETHER = 2, 0x1000, 1
+RT_SCOPE_UNIVERSE, RT_SCOPE_LINK, RT_SCOPE_HOST = 0, 253, 254
+
+
+class _IfAddrs(ctypes.Structure):
+    pass
+
+
+_IfAddrs._fields_ = [("next", ctypes.POINTER(_IfAddrs)), ("name", ctypes.c_char_p),
+                     ("flags", ctypes.c_uint), ("addr", ctypes.c_void_p), ("netmask", ctypes.c_void_p),
+                     ("dstaddr", ctypes.c_void_p), ("data", ctypes.c_void_p)]
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_IfAddrs))]
+_libc.freeifaddrs.argtypes = [ctypes.POINTER(_IfAddrs)]
+
+
+def _sockaddr(pointer):
+    """(Linux family, address bytes) from a macOS sockaddr, or None."""
+    if not pointer:
+        return None
+    length, family = ctypes.string_at(pointer, 2)
+    raw = ctypes.string_at(pointer, max(length, 2))
+    if family == socket.AF_INET and len(raw) >= 8:
+        return AF_INET, raw[4:8]
+    if family == socket.AF_INET6 and len(raw) >= 24:
+        address = bytearray(raw[8:24])
+        if address[0] == 0xFE and address[1] & 0xC0 == 0x80:
+            address[2:4] = b"\0\0"  # KAME's embedded scope ID, which Linux never shows.
+        return AF_INET6, bytes(address)
+    return None
+
+
+def _prefix(pointer, family):
+    """A netmask's prefix length. macOS may shorten a mask's sockaddr and
+    leave its family zero, so read it as the address's family, zero-padded."""
+    size, offset = (4, 4) if family == AF_INET else (16, 8)
+    if not pointer:
+        return size * 8
+    length = ctypes.string_at(pointer, 1)[0]
+    raw = ctypes.string_at(pointer, length)[offset:offset + size] if length > offset else b""
+    return sum(bin(b).count("1") for b in raw)
+
+
+def host_interfaces():
+    """The host's interfaces that are up and have addresses, other than
+    loopback, which the guest sees as its own lo. Guest sockets are host
+    sockets, so these are the addresses they really use. Each entry is
+    (index, name, [(family, address, prefix length)])."""
+    head = ctypes.POINTER(_IfAddrs)()
+    if _libc.getifaddrs(ctypes.byref(head)) != 0:
+        return []
+    found = {}
+    try:
+        entry = head
+        while entry:
+            item = entry.contents
+            entry = item.next
+            if item.flags & IFF_LOOPBACK or item.flags & (IFF_UP | IFF_RUNNING) != IFF_UP | IFF_RUNNING:
+                continue
+            address = _sockaddr(item.addr)
+            if address is None:
+                continue
+            found.setdefault(item.name, []).append(address + (_prefix(item.netmask, address[0]),))
+    finally:
+        _libc.freeifaddrs(head)
+    result = []
+    for name, addresses in sorted(found.items()):
+        try:
+            index = socket.if_nametoindex(name.decode())
+        except OSError:
+            continue
+        if index > 1:  # 1 is lo.
+            result.append((index, name, addresses))
+    return result
 NLMSGHDR = struct.Struct("<IHHII")
 IFINFOMSG = struct.Struct("<BxHIII")
 IFADDRMSG = struct.Struct("<BBBBI")
@@ -143,7 +218,8 @@ class Socket:
 
 
 class Netlink:
-    """In-service AF_NETLINK (NETLINK_ROUTE) socket reporting loopback."""
+    """In-service AF_NETLINK (NETLINK_ROUTE) socket reporting loopback and
+    the host's interfaces."""
     kind = "[netlink]"
 
     def __init__(self):
@@ -189,6 +265,11 @@ class Netlink:
             body += self._nla(IFLA_IFNAME, b"lo\0")
             body += self._nla(IFLA_MTU, struct.pack("<I", 65536))
             replies.append(self._msg(RTM_NEWLINK, NLM_F_MULTI, seq, reply_pid, body))
+            for index, name, _ in host_interfaces():
+                flags = IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST
+                body = IFINFOMSG.pack(AF_UNSPEC, ARPHRD_ETHER, index, flags, 0)
+                body += self._nla(IFLA_IFNAME, name + b"\0") + self._nla(IFLA_MTU, struct.pack("<I", 1500))
+                replies.append(self._msg(RTM_NEWLINK, NLM_F_MULTI, seq, reply_pid, body))
             replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
         elif kind == RTM_GETADDR:
             family = data[NLMSGHDR.size] if len(data) > NLMSGHDR.size else AF_UNSPEC
@@ -202,6 +283,16 @@ class Netlink:
                 body = IFADDRMSG.pack(AF_INET6, 128, 0x80, 254, 1)
                 body += self._nla(IFA_ADDRESS, v6)
                 replies.append(self._msg(RTM_NEWADDR, NLM_F_MULTI, seq, reply_pid, body))
+            for index, name, addresses in host_interfaces():
+                for kind, address, prefix in addresses:
+                    if family not in (AF_UNSPEC, kind):
+                        continue
+                    link_local = kind == AF_INET6 and address[0] == 0xFE and address[1] & 0xC0 == 0x80
+                    scope = RT_SCOPE_LINK if link_local else RT_SCOPE_UNIVERSE
+                    body = IFADDRMSG.pack(kind, prefix, 0, scope, index) + self._nla(IFA_ADDRESS, address)
+                    if kind == AF_INET:
+                        body += self._nla(IFA_LOCAL, address) + self._nla(IFA_LABEL, name + b"\0")
+                    replies.append(self._msg(RTM_NEWADDR, NLM_F_MULTI, seq, reply_pid, body))
             replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
         else:
             replies.append(self._msg(NLMSG_ERROR, 0, seq, reply_pid,
