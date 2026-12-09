@@ -1562,22 +1562,26 @@ class MountTable:
         ino = 0x70000000 + (hash(tuple(parts)) & 0x0FFFFFFF)
         return linux_image.ImageStat(ino=ino, mode=stat.S_IFDIR | 0o755, nlink=2, size=0, mtime_ns=0)
 
-    def _empty_resolv_conf(self, parts, info):
-        return (HOST_RESOLV_CONF is not None and parts == ["etc", "resolv.conf"]
-                and info is not None and stat.S_ISREG(info.st_mode) and info.st_size == 0)
+    def _fallback_resolv_conf(self, parts, fs, rel, info):
+        if HOST_RESOLV_CONF is None or parts != ["etc", "resolv.conf"]:
+            return False
+        if info is None:
+            parent = fs.lstat(rel[:-1])
+            return parent is not None and stat.S_ISDIR(parent.st_mode)
+        return stat.S_ISREG(info.st_mode) and info.st_size == 0
 
     def lstat(self, parts):
         _, fs, rel = self.resolve(parts)
         if fs is not None:
             info = fs.lstat(rel)
+            if self._fallback_resolv_conf(parts, fs, rel, info):
+                try:
+                    host_info = os.stat(HOST_RESOLV_CONF)
+                    if host_info.st_size > 0:
+                        return host_info
+                except OSError:
+                    pass
             if info is not None:
-                if self._empty_resolv_conf(parts, info):
-                    try:
-                        host_info = os.stat(HOST_RESOLV_CONF)
-                        if host_info.st_size > 0:
-                            return host_info
-                    except OSError:
-                        pass
                 return info
         if self._is_mount_ancestor(parts):
             return self._synthetic_dir_stat(parts)
@@ -1600,7 +1604,7 @@ class MountTable:
         if (HOST_RESOLV_CONF is not None and parts == ["etc", "resolv.conf"] and not must_dir
                 and (flags & O_ACCMODE) == O_RDONLY and not (flags & (O_CREAT | O_TRUNC | O_DIRECTORY))):
             info = fs.lstat(rel)
-            if self._empty_resolv_conf(parts, info):
+            if self._fallback_resolv_conf(parts, fs, rel, info):
                 try:
                     if os.stat(HOST_RESOLV_CONF).st_size > 0:
                         return (os.open(HOST_RESOLV_CONF, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)), False)

@@ -23,7 +23,7 @@ import linux_proc
 from linux_files import (EBADF, EFAULT, EINVAL, EAGAIN, EACCES, ENAMETOOLONG, O_CLOEXEC, O_NONBLOCK, O_RDWR,
                          Description, described)
 
-EINTR, ENOTSOCK, ENOPROTOOPT = 4, 88, 92
+EINTR, EPIPE, ENOTSOCK, ENOPROTOOPT = 4, 32, 88, 92
 EPROTONOSUPPORT, ESOCKTNOSUPPORT, EOPNOTSUPP, EAFNOSUPPORT = 93, 94, 95, 97
 EADDRINUSE, ECONNREFUSED, EINPROGRESS = 98, 111, 115
 AF_UNSPEC, AF_UNIX, AF_INET, AF_INET6, AF_NETLINK = 0, 1, 2, 10, 16
@@ -224,6 +224,112 @@ class Netlink:
     def read(self, calls, description, total):
         result = self.recv(description, total, 0)
         return result if isinstance(result, int) else result[0]
+
+
+class SeqPacket:
+    """In-service connected AF_UNIX SOCK_SEQPACKET endpoint (macOS lacks
+    AF_UNIX SOCK_SEQPACKET). Preserves message boundaries, EOF/POLLHUP on peer
+    close or shutdown, and SCM_RIGHTS fd passing."""
+    kind = "[seqpacket]"
+
+    def __init__(self, lock):
+        self.lock = lock
+        self.peer = None
+        self.description = None
+        self.queue = collections.deque()
+        self.closed = False
+        self.shut_rd = False
+        self.shut_wr = False
+
+    def ready(self):
+        with self.lock:
+            events = 0
+            if self.queue or self.peer.closed or self.peer.shut_wr or self.shut_rd:
+                events |= select.POLLIN
+            if self.peer.closed:
+                events |= select.POLLHUP
+            if not self.closed and not self.shut_wr and not self.peer.closed and not self.peer.shut_rd:
+                events |= select.POLLOUT
+            return events
+
+    def stat(self):
+        now = time.time_ns()
+        return type("Stat", (), dict(
+            st_dev=0, st_ino=id(self) & 0xFFFFFFFF, st_mode=stat.S_IFSOCK | 0o777, st_nlink=1,
+            st_rdev=0, st_size=0, st_blksize=4096, st_blocks=0,
+            st_atime_ns=now, st_mtime_ns=now, st_ctime_ns=now))()
+
+    def send(self, calls, description, data, flags=0, rights=()):
+        with self.lock:
+            if self.shut_wr or self.peer.closed or self.peer.shut_rd:
+                return -EPIPE
+            passed = [d.get() for d in rights]
+            self.peer.queue.append((bytes(data), passed))
+            peer_desc = self.peer.description
+        if peer_desc is not None:
+            peer_desc.notify()
+        return len(data)
+
+    def recv(self, calls, description, total, flags=0):
+        nonblock = bool((description.flags & O_NONBLOCK) or (flags & MSG_DONTWAIT))
+        timeout = description.net.timeout(select.POLLIN) if description.net else None
+        timeout_ms = None if timeout is None else timeout * 1000
+        while True:
+            with self.lock:
+                if self.queue:
+                    if flags & MSG_PEEK:
+                        payload, rights = self.queue[0]
+                        rights = [d.get() for d in rights]
+                    else:
+                        payload, rights = self.queue.popleft()
+                    real = len(payload)
+                    mflags = HOST_MSG_TRUNC if real > total else 0
+                    return payload[:total], real, mflags, rights
+                if self.peer.closed or self.peer.shut_wr or self.shut_rd:
+                    return b"", 0, 0, []
+            if nonblock:
+                return -EAGAIN
+            revents = linux_files.wait_ready(calls.call, [(description, select.POLLIN)], timeout_ms)
+            if revents is None:
+                return -EINTR
+            if not revents[0]:
+                return -EAGAIN
+
+    def write(self, calls, description, data):
+        return self.send(calls, description, data, 0, ())
+
+    def read(self, calls, description, total):
+        result = self.recv(calls, description, total, 0)
+        if isinstance(result, int):
+            return result
+        data, _, _, rights = result
+        for d in rights:
+            d.put()
+        return data
+
+    def shutdown(self, how):
+        with self.lock:
+            if how in (socket.SHUT_RD, socket.SHUT_RDWR):
+                self.shut_rd = True
+            if how in (socket.SHUT_WR, socket.SHUT_RDWR):
+                self.shut_wr = True
+            mine, peer_desc = self.description, self.peer.description
+        if mine is not None:
+            mine.notify()
+        if peer_desc is not None:
+            peer_desc.notify()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            dropped = list(self.queue)
+            self.queue.clear()
+            peer_desc = self.peer.description
+        for _, rights in dropped:
+            for d in rights:
+                d.put()
+        if peer_desc is not None:
+            peer_desc.notify()
 
 
 def info(description):
@@ -460,6 +566,8 @@ def socketpair(calls, domain, kind, protocol, address):
     try:
         ends = socket.socketpair(socket.AF_UNIX, HOST_TYPES[kind])
     except OSError as error:
+        if kind == SOCK_SEQPACKET:
+            return seqpacket_pair(calls, flags, address)
         return failed(error)
     fds = []
     cred = caller_cred(calls)
@@ -468,6 +576,32 @@ def socketpair(calls, domain, kind, protocol, address):
         net.peercred = cred
         fd = new_socket(calls, end, net, flags)
         if fd < 0:
+            for installed in fds:
+                calls.files.close(installed)
+            return fd
+        fds.append(fd)
+    if not linux_files.memory.write(calls.root, address, struct.pack("<ii", *fds)):
+        for fd in fds:
+            calls.files.close(fd)
+        return -EFAULT
+    return 0
+
+
+def seqpacket_pair(calls, flags, address):
+    lock = threading.Lock()
+    a, b = SeqPacket(lock), SeqPacket(lock)
+    a.peer, b.peer = b, a
+    fds = []
+    cred = caller_cred(calls)
+    for end in (a, b):
+        description = Description(-1, O_RDWR | (flags & SOCK_NONBLOCK), None, False, anon=end)
+        end.description = description
+        net = Socket(AF_UNIX, SOCK_SEQPACKET, 0)
+        net.peercred = cred
+        description.net = net
+        fd = calls.files.install(description, bool(flags & SOCK_CLOEXEC))
+        if fd < 0:
+            description.put()
             for installed in fds:
                 calls.files.close(installed)
             return fd
@@ -695,6 +829,11 @@ def send(calls, fd, pieces, flags, address=0, address_length=0, rights=()):
             if isinstance(data, int):
                 return data
             return description.anon.handle_request(data, calls.call.tgid, description)
+        if isinstance(description.anon, SeqPacket):
+            data = calls.gather(pieces)
+            if isinstance(data, int):
+                return data
+            return description.anon.send(calls, description, data, flags, rights)
         where = None
         if address:
             raw = read_address(calls, address, address_length)
@@ -750,6 +889,15 @@ def receive(calls, fd, pieces, flags):
                 return res
             data, real = res
             return data, real, 0, (AF_NETLINK, SOCKADDR_NL.pack(AF_NETLINK, 0, 0, 0)), [], net
+        if isinstance(description.anon, SeqPacket):
+            total = min(sum(length for _, length in pieces), linux_files.IO_LIMIT)
+            if total and not linux_files.memory.writable(calls.root, pieces, total):
+                return -EFAULT
+            res = description.anon.recv(calls, description, total, flags)
+            if isinstance(res, int):
+                return res
+            data, real, mflags, received = res
+            return data, real, mflags, (socket.AF_UNIX, ""), received, net
         total = min(sum(length for _, length in pieces), linux_files.IO_LIMIT)
         if total and not linux_files.memory.writable(calls.root, pieces, total):
             return -EFAULT
@@ -1017,6 +1165,9 @@ def shutdown(calls, fd, how):
         net, denied = checked(description)
         if denied:
             return denied
+        if isinstance(description.anon, SeqPacket):
+            description.anon.shutdown(how)
+            return 0
         try:
             on_socket(description.host, lambda s: s.shutdown(how))
         except OSError as error:
@@ -1047,6 +1198,9 @@ def getpeername(calls, fd, address, length_address):
         net, denied = checked(description)
         if denied:
             return denied
+        if isinstance(description.anon, SeqPacket):
+            data = unix_address(net.peer or b"")
+            return put_address(calls, address, length_address, data) if length_address else -EFAULT
         try:
             peer = on_socket(description.host, lambda s: s.getpeername())
         except OSError as error:
@@ -1093,6 +1247,8 @@ def setsockopt(calls, fd, level, option, address, length):
             raw = linux_files.memory.read(calls.root, address, LINGER.size)
             if raw is None:
                 return -EFAULT
+            if isinstance(description.anon, SeqPacket):
+                return 0
             try:
                 on_socket(description.host, lambda s: s.setsockopt(socket.SOL_SOCKET, HOST_SO_LINGER_SEC, raw))
             except OSError as error:
@@ -1106,7 +1262,7 @@ def setsockopt(calls, fd, level, option, address, length):
         if raw is None:
             return -EFAULT
         value = struct.unpack("<i", raw)[0]
-        if key in KEPT_OPTIONS:
+        if key in KEPT_OPTIONS or isinstance(description.anon, SeqPacket):
             net.kept[key] = value
             return 0
         if option in (SO_SNDBUF, SO_RCVBUF, SO_SNDBUFFORCE, SO_RCVBUFFORCE) and level == SOL_SOCKET:
@@ -1137,19 +1293,25 @@ def getsockopt(calls, fd, level, option, address, length_address):
             elif key == (SOL_SOCKET, SO_PROTOCOL):
                 value = struct.pack("<i", net.protocol)
             elif key == (SOL_SOCKET, SO_ERROR):
-                error = on_socket(description.host, lambda s: s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
-                value = struct.pack("<i", -failed(OSError(error, "")) if error else 0)
+                if isinstance(description.anon, SeqPacket):
+                    value = struct.pack("<i", 0)
+                else:
+                    error = on_socket(description.host, lambda s: s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
+                    value = struct.pack("<i", -failed(OSError(error, "")) if error else 0)
             elif key in ((SOL_SOCKET, SO_RCVTIMEO), (SOL_SOCKET, SO_SNDTIMEO)):
                 seconds = net.timeouts[select.POLLIN if option == SO_RCVTIMEO else select.POLLOUT] or 0
                 value = TIMEVAL.pack(int(seconds), round(seconds % 1 * 1_000_000))
             elif key == (SOL_SOCKET, SO_LINGER):
-                value = on_socket(description.host,
-                                  lambda s: s.getsockopt(socket.SOL_SOCKET, HOST_SO_LINGER_SEC, LINGER.size))
+                if isinstance(description.anon, SeqPacket):
+                    value = LINGER.pack(0, 0)
+                else:
+                    value = on_socket(description.host,
+                                      lambda s: s.getsockopt(socket.SOL_SOCKET, HOST_SO_LINGER_SEC, LINGER.size))
             elif key == (SOL_SOCKET, SO_PEERCRED):
                 if net.domain != AF_UNIX:
                     return -ENOPROTOOPT
                 value = UCRED.pack(*(net.peercred or (0, 0xFFFFFFFF, 0xFFFFFFFF)))
-            elif key in KEPT_OPTIONS:
+            elif key in KEPT_OPTIONS or (isinstance(description.anon, SeqPacket) and key in HOST_OPTIONS):
                 value = struct.pack("<i", net.kept.get(key, 0))
             elif key in HOST_OPTIONS:
                 number = on_socket(description.host, lambda s: s.getsockopt(*HOST_OPTIONS[key]))
