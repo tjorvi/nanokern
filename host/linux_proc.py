@@ -1,0 +1,454 @@
+"""/proc: a read-only tree the service generates from its own records.
+
+Nothing here touches the root directory. linux_files asks lookup() for any
+path under /proc, opens a file as an unlinked host copy of its contents
+taken at open, and lists or stats directories and links from the nodes.
+Per-process files describe the service's thread groups. System-wide files
+describe the VM: one CPU, the host memory window as memory, and uptime since
+the service started. Times the service does not measure, such as CPU time,
+read as zero.
+"""
+import os
+import stat
+import threading
+import time
+import types
+import uuid
+import zlib
+
+import linux_files
+
+service = None  # The linux_service module, set when it starts serving.
+caller = threading.local()  # .call: the call this worker thread is handling.
+
+DIR, FILE, LINK = stat.S_IFDIR | 0o555, stat.S_IFREG | 0o444, stat.S_IFLNK | 0o777
+PROC_DEV = 22  # Device 0:22, as an anonymous superblock.
+HZ = 100
+BOOT_WALL = time.time()
+BOOT_ID = str(uuid.uuid4())
+HOSTNAME, RELEASE, VERSION = "nano", "6.1.0-nano", "#1 Nano"
+
+# Feature names for the HWCAP bits linux_exec reports, lowest bit first.
+HWCAP_NAMES = ["fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp",
+               "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma", "lrcpc", "dcpop", "sha3", "sm3", "sm4",
+               "asimddp", "sha512", "sve", "asimdfhm"]
+LIMIT_NAMES = [("Max cpu time", "seconds"), ("Max file size", "bytes"), ("Max data size", "bytes"),
+               ("Max stack size", "bytes"), ("Max core file size", "bytes"), ("Max resident set", "bytes"),
+               ("Max processes", "processes"), ("Max open files", "files"), ("Max locked memory", "bytes"),
+               ("Max address space", "bytes"), ("Max file locks", "locks"), ("Max pending signals", "signals"),
+               ("Max msgqueue size", "bytes"), ("Max nice priority", ""), ("Max realtime priority", ""),
+               ("Max realtime timeout", "us")]
+MOUNTS = "/dev/root / ext4 rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\n"
+MOUNTINFO = ("1 0 0:1 / / rw - ext4 /dev/root rw\n"
+             "2 1 0:22 / /proc rw,nosuid,nodev,noexec - proc proc rw\n")
+
+
+class Node:
+    """A directory (children: name -> factory), a file (content: bytes
+    factory), or a link (target as readlink shows it, path to follow or None,
+    and description for a descriptor's link, which reopens it)."""
+
+    def __init__(self, parts, mode, children=None, content=None, target=None, path=None, description=None):
+        self.parts, self.mode = parts, mode
+        self.children, self.content = children, content
+        self.target, self.path, self.description = target, path, description
+
+    @property
+    def kind(self):
+        return {DIR: "dir", FILE: "file", LINK: "link"}[self.mode]
+
+    def ino(self, parts=None):
+        return zlib.crc32("/".join(parts or self.parts).encode()) | 1 << 32
+
+    def stat(self):
+        now = time.time_ns()
+        size = len(self.target.encode()) if self.mode == LINK else 0
+        return types.SimpleNamespace(
+            st_dev=PROC_DEV, st_ino=self.ino(), st_mode=self.mode, st_nlink=2 if self.mode == DIR else 1,
+            st_rdev=0, st_size=size, st_blksize=1024, st_blocks=0,
+            st_atime_ns=now, st_mtime_ns=now, st_ctime_ns=now)
+
+    def listing(self):
+        """(inode, d_type, name) for ".", "..", and each child."""
+        kinds = {DIR: 4, FILE: 8, LINK: 10}
+        entries = [(self.ino(), 4, b"."), (self.ino(self.parts[:-1] or ["proc"]), 4, b"..")]
+        for name in self.children():
+            node = child(self, name)
+            if node is not None:
+                entries.append((node.ino(), kinds[node.mode], name.encode()))
+        return entries
+
+
+def child(node, name):
+    factory = node.children().get(name)
+    return factory(node.parts + [name]) if factory else None
+
+
+def lookup(parts):
+    """The node at parts (which start with "proc"), or None."""
+    node = Node(["proc"], DIR, children=top)
+    for name in parts[1:]:
+        if node.mode != DIR:
+            return None
+        node = child(node, name)
+        if node is None:
+            return None
+    return node
+
+
+def text(function):
+    """A file factory whose contents are function()'s text."""
+    return lambda parts: Node(parts, FILE, content=lambda: function().encode())
+
+
+def link(target, path=None):
+    return lambda parts: Node(parts, LINK, target=target, path=target if path is None else path)
+
+
+def directory(children):
+    return lambda parts: Node(parts, DIR, children=lambda: children)
+
+
+# Process records, read under the service's locks.
+
+def caller_ids():
+    call = getattr(caller, "call", None)
+    return (call.tgid, call.tid) if call else (0, 0)
+
+
+def process(pid):
+    """(group, thread ID) for a live PID or thread ID, or None."""
+    with service.records_lock:
+        group = service.groups.get(pid)
+        if group is not None:
+            return group, pid
+        thread = service.threads.get(pid)
+        if thread is not None and thread.group.status is None and thread.group.tgid in service.groups:
+            return thread.group, pid
+    return None
+
+
+def members(group):
+    with service.records_lock:
+        return sorted((tid, thread) for tid, thread in service.threads.items() if thread.group is group)
+
+
+def thread_of(group, tid):
+    with service.records_lock:
+        thread = service.threads.get(tid)
+        return thread if thread is not None and thread.group is group else None
+
+
+def state(thread):
+    """R while running or handling the caller's call, S while in another call."""
+    if thread is None:
+        return "Z", "zombie"
+    call = thread.call
+    if call is None or call.done or call is getattr(caller, "call", None):
+        return "R", "running"
+    return "S", "sleeping"
+
+
+class Memory:
+    """Sizes of a process's address space, in bytes, and its map lines."""
+
+    def __init__(self, group):
+        with group.lock:
+            space = group.space
+            areas = [tuple(area) for area in space.areas]
+            stack_low = space.stack_low
+        page = service.PAGE
+        rows = []
+        self.size = self.rss = self.text = self.data = self.anon = 0
+        for start, end, flags, path in group.images:
+            perms = ("r" if flags & 4 else "-") + ("w" if flags & 2 else "-") + ("x" if flags & 1 else "-") + "p"
+            rows.append((start, end, perms, path))
+            self.size += end - start
+            self.rss += end - start
+            if flags & 1:
+                self.text += end - start
+            else:
+                self.data += end - start
+        for start, end, prot, backed, kind, name in areas:
+            perms = ("r" if prot & 1 else "-") + ("w" if prot & 2 else "-") + ("x" if prot & 4 else "-")
+            perms += "s" if kind == service.FILE_SHARED else "p"
+            rows.append((start, end, perms, name))
+            self.size += end - start
+            if backed:
+                self.rss += end - start
+                if kind == service.ANONYMOUS:
+                    self.anon += end - start
+                    self.data += end - start
+        rows.append((service.TRAMPOLINE, service.TRAMPOLINE + page, "r-xp", "[vdso]"))
+        rows.append((stack_low, service.STACK_TOP, "rw-p", "[stack]"))
+        self.stack = service.STACK_TOP - stack_low
+        self.size += page + self.stack
+        self.rss += page + self.stack
+        self.anon += self.stack
+        self.rows = sorted(rows)
+
+    def maps(self):
+        lines = []
+        for start, end, perms, name in self.rows:
+            head = f"{start:08x}-{end:08x} {perms} 00000000 00:00 0"
+            lines.append(f"{head:<72} {name}".rstrip() if name else head)
+        return "".join(line + "\n" for line in lines)
+
+
+def signal_sets(group, thread):
+    """(pending, shared pending, blocked, ignored, caught) as bit masks."""
+    with service.records_lock:
+        ignored = caught = 0
+        for sig, action in group.actions.items():
+            handler = service.SIGACTION.unpack(action)[0]
+            if handler == service.SIG_IGN:
+                ignored |= service.bit(sig)
+            elif handler != service.SIG_DFL:
+                caught |= service.bit(sig)
+        pending = thread.signals.pending if thread else 0
+        blocked = thread.signals.mask if thread else 0
+        return pending, group.pending, blocked, ignored, caught
+
+
+def comm(group, tid):
+    thread = thread_of(group, tid) or thread_of(group, group.tgid)
+    return os.fsdecode(thread.name) if thread else ""
+
+
+def stat_line(group, tid):
+    thread = thread_of(group, tid)
+    used = Memory(group)
+    pending, shared, blocked, ignored, caught = signal_sets(group, thread)
+    started = (group.start - service.BOOT) // (1_000_000_000 // HZ)
+    fields = [tid, f"({comm(group, tid)})", state(thread)[0], group.parent, group.pgid, group.sid, 0, -1,
+              0x400040, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, len(members(group)), 0, started, used.size,
+              used.rss // service.PAGE, group.limits[5][0], 0, 0, 0, 0, 0, pending | shared, blocked,
+              ignored, caught, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, service.BRK_BASE, 0, 0, 0, 0, 0]
+    return " ".join(map(str, fields)) + "\n"
+
+
+def statm(group):
+    used = Memory(group)
+    pages = [used.size, used.rss, 0, used.text, 0, used.data + used.stack, 0]
+    return " ".join(str(n // service.PAGE) for n in pages) + "\n"
+
+
+def status(group, tid):
+    thread = thread_of(group, tid)
+    used = Memory(group)
+    pending, shared, blocked, ignored, caught = signal_sets(group, thread)
+    letter, word = state(thread)
+    with group.files.lock:
+        fds = max(group.files.table, default=0) + 1
+        umask = group.files.umask
+
+    def kb(n):
+        return f"{n // 1024:8d} kB"
+    rows = [("Name", comm(group, tid)), ("Umask", f"{umask:04o}"), ("State", f"{letter} ({word})"),
+            ("Tgid", group.tgid), ("Ngid", 0), ("Pid", tid), ("PPid", group.parent), ("TracerPid", 0),
+            ("Uid", "0\t0\t0\t0"), ("Gid", "0\t0\t0\t0"), ("FDSize", max(64, (fds + 63) // 64 * 64)),
+            ("Groups", ""), ("VmPeak", kb(used.size)), ("VmSize", kb(used.size)), ("VmLck", kb(0)),
+            ("VmPin", kb(0)), ("VmHWM", kb(used.rss)), ("VmRSS", kb(used.rss)), ("RssAnon", kb(used.anon)),
+            ("RssFile", kb(used.rss - used.anon)), ("RssShmem", kb(0)), ("VmData", kb(used.data)),
+            ("VmStk", kb(used.stack)), ("VmExe", kb(used.text)), ("VmLib", kb(0)), ("VmPTE", kb(0)),
+            ("VmSwap", kb(0)), ("Threads", len(members(group))),
+            ("SigQ", f"0/{group.limits[11][0]}"), ("SigPnd", f"{pending:016x}"), ("ShdPnd", f"{shared:016x}"),
+            ("SigBlk", f"{blocked:016x}"), ("SigIgn", f"{ignored:016x}"), ("SigCgt", f"{caught:016x}"),
+            ("CapInh", "0" * 16), ("CapPrm", "000001ffffffffff"), ("CapEff", "000001ffffffffff"),
+            ("CapBnd", "000001ffffffffff"), ("CapAmb", "0" * 16),
+            ("NoNewPrivs", int(bool(thread and thread.no_new_privs))), ("Seccomp", 0),
+            ("Cpus_allowed", 1), ("Cpus_allowed_list", 0), ("Mems_allowed", 1), ("Mems_allowed_list", 0),
+            ("voluntary_ctxt_switches", 0), ("nonvoluntary_ctxt_switches", 0)]
+    return "".join(f"{name}:\t{value}\n" for name, value in rows)
+
+
+def limits(group):
+    def shown(value):
+        return "unlimited" if value == service.RLIM_INFINITY else str(value)
+    with service.records_lock:
+        values = dict(group.limits)
+    lines = [f"{'Limit':<25} {'Soft Limit':<20} {'Hard Limit':<20} {'Units':<10}"]
+    for resource, (name, units) in enumerate(LIMIT_NAMES):
+        soft, hard = values[resource]
+        lines.append(f"{name:<25} {shown(soft):<20} {shown(hard):<20} {units:<10}")
+    return "".join(line.rstrip() + "\n" for line in lines)
+
+
+def fd_target(description):
+    """(what readlink shows, guest path to follow or None)."""
+    if description.path is not None:
+        return description.path, description.path
+    try:
+        info = os.fstat(description.host)
+    except OSError:
+        return "anon_inode:[file]", None
+    if stat.S_ISFIFO(info.st_mode):
+        return f"pipe:[{info.st_ino}]", None
+    if stat.S_ISSOCK(info.st_mode):
+        return f"socket:[{info.st_ino}]", None
+    if stat.S_ISCHR(info.st_mode):
+        for name in linux_files.DEVICES:
+            if linux_files.HOST_DEVICES.get(name) == info.st_rdev:
+                return f"/dev/{name}", None
+        return "/dev/console", None
+    return "anon_inode:[file]", None
+
+
+def descriptors(group):
+    with group.files.lock:
+        return {fd: description for fd, (description, _) in group.files.table.items()}
+
+
+def fd_link(group, fd):
+    def make(parts):
+        description = descriptors(group).get(fd)
+        if description is None:
+            return None
+        target, path = fd_target(description)
+        return Node(parts, LINK, target=target, path=path, description=description)
+    return make
+
+
+def fdinfo(group, fd):
+    def contents():
+        description = descriptors(group).get(fd)
+        if description is None:
+            return ""
+        try:
+            position = os.lseek(description.host, 0, os.SEEK_CUR)
+        except OSError:
+            position = 0
+        with group.files.lock:
+            cloexec = group.files.table.get(fd, [None, False])[1]
+        flags = description.flags | (0o2000000 if cloexec else 0)
+        return f"pos:\t{position}\nflags:\t{flags:07o}\nmnt_id:\t1\n"
+    return text(contents)
+
+
+def strings(items):
+    return lambda parts: Node(parts, FILE, content=lambda: b"".join(item + b"\0" for item in items))
+
+
+def thread_files(group, tid):
+    """A process's or thread's own directory."""
+    def children():
+        return {
+            "cmdline": strings(group.argv), "environ": strings(group.envp),
+            "comm": text(lambda: comm(group, tid) + "\n"), "stat": text(lambda: stat_line(group, tid)),
+            "statm": text(lambda: statm(group)), "status": text(lambda: status(group, tid)),
+            "limits": text(lambda: limits(group)), "maps": text(lambda: Memory(group).maps()),
+            "mounts": text(lambda: MOUNTS), "mountinfo": text(lambda: MOUNTINFO),
+            "cgroup": text(lambda: "0::/\n"),
+            "exe": link(group.exe), "cwd": link(group.files.cwd), "root": link("/"),
+            "fd": lambda parts: Node(parts, DIR, children=lambda: {
+                str(fd): fd_link(group, fd) for fd in sorted(descriptors(group))}),
+            "fdinfo": lambda parts: Node(parts, DIR, children=lambda: {
+                str(fd): fdinfo(group, fd) for fd in sorted(descriptors(group))}),
+            "task": lambda parts: Node(parts, DIR, children=lambda: {
+                str(t): lambda p, t=t: Node(p, DIR, children=thread_files(group, t))
+                for t, _ in members(group)}),
+        }
+    return children
+
+
+def pid_dir(pid):
+    def make(parts):
+        found = process(pid)
+        if found is None:
+            return None
+        group, tid = found
+        return Node(parts, DIR, children=thread_files(group, tid))
+    return make
+
+
+# System-wide files.
+
+def uptime_seconds():
+    return (time.monotonic_ns() - service.BOOT) / 1e9
+
+
+def used_memory():
+    with service.records_lock:
+        groups = list(service.groups.values())
+    return sum(Memory(group).rss for group in groups)
+
+
+def meminfo():
+    total = service.WINDOW_SIZE // 1024
+    free = max(0, total - used_memory() // 1024)
+    rows = [("MemTotal", total), ("MemFree", free), ("MemAvailable", free), ("Buffers", 0), ("Cached", 0),
+            ("SwapCached", 0), ("Active", 0), ("Inactive", 0), ("SwapTotal", 0), ("SwapFree", 0),
+            ("Dirty", 0), ("Shmem", 0), ("Slab", 0), ("CommitLimit", total), ("Committed_AS", total - free)]
+    return "".join(f"{name + ':':<16}{value:>8} kB\n" for name, value in rows)
+
+
+def loadavg():
+    with service.records_lock:
+        count, last = len(service.threads), max(service.threads, default=0)
+    return f"0.00 0.00 0.00 1/{count} {last}\n"
+
+
+def system_stat():
+    idle = int(uptime_seconds() * HZ)
+    cpu = f"0 0 0 {idle} 0 0 0 0 0 0"
+    with service.records_lock:
+        last = max(service.threads, default=0)
+    return (f"cpu  {cpu}\ncpu0 {cpu}\nintr 0\nctxt 0\nbtime {int(BOOT_WALL)}\n"
+            f"processes {last}\nprocs_running 1\nprocs_blocked 0\nsoftirq 0\n")
+
+
+def cpuinfo():
+    features = " ".join(name for bit, name in enumerate(HWCAP_NAMES) if service.linux_exec.HWCAP >> bit & 1)
+    return (f"processor\t: 0\nBogoMIPS\t: 48.00\nFeatures\t: {features}\nCPU implementer\t: 0x61\n"
+            "CPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\nCPU revision\t: 0\n\n")
+
+
+def top():
+    me, thread = caller_ids()
+    with service.records_lock:
+        pids = sorted(service.groups)
+    children = {str(pid): pid_dir(pid) for pid in pids}
+    children.update({
+        "self": link(str(me)), "thread-self": link(f"{me}/task/{thread}"),
+        "meminfo": text(meminfo), "uptime": text(lambda: f"{uptime_seconds():.2f} 0.00\n"),
+        "loadavg": text(loadavg), "stat": text(system_stat), "cpuinfo": text(cpuinfo),
+        "version": text(lambda: f"Linux version {RELEASE} (nano@{HOSTNAME}) {VERSION}\n"),
+        "filesystems": text(lambda: "\text4\nnodev\tproc\n"), "mounts": link("self/mounts"),
+        "sys": directory({
+            "kernel": directory({
+                "hostname": text(lambda: HOSTNAME + "\n"), "osrelease": text(lambda: RELEASE + "\n"),
+                "ostype": text(lambda: "Linux\n"), "version": text(lambda: VERSION + "\n"),
+                "pid_max": text(lambda: "32768\n"),
+                "random": directory({"boot_id": text(lambda: BOOT_ID + "\n"),
+                                     "uuid": text(lambda: str(uuid.uuid4()) + "\n")}),
+            }),
+            "vm": directory({"overcommit_memory": text(lambda: "0\n")}),
+        }),
+    })
+
+    def lookup_any(name):
+        # Threads have directories too, though only processes are listed.
+        if name.isdigit() and name not in children and process(int(name)):
+            return pid_dir(int(name))
+        return None
+    return Children(children, lookup_any)
+
+
+class Children(dict):
+    """A directory's listed children, plus unlisted ones found by name."""
+
+    def __init__(self, listed, extra):
+        super().__init__(listed)
+        self.extra = extra
+
+    def get(self, name, default=None):
+        found = super().get(name)
+        return found if found is not None else self.extra(name) or default
+
+
+def inside(parts):
+    return bool(parts) and parts[0] == "proc"
+
+
+# struct statfs for /proc: PROC_SUPER_MAGIC, ST_VALID | ST_NOSUID | ST_NODEV | ST_NOEXEC.
+PROC_STATFS = (0x9FA0, 4096, 0, 0, 0, 0, 0, 0, 0, 255, 4096, 0x2E)

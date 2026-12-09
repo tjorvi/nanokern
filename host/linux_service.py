@@ -8,11 +8,13 @@ import os
 import select
 import socket
 import struct
+import sys
 import threading
 import time
 
 import linux_exec
 import linux_files
+import linux_proc
 
 # Linux errno values. Python's errno module has the host's, which differ
 # (ENOSYS is 78 on macOS).
@@ -211,7 +213,8 @@ def page_flags(prot):
 
 class AddressSpace:
     """Areas a process created with mmap, as sorted [start, end, prot, backed,
-    kind], kind being ANONYMOUS, FILE_PRIVATE, or FILE_SHARED.
+    kind, name], kind being ANONYMOUS, FILE_PRIVATE, or FILE_SHARED, and name
+    what /proc's maps shows: a mapped file's guest path, [heap], or nothing.
 
     An unbacked area (anonymous and PROT_NONE since creation) has no pages;
     the first mprotect that grants access maps fresh ones. A file mapping is
@@ -254,7 +257,7 @@ class AddressSpace:
         if new > old:
             if new > AREA_TOP or any(a < new and b > old for a, b, *_ in self.areas):
                 return self.brk_end
-            self.insert(old, new, PROT_READ | PROT_WRITE, True, ANONYMOUS)
+            self.insert(old, new, PROT_READ | PROT_WRITE, True, ANONYMOUS, "[heap]")
             self.emit(MAP, old, new, PROT_READ | PROT_WRITE)
         elif new < old:
             self.carve(new, old)
@@ -278,8 +281,8 @@ class AddressSpace:
         self.areas = sorted(kept)
         return removed
 
-    def insert(self, start, end, prot, backed, kind):
-        bisect.insort(self.areas, [start, end, prot, backed, kind])
+    def insert(self, start, end, prot, backed, kind, name=""):
+        bisect.insort(self.areas, [start, end, prot, backed, kind, name])
 
     def emit(self, kind, start, end, prot=0):
         self.ops.append((kind, page_flags(prot), start, (end - start) // PAGE))
@@ -299,9 +302,10 @@ class AddressSpace:
             top = min(top, a)
         return top - length if top - length >= MMAP_BASE else None
 
-    def mmap(self, addr, length, prot, flags, data=None):
+    def mmap(self, addr, length, prot, flags, data=None, name=""):
         """data is a file mapping's bytes from its offset, which may be
-        shorter than the mapping; the rest reads as zero."""
+        shorter than the mapping; the rest reads as zero. name is the file's
+        guest path."""
         if length == 0 or flags & 3 not in (MAP_SHARED, MAP_PRIVATE) or prot & ~7:
             return -EINVAL
         length = (length + PAGE - 1) & ~(PAGE - 1)
@@ -322,7 +326,7 @@ class AddressSpace:
                 return -ENOMEM
         backed = prot != 0 or data is not None
         kind = ANONYMOUS if data is None else FILE_SHARED if flags & 3 == MAP_SHARED else FILE_PRIVATE
-        self.insert(addr, addr + length, prot, backed, kind)
+        self.insert(addr, addr + length, prot, backed, kind, name)
         if data is not None:
             self.ops.append((LOAD, page_flags(prot), addr, length // PAGE, 0, data[:length]))
         elif backed:
@@ -342,18 +346,18 @@ class AddressSpace:
             return -EINVAL
         end = addr + ((length + PAGE - 1) & ~(PAGE - 1))
         if prot & PROT_WRITE and any(a < end and b > addr and kind == FILE_SHARED
-                                     for a, b, _, _, kind in self.areas):
+                                     for a, b, _, _, kind, _ in self.areas):
             return -EACCES
         pieces = self.carve(addr, end)
         covered = 0
-        for a, b, _, backed, kind in pieces:
+        for a, b, _, backed, kind, name in pieces:
             covered += b - a
             if backed:
                 self.emit(PROTECT, a, b, prot)
             elif prot:
                 self.emit(MAP, a, b, prot)
                 backed = True
-            self.insert(a, b, prot, backed, kind)
+            self.insert(a, b, prot, backed, kind, name)
         if covered < end - addr:
             # Image pages (or nothing) outside listed areas.
             self.emit(PROTECT, addr, end, prot)
@@ -366,14 +370,14 @@ class AddressSpace:
             # Private anonymous pages read back as zero afterwards. File
             # pages keep their contents, where Linux would reread the file.
             end = addr + ((length + PAGE - 1) & ~(PAGE - 1))
-            for a, b, prot, backed, kind in self.carve(addr, end):
+            for a, b, prot, backed, kind, name in self.carve(addr, end):
                 if backed and kind == ANONYMOUS:
                     self.emit(UNMAP, a, b)
                     if prot:
                         self.emit(MAP, a, b, prot)
                     else:
                         backed = False
-                self.insert(a, b, prot, backed, kind)
+                self.insert(a, b, prot, backed, kind, name)
         return 0
 
 
@@ -687,6 +691,7 @@ class Group:
             self.files = linux_files.Files(standard)
             self.parent, self.pgid, self.sid = 0, tgid, tgid
             self.limits = dict(DEFAULT_LIMITS)
+            self.exe, self.argv, self.envp, self.images = "/", [], [], []
         else:
             with parent.lock, records_lock:
                 self.space = parent.space.copy()
@@ -694,6 +699,8 @@ class Group:
             self.files = parent.files.fork()
             self.parent, self.pgid, self.sid = parent.tgid, parent.pgid, parent.sid
             self.limits = dict(parent.limits)
+            self.exe, self.argv, self.envp, self.images = parent.exe, parent.argv, parent.envp, parent.images
+        self.start = time.monotonic_ns()
         self.children = {}  # pid -> Group, kept after exit until reaped
         self.waiters = []   # pending wait4 calls
         self.status = None  # wait status once the process has exited
@@ -1174,9 +1181,9 @@ def execve(call, thread):
     envp = linux_exec.strings(memory, call.root, call.args[2])
     if isinstance(envp, int):
         return envp
-    ops = linux_exec.prepare(group.files.cwd, os.fsencode(path), argv, envp)
-    if isinstance(ops, int):
-        return ops
+    program = linux_exec.prepare(group.files.cwd, os.fsencode(path), argv, envp)
+    if isinstance(program, int):
+        return program
     # Past this point the old program is gone, as on Linux. The kernel ends
     # the group's other threads.
     with records_lock:
@@ -1193,7 +1200,8 @@ def execve(call, thread):
         thread.clear_child_tid = 0
         thread.name = os.fsencode(path).rsplit(b"/", 1)[-1][:15]
         group.dumpable = 1
-        call.reply(0, ops)
+        record(group, program)
+        call.reply(0, program.ops)
     return None
 
 
@@ -1490,11 +1498,12 @@ def getrusage(call):
 
 def sysinfo(call):
     """sysinfo (179): uptime since the service started and the host window
-    as memory. Free memory is not tracked, so it reads as the total."""
+    as memory, free but for the pages processes have mapped."""
     with records_lock:
         count = len(threads)
     uptime = (time.monotonic_ns() - BOOT) // 1_000_000_000
-    out = SYSINFO.pack(uptime, 0, 0, 0, WINDOW_SIZE, WINDOW_SIZE, 0, 0, 0, 0, min(count, 0xFFFF), 0, 0, 1)
+    free = max(0, WINDOW_SIZE - linux_proc.used_memory())
+    out = SYSINFO.pack(uptime, 0, 0, 0, WINDOW_SIZE, free, 0, 0, 0, 0, min(count, 0xFFFF), 0, 0, 1)
     return 0 if memory.write(call.root, call.args[0], out) else -EFAULT
 
 
@@ -1654,7 +1663,11 @@ def map_call(call, space, files, args):
         return -EINVAL
     data = linux_files.Calls(call, files).map_source(
         fd, offset, (length + PAGE - 1) & ~(PAGE - 1), prot, flags & 3 == MAP_SHARED)
-    return data if isinstance(data, int) else space.mmap(addr, length, prot, flags, data)
+    if isinstance(data, int):
+        return data
+    with linux_files.described(files, fd) as description:
+        name = description.path or "" if description else ""
+    return space.mmap(addr, length, prot, flags, data, name)
 
 
 class Call:
@@ -1725,20 +1738,26 @@ def load_catalog(channel):
     return ""
 
 
+def record(group, program):
+    """Keeps what /proc reports about a group's new program."""
+    group.exe, group.argv, group.envp, group.images = program.exe, program.argv, program.envp, program.images
+
+
 def start(call):
     """The first check from a Linux app the kernel launched: x0 and x1 name
     its catalog entry in guest RAM. The reply execs the app's file."""
     name = memory.physical(call.args[0], call.args[1])
     app = catalog.get(name)
-    ops = linux_exec.launch(*app) if app else -ENOEXEC
+    program = linux_exec.launch(*app) if app else -ENOEXEC
     thread = thread_for(call)
     thread.name = (name or b"")[:15]
     # A launch is not a syscall, so it stays out of the trace.
-    if isinstance(ops, int):
+    if isinstance(program, int):
         # The file changed since startup.
         call.reply(0, [(KILL, 0, SIGKILL, 0)], trace=False)
     else:
-        call.reply(0, ops, trace=False)
+        record(thread.group, program)
+        call.reply(0, program.ops, trace=False)
 
 
 def grow_for_call(call, thread):
@@ -1765,6 +1784,7 @@ def serve(channel):
     if len(fds) != 3:
         raise RuntimeError("expected guest RAM, host memory, and stdin descriptors")
     memory = linux_files.memory = GuestMemory(*fds[:2])
+    linux_proc.service = sys.modules[__name__]
     linux_files.block = block_poll
     standard.extend(linux_files.standard_descriptions(fds[2]))
     if os.environ.get("NANO_ROOT"):
@@ -1787,6 +1807,7 @@ def serve(channel):
             thread = thread_for(call)
             with records_lock:
                 thread.call = call
+            linux_proc.caller.call = call
             if call.number < CHECK and grow_for_call(call, thread):
                 return
             result = dispatch(call)

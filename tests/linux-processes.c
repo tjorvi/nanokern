@@ -2,6 +2,7 @@
 // prepares: /bin/procs (this program), /script (#!/bin/procs script-arg),
 // and /notexec (no execute bit).
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -14,6 +15,8 @@
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/sysinfo.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -140,6 +143,138 @@ static int exec_child(void) {
     return 7;
 }
 
+static ssize_t read_file(const char *path, char *buf, size_t size) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    size_t total = 0;
+    ssize_t n;
+    while (total + 1 < size && (n = read(fd, buf + total, size - 1 - total)) > 0) total += n;
+    close(fd);
+    buf[total] = 0;
+    return total;
+}
+
+static int link_is(const char *path, const char *want) {
+    char target[256];
+    ssize_t n = readlink(path, target, sizeof target);
+    return n == (ssize_t)strlen(want) && !memcmp(target, want, n);
+}
+
+static char proc_state(pid_t pid, pid_t *ppid) {
+    char path[64], buf[512], state = 0;
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    if (read_file(path, buf, sizeof buf) <= 0) return 0;
+    char *close_paren = strrchr(buf, ')');
+    return close_paren && sscanf(close_paren + 1, " %c %d", &state, ppid) == 2 ? state : 0;
+}
+
+// /proc, which the service generates. Runs after prctl names the thread.
+static void proc_checks(int argc, char **argv) {
+    static char buf[16384];
+    char path[64], want[64];
+    pid_t self = getpid();
+    ssize_t n;
+
+    snprintf(want, sizeof want, "%d", self);
+    CHECK(link_is("/proc/self", want));
+    CHECK(link_is("/proc/self/exe", "/bin/procs"));
+    CHECK(link_is("/proc/self/cwd", "/"));
+    struct stat st;
+    CHECK(lstat("/proc/self/exe", &st) == 0 && S_ISLNK(st.st_mode));
+    CHECK(stat("/proc/self/exe", &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0);
+    CHECK(stat("/proc/self/status", &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0444);
+    CHECK(stat("/proc/self/fd", &st) == 0 && S_ISDIR(st.st_mode));
+
+    size_t expected = 0;
+    for (int i = 0; i < argc; i++) expected += strlen(argv[i]) + 1;
+    n = read_file("/proc/self/cmdline", buf, sizeof buf);
+    CHECK(n == (ssize_t)expected && !strcmp(buf, argv[0]));
+    n = read_file("/proc/self/environ", buf, sizeof buf);
+    CHECK(n > 0 && memmem(buf, n, "HOME=/", 7));
+    CHECK(read_file("/proc/self/comm", buf, sizeof buf) > 0 && !strcmp(buf, "a-very-long-thr\n"));
+
+    pid_t ppid = -1;
+    CHECK(proc_state(self, &ppid) == 'R' && ppid == 0);
+    CHECK(read_file("/proc/self/stat", buf, sizeof buf) > 0 && !strncmp(buf, want, strlen(want)));
+    snprintf(want, sizeof want, "\nPid:\t%d\n", self);
+    CHECK(read_file("/proc/self/status", buf, sizeof buf) > 0 && strstr(buf, want) && strstr(buf, "\nVmRSS:"));
+    CHECK(read_file("/proc/self/maps", buf, sizeof buf) > 0 && strstr(buf, " r-xp ")
+          && strstr(buf, "/bin/procs\n") && strstr(buf, "[stack]\n") && strstr(buf, "[vdso]\n"));
+    CHECK(read_file("/proc/self/limits", buf, sizeof buf) > 0 && strstr(buf, "Max open files            1024"));
+    snprintf(path, sizeof path, "/proc/self/task/%d/stat", self);
+    CHECK(access(path, R_OK) == 0);
+
+    // Descriptor links name the file, and opening one reopens it.
+    int fds[2];
+    CHECK(pipe(fds) == 0);
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fds[0]);
+    n = readlink(path, buf, 64);
+    CHECK(n > 6 && !memcmp(buf, "pipe:[", 6));
+    CHECK(write(fds[1], "via proc", 8) == 8);
+    int again = open(path, O_RDONLY);
+    CHECK(again >= 0 && read(again, buf, 8) == 8 && !memcmp(buf, "via proc", 8));
+    close(again);
+    int script = open("/script", O_RDONLY);
+    snprintf(path, sizeof path, "/proc/self/fd/%d", script);
+    CHECK(link_is(path, "/script"));
+    close(script);
+    int seen = 0;
+    DIR *dir = opendir("/proc/self/fd");
+    CHECK(dir != NULL);
+    for (struct dirent *entry; dir && (entry = readdir(dir));)
+        seen += entry->d_type == DT_LNK && atoi(entry->d_name) == fds[1];
+    if (dir) closedir(dir);
+    CHECK(seen == 1);
+
+    struct statfs fs;
+    CHECK(statfs("/proc", &fs) == 0 && fs.f_type == 0x9fa0);
+    CHECK(statfs("/", &fs) == 0 && fs.f_type == 0xef53 && fs.f_blocks > 0);
+    int status_fd = open("/proc/self/status", O_RDONLY);
+    CHECK(fstatfs(status_fd, &fs) == 0 && fs.f_type == 0x9fa0);
+    close(status_fd);
+
+    // /proc is read-only.
+    CHECK(open("/proc/self/comm", O_WRONLY) == -1 && errno == EACCES);
+    CHECK(mkdir("/proc/new", 0755) == -1 && errno == EACCES);
+    CHECK(open("/proc/self/missing", O_RDONLY) == -1 && errno == ENOENT);
+
+    // chdir follows /proc/self to the process's own directory.
+    snprintf(want, sizeof want, "/proc/%d", self);
+    CHECK(chdir("/proc/self") == 0 && getcwd(buf, 64) && !strcmp(buf, want));
+    CHECK(access("fd", X_OK) == 0 && chdir("/") == 0);
+
+    // A child blocked in read shows as sleeping, with this process as parent.
+    pid_t child = fork();
+    if (child == 0) {
+        close(fds[1]);
+        char byte;
+        _exit(read(fds[0], &byte, 1) == 1 ? 0 : 1);
+    }
+    char state = 0;
+    for (int i = 0; i < 2000 && state != 'S'; i++) {
+        state = proc_state(child, &ppid);
+        if (state != 'S') usleep(1000);
+    }
+    CHECK(state == 'S' && ppid == self);
+    snprintf(path, sizeof path, "/proc/%d/exe", child);
+    CHECK(link_is(path, "/bin/procs"));
+    CHECK(write(fds[1], "x", 1) == 1);
+    int status = status_of(child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    snprintf(path, sizeof path, "/proc/%d", child);
+    CHECK(access(path, F_OK) == -1 && errno == ENOENT);
+    close(fds[0]);
+    close(fds[1]);
+
+    // System-wide files.
+    CHECK(read_file("/proc/meminfo", buf, sizeof buf) > 0 && !strncmp(buf, "MemTotal:", 9));
+    double up = -1;
+    CHECK(read_file("/proc/uptime", buf, sizeof buf) > 0 && sscanf(buf, "%lf", &up) == 1 && up >= 0);
+    CHECK(read_file("/proc/sys/kernel/osrelease", buf, sizeof buf) > 0 && !strcmp(buf, "6.1.0-nano\n"));
+    CHECK(read_file("/proc/cpuinfo", buf, sizeof buf) > 0 && strstr(buf, "processor\t: 0\n"));
+    CHECK(read_file("/proc/mounts", buf, sizeof buf) > 0 && strstr(buf, "proc /proc proc"));
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "exec-child")) return exec_child();
     // The kernel runs /script as /bin/procs script-arg /script x.
@@ -165,6 +300,8 @@ int main(int argc, char **argv) {
     CHECK(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0);
     CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1);
     CHECK(prctl(0x7fff) == -1 && errno == EINVAL);
+
+    proc_checks(argc, argv);
 
     // The environment a catalog app starts with.
     CHECK(getenv("HOME") && !strcmp(getenv("HOME"), "/"));

@@ -17,8 +17,11 @@ import os
 import select
 import stat
 import struct
+import tempfile
 import threading
 import time
+
+import linux_proc
 
 EPERM, ENOENT, EIO, EBADF, EAGAIN, EFAULT, EBUSY, EEXIST = 1, 2, 5, 9, 11, 14, 16, 17
 ENOTDIR, EISDIR, EINVAL, EMFILE, ENOTTY, ESPIPE, ERANGE = 20, 21, 22, 24, 25, 29, 34
@@ -73,6 +76,8 @@ STATX = struct.Struct("<IIQIIIHxxQQQQ" + "qIxxxx" * 4 + "IIIIQ")
 STATX_SIZE = 256
 STATX_BASIC_STATS, STATX_BTIME = 0x7FF, 0x800
 TIMESPEC = struct.Struct("<qq")
+STATFS = struct.Struct("<qqQQQQQiiqqq32x")  # type, bsize, blocks to ffree, fsid, namelen, frsize, flags
+EXT4_SUPER_MAGIC, ST_VALID = 0xEF53, 0x20
 UTIME_NOW, UTIME_OMIT = (1 << 30) - 1, (1 << 30) - 2
 AT_STATX_SYNC_TYPE = 0x6000
 S_IFMT, S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG = 0o170000, 0o010000, 0o020000, 0o060000, 0o100000
@@ -97,8 +102,9 @@ class Description:
     """
     lock = threading.Lock()
 
-    def __init__(self, host, flags, path, directory, refs=1):
+    def __init__(self, host, flags, path, directory, refs=1, virtual=None):
         self.host, self.flags, self.path, self.directory = host, flags, path, directory
+        self.virtual = virtual  # The /proc node it was opened from, if any.
         self.refs = refs
         self.entries = None  # Directory listing, taken by the first getdents64.
         self.position = 0
@@ -211,6 +217,17 @@ def described(files, fd):
             description.put()
 
 
+def snapshot(data):
+    """A host descriptor for an unlinked file holding data, at offset 0."""
+    fd, name = tempfile.mkstemp(prefix="nano-proc-")
+    os.unlink(name)
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+    os.lseek(fd, 0, os.SEEK_SET)
+    return fd
+
+
 def host_path(parts):
     return root + "".join("/" + part for part in parts)
 
@@ -244,6 +261,24 @@ def walk(base, path, follow):
             return -ENAMETOOLONG
         last = all(p in ("", ".") for p in pending)
         candidate = parts + [name]
+        if linux_proc.inside(candidate):
+            node = linux_proc.lookup(candidate) if not last or follow or must_dir else None
+            if node is not None and node.kind == "link":
+                if node.path is None:
+                    # A descriptor's link to an unnamed file: opening it
+                    # reopens the descriptor's file.
+                    if not last:
+                        return -ENOTDIR
+                else:
+                    links += 1
+                    if links > MAX_LINKS:
+                        return -ELOOP
+                    if node.path.startswith("/"):
+                        parts = []
+                    pending.extend(node.path.split("/")[::-1])
+                    continue
+            parts = candidate
+            continue
         if not last or follow or must_dir:
             try:
                 info = os.lstat(host_path(candidate))
@@ -282,6 +317,8 @@ def at(parts, change=False):
     is the host's, which calls that change the namespace or the file's
     metadata (change) may not touch."""
     parent, name = (parts[:-1], parts[-1]) if parts else ([], ".")
+    if linux_proc.inside(parts):
+        raise PermissionError(errno.EACCES, "proc")  # Callers read /proc through its nodes.
     if device(parts):
         if change:
             raise PermissionError(errno.EPERM, "device")
@@ -360,6 +397,8 @@ class Calls:
         if isinstance(found, int):
             return found
         parts, must_dir = found
+        if linux_proc.inside(parts):
+            return self.open_proc(parts, flags, must_dir)
         host = (os.O_RDONLY if flags & O_PATH else (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)[access])
         host |= os.O_NOFOLLOW | os.O_CLOEXEC
         if not flags & O_PATH:
@@ -377,6 +416,51 @@ class Calls:
         directory = stat.S_ISDIR(os.fstat(fd).st_mode)
         description = Description(fd, flags & STATUS_FLAGS, guest_path(parts), directory)
         return self.files.install(description, bool(flags & O_CLOEXEC))
+
+    def open_proc(self, parts, flags, must_dir):
+        node = linux_proc.lookup(parts)
+        if node is None:
+            return -EACCES if flags & O_CREAT else -ENOENT
+        if flags & O_CREAT and flags & O_EXCL:
+            return -EEXIST
+        writing = flags & O_ACCMODE != O_RDONLY and not flags & O_PATH
+        status, cloexec = flags & STATUS_FLAGS, bool(flags & O_CLOEXEC)
+        try:
+            if node.kind == "link" and not flags & O_NOFOLLOW:
+                # Only a descriptor's link to an unnamed file gets here
+                # unfollowed. It opens the same file again.
+                source = node.description
+                description = Description(os.dup(source.host), status, source.path, source.directory,
+                                          virtual=source.virtual)
+            elif node.kind == "link" and not flags & O_PATH:
+                return -ELOOP
+            elif node.kind == "dir":
+                if writing:
+                    return -EISDIR
+                host = os.open("/var/empty", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                description = Description(host, status, guest_path(parts), True, virtual=node)
+            else:
+                if flags & O_DIRECTORY or must_dir:
+                    return -ENOTDIR
+                if writing:
+                    return -EACCES
+                content = node.content() if node.kind == "file" else b""
+                description = Description(snapshot(content), status, guest_path(parts), False, virtual=node)
+        except OSError as error:
+            return -linux_errno(error)
+        return self.files.install(description, cloexec)
+
+    def proc_node(self, parts, must_dir, follow):
+        """The /proc node at parts, or a negative errno. Following a
+        descriptor's link gives its description instead."""
+        node = linux_proc.lookup(parts)
+        if node is None:
+            return -ENOENT
+        if follow and node.description is not None:
+            return node.description
+        if must_dir and node.kind != "dir":
+            return -ENOTDIR
+        return node
 
     def close(self, fd):
         return self.files.close(fd)
@@ -550,7 +634,8 @@ class Calls:
             with description.listing:
                 if description.entries is None:
                     try:
-                        description.entries = self.listing(description.host)
+                        description.entries = (description.virtual.listing() if description.virtual
+                                               else self.listing(description.host, description.path == "/"))
                     except OSError as error:
                         return -linux_errno(error)
                 entries, index, out = description.entries, description.position, b""
@@ -570,11 +655,18 @@ class Calls:
                 return len(out)
 
     @staticmethod
-    def listing(fd):
-        """(inode, d_type, name) for ".", "..", and each entry. d_type is S_IFMT >> 12."""
+    def listing(fd, top=False):
+        """(inode, d_type, name) for ".", "..", and each entry. d_type is
+        S_IFMT >> 12. The top directory lists proc whatever the root holds."""
         here = os.fstat(fd)
         entries = [(here.st_ino, 4, b"."), (here.st_ino, 4, b"..")]
-        for name in sorted(os.listdir(fd)):
+        names = set(os.listdir(fd))
+        if top and "proc" not in names:
+            entries.append((linux_proc.lookup(["proc"]).ino(), 4, b"proc"))
+        for name in sorted(names):
+            if top and name == "proc":
+                entries.append((linux_proc.lookup(["proc"]).ino(), 4, b"proc"))
+                continue
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 entries.append((info.st_ino, stat.S_IFMT(info.st_mode) >> 12, os.fsencode(name)))
@@ -584,7 +676,8 @@ class Calls:
 
     def stat_at(self, dirfd, address, flags):
         """os.stat_result for a *at path with stat flags, or a negative errno."""
-        found = self.resolve(dirfd, address, not flags & AT_SYMLINK_NOFOLLOW, flags & AT_EMPTY_PATH)
+        follow = not flags & AT_SYMLINK_NOFOLLOW
+        found = self.resolve(dirfd, address, follow, flags & AT_EMPTY_PATH)
         if isinstance(found, int):
             return found
         try:
@@ -595,6 +688,11 @@ class Calls:
                 if isinstance(found, int):
                     return found
             parts, must_dir = found
+            if linux_proc.inside(parts):
+                node = self.proc_node(parts, must_dir, follow)
+                if isinstance(node, Description):
+                    return self.description_stat(node)
+                return node if isinstance(node, int) else node.stat()
             with at(parts) as (parent, name):
                 info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         except OSError as error:
@@ -603,14 +701,20 @@ class Calls:
             return -ENOTDIR
         return info
 
+    @staticmethod
+    def description_stat(description):
+        if description.virtual:
+            return description.virtual.stat()
+        try:
+            return os.fstat(description.host)
+        except OSError as error:
+            return -linux_errno(error)
+
     def stat_fd(self, fd):
         with described(self.files, fd) as description:
             if description is None:
                 return -EBADF
-            try:
-                return os.fstat(description.host)
-            except OSError as error:
-                return -linux_errno(error)
+            return self.description_stat(description)
 
     def newfstatat(self, dirfd, address, buffer, flags):
         if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT):
@@ -655,6 +759,12 @@ class Calls:
         if isinstance(found, int):
             return found
         parts, must_dir = found
+        if linux_proc.inside(parts):
+            node = self.proc_node(parts, must_dir, not flags & AT_SYMLINK_NOFOLLOW)
+            if isinstance(node, int):
+                return node
+            permitted = 6 if isinstance(node, Description) else 5 if node.kind == "dir" else 4
+            return -EACCES if mode & ~permitted else 0
         try:
             with at(parts) as (parent, name):
                 info = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -674,11 +784,19 @@ class Calls:
         found = self.resolve(dirfd, address, False)
         if isinstance(found, int):
             return found
-        try:
-            with at(found[0]) as (parent, name):
-                target = os.fsencode(os.readlink(name, dir_fd=parent))
-        except OSError as error:
-            return -linux_errno(error)
+        if linux_proc.inside(found[0]):
+            node = linux_proc.lookup(found[0])
+            if node is None:
+                return -ENOENT
+            if node.kind != "link":
+                return -EINVAL
+            target = os.fsencode(node.target)
+        else:
+            try:
+                with at(found[0]) as (parent, name):
+                    target = os.fsencode(os.readlink(name, dir_fd=parent))
+            except OSError as error:
+                return -linux_errno(error)
         target = target[:size]
         return len(target) if memory.write(self.root, buffer, target) else -EFAULT
 
@@ -692,13 +810,20 @@ class Calls:
         found = self.resolve(AT_FDCWD, address, True)
         if isinstance(found, int):
             return found
-        try:
-            with at(found[0]) as (parent, name):
-                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        except OSError as error:
-            return -linux_errno(error)
-        if not stat.S_ISDIR(info.st_mode):
-            return -ENOTDIR
+        if linux_proc.inside(found[0]):
+            node = self.proc_node(found[0], True, True)
+            if isinstance(node, Description):
+                return -ENOTDIR
+            if isinstance(node, int):
+                return node
+        else:
+            try:
+                with at(found[0]) as (parent, name):
+                    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except OSError as error:
+                return -linux_errno(error)
+            if not stat.S_ISDIR(info.st_mode):
+                return -ENOTDIR
         self.files.cwd = guest_path(found[0])
         return 0
 
@@ -865,6 +990,8 @@ class Calls:
         with described(self.files, fd) as description:
             if description is None or description.flags & O_PATH:
                 return -EBADF
+            if description.virtual:
+                return -EPERM
             try:
                 os.fchmod(description.host, mode & 0o7777)
             except OSError as error:
@@ -931,6 +1058,8 @@ class Calls:
                 with described(self.files, dirfd) as description:
                     if description is None:
                         return -EBADF
+                    if description.virtual:
+                        return -EPERM
                     apply(description.host)
                 return 0
             found = self.resolve(dirfd, address, not flags & AT_SYMLINK_NOFOLLOW)
@@ -1133,6 +1262,47 @@ class Calls:
             except OSError as error:
                 return -linux_errno(error)
 
+    def statfs(self, address, buffer):
+        found = self.resolve(AT_FDCWD, address, True)
+        if isinstance(found, int):
+            return found
+        parts, must_dir = found
+        if linux_proc.inside(parts):
+            node = self.proc_node(parts, must_dir, True)
+            if isinstance(node, int):
+                return node
+            proc = not isinstance(node, Description) or node.virtual
+        else:
+            try:
+                with at(parts) as (parent, name):
+                    info = os.stat(name, dir_fd=parent)
+            except OSError as error:
+                return -linux_errno(error)
+            if must_dir and not stat.S_ISDIR(info.st_mode):
+                return -ENOTDIR
+            proc = False
+        return self.put_statfs(buffer, proc)
+
+    def fstatfs(self, fd, buffer):
+        with described(self.files, fd) as description:
+            if description is None:
+                return -EBADF
+            return self.put_statfs(buffer, description.virtual is not None)
+
+    def put_statfs(self, buffer, proc):
+        """/proc's statfs, or the root's: every other file lives on the
+        root's host file system, which reports as ext4."""
+        if proc:
+            values = linux_proc.PROC_STATFS
+        else:
+            try:
+                info = os.statvfs(root)
+            except OSError as error:
+                return -linux_errno(error)
+            values = (EXT4_SUPER_MAGIC, info.f_frsize, info.f_blocks, info.f_bfree, info.f_bavail,
+                      info.f_files, info.f_ffree, 0, 0, NAME_MAX, info.f_frsize, ST_VALID)
+        return 0 if memory.write(self.root, buffer, STATFS.pack(*values)) else -EFAULT
+
     def umask(self, mask):
         old, self.files.umask = self.files.umask, mask & 0o777
         return old
@@ -1149,7 +1319,7 @@ SYSCALLS = {
     68: ("pwrite64", 4), 71: ("sendfile", 4), 73: ("ppoll", 5), 78: ("readlinkat", 4), 79: ("newfstatat", 4), 80: ("fstat", 2),
     52: ("fchmod", 2), 53: ("fchmodat", 3), 54: ("fchownat", 5), 55: ("fchown", 3),
     82: ("fsync", 1), 83: ("fdatasync", 1), 88: ("utimensat", 4), 223: ("fadvise64", 4), 166: ("umask", 1), 276: ("renameat2", 5),
-    291: ("statx", 5), 439: ("faccessat2", 4), 452: ("fchmodat2", 4),
+    291: ("statx", 5), 43: ("statfs", 2), 44: ("fstatfs", 2), 439: ("faccessat2", 4), 452: ("fchmodat2", 4),
 }
 
 

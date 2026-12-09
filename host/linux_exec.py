@@ -1,7 +1,7 @@
 """execve: reading a program from the guest's root and laying out its image.
 
-prepare() returns the reply operations that replace a process's address
-space: one EXEC with the entry point and stack pointer, then a LOAD per run of
+prepare() returns a Program: the reply operations that replace a process's
+address space, and what /proc reports about the new image. The operations are one EXEC with the entry point and stack pointer, then a LOAD per run of
 pages, whose bytes the runner copies into fresh host pages. Images are
 little-endian AArch64 ELF files: fixed-address ones (ET_EXEC) load where they
 ask, position-independent ones (ET_DYN) at PROGRAM_BASE, and PT_INTERP's
@@ -14,6 +14,7 @@ import stat
 import struct
 
 import linux_files
+import linux_proc
 
 E2BIG, ENOEXEC, EACCES, ENOMEM, ELOOP, ELIBBAD = 7, 8, 13, 12, 40, 80
 EFAULT = 14
@@ -88,8 +89,9 @@ def strings(memory, root, address):
 
 
 def read_program(cwd, path):
-    """The file's bytes, or a negative errno. It must be a regular file with
-    an execute bit."""
+    """(the file's bytes, its guest path), or a negative errno. It must be a
+    regular file with an execute bit. A descriptor's link in /proc names its
+    file, as fexecve uses."""
     found = linux_files.walk(cwd, path, True)
     if isinstance(found, int):
         return found
@@ -97,8 +99,18 @@ def read_program(cwd, path):
     if must_dir:
         return -EACCES
     try:
-        with linux_files.at(parts) as (parent, name):
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+        if linux_proc.inside(parts):
+            node = linux_proc.lookup(parts)
+            if node is None:
+                return -linux_files.ENOENT
+            if node.description is None or node.description.virtual:
+                return -EACCES
+            fd = os.dup(node.description.host)
+            where = node.description.path or path
+        else:
+            with linux_files.at(parts) as (parent, name):
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+            where = linux_files.guest_path(parts)
     except OSError as error:
         return -linux_files.linux_errno(error)
     try:
@@ -107,14 +119,24 @@ def read_program(cwd, path):
             return -EACCES
         if info.st_size > FILE_LIMIT:
             return -ENOMEM
-        chunks = []
-        while chunk := os.read(fd, 1 << 20):
+        chunks, offset = [], 0
+        while chunk := os.pread(fd, 1 << 20, offset):
             chunks.append(chunk)
-        return b"".join(chunks)
+            offset += len(chunk)
+        return b"".join(chunks), where
     except OSError as error:
         return -linux_files.linux_errno(error)
     finally:
         os.close(fd)
+
+
+class Program:
+    """A prepared exec: the reply operations, and for /proc the program's
+    guest path, its arguments and environment, and its images' regions as
+    (start, end, PF flags, guest path)."""
+
+    def __init__(self, ops, exe, argv, envp, images):
+        self.ops, self.exe, self.argv, self.envp, self.images = ops, exe, argv, envp, images
 
 
 class Image:
@@ -219,16 +241,19 @@ def start_block(argv, envp, execfn, image, interpreter_base):
 
 def prepare(cwd, path, argv, envp, depth=0):
     """Reply operations that start path with argv and envp, or a negative errno."""
-    data = read_program(cwd, os.fsdecode(path))
-    if isinstance(data, int):
-        return data
-    return image_ops(cwd, data, path, argv, envp, depth)
+    found = read_program(cwd, os.fsdecode(path))
+    if isinstance(found, int):
+        return found
+    data, exe = found
+    return image_ops(cwd, data, path, argv, envp, exe, depth)
 
 
 def launch(host_path, argv):
-    """Reply operations that start a catalog app from its host file, with
+    """The Program that starts a catalog app from its host file, with
     LAUNCH_ENV and argv[0] as AT_EXECFN, or a negative errno. Catalog
-    apps must be ELF images: a script's path would mean nothing in the guest."""
+    apps must be ELF images: a script's path would mean nothing in the guest.
+    /proc names the file by its guest path when it lies in the root, else
+    by argv[0]."""
     try:
         with open(host_path, "rb") as file:
             data = file.read(FILE_LIMIT + 1)
@@ -238,10 +263,14 @@ def launch(host_path, argv):
         return -ENOMEM
     if data.startswith(b"#!"):
         return -ENOEXEC
-    return image_ops("/", data, argv[0], argv, LAUNCH_ENV)
+    exe = os.fsdecode(argv[0])
+    real = os.path.realpath(host_path)
+    if linux_files.root and real.startswith(linux_files.root.rstrip("/") + "/"):
+        exe = real[len(linux_files.root.rstrip("/")):]
+    return image_ops("/", data, argv[0], argv, LAUNCH_ENV, exe)
 
 
-def image_ops(cwd, data, path, argv, envp, depth=0):
+def image_ops(cwd, data, path, argv, envp, exe, depth=0):
     if data.startswith(b"#!"):
         if depth == SCRIPT_DEPTH:
             return -ELOOP
@@ -256,12 +285,14 @@ def image_ops(cwd, data, path, argv, envp, depth=0):
     if isinstance(image, int):
         return image
     regions, entry, interpreter_base = image.regions, image.entry, 0
+    images = [(va, va + n * PAGE, flags, exe) for va, n, flags, _ in regions]
     if image.interpreter is not None:
         # The interpreter (musl's libc.so, say) maps the program's libraries
         # with mmap and then jumps to AT_ENTRY.
-        loader = read_program(cwd, os.fsdecode(image.interpreter))
-        if isinstance(loader, int):
-            return loader
+        found = read_program(cwd, os.fsdecode(image.interpreter))
+        if isinstance(found, int):
+            return found
+        loader, loader_path = found
         loaded = load_elf(loader, INTERPRETER_BASE)
         if isinstance(loaded, int) or loaded.interpreter is not None:
             return -ELIBBAD
@@ -269,6 +300,7 @@ def image_ops(cwd, data, path, argv, envp, depth=0):
         if any(va // PAGE + i in taken for va, n, *_ in loaded.regions for i in range(n)):
             return -ENOMEM
         regions = regions + loaded.regions
+        images += [(va, va + n * PAGE, flags, loader_path) for va, n, flags, _ in loaded.regions]
         entry, interpreter_base = loaded.entry, INTERPRETER_BASE
     start = start_block(argv, envp, path, image, interpreter_base)
     if isinstance(start, int):
@@ -278,4 +310,4 @@ def image_ops(cwd, data, path, argv, envp, depth=0):
     ops += [(LOAD, flags, va, count, 0, contents) for va, count, flags, contents in regions]
     ops.append((LOAD, PF_R | PF_X, TRAMPOLINE, 1, 0, TRAMPOLINE_CODE))
     ops.append((LOAD, PF_R | PF_W, STACK_TOP - STACK_SIZE, STACK_SIZE // PAGE, STACK_SIZE - len(block), block))
-    return ops
+    return Program(ops, exe, argv, envp, images)

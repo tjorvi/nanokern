@@ -4,9 +4,8 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Next
 
-Workloads in order of difficulty. BusyBox, bash, make, Lua, SQLite, Perl, Python, git, GNU coreutils, and gcc (compiling and running its output) already run from an Alpine root.
+Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, SQLite, Perl, Python, git, GNU coreutils, and gcc (compiling and running its output) already run from an Alpine root.
 
-- **`/proc`.** Nothing exists, so BusyBox `ps`, `df`, and `free` print nothing useful, and there is no `/proc/self/exe` (which `busybox --install` reads), `/proc/self/maps`, or `/proc/self/fd`.
 - **Event-loop runtimes.** Node stops at `epoll_create1` (20). It also calls `eventfd2` (19), `capget` (90), and `shmget` (194). Python's `selectors` and `asyncio` want epoll too.
 - **Networking.** `socket` (198) and the rest are missing, so curl and Python sockets fail. The service could back Unix and TCP sockets with host sockets.
 - **Interactive terminals.** No pty or tty, window size, or foreground process group, so vim, an interactive shell prompt, and `less` as a pager cannot run. Needs job control (below).
@@ -31,7 +30,8 @@ Workloads in order of difficulty. BusyBox, bash, make, Lua, SQLite, Perl, Python
 - **Shared writable file mappings.** `MAP_SHARED` with `PROT_WRITE` on a file returns `-ENODEV`, because file mappings are private copies read at `mmap` time. Writes through the file are not seen by an existing mapping either.
 - **Lazy file mappings.** Every file mapping is read in full when it is made, up to 256 MiB, and `MADV_DONTNEED` keeps its pages rather than rereading the file.
 - **`membarrier`** returns `-ENOSYS`; musl's loader falls back without it.
-- **Resource limits and usage.** Limits are stored but not enforced, `getrusage` reports zero usage, and `sysinfo` cannot see free memory.
+- **Resource limits and usage.** Limits are stored but not enforced, and `getrusage` and `/proc` report zero CPU time.
+- **`/proc` gaps.** It is read-only, so writes under `/proc/sys` and to files such as `oom_score_adj` fail. There is no `smaps`, `pagemap`, `auxv`, `/proc/net`, or `/sys`. `maps` shows no file offsets or inodes, `fd` links to deleted files lack ` (deleted)`, and exited children awaiting `wait4` have no directory, so `ps` shows no zombies.
 - **No stack guard gap.** Only the trampoline page separates the stack's reservation from the mmap area below, so a frame larger than 16 KiB could skip past it into a mapping.
 - **`linkat` with `AT_EMPTY_PATH`** returns `-ENOENT`, so a descriptor cannot be given a name.
 
