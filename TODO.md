@@ -4,7 +4,7 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Next
 
-Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, Perl, Python (including `asyncio`), git, GNU coreutils, gcc (compiling and running its output), Node (timers, `fs`, `child_process`, worker threads, signals, `net`, `http`, and `fetch`), curl (including HTTPS), Python sockets, `http.server`, and `asyncio` streams, SQLite databases shared between processes (rollback and WAL journals), and Python's `multiprocessing` (fork, spawn, and forkserver, with locks, values, queues, pools, managers, and `shared_memory`) already run from an Alpine root. Interactive Bash can run Vim, GCC, and less with job control, and guest programs can allocate Unix98 PTYs through `/dev/ptmx` and `/dev/pts`.
+Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, Perl, Python (including `asyncio`), git, GNU coreutils, gcc (compiling and running its output), Node (timers, `fs`, `child_process`, worker threads, signals, `net`, `http`, and `fetch`), curl (including HTTPS), Python sockets, `http.server`, and `asyncio` streams, SQLite databases shared between processes (rollback and WAL journals), Python's `multiprocessing` (fork, spawn, and forkserver, with locks, values, queues, pools, managers, and `shared_memory`), `tmux` (detached and interactive split panes), `redis-server` (including COW `BGSAVE` and RDB reload), and Go (`go run` compiling and running goroutines, `net/http`, `os/exec`, and `net.Interfaces`) already run from an Alpine root. Interactive Bash can run Vim, GCC, and less with job control, and guest programs can allocate Unix98 PTYs through `/dev/ptmx` and `/dev/pts`.
 
 ## Signals
 
@@ -28,14 +28,14 @@ Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, 
 - **`membarrier`** returns `-ENOSYS`; musl's loader falls back without it. So do `mremap`, which V8 and musl's `realloc` fall back from, and `io_uring_setup` and `pidfd_open`, which libuv and Python's asyncio fall back from.
 - **epoll edges and nesting.** Edge-triggered interests on host descriptors rearm on `EAGAIN`, not on new data, so a guest that stops reading early gets no new edge. An epoll inside another epoll or `ppoll` answers when asked, but changes inside it do not end the outer wait. `capset` is missing.
 - **Resource limits and usage.** Limits are stored but not enforced, and `getrusage` and `/proc` report zero CPU time.
-- **`/proc` gaps.** It is read-only, so writes under `/proc/sys` and to files such as `oom_score_adj` fail. There is no `smaps`, `pagemap`, `auxv`, `locks`, `/proc/net`, or `/sys`. `maps` shows no file offsets or inodes, `fd` links to deleted files lack ` (deleted)`, and exited children awaiting `wait4` have no directory, so `ps` shows no zombies.
+- **`/proc` gaps.** It is read-only, so writes under `/proc/sys` and to files such as `oom_score_adj` fail. There is no `pagemap`, `auxv`, `locks`, `/proc/net`, or `/sys`. `maps` shows no file offsets or inodes, `fd` links to deleted files lack ` (deleted)`, and exited children awaiting `wait4` have no directory, so `ps` shows no zombies.
 - **No stack guard gap.** Only the trampoline page separates the stack's reservation from the mmap area below, so a frame larger than 16 KiB could skip past it into a mapping.
 - **`linkat` with `AT_EMPTY_PATH`** returns `-ENOENT`, so a descriptor cannot be given a name.
 
 ## Networking
 
-- **No netlink or interface list.** AF_NETLINK returns `-EAFNOSUPPORT`, so musl's `getifaddrs` and `if_nameindex`, and Node's `os.networkInterfaces()`, fail. The service could answer `RTM_GETLINK` and `RTM_GETADDR` from the host's interfaces.
-- **Missing socket calls and options.** `sendmmsg` and `recvmmsg` return `-ENOSYS`. There is no SO_PEERCRED, SCM_CREDENTIALS, IP_PKTINFO control message, multicast membership, or raw and ICMP socket. Socket ioctls such as `SIOCGIFCONF` return `-ENOTTY`, and `/proc/net` does not exist.
+- **Netlink only reports loopback.** `AF_NETLINK` (`NETLINK_ROUTE`) answers `RTM_GETLINK` and `RTM_GETADDR` for `lo` (`127.0.0.1/8`, `::1/128`), not the host's non-loopback interfaces.
+- **Missing socket calls and options.** `sendmmsg` and `recvmmsg` return `-ENOSYS`. There is no SCM_CREDENTIALS, IP_PKTINFO control message, multicast membership, or IP raw/ICMP socket. Socket ioctls such as `SIOCGIFCONF` return `-ENOTTY`, and `/proc/net` does not exist.
 - **Unix socket paths bind by absolute host path.** macOS's `bindat` and `connectat` are not reachable from Python, so a resolved path is used whole: it must fit in 103 bytes, and a symlink swapped into it between resolution and bind is followed. Binding through a parent descriptor, as other path calls do, would close that gap.
 - **Blocking connect** ends with `-EINTR` on any signal, where Linux restarts it under SA_RESTART.
 

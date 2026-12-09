@@ -158,6 +158,7 @@ class Memory:
     """Sizes of a process's address space, in bytes, and its map lines."""
 
     def __init__(self, group):
+        self.group = group
         with group.lock:
             space = group.space
             areas = [tuple(area) for area in space.areas]
@@ -167,26 +168,30 @@ class Memory:
         self.size = self.rss = self.text = self.data = self.anon = 0
         for start, end, flags, path in group.images:
             perms = ("r" if flags & 4 else "-") + ("w" if flags & 2 else "-") + ("x" if flags & 1 else "-") + "p"
-            rows.append((start, end, perms, path))
-            self.size += end - start
-            self.rss += end - start
+            size = end - start
+            rows.append((start, end, perms, path, size, False))
+            self.size += size
+            self.rss += size
             if flags & 1:
-                self.text += end - start
+                self.text += size
             else:
-                self.data += end - start
+                self.data += size
         for start, end, prot, backed, kind, name, _ in areas:
             perms = ("r" if prot & 1 else "-") + ("w" if prot & 2 else "-") + ("x" if prot & 4 else "-")
             perms += "s" if kind in (service.FILE_SHARED, service.SHARED) else "p"
-            rows.append((start, end, perms, name))
-            self.size += end - start
+            size = end - start
+            rss = size if backed else 0
+            is_anon = kind == service.ANONYMOUS
+            rows.append((start, end, perms, name, rss, is_anon))
+            self.size += size
             if backed:
-                self.rss += end - start
-                if kind == service.ANONYMOUS:
-                    self.anon += end - start
-                    self.data += end - start
-        rows.append((service.TRAMPOLINE, service.TRAMPOLINE + page, "r-xp", "[vdso]"))
-        rows.append((stack_low, service.STACK_TOP, "rw-p", "[stack]"))
+                self.rss += size
+                if is_anon:
+                    self.anon += size
+                    self.data += size
+        rows.append((service.TRAMPOLINE, service.TRAMPOLINE + page, "r-xp", "[vdso]", page, False))
         self.stack = service.STACK_TOP - stack_low
+        rows.append((stack_low, service.STACK_TOP, "rw-p", "[stack]", self.stack, True))
         self.size += page + self.stack
         self.rss += page + self.stack
         self.anon += self.stack
@@ -194,10 +199,56 @@ class Memory:
 
     def maps(self):
         lines = []
-        for start, end, perms, name in self.rows:
+        for start, end, perms, name, _, _ in self.rows:
             head = f"{start:08x}-{end:08x} {perms} 00000000 00:00 0"
             lines.append(f"{head:<72} {name}".rstrip() if name else head)
         return "".join(line + "\n" for line in lines)
+
+    def smaps(self):
+        page = service.PAGE
+        page_kb = page // 1024
+        root = None
+        call = getattr(caller, "call", None)
+        if call is not None and call.tgid == self.group.tgid:
+            root = call.root
+        else:
+            for _, thread in members(self.group):
+                if thread.call is not None:
+                    root = thread.call.root
+                    break
+        out = []
+        for start, end, perms, name, rss, is_anon in self.rows:
+            head = f"{start:08x}-{end:08x} {perms} 00000000 00:00 0"
+            out.append((f"{head:<72} {name}".rstrip() if name else head) + "\n")
+            size_kb = (end - start) // 1024
+            rss_kb = rss // 1024
+            shared = perms.endswith("s")
+            if root is not None and not shared and "w" in perms and rss_kb:
+                priv_dirty = sh_dirty = 0
+                for va in range(start, end, page):
+                    entry = service.memory.leaf(root, va)
+                    if entry & 3 != 3 or not entry & service.USER:
+                        continue
+                    if entry & service.COW_WRITE:
+                        sh_dirty += page_kb
+                    else:
+                        priv_dirty += page_kb
+                rss_kb = priv_dirty + sh_dirty
+                priv_clean = sh_clean = 0
+            else:
+                priv_dirty = rss_kb if (not shared and "w" in perms) else 0
+                priv_clean = rss_kb - priv_dirty if not shared else 0
+                sh_dirty = rss_kb if (shared and "w" in perms) else 0
+                sh_clean = rss_kb - sh_dirty if shared else 0
+            anon_kb = rss_kb if is_anon else 0
+            for label, val in (
+                ("Size", size_kb), ("KernelPageSize", page_kb), ("MMUPageSize", page_kb),
+                ("Rss", rss_kb), ("Pss", rss_kb), ("Shared_Clean", sh_clean), ("Shared_Dirty", sh_dirty),
+                ("Private_Clean", priv_clean), ("Private_Dirty", priv_dirty), ("Referenced", rss_kb),
+                ("Anonymous", anon_kb), ("LazyFree", 0), ("AnonHugePages", 0), ("Swap", 0), ("Locked", 0),
+            ):
+                out.append(f"{label + ':':<16}{val:>8} kB\n")
+        return "".join(out)
 
 
 def signal_sets(group, thread):
@@ -346,6 +397,7 @@ def thread_files(group, tid):
             "comm": text(lambda: comm(group, tid) + "\n"), "stat": text(lambda: stat_line(group, tid)),
             "statm": text(lambda: statm(group)), "status": text(lambda: status(group, tid)),
             "limits": text(lambda: limits(group)), "maps": text(lambda: Memory(group).maps()),
+            "smaps": text(lambda: Memory(group).smaps()),
             "mounts": text(lambda: MOUNTS), "mountinfo": text(lambda: MOUNTINFO),
             "cgroup": text(lambda: "0::/\n"),
             "exe": link(group.exe), "cwd": link(group.files.cwd), "root": link("/"),
@@ -431,7 +483,8 @@ def top():
                 "random": directory({"boot_id": text(lambda: BOOT_ID + "\n"),
                                      "uuid": text(lambda: str(uuid.uuid4()) + "\n")}),
             }),
-            "vm": directory({"overcommit_memory": text(lambda: "0\n")}),
+            "net": directory({"core": directory({"somaxconn": text(lambda: "4096\n")})}),
+            "vm": directory({"overcommit_memory": text(lambda: "1\n")}),
         }),
     })
 

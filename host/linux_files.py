@@ -159,7 +159,8 @@ class Description:
                 self.anon.close()
             if self.net:
                 self.net.close()
-            os.close(self.host)
+            if self.host >= 0:
+                os.close(self.host)
 
     def watch(self, wake):
         with Description.lock:
@@ -1117,6 +1118,29 @@ class Calls:
                 return -linux_errno(error)
         return 0
 
+    def fallocate(self, fd, mode, offset, length):
+        mode, offset, length = signed(mode, 32), signed(offset), signed(length)
+        if offset < 0 or length <= 0:
+            return -EINVAL
+        if mode not in (0, 1):  # 0 or FALLOC_FL_KEEP_SIZE
+            return -95  # EOPNOTSUPP
+        with described(self.files, fd) as description:
+            if description is None or self.writable(description):
+                return -EBADF
+            if description.directory or description.anon:
+                return -ENODEV
+            try:
+                info = os.fstat(description.host)
+                if stat.S_ISFIFO(info.st_mode):
+                    return -ESPIPE
+                if not stat.S_ISREG(info.st_mode):
+                    return -ENODEV
+                if mode == 0 and offset + length > info.st_size:
+                    os.ftruncate(description.host, offset + length)
+            except OSError as error:
+                return -linux_errno(error)
+        return 0
+
     def fsync(self, fd):
         with described(self.files, fd) as description:
             if description is None:
@@ -1567,7 +1591,7 @@ class Calls:
 SYSCALLS = {
     17: ("getcwd", 2), 23: ("dup", 1), 32: ("flock", 2), 24: ("dup3", 3), 25: ("fcntl", 3), 29: ("ioctl", 3),
     33: ("mknodat", 4), 34: ("mkdirat", 3), 35: ("unlinkat", 3), 36: ("symlinkat", 3),
-    37: ("linkat", 5), 38: ("renameat", 4), 46: ("ftruncate", 2),
+    37: ("linkat", 5), 38: ("renameat", 4), 46: ("ftruncate", 2), 47: ("fallocate", 4),
     48: ("faccessat", 3), 49: ("chdir", 1), 50: ("fchdir", 1), 56: ("openat", 4),
     57: ("close", 1), 59: ("pipe2", 2), 61: ("getdents64", 3), 62: ("lseek", 3), 63: ("read", 3),
     64: ("write", 3), 65: ("readv", 3), 66: ("writev", 3), 67: ("pread64", 4),

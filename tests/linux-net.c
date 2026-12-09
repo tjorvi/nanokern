@@ -30,7 +30,7 @@ static double now(void) {
 }
 
 static int creation(void) {
-    CHECK(socket(16, SOCK_RAW, 0) < 0 && errno == EAFNOSUPPORT);  // AF_NETLINK
+    CHECK(socket(17, SOCK_RAW, 0) < 0 && errno == EAFNOSUPPORT);  // AF_PACKET
     CHECK(socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) < 0 && errno == ESOCKTNOSUPPORT);
     CHECK(socket(AF_INET, SOCK_STREAM, IPPROTO_UDP) < 0 && errno == EPROTONOSUPPORT);
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -365,6 +365,35 @@ static int rights(void) {
     return 0;
 }
 
+static int peercred_and_netlink(void) {
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+    struct { int pid; unsigned uid, gid; } cred = {0, 99, 99};
+    socklen_t len = sizeof cred;
+    CHECK(getsockopt(sv[0], SOL_SOCKET, 17, &cred, &len) == 0);  // SO_PEERCRED
+    CHECK(len == sizeof cred && cred.pid == getpid() && cred.uid == 0 && cred.gid == 0);
+    close(sv[0]);
+    close(sv[1]);
+
+    int nl = socket(16, SOCK_RAW | SOCK_CLOEXEC, 0);  // AF_NETLINK, NETLINK_ROUTE
+    CHECK(nl >= 0);
+    struct { unsigned short family, pad; unsigned pid, groups; } sa = {16, 0, 0, 0}, bound = {0};
+    CHECK(bind(nl, (struct sockaddr *)&sa, sizeof sa) == 0);
+    socklen_t blen = sizeof bound;
+    CHECK(getsockname(nl, (struct sockaddr *)&bound, &blen) == 0 && bound.family == 16 && bound.pid == (unsigned)getpid());
+    struct { unsigned len; unsigned short type, flags; unsigned seq, pid; unsigned char family; } req = {
+        20, 18, 0x301, 1, 0, 0  // RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP
+    };
+    CHECK(sendto(nl, &req, sizeof req, 0, (struct sockaddr *)&sa, sizeof sa) == sizeof req);
+    unsigned char buf[1024];
+    ssize_t n = recvfrom(nl, buf, sizeof buf, 0, NULL, NULL);
+    CHECK(n >= 16);
+    unsigned short rtype = (unsigned short)(buf[4] | (buf[5] << 8));
+    CHECK(rtype == 16);  // RTM_NEWLINK
+    close(nl);
+    return 0;
+}
+
 int main(void) {
     int line = creation();
     if (!line) line = tcp(AF_INET);
@@ -372,6 +401,7 @@ int main(void) {
     if (!line) line = udp();
     if (!line) line = unix_sockets();
     if (!line) line = rights();
+    if (!line) line = peercred_and_netlink();
     if (line) {
         printf("net check failed at line %d\n", line);
         return 1;

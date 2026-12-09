@@ -126,6 +126,18 @@ class GuestMemory:
             return 0
         return struct.unpack_from("<Q", self.ram, table - RAM_BASE + index * 8)[0]
 
+    def leaf(self, root, va):
+        """The leaf page table descriptor for va, or 0 if unmapped."""
+        if va >> 47:
+            return 0
+        table = root
+        for shift in (36, 25):
+            descriptor = self._descriptor(table, (va >> shift) & 2047)
+            if descriptor & 3 != 3:
+                return 0
+            table = descriptor & ADDRESS
+        return self._descriptor(table, (va >> 14) & 2047)
+
     def prepare(self, root, va):
         # Called under copyout. A separate pipe lets even the request reader
         # wait for the vCPU without depending on itself to dispatch the ack.
@@ -2219,9 +2231,10 @@ def serve(channel):
         linux_files.root = os.path.realpath(os.environ["NANO_ROOT"])
     if os.environ.get("NANO_TTY") == "1":
         console = linux_tty.attach_console(fds[2], 1)
+        tty_desc = linux_tty.make_slave_description(console, linux_files.O_RDWR, refs=2)
         for i, description in enumerate(standard):
             if os.isatty(description.host):
-                standard[i] = linux_tty.make_slave_description(console, description.flags, refs=2)
+                standard[i] = tty_desc
         linux_exec.LAUNCH_ENV.append(b"TERM=" + os.fsencode(os.environ.get("TERM") or "xterm"))
     timers = Timers()
     error = load_catalog(channel)

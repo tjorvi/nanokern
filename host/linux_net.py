@@ -5,6 +5,7 @@ and passes descriptors over Unix sockets itself. Host sockets are
 nonblocking, as pipes are, so a wait can be interrupted (see
 linux_files.Calls.transfer)."""
 import array
+import collections
 import hashlib
 import os
 import secrets
@@ -25,13 +26,23 @@ from linux_files import (EBADF, EFAULT, EINVAL, EAGAIN, EACCES, ENAMETOOLONG, O_
 EINTR, ENOTSOCK, ENOPROTOOPT = 4, 88, 92
 EPROTONOSUPPORT, ESOCKTNOSUPPORT, EOPNOTSUPP, EAFNOSUPPORT = 93, 94, 95, 97
 EADDRINUSE, ECONNREFUSED, EINPROGRESS = 98, 111, 115
-AF_UNSPEC, AF_UNIX, AF_INET, AF_INET6 = 0, 1, 2, 10
+AF_UNSPEC, AF_UNIX, AF_INET, AF_INET6, AF_NETLINK = 0, 1, 2, 10, 16
 HOST_FAMILIES = {AF_UNIX: socket.AF_UNIX, AF_INET: socket.AF_INET, AF_INET6: socket.AF_INET6}
 LINUX_FAMILIES = {host: linux for linux, host in HOST_FAMILIES.items()}
-SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET = 1, 2, 5
+SOCK_STREAM, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET = 1, 2, 3, 5
 HOST_TYPES = {SOCK_STREAM: socket.SOCK_STREAM, SOCK_DGRAM: socket.SOCK_DGRAM, SOCK_SEQPACKET: socket.SOCK_SEQPACKET}
 SOCK_NONBLOCK, SOCK_CLOEXEC = O_NONBLOCK, O_CLOEXEC
 IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IPPROTO_IPV6 = 0, 6, 17, 41
+NETLINK_ROUTE = 0
+NLMSG_ERROR, NLMSG_DONE, NLM_F_MULTI = 2, 3, 2
+RTM_NEWLINK, RTM_GETLINK, RTM_NEWADDR, RTM_GETADDR = 16, 18, 20, 22
+IFLA_IFNAME, IFLA_MTU = 3, 4
+IFA_ADDRESS, IFA_LOCAL, IFA_LABEL = 1, 2, 3
+IFF_UP, IFF_LOOPBACK, IFF_RUNNING, ARPHRD_LOOPBACK = 1, 8, 0x40, 772
+NLMSGHDR = struct.Struct("<IHHII")
+IFINFOMSG = struct.Struct("<BxHIII")
+IFADDRMSG = struct.Struct("<BBBBI")
+SOCKADDR_NL = struct.Struct("<HHII")
 SOCKADDR_MAX = 128  # sizeof(struct sockaddr_storage)
 UNIX_PATH_MAX = 108
 HOST_UNIX_PATH_MAX = 103  # macOS's sun_path holds 104 bytes with the NUL.
@@ -47,6 +58,7 @@ HOST_MSG_EOR, HOST_MSG_TRUNC, HOST_MSG_CTRUNC = 0x8, 0x10, 0x20
 SOL_SOCKET, SCM_RIGHTS, SCM_CREDENTIALS = 1, 1, 2
 SCM_MAX_FD = 253
 SO_TYPE, SO_ERROR, SO_SNDBUF, SO_RCVBUF, SO_LINGER = 3, 4, 7, 8, 13
+SO_PEERCRED = 17
 SO_RCVTIMEO, SO_SNDTIMEO, SO_SNDBUFFORCE, SO_RCVBUFFORCE = 20, 21, 32, 33
 SO_ACCEPTCONN, SO_PROTOCOL, SO_DOMAIN = 30, 38, 39
 HOST_SO_NREAD, HOST_SO_LINGER_SEC = 0x1020, 0x1080
@@ -94,6 +106,7 @@ KEPT_OPTIONS = {
 }
 TIMEVAL = struct.Struct("<qq")
 LINGER = struct.Struct("<ii")
+UCRED = struct.Struct("<iII")
 MSGHDR = struct.Struct("<QI4xQQQQi4x")  # name, namelen, iov, iovlen, control, controllen, flags
 CMSGHDR = struct.Struct("<Qii")  # len, level, type
 
@@ -105,6 +118,8 @@ class Socket:
         self.domain, self.kind, self.protocol = domain, kind, protocol
         self.name = None  # The Linux address a Unix socket was bound to.
         self.peer = None  # The Linux address a Unix socket connected to.
+        self.bound_host = None  # Host path a Unix socket was bound to.
+        self.peercred = None  # (pid, uid, gid) for AF_UNIX SO_PEERCRED.
         self.abstract = None  # Host path behind an abstract name, removed on close.
         self.timeouts = {select.POLLIN: None, select.POLLOUT: None}  # Seconds, from SO_RCVTIMEO and SO_SNDTIMEO.
         self.kept = {}
@@ -114,6 +129,10 @@ class Socket:
         return self.timeouts[select.POLLIN if events & select.POLLIN else select.POLLOUT]
 
     def close(self):
+        if self.bound_host:
+            with unix_peers_lock:
+                unix_listeners.pop(self.bound_host, None)
+                unix_pending.pop(self.bound_host, None)
         if self.abstract:
             with abstract_lock:
                 abstract_names.pop(self.abstract, None)
@@ -121,6 +140,90 @@ class Socket:
                 os.unlink(self.abstract)
             except OSError:
                 pass
+
+
+class Netlink:
+    """In-service AF_NETLINK (NETLINK_ROUTE) socket reporting loopback."""
+    kind = "[netlink]"
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pid = 0
+        self.groups = 0
+        self.queue = collections.deque()
+
+    def ready(self):
+        with self.lock:
+            return select.POLLOUT | (select.POLLIN if self.queue else 0)
+
+    def stat(self):
+        now = time.time_ns()
+        return type("Stat", (), dict(
+            st_dev=0, st_ino=id(self) & 0xFFFFFFFF, st_mode=stat.S_IFSOCK | 0o777, st_nlink=1,
+            st_rdev=0, st_size=0, st_blksize=4096, st_blocks=0,
+            st_atime_ns=now, st_mtime_ns=now, st_ctime_ns=now))()
+
+    def close(self):
+        pass
+
+    @staticmethod
+    def _nla(kind, payload):
+        length = 4 + len(payload)
+        pad = (4 - length % 4) % 4
+        return struct.pack("<HH", length, kind) + payload + bytes(pad)
+
+    @staticmethod
+    def _msg(kind, flags, seq, pid, body):
+        length = NLMSGHDR.size + len(body)
+        pad = (4 - length % 4) % 4
+        return NLMSGHDR.pack(length, kind, flags, seq, pid) + body + bytes(pad)
+
+    def handle_request(self, data, default_pid, description):
+        if len(data) < NLMSGHDR.size:
+            return -EINVAL
+        _, kind, _, seq, pid = NLMSGHDR.unpack_from(data, 0)
+        reply_pid = self.pid or pid or default_pid
+        replies = []
+        if kind == RTM_GETLINK:
+            body = IFINFOMSG.pack(AF_UNSPEC, ARPHRD_LOOPBACK, 1, IFF_UP | IFF_LOOPBACK | IFF_RUNNING, 0)
+            body += self._nla(IFLA_IFNAME, b"lo\0")
+            body += self._nla(IFLA_MTU, struct.pack("<I", 65536))
+            replies.append(self._msg(RTM_NEWLINK, NLM_F_MULTI, seq, reply_pid, body))
+            replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
+        elif kind == RTM_GETADDR:
+            family = data[NLMSGHDR.size] if len(data) > NLMSGHDR.size else AF_UNSPEC
+            if family in (AF_UNSPEC, AF_INET):
+                v4 = socket.inet_pton(socket.AF_INET, "127.0.0.1")
+                body = IFADDRMSG.pack(AF_INET, 8, 0x80, 254, 1)  # IFA_F_PERMANENT, RT_SCOPE_HOST
+                body += self._nla(IFA_ADDRESS, v4) + self._nla(IFA_LOCAL, v4) + self._nla(IFA_LABEL, b"lo\0")
+                replies.append(self._msg(RTM_NEWADDR, NLM_F_MULTI, seq, reply_pid, body))
+            if family in (AF_UNSPEC, AF_INET6):
+                v6 = socket.inet_pton(socket.AF_INET6, "::1")
+                body = IFADDRMSG.pack(AF_INET6, 128, 0x80, 254, 1)
+                body += self._nla(IFA_ADDRESS, v6)
+                replies.append(self._msg(RTM_NEWADDR, NLM_F_MULTI, seq, reply_pid, body))
+            replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
+        else:
+            replies.append(self._msg(NLMSG_ERROR, 0, seq, reply_pid,
+                                     struct.pack("<i", -EOPNOTSUPP) + data[:NLMSGHDR.size]))
+        with self.lock:
+            self.queue.append(b"".join(replies))
+        description.notify()
+        return len(data)
+
+    def recv(self, description, total, flags):
+        with self.lock:
+            if not self.queue:
+                return -EAGAIN
+            packet = self.queue[0] if flags & MSG_PEEK else self.queue.popleft()
+        return packet[:total], len(packet)
+
+    def write(self, calls, description, data):
+        return self.handle_request(data, calls.call.tgid, description)
+
+    def read(self, calls, description, total):
+        result = self.recv(description, total, 0)
+        return result if isinstance(result, int) else result[0]
 
 
 def info(description):
@@ -164,6 +267,11 @@ def failed(error):
 abstract_lock = threading.Lock()
 abstract_names = {}  # Host path -> Linux name, without the leading NUL.
 abstract_directory = None
+
+# Unix socket peer credentials for SO_PEERCRED, keyed by bound host path.
+unix_peers_lock = threading.Lock()
+unix_listeners = {}  # Host path -> (pid, uid, gid)
+unix_pending = {}    # Host path -> deque of (pid, uid, gid)
 
 
 def abstract_path(name):
@@ -307,6 +415,15 @@ def socket_call(calls, domain, kind, protocol):
     kind, flags = kind_and_flags(kind)
     if kind is None:
         return -EINVAL
+    if domain == AF_NETLINK:
+        if kind not in (SOCK_RAW, SOCK_DGRAM):
+            return -ESOCKTNOSUPPORT
+        if protocol != NETLINK_ROUTE:
+            return -EPROTONOSUPPORT
+        nl = Netlink()
+        description = Description(-1, O_RDWR | flags & SOCK_NONBLOCK, None, False, anon=nl)
+        description.net = Socket(AF_NETLINK, kind, protocol)
+        return calls.files.install(description, bool(flags & SOCK_CLOEXEC))
     if domain not in HOST_FAMILIES:
         return -EAFNOSUPPORT
     if kind not in HOST_TYPES or domain != AF_UNIX and kind == SOCK_SEQPACKET:
@@ -337,8 +454,11 @@ def socketpair(calls, domain, kind, protocol, address):
     except OSError as error:
         return failed(error)
     fds = []
+    cred = (calls.call.tgid, 0, 0)
     for end in ends:
-        fd = new_socket(calls, end, Socket(AF_UNIX, kind, 0), flags)
+        net = Socket(AF_UNIX, kind, 0)
+        net.peercred = cred
+        fd = new_socket(calls, end, net, flags)
         if fd < 0:
             for installed in fds:
                 calls.files.close(installed)
@@ -359,6 +479,15 @@ def bind(calls, fd, address, length):
         net, denied = checked(description)
         if denied:
             return denied
+        if net.domain == AF_NETLINK:
+            if len(raw) < SOCKADDR_NL.size:
+                return -EINVAL
+            family, _, pid, groups = SOCKADDR_NL.unpack_from(raw, 0)
+            if family != AF_NETLINK:
+                return -EINVAL
+            description.anon.pid = pid or calls.call.tgid
+            description.anon.groups = groups
+            return 0
         if net.domain == AF_UNIX and len(raw) == 2:
             return autobind(description, net)
         target = host_address(calls, net, raw, binding=True)
@@ -375,6 +504,7 @@ def bind(calls, fd, address, length):
             return failed(error)
         if net.domain == AF_UNIX:
             net.name = raw[2:UNIX_PATH_MAX + 2].split(b"\0", 1)[0]
+            net.bound_host = where
         return 0
 
 
@@ -388,7 +518,7 @@ def bind_abstract(description, net, name, where):
             os.unlink(where)
         on_socket(description.host, lambda s: s.bind(where))
         abstract_names[where] = name
-    net.name, net.abstract = b"\0" + name, where
+    net.name, net.abstract, net.bound_host = b"\0" + name, where, where
     return 0
 
 
@@ -419,6 +549,10 @@ def listen(calls, fd, backlog):
         except OSError as error:
             return failed(error)
         net.listening = True
+        if net.domain == AF_UNIX and net.bound_host:
+            with unix_peers_lock:
+                unix_listeners[net.bound_host] = (calls.call.tgid, 0, 0)
+                unix_pending.setdefault(net.bound_host, collections.deque())
         description.notify()
         return 0
 
@@ -439,6 +573,10 @@ def accept4(calls, fd, address, length_address, flags=0):
         host, peer = accepted
         child = Socket(net.domain, net.kind, net.protocol)
         child.name = net.name
+        if net.domain == AF_UNIX:
+            with unix_peers_lock:
+                queue = unix_pending.get(net.bound_host)
+                child.peercred = queue.popleft() if queue else (0, 0, 0)
         family = HOST_FAMILIES[net.domain]
         fd = new_socket(calls, socket.socket(family, HOST_TYPES[net.kind], 0, host), child, flags)
         if fd < 0:
@@ -465,9 +603,20 @@ def connect(calls, fd, address, length):
         if isinstance(target, int):
             return target
         where, _ = target
+        queued = False
+        if net.domain == AF_UNIX:
+            cred = (calls.call.tgid, 0, 0)
+            with unix_peers_lock:
+                queue = unix_pending.get(where)
+                if queue is not None:
+                    queue.append(cred)
+                    queued = True
         try:
             on_socket(description.host, lambda s: s.connect(where))
         except BlockingIOError:
+            if net.domain == AF_UNIX:
+                with unix_peers_lock:
+                    net.peercred = unix_listeners.get(where, (0, 0, 0))
             if description.flags & O_NONBLOCK:
                 description.rearm()
                 return -EINPROGRESS
@@ -475,8 +624,18 @@ def connect(calls, fd, address, length):
             if done:
                 return done
         except OSError as error:
+            if queued:
+                with unix_peers_lock:
+                    queue = unix_pending.get(where)
+                    if queue:
+                        try:
+                            queue.remove(cred)
+                        except ValueError:
+                            pass
             return failed(error)
         if net.domain == AF_UNIX:
+            with unix_peers_lock:
+                net.peercred = unix_listeners.get(where, (0, 0, 0))
             net.peer = raw[2:UNIX_PATH_MAX + 2]
             if net.peer[:1] != b"\0":
                 net.peer = net.peer.split(b"\0", 1)[0]
@@ -523,6 +682,11 @@ def send(calls, fd, pieces, flags, address=0, address_length=0, rights=()):
         denied = denied or calls.writable(description)
         if denied:
             return denied
+        if net.domain == AF_NETLINK:
+            data = calls.gather(pieces)
+            if isinstance(data, int):
+                return data
+            return description.anon.handle_request(data, calls.call.tgid, description)
         where = None
         if address:
             raw = read_address(calls, address, address_length)
@@ -569,6 +733,15 @@ def receive(calls, fd, pieces, flags):
             return denied
         if flags & MSG_ERRQUEUE:
             return -EAGAIN
+        if net.domain == AF_NETLINK:
+            total = min(sum(length for _, length in pieces), linux_files.IO_LIMIT)
+            if total and not linux_files.memory.writable(calls.root, pieces, total):
+                return -EFAULT
+            res = description.anon.recv(description, total, flags)
+            if isinstance(res, int):
+                return res
+            data, real = res
+            return data, real, 0, (AF_NETLINK, SOCKADDR_NL.pack(AF_NETLINK, 0, 0, 0)), [], net
         total = min(sum(length for _, length in pieces), linux_files.IO_LIMIT)
         if total and not linux_files.memory.writable(calls.root, pieces, total):
             return -EFAULT
@@ -613,6 +786,8 @@ def scatter(calls, pieces, data):
 def peer_address(net, family, address):
     """Linux's sockaddr for where a message came from, or None when Linux
     reports none: a stream socket's peer, which recvfrom leaves alone."""
+    if net.domain == AF_NETLINK:
+        return address
     if net.kind == SOCK_STREAM and net.domain != AF_UNIX:
         return None
     if net.domain == AF_UNIX and not address:
@@ -847,7 +1022,9 @@ def getsockname(calls, fd, address, length_address):
         net, denied = checked(description)
         if denied:
             return denied
-        if net.domain == AF_UNIX:
+        if net.domain == AF_NETLINK:
+            data = SOCKADDR_NL.pack(AF_NETLINK, 0, description.anon.pid, description.anon.groups)
+        elif net.domain == AF_UNIX:
             data = unix_address(net.name or b"")
         else:
             try:
@@ -887,6 +1064,8 @@ def setsockopt(calls, fd, level, option, address, length):
         net, denied = checked(description)
         if denied:
             return denied
+        if net.domain == AF_NETLINK:
+            return 0
         key = (level, option)
         if key in ((SOL_SOCKET, SO_RCVTIMEO), (SOL_SOCKET, SO_SNDTIMEO)):
             if length < TIMEVAL.size:
@@ -937,6 +1116,8 @@ def getsockopt(calls, fd, level, option, address, length_address):
         net, denied = checked(description)
         if denied:
             return denied
+        if net.domain == AF_NETLINK:
+            return 0
         key = (level, option)
         try:
             if key == (SOL_SOCKET, SO_TYPE):
@@ -956,6 +1137,10 @@ def getsockopt(calls, fd, level, option, address, length_address):
             elif key == (SOL_SOCKET, SO_LINGER):
                 value = on_socket(description.host,
                                   lambda s: s.getsockopt(socket.SOL_SOCKET, HOST_SO_LINGER_SEC, LINGER.size))
+            elif key == (SOL_SOCKET, SO_PEERCRED):
+                if net.domain != AF_UNIX:
+                    return -ENOPROTOOPT
+                value = UCRED.pack(*(net.peercred or (0, 0xFFFFFFFF, 0xFFFFFFFF)))
             elif key in KEPT_OPTIONS:
                 value = struct.pack("<i", net.kept.get(key, 0))
             elif key in HOST_OPTIONS:

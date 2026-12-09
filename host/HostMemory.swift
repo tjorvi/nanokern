@@ -47,7 +47,9 @@ final class HostMemory {
     // Additional owners beyond the first. All updates run on the VM thread.
     private var extra = [Int](repeating: 0, count: Int(sharedMemoryBase - hostMemoryBase) / pageSize)
     private var nextFresh = 0              // Never-used pages are already zero.
-    private var recycled: [Int] = []       // Returned pages, zeroed on reuse.
+    private var recycled: [Int] = []       // Returned pages, coalesced into freeRuns on demand.
+    private var freeRuns: [(first: Int, count: Int)] = []
+    private var freeRunPages = 0
     private var owners: [UInt64: [UInt64: Int]] = [:]  // pid -> VA page -> window page
 
     init() {
@@ -71,8 +73,44 @@ final class HostMemory {
         recycled.append(page)
     }
 
+    private var availablePages: Int { pages - nextFresh + freeRunPages + recycled.count }
+
+    // Merges recently freed pages into freeRuns so recycled allocations stay contiguous.
+    private func coalesce() {
+        guard !recycled.isEmpty else { return }
+        recycled.sort()
+        var added: [(first: Int, count: Int)] = []
+        for page in recycled {
+            if let last = added.last, last.first + last.count == page {
+                added[added.count - 1].count += 1
+            } else {
+                added.append((page, 1))
+            }
+        }
+        recycled.removeAll(keepingCapacity: true)
+        var merged: [(first: Int, count: Int)] = []
+        merged.reserveCapacity(freeRuns.count + added.count)
+        var i = 0, j = 0
+        func appendRun(_ run: (first: Int, count: Int)) {
+            if let last = merged.last, last.first + last.count == run.first {
+                merged[merged.count - 1].count += run.count
+            } else {
+                merged.append(run)
+            }
+        }
+        while i < freeRuns.count && j < added.count {
+            if freeRuns[i].first < added[j].first { appendRun(freeRuns[i]); i += 1 }
+            else { appendRun(added[j]); j += 1 }
+        }
+        while i < freeRuns.count { appendRun(freeRuns[i]); i += 1 }
+        while j < added.count { appendRun(added[j]); j += 1 }
+        freeRuns = merged
+        freeRunPages = merged.reduce(0) { $0 + $1.count }
+    }
+
     // Returns runs of consecutive window pages, or nil when the window is full.
     private func allocate(_ count: Int) -> [(first: Int, count: Int)]? {
+        guard count <= availablePages else { return nil }
         var runs: [(first: Int, count: Int)] = []
         var needed = count
         let fresh = min(needed, pages - nextFresh)
@@ -81,19 +119,20 @@ final class HostMemory {
             nextFresh += fresh
             needed -= fresh
         }
-        guard needed <= recycled.count else {
-            for run in runs { for page in run.first..<run.first + run.count { recycled.append(page) } }
-            return nil
+        if needed > 0 && (needed > freeRunPages || (!recycled.isEmpty && (freeRuns.last?.count ?? 0) < needed)) {
+            coalesce()
         }
-        for page in recycled.suffix(needed).sorted() {
-            memset(host.advanced(by: page * pageSize), 0, pageSize)
-            if let last = runs.last, last.first + last.count == page {
-                runs[runs.count - 1].count += 1
-            } else {
-                runs.append((page, 1))
-            }
+        while needed > 0 {
+            var run = freeRuns.removeLast()
+            let take = min(needed, run.count)
+            let start = run.first + run.count - take
+            run.count -= take
+            if run.count > 0 { freeRuns.append(run) }
+            freeRunPages -= take
+            memset(host.advanced(by: start * pageSize), 0, take * pageSize)
+            runs.append((start, take))
+            needed -= take
         }
-        recycled.removeLast(needed)
         return runs
     }
 
@@ -121,7 +160,7 @@ final class HostMemory {
     func translate(_ pid: UInt64, _ ops: [ServiceOp]) -> [KernelOp]? {
         let needed = ops.filter { $0.kind == MemoryOp.map.rawValue || $0.kind == MemoryOp.load.rawValue }
             .reduce(0) { $0 + Int($1.pages) }
-        guard needed <= pages - nextFresh + recycled.count else { return nil }
+        guard needed <= availablePages else { return nil }
         var result: [KernelOp] = []
         for op in ops {
             let first = op.address / UInt64(pageSize)
