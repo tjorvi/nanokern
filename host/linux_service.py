@@ -44,19 +44,23 @@ NUDGE = 0xFFFFFFFFFFFFFFFF  # Reply request ID that asks the kernel for a CHECK.
 FAULT_STATUS = 256  # Kernel exit statuses from here up are deaths by signal.
 NAMES = {number: name for number, (name, _) in linux_files.SYSCALLS.items()}
 NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
-         98: "futex", 101: "nanosleep", 107: "timer_create", 108: "timer_gettime",
+         98: "futex", 101: "nanosleep", 102: "getitimer", 103: "setitimer", 107: "timer_create", 108: "timer_gettime",
          109: "timer_getoverrun", 110: "timer_settime", 111: "timer_delete", 113: "clock_gettime", 115: "clock_nanosleep",
          123: "sched_getaffinity", 124: "sched_yield", 132: "sigaltstack",
          134: "rt_sigaction", 135: "rt_sigprocmask", 172: "getpid", 178: "gettid",
-         160: "uname", 173: "getppid", 174: "getuid", 175: "geteuid", 176: "getgid", 177: "getegid", 158: "getgroups",
+         160: "uname", 169: "gettimeofday", 173: "getppid", 174: "getuid", 175: "geteuid", 176: "getgid", 177: "getegid",
+         140: "setpriority", 141: "getpriority",
+         143: "setregid", 144: "setgid", 145: "setreuid", 146: "setuid", 147: "setresuid",
+         148: "getresuid", 149: "setresgid", 150: "getresgid", 151: "setfsuid", 152: "setfsgid",
+         158: "getgroups", 159: "setgroups",
          194: "shmget", 195: "shmctl", 196: "shmat", 197: "shmdt", 227: "msync",
-         215: "munmap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise",
+         215: "munmap", 216: "mremap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise",
          129: "kill", 154: "setpgid", 155: "getpgid", 156: "getsid", 157: "setsid",
          214: "brk", 221: "execve", 260: "wait4", 130: "tkill", 131: "tgkill",
          133: "rt_sigsuspend", 136: "rt_sigpending", 139: "rt_sigreturn", 167: "prctl",
          163: "getrlimit", 164: "setrlimit", 165: "getrusage", 179: "sysinfo",
          261: "prlimit64", 278: "getrandom", 90: "capget", 114: "clock_getres",
-         19: "eventfd2", 20: "epoll_create1", 21: "epoll_ctl", 22: "epoll_pwait", 441: "epoll_pwait2",
+         19: "eventfd2", 20: "epoll_create1", 21: "epoll_ctl", 22: "epoll_pwait", 74: "signalfd4", 441: "epoll_pwait2",
          CHECK: "signal-check", FAULTED: "fault"})
 NAMES.update(linux_net.NAMES)
 
@@ -438,6 +442,95 @@ class AddressSpace:
         self.emit(UNMAP, addr, min(end, AREA_TOP))
         return 0
 
+    def mremap(self, root, old_addr, old_size, new_size, flags, new_addr):
+        MREMAP_MAYMOVE, MREMAP_FIXED = 1, 2
+        if old_addr % PAGE or new_size == 0:
+            return -EINVAL
+        if flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED) or ((flags & MREMAP_FIXED) and not (flags & MREMAP_MAYMOVE)):
+            return -EINVAL
+        old_len = (old_size + PAGE - 1) & ~(PAGE - 1)
+        new_len = (new_size + PAGE - 1) & ~(PAGE - 1)
+        area = next((x for x in self.areas if x[0] <= old_addr and x[1] >= old_addr + old_len), None)
+        if area is None:
+            return -EFAULT
+        a, _, prot, backed, kind, name, shared = area
+        if not (flags & MREMAP_FIXED):
+            if new_len == old_len:
+                return old_addr
+            if new_len < old_len:
+                self.carve(old_addr + new_len, old_addr + old_len)
+                self.emit(UNMAP, old_addr + new_len, min(old_addr + old_len, AREA_TOP))
+                return old_addr
+            grow_start, grow_end = old_addr + old_len, old_addr + new_len
+            if (grow_end <= AREA_TOP
+                    and not any(grow_start < rb and grow_end > ra for ra, rb in RESERVED)
+                    and not any(grow_start < eb and grow_end > ea for ea, eb, *_ in self.areas)):
+                if shared:
+                    tail_index = shared[1] + (grow_start - a) // PAGE
+                    extra = (new_len - old_len) // PAGE
+                    if not shared[0].ensure(tail_index, extra) or len(shared[0].runs(tail_index, extra)) > MAX_SHARE_RUNS:
+                        return -ENOMEM
+                    tail_shared = (shared[0], tail_index, shared[2])
+                    self.share(grow_start, grow_end, prot, tail_shared)
+                    if grow_start == area[1]:
+                        shared[0].adjust(extra)
+                        area[1] = grow_end
+                    else:
+                        self.insert(grow_start, grow_end, prot, True, kind, name, tail_shared)
+                    return old_addr
+                if grow_start == area[1]:
+                    area[1] = grow_end
+                else:
+                    self.insert(grow_start, grow_end, prot, backed, kind, name)
+                if backed:
+                    self.emit(MAP, grow_start, grow_end, prot)
+                return old_addr
+        if not (flags & MREMAP_MAYMOVE):
+            return -ENOMEM
+        if flags & MREMAP_FIXED:
+            if new_addr % PAGE or new_addr + new_len > STACK_TOP:
+                return -EINVAL
+            if any(new_addr < rb and new_addr + new_len > ra for ra, rb in RESERVED):
+                return -EINVAL
+            if new_addr < old_addr + old_len and new_addr + new_len > old_addr:
+                return -EINVAL
+            dest = new_addr
+        else:
+            dest = self.free_range(new_len, 0)
+            if dest is None:
+                return -ENOMEM
+        if shared:
+            base_index = shared[1] + (old_addr - a) // PAGE
+            if new_len > old_len and not shared[0].ensure(base_index, new_len // PAGE):
+                return -ENOMEM
+            if len(shared[0].runs(base_index, new_len // PAGE)) > MAX_SHARE_RUNS:
+                return -ENOMEM
+            new_shared = (shared[0], base_index, shared[2])
+            if flags & MREMAP_FIXED:
+                self.carve(dest, dest + new_len)
+                self.emit(UNMAP, dest, dest + new_len)
+            self.carve(old_addr, old_addr + old_len)
+            self.emit(UNMAP, old_addr, old_addr + old_len)
+            self.insert(dest, dest + new_len, prot, True, kind, name, new_shared)
+            self.share(dest, dest + new_len, prot, new_shared)
+            return dest
+        copy_len = min(old_len, new_len)
+        data = memory.read(root, old_addr, copy_len) if backed and copy_len else None
+        if backed and copy_len and data is None:
+            return -EFAULT
+        if flags & MREMAP_FIXED:
+            self.carve(dest, dest + new_len)
+            self.emit(UNMAP, dest, dest + new_len)
+        self.carve(old_addr, old_addr + old_len)
+        self.emit(UNMAP, old_addr, old_addr + old_len)
+        self.insert(dest, dest + new_len, prot, backed, kind, name)
+        if backed:
+            if data:
+                self.ops.append((LOAD, page_flags(prot), dest, new_len // PAGE, 0, data))
+            else:
+                self.emit(MAP, dest, dest + new_len, prot)
+        return dest
+
     def mprotect(self, addr, length, prot):
         if addr % PAGE or prot & ~7:
             return -EINVAL
@@ -804,6 +897,10 @@ class Group:
             self.ctty = linux_tty.console
             self.limits = dict(DEFAULT_LIMITS)
             self.exe, self.argv, self.envp, self.images = "/", [], [], []
+            self.ruid = self.euid = self.suid = self.fsuid = 0
+            self.rgid = self.egid = self.sgid = self.fsgid = 0
+            self.groups = []
+            self.nice = 0
         else:
             with parent.lock, linux_shared.LOCK, records_lock:
                 self.space = parent.space.copy()
@@ -813,6 +910,10 @@ class Group:
             self.ctty = parent.ctty
             self.limits = dict(parent.limits)
             self.exe, self.argv, self.envp, self.images = parent.exe, parent.argv, parent.envp, parent.images
+            self.ruid, self.euid, self.suid, self.fsuid = parent.ruid, parent.euid, parent.suid, parent.fsuid
+            self.rgid, self.egid, self.sgid, self.fsgid = parent.rgid, parent.egid, parent.sgid, parent.fsgid
+            self.groups = list(parent.groups)
+            self.nice = parent.nice
         self.start = time.monotonic_ns()
         self.children = {}  # pid -> Group, kept after exit until reaped
         self.waiters = []   # pending wait4 calls
@@ -1011,7 +1112,7 @@ def queue_thread(thread, sig, info):
         return []
     s.pending |= bit(sig)
     s.info[sig] = info
-    return [] if s.mask & bit(sig) else kick(thread)
+    return linux_events.signal_actions(sig) + ([] if s.mask & bit(sig) else kick(thread))
 
 
 def send_group(group, sig, info):
@@ -1029,7 +1130,7 @@ def queue_group(group, sig, info):
         return []
     group.pending |= bit(sig)
     group.info[sig] = info
-    return kick(open_to[0]) if open_to else []
+    return linux_events.signal_actions(sig) + (kick(open_to[0]) if open_to else [])
 
 
 def run(actions):
@@ -1147,6 +1248,10 @@ def on_return(call, result, ops):
         if thread.call is call:
             thread.call = thread.cancel = None
         if call.number == 94 or any(op[0] in (EXEC, KILL) for op in ops):
+            return result, ops
+        if any(op[0] in (FORK, SPAWN) for op in ops):
+            if deliverable(thread):
+                call.actions = list(call.actions) + [lambda: nudge(thread.tid, thread.group.tgid)]
             return result, ops
         s = thread.signals
         picked = None if thread.group.stopped else take(thread)
@@ -1772,6 +1877,43 @@ class PosixTimer:
         run(actions)
 
 
+def itimer(call, group):
+    number = call.number
+    which = linux_files.signed(call.args[0], 32)
+    if which not in (0, 1, 2):
+        return -EINVAL
+    key = -(which + 1)
+    if number == 103:
+        raw = memory.read(call.root, call.args[1], 32)
+        if raw is None:
+            return -EFAULT
+        isec, iusec, vsec, vusec = struct.unpack("<qqqq", raw)
+        if isec < 0 or vsec < 0 or not (0 <= iusec < 1_000_000) or not (0 <= vusec < 1_000_000):
+            return -EINVAL
+        interval = isec * 10**9 + iusec * 1000
+        value = vsec * 10**9 + vusec * 1000
+    timer = group.timers.get(key)
+    out_addr = call.args[1] if number == 102 else call.args[2]
+    if out_addr:
+        if timer is not None and timer.deadline:
+            rem = max(0, timer.deadline - time.monotonic_ns())
+            old_int = timer.interval
+        else:
+            rem, old_int = 0, 0
+        oi_s, oi_ns = divmod(old_int, 10**9)
+        r_s, r_ns = divmod(rem, 10**9)
+        if not memory.write(call.root, out_addr, struct.pack("<qqqq", oi_s, oi_ns // 1000, r_s, r_ns // 1000)):
+            return -EFAULT
+    if number == 103:
+        if timer is None:
+            sig = (SIGALRM, 26, 27)[which]
+            timer = group.timers[key] = PosixTimer(group.tgid, key, CLOCK_MONOTONIC, sig, 0, None)
+        timer.interval, timer.deadline = interval, 0
+        if value:
+            timer.schedule(time.monotonic_ns() + value)
+    return 0
+
+
 def posix_timer(call, group):
     number = call.number
     identifier, arg, new, old = call.args[:4]
@@ -1848,15 +1990,186 @@ FILE_MODULES = {number: module for module in (linux_files, linux_events, linux_n
                 for number in module.SYSCALLS}
 
 
+NO_ID = 0xFFFFFFFF
+NGROUPS_MAX = 65536
+
+
+def credentials(call):
+    number, args, root = call.number, call.args, call.root
+    with records_lock:
+        group = thread_for(call).group
+        if number == 174:
+            return group.ruid
+        if number == 175:
+            return group.euid
+        if number == 176:
+            return group.rgid
+        if number == 177:
+            return group.egid
+        if number == 148:
+            vals = (group.ruid, group.euid, group.suid)
+            return 0 if all(memory.write(root, addr, struct.pack("<I", v)) for addr, v in zip(args[:3], vals)) else -EFAULT
+        if number == 150:
+            vals = (group.rgid, group.egid, group.sgid)
+            return 0 if all(memory.write(root, addr, struct.pack("<I", v)) for addr, v in zip(args[:3], vals)) else -EFAULT
+        if number == 158:
+            size = linux_files.signed(args[0], 32)
+            if size < 0:
+                return -EINVAL
+            count = len(group.groups)
+            if size == 0:
+                return count
+            if size < count:
+                return -EINVAL
+            if count and not memory.write(root, args[1], struct.pack(f"<{count}I", *group.groups)):
+                return -EFAULT
+            return count
+        if number == 159:
+            size = args[0]
+            if size > NGROUPS_MAX:
+                return -EINVAL
+            if group.euid != 0:
+                return -EPERM
+            if size:
+                raw = memory.read(root, args[1], size * 4)
+                if raw is None:
+                    return -EFAULT
+                group.groups = list(struct.unpack(f"<{size}I", raw))
+            else:
+                group.groups = []
+            return 0
+        if number == 151:
+            old, uid = group.fsuid, args[0] & NO_ID
+            if uid != NO_ID and (group.euid == 0 or uid in (group.ruid, group.euid, group.suid, group.fsuid)):
+                group.fsuid = uid
+            return old
+        if number == 152:
+            old, gid = group.fsgid, args[0] & NO_ID
+            if gid != NO_ID and (group.euid == 0 or gid in (group.rgid, group.egid, group.sgid, group.fsgid)):
+                group.fsgid = gid
+            return old
+        if number == 146:  # setuid
+            uid = args[0] & NO_ID
+            if uid == NO_ID:
+                return -EINVAL
+            if group.euid == 0:
+                group.ruid = group.euid = group.suid = group.fsuid = uid
+                return 0
+            if uid in (group.ruid, group.euid, group.suid):
+                group.euid = group.fsuid = uid
+                return 0
+            return -EPERM
+        if number == 144:  # setgid
+            gid = args[0] & NO_ID
+            if gid == NO_ID:
+                return -EINVAL
+            if group.euid == 0:
+                group.rgid = group.egid = group.sgid = group.fsgid = gid
+                return 0
+            if gid in (group.rgid, group.egid, group.sgid):
+                group.egid = group.fsgid = gid
+                return 0
+            return -EPERM
+        if number == 145:  # setreuid
+            ruid, euid = args[0] & NO_ID, args[1] & NO_ID
+            if group.euid != 0:
+                if ruid != NO_ID and ruid not in (group.ruid, group.euid):
+                    return -EPERM
+                if euid != NO_ID and euid not in (group.ruid, group.euid, group.suid):
+                    return -EPERM
+            old_ruid = group.ruid
+            if ruid != NO_ID:
+                group.ruid = ruid
+            if euid != NO_ID:
+                group.euid = euid
+            if ruid != NO_ID or (euid != NO_ID and euid != old_ruid):
+                group.suid = group.euid
+            group.fsuid = group.euid
+            return 0
+        if number == 143:  # setregid
+            rgid, egid = args[0] & NO_ID, args[1] & NO_ID
+            if group.euid != 0:
+                if rgid != NO_ID and rgid not in (group.rgid, group.egid):
+                    return -EPERM
+                if egid != NO_ID and egid not in (group.rgid, group.egid, group.sgid):
+                    return -EPERM
+            old_rgid = group.rgid
+            if rgid != NO_ID:
+                group.rgid = rgid
+            if egid != NO_ID:
+                group.egid = egid
+            if rgid != NO_ID or (egid != NO_ID and egid != old_rgid):
+                group.sgid = group.egid
+            group.fsgid = group.egid
+            return 0
+        if number == 147:  # setresuid
+            ruid, euid, suid = args[0] & NO_ID, args[1] & NO_ID, args[2] & NO_ID
+            if group.euid != 0:
+                allowed = (group.ruid, group.euid, group.suid)
+                if any(v != NO_ID and v not in allowed for v in (ruid, euid, suid)):
+                    return -EPERM
+            if ruid != NO_ID:
+                group.ruid = ruid
+            if euid != NO_ID:
+                group.euid = euid
+            if suid != NO_ID:
+                group.suid = suid
+            group.fsuid = group.euid
+            return 0
+        if number == 149:  # setresgid
+            rgid, egid, sgid = args[0] & NO_ID, args[1] & NO_ID, args[2] & NO_ID
+            if group.euid != 0:
+                allowed = (group.rgid, group.egid, group.sgid)
+                if any(v != NO_ID and v not in allowed for v in (rgid, egid, sgid)):
+                    return -EPERM
+            if rgid != NO_ID:
+                group.rgid = rgid
+            if egid != NO_ID:
+                group.egid = egid
+            if sgid != NO_ID:
+                group.sgid = sgid
+            group.fsgid = group.egid
+            return 0
+    return -ENOSYS
+
+
 def dispatch(call):
     """Returns the result, or None once the call has replied or will later."""
     number, args, root = call.number, call.args, call.root
     if number == 172:
         return call.tgid
-    if number in (174, 175, 176, 177):
+    if number == 140:  # setpriority(which, who, prio)
+        which, who, prio = args[0], args[1], linux_files.signed(args[2], 32)
+        if which not in (0, 1, 2):
+            return -EINVAL
+        prio = max(-20, min(19, prio))
+        with records_lock:
+            group = thread_for(call).group
+            if which == 0 and who not in (0, group.tgid):
+                target = groups.get(who)
+                if target is None:
+                    return -ESRCH
+            else:
+                target = group
+            if prio < target.nice and group.euid != 0:
+                return -EACCES
+            target.nice = prio
         return 0
-    if number == 158:
-        return 0  # No supplementary groups.
+    if number == 141:  # getpriority(which, who) -> 20 - nice (1..40)
+        which, who = args[0], args[1]
+        if which not in (0, 1, 2):
+            return -EINVAL
+        with records_lock:
+            group = thread_for(call).group
+            if which == 0 and who not in (0, group.tgid):
+                target = groups.get(who)
+                if target is None:
+                    return -ESRCH
+            else:
+                target = group
+            return 20 - target.nice
+    if number in (143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 158, 159, 174, 175, 176, 177):
+        return credentials(call)
     if number == 160:
         # struct utsname: six NUL-padded 65-byte fields.
         fields = (b"Linux", b"nano", b"6.1.0-nano", b"#1 Nano", b"aarch64", b"(none)")
@@ -1872,6 +2185,15 @@ def dispatch(call):
         return 0 if not args[1] or memory.write(root, args[1], TIMESPEC.pack(0, 1)) else -EFAULT
     if number == 90:
         return capget(call)
+    if number == 169:  # gettimeofday(tv, tz)
+        if args[0]:
+            sec, nsec = divmod(CLOCKS[0](), 1_000_000_000)
+            if not memory.write(root, args[0], struct.pack("<qq", sec, nsec // 1000)):
+                return -EFAULT
+        if args[1]:
+            if not memory.write(root, args[1], struct.pack("<ii", 0, 0)):
+                return -EFAULT
+        return 0
     if number == 113:
         clock = CLOCKS.get(args[0])
         if clock is None:
@@ -1880,6 +2202,9 @@ def dispatch(call):
         if not memory.write(root, args[1], TIMESPEC.pack(*divmod(now, 1_000_000_000))):
             return -EFAULT
         return 0
+    if number in (102, 103):
+        with records_lock:
+            return itimer(call, thread_for(call).group)
     if 107 <= number <= 111:
         with records_lock:
             return posix_timer(call, thread_for(call).group)
@@ -1987,7 +2312,7 @@ def dispatch(call):
                         holder.info.pop(sig, None)
                 return result
             return signals.sigprocmask(memory, root, *args[:4])
-    if number in (214, 215, 222, 226, 233, 196, 197):
+    if number in (214, 215, 216, 222, 226, 233, 196, 197):
         group = thread.group
         with group.lock, linux_shared.LOCK:
             space = group.space
@@ -1996,6 +2321,8 @@ def dispatch(call):
                 result = map_call(call, space, group.files, args)
             elif number == 215:
                 result = space.munmap(args[0], args[1])
+            elif number == 216:
+                result = space.mremap(root, args[0], args[1], args[2], args[3], args[4])
             elif number == 226:
                 result = space.mprotect(args[0], args[1], args[2])
             elif number == 214:
@@ -2131,7 +2458,7 @@ class Call:
         if trace and (not linux_tty.console or os.environ.get("NANO_TRACE")):
             name = NAMES.get(self.number, "unknown")
             values = ",".join(map(str, self.args))
-            shown = hex(result) if self.number == 222 and result > 0 else result
+            shown = hex(result) if self.number in (216, 222) and result > 0 else result
             os.write(2, f"linux pid={self.tgid} tid={self.tid} req={self.request} "
                         f"{name}[{self.number}]({values}) -> {shown}\n".encode())
         # Memory pages belong to the thread group, so the reply names it.
@@ -2253,6 +2580,12 @@ def grow_for_call(call, thread):
     return True
 
 
+def current_creds(call):
+    with records_lock:
+        group = groups.get(call.tgid)
+        return (group.fsuid, group.fsgid) if group is not None else (0, 0)
+
+
 def serve(channel):
     global memory, timers
     _, fds, _, _ = socket.recv_fds(channel, 1, 4)
@@ -2262,8 +2595,10 @@ def serve(channel):
     linux_shared.window = memory.host
     linux_proc.service = sys.modules[__name__]
     linux_tty.init(sys.modules[__name__])
+    linux_events.init(sys.modules[__name__])
     linux_files.tty = linux_tty
     linux_files.block = block_poll
+    linux_files.creds = current_creds
     linux_locks.block = block
     standard.extend(linux_files.standard_descriptions(fds[2]))
     timers = Timers()

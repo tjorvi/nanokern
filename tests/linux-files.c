@@ -183,7 +183,8 @@ int main(int argc, char **argv) {
     CHECK(syscall(SYS_fchmodat2, AT_FDCWD, "/metalink", 0644, 0) == 0 && stat("/meta", &st) == 0 && (st.st_mode & 07777) == 0644);
     CHECK(chmod("/missing", 0644) < 0 && errno == ENOENT);
     CHECK(chown("/meta", 1000, 1000) == 0 && fchown(fd, 5, 5) == 0 && lchown("/metalink", 7, 7) == 0);
-    CHECK(stat("/meta", &st) == 0 && st.st_uid == 0 && st.st_gid == 0);
+    CHECK(stat("/meta", &st) == 0 && st.st_uid == 5 && st.st_gid == 5);
+    CHECK(lstat("/metalink", &st) == 0 && st.st_uid == 7 && st.st_gid == 7);
     CHECK(chown("/missing", 0, 0) < 0 && errno == ENOENT);
     struct timespec times[2] = {{1000, 0}, {2000, 5}};
     CHECK(utimensat(AT_FDCWD, "/meta", times, 0) == 0 && stat("/meta", &st) == 0);

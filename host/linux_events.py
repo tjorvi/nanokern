@@ -24,6 +24,24 @@ U64 = struct.Struct("<Q")
 EVENT = struct.Struct("<IxxxxQ")  # struct epoll_event: events, data. Not packed on arm64.
 ANON_DEV = 13  # Device 0:13, as Linux's anonymous inodes show.
 inodes = itertools.count(1)
+service = None
+signalfds_lock = threading.Lock()
+signalfds = set()
+SIGNALFD_UNBLOCKABLE = (1 << 8) | (1 << 18)  # SIGKILL, SIGSTOP
+
+
+def init(svc):
+    global service
+    service = svc
+
+
+def signal_actions(sig):
+    if sig <= 0 or sig > 64:
+        return []
+    bit = 1 << (sig - 1)
+    with signalfds_lock:
+        targets = [s.description for s in signalfds if s.mask & bit and s.description is not None]
+    return [d.rearm for d in targets]
 
 EFD_SEMAPHORE = 1
 EVENTFD_MAX = (1 << 64) - 2
@@ -262,6 +280,104 @@ class Epoll(Anon):
         return len(found) if linux_files.memory.write(calls.root, address, out) else -EFAULT
 
 
+class SignalFd(Anon):
+    kind = "[signalfd]"
+
+    def __init__(self, mask, tgid, tid):
+        super().__init__()
+        self.mask = mask & ~SIGNALFD_UNBLOCKABLE
+        self.tgid = tgid
+        self.tid = tid
+        with signalfds_lock:
+            signalfds.add(self)
+
+    def close(self):
+        with signalfds_lock:
+            signalfds.discard(self)
+
+    def _pending_bits(self, tid=None, tgid=None):
+        if service is None:
+            return 0
+        with service.records_lock:
+            thread = service.threads.get(self.tid if tid is None else tid)
+            group = thread.group if thread is not None else service.groups.get(self.tgid if tgid is None else tgid)
+            bits = (thread.signals.pending if thread is not None else 0) | (group.pending if group is not None else 0)
+            return bits & self.mask
+
+    def _dequeue(self, tid, tgid, limit):
+        if service is None:
+            return []
+        taken = []
+        with service.records_lock:
+            thread = service.threads.get(tid)
+            group = thread.group if thread is not None else service.groups.get(tgid)
+            if group is None:
+                return []
+            while len(taken) < limit:
+                bits = ((thread.signals.pending if thread is not None else 0) | group.pending) & self.mask
+                if not bits:
+                    break
+                sig = (bits & -bits).bit_length()
+                b = 1 << (sig - 1)
+                if thread is not None and thread.signals.pending & b:
+                    thread.signals.pending &= ~b
+                    info = thread.signals.info.pop(sig, b"\0" * 128)
+                else:
+                    group.pending &= ~b
+                    info = group.info.pop(sig, b"\0" * 128)
+                taken.append((sig, info))
+        return taken
+
+    @staticmethod
+    def _pack_siginfo(sig, info):
+        out = bytearray(128)
+        signo, err, code = struct.unpack_from("<iii", info, 0)
+        pid, uid, status = struct.unpack_from("<iIi", info, 16)
+        struct.pack_into("<IiiII", out, 0, signo or sig, err, code, pid & 0xFFFFFFFF, uid)
+        struct.pack_into("<i", out, 40, status)
+        return bytes(out)
+
+    def ready(self):
+        return EPOLLIN if self._pending_bits() else 0
+
+    def read(self, calls, description, count):
+        if count < 128:
+            return -EINVAL
+        limit = count // 128
+        while True:
+            taken = self._dequeue(calls.call.tid, calls.call.tgid, limit)
+            if taken:
+                description.rearm()
+                return b"".join(self._pack_siginfo(sig, info) for sig, info in taken)
+            if description.flags & O_NONBLOCK:
+                description.rearm()
+                return -EAGAIN
+            if not wait_for(calls, description,
+                            lambda: bool(self._pending_bits(calls.call.tid, calls.call.tgid))):
+                return -ERESTARTSYS
+
+
+def signalfd4(calls, fd, mask_address, sizemask, flags):
+    fd, flags = signed(fd, 32), flags & 0xFFFFFFFF
+    if sizemask != 8 or flags & ~(O_NONBLOCK | O_CLOEXEC):
+        return -EINVAL
+    raw = linux_files.memory.read(calls.root, mask_address, 8)
+    if raw is None:
+        return -EFAULT
+    mask = U64.unpack(raw)[0]
+    if fd == -1:
+        return install(calls, SignalFd(mask, calls.call.tgid, calls.call.tid),
+                       flags & O_NONBLOCK, flags & O_CLOEXEC)
+    with linux_files.described(calls.files, fd) as description:
+        if description is None:
+            return -EBADF
+        if not isinstance(description.anon, SignalFd):
+            return -EINVAL
+        description.anon.mask = mask & ~SIGNALFD_UNBLOCKABLE
+        description.rearm()
+        return fd
+
+
 def eventfd2(calls, count, flags):
     if flags & ~(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC):
         return -EINVAL
@@ -334,7 +450,7 @@ def epoll_pwait2(calls, epfd, address, limit, timeout):
 # take a signal mask in their fifth argument, which the service applies.
 SYSCALLS = {
     19: (eventfd2, 2), 20: (epoll_create1, 1), 21: (epoll_ctl, 4),
-    22: (epoll_pwait, 4), 441: (epoll_pwait2, 4),
+    22: (epoll_pwait, 4), 74: (signalfd4, 4), 441: (epoll_pwait2, 4),
 }
 
 

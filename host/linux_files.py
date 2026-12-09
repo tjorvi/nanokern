@@ -96,6 +96,7 @@ S_IFMT, S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG = 0o170000, 0o010000, 0o020000, 0o060
 
 memory = None  # GuestMemory, set by the service
 fs = None      # linux_fs.MountTable, or None
+creds = None   # callable(call) -> (fsuid, fsgid), set by the service
 # The service's interruptible poll: block(call, poller, milliseconds) returns
 # poll results, or None once a signal should end the call.
 block = None
@@ -396,7 +397,8 @@ def linux_dev(rdev):
 def pack_stat(info):
     def split(ns):
         return ns // 1_000_000_000, ns % 1_000_000_000
-    return STAT.pack(info.st_dev & (2**64 - 1), info.st_ino, info.st_mode, info.st_nlink, 0, 0,
+    uid, gid = getattr(info, "guest_uid", 0), getattr(info, "guest_gid", 0)
+    return STAT.pack(info.st_dev & (2**64 - 1), info.st_ino, info.st_mode, info.st_nlink, uid, gid,
                      linux_dev(info.st_rdev) if info.st_rdev else 0, 0, info.st_size, info.st_blksize or 4096, 0,
                      info.st_blocks, *split(info.st_atime_ns), *split(info.st_mtime_ns),
                      *split(info.st_ctime_ns), 0, 0)
@@ -501,10 +503,13 @@ class Calls:
             if fd < 0:
                 return fd
             return self.files.install(Description(fd, status, guest_path(parts), False), cloexec)
+        existed = bool((flags & O_CREAT) and not (flags & O_PATH) and fs.lstat(parts) is not None)
         res = fs.open(parts, flags, mode & 0o7777 & ~self.files.umask, must_dir)
         if isinstance(res, int):
             return res
         handle, is_dir = res
+        if (flags & O_CREAT) and not (flags & O_PATH) and not existed:
+            self._stamp_owner(parts, handle if isinstance(handle, int) else None)
         if is_dir:
             description = Description(-1, status, guest_path(parts), True,
                                       image_file=linux_fs.DirHandle(fs, parts))
@@ -717,6 +722,12 @@ class Calls:
             return -EINVAL
         return self.output(fd, [(address, count)], offset)
 
+    def pwritev(self, fd, address, count, offset, _high):
+        if signed(offset) < 0:
+            return -EINVAL
+        pieces = self.iovecs(address, count)
+        return pieces if isinstance(pieces, int) else self.output(fd, pieces, offset)
+
     def read(self, fd, address, count):
         return self.input(fd, [(address, count)])
 
@@ -728,6 +739,12 @@ class Calls:
         if signed(offset) < 0:
             return -EINVAL
         return self.input(fd, [(address, count)], offset)
+
+    def preadv(self, fd, address, count, offset, _high):
+        if signed(offset) < 0:
+            return -EINVAL
+        pieces = self.iovecs(address, count)
+        return pieces if isinstance(pieces, int) else self.input(fd, pieces, offset)
 
     def lseek(self, fd, offset, whence):
         offset = signed(offset)
@@ -860,10 +877,15 @@ class Calls:
             return description.anon.stat()
         if description.image_file is not None:
             return description.image_file.stat()
+        if description.host < 0 and fs is not None and description.path:
+            info = fs.lstat([p for p in description.path.split("/") if p])
+            return info if info is not None else -ENOENT
         try:
-            return os.fstat(description.host)
+            st = os.fstat(description.host)
         except OSError as error:
             return -linux_errno(error)
+        owner = linux_fs.get_owner_fd(description.host)
+        return linux_fs.with_owner(st, *owner) if owner is not None else st
 
     def stat_fd(self, fd):
         with described(self.files, fd) as description:
@@ -899,8 +921,9 @@ class Calls:
         birth = getattr(info, "st_birthtime_ns", None)
         if birth is None and hasattr(info, "st_birthtime"):
             birth = int(info.st_birthtime * 1_000_000_000)
+        uid, gid = getattr(info, "guest_uid", 0), getattr(info, "guest_gid", 0)
         out = STATX.pack(STATX_BASIC_STATS | (STATX_BTIME if birth is not None else 0),
-                         info.st_blksize or 4096, 0, info.st_nlink, 0, 0, info.st_mode, info.st_ino,
+                         info.st_blksize or 4096, 0, info.st_nlink, uid, gid, info.st_mode, info.st_ino,
                          info.st_size, info.st_blocks, 0, *time(info.st_atime_ns), *time(birth or 0),
                          *time(info.st_ctime_ns), *time(info.st_mtime_ns),
                          *(device_number(info.st_rdev) if info.st_rdev else (0, 0)),
@@ -995,6 +1018,16 @@ class Calls:
             self.files.cwd = description.path
         return 0
 
+    def _stamp_owner(self, parts, fd=None):
+        if creds is None:
+            return
+        uid, gid = creds(self.call)
+        if uid or gid:
+            if fd is not None and fd >= 0:
+                linux_fs.set_owner_fd(fd, uid, gid)
+            elif fs is not None:
+                fs.chown(parts, uid, gid)
+
     def mkdirat(self, dirfd, address, mode):
         found = self.resolve(dirfd, address, False)
         if isinstance(found, int):
@@ -1005,7 +1038,10 @@ class Calls:
             return -EACCES
         if device(found[0]):
             return -EPERM
-        return fs.mkdir(found[0], mode & 0o7777 & ~self.files.umask)
+        res = fs.mkdir(found[0], mode & 0o7777 & ~self.files.umask)
+        if res == 0:
+            self._stamp_owner(found[0])
+        return res
 
     def symlinkat(self, target, newdirfd, address):
         """The target is stored as given and read in the guest's namespace
@@ -1026,7 +1062,10 @@ class Calls:
             return -EACCES
         if device(found[0]):
             return -EPERM
-        return fs.symlink(os.fsdecode(text), found[0])
+        res = fs.symlink(os.fsdecode(text), found[0])
+        if res == 0:
+            self._stamp_owner(found[0])
+        return res
 
     def linkat(self, olddirfd, old, newdirfd, new, flags):
         if flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH):
@@ -1066,7 +1105,10 @@ class Calls:
             return -EACCES
         if device(found[0]):
             return -EPERM
-        return fs.mknod(found[0], kind, permissions)
+        res = fs.mknod(found[0], kind, permissions)
+        if res == 0:
+            self._stamp_owner(found[0])
+        return res
 
     def unlinkat(self, dirfd, address, flags):
         if flags & ~AT_REMOVEDIR:
@@ -1163,21 +1205,28 @@ class Calls:
 
     fdatasync = fsync
 
-    def fchmod(self, fd, mode):
+    def _fchmod_fd(self, fd, mode, allow_opath=False):
         with described(self.files, fd) as description:
-            if description is None or description.flags & O_PATH:
+            if description is None or (not allow_opath and description.flags & O_PATH):
                 return -EBADF
             if description.virtual:
                 return -EPERM
             if description.anon:
                 return 0
-            if description.image_file is not None and fs is not None and description.path:
-                return fs.chmod([p for p in description.path.split("/") if p], mode & 0o7777)
+            if (description.image_file is not None or description.host < 0) and fs is not None and description.path:
+                parts = [p for p in description.path.split("/") if p]
+                info = fs.lstat(parts)
+                if info is not None and stat.S_ISLNK(info.st_mode):
+                    return -EOPNOTSUPP
+                return fs.chmod(parts, mode & 0o7777)
             try:
                 os.fchmod(description.host, mode & 0o7777)
             except OSError as error:
                 return -linux_errno(error)
         return 0
+
+    def fchmod(self, fd, mode):
+        return self._fchmod_fd(fd, mode, allow_opath=False)
 
     def fchmodat2(self, dirfd, address, mode, flags=0):
         if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH):
@@ -1186,7 +1235,7 @@ class Calls:
         if isinstance(found, int):
             return found
         if found == "":
-            return self.fchmod(dirfd, mode)
+            return self._fchmod_fd(dirfd, mode, allow_opath=True)
         if tty and tty.handles(found[0]):
             info = tty.stat_path(found[0], found[1])
             return info if isinstance(info, int) else 0
@@ -1205,16 +1254,34 @@ class Calls:
         return self.fchmodat2(dirfd, address, mode)
 
     def fchown(self, fd, owner, group):
-        """Every file belongs to uid and gid 0, and ownership is not stored,
-        so changing it succeeds without effect."""
+        uid, gid = owner & 0xFFFFFFFF, group & 0xFFFFFFFF
         with described(self.files, fd) as description:
-            return -EBADF if description is None else 0
+            if description is None:
+                return -EBADF
+            if description.virtual or description.anon:
+                return 0
+            if (description.image_file is not None or description.host < 0) and fs is not None and description.path:
+                return fs.chown([p for p in description.path.split("/") if p], uid, gid)
+            if description.host >= 0:
+                linux_fs.set_owner_fd(description.host, uid, gid)
+        return 0
 
     def fchownat(self, dirfd, address, owner, group, flags):
         if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH):
             return -EINVAL
-        found = self.stat_at(dirfd, address, flags)
-        return found if isinstance(found, int) else 0
+        found = self.resolve(dirfd, address, not flags & AT_SYMLINK_NOFOLLOW, flags & AT_EMPTY_PATH)
+        if isinstance(found, int):
+            return found
+        if found == "":
+            return self.fchown(dirfd, owner, group)
+        if tty and tty.handles(found[0]):
+            info = tty.stat_path(found[0], found[1])
+            return info if isinstance(info, int) else 0
+        if linux_proc.inside(found[0]):
+            return -EACCES
+        if device(found[0]):
+            return 0
+        return fs.chown(found[0], owner & 0xFFFFFFFF, group & 0xFFFFFFFF)
 
     def utimensat(self, dirfd, address, times, flags):
         """Access and modification times; a null path names dirfd itself."""
@@ -1637,7 +1704,7 @@ SYSCALLS = {
     48: ("faccessat", 3), 49: ("chdir", 1), 50: ("fchdir", 1), 56: ("openat", 4),
     57: ("close", 1), 59: ("pipe2", 2), 61: ("getdents64", 3), 62: ("lseek", 3), 63: ("read", 3),
     64: ("write", 3), 65: ("readv", 3), 66: ("writev", 3), 67: ("pread64", 4),
-    68: ("pwrite64", 4), 71: ("sendfile", 4), 72: ("pselect6", 6), 73: ("ppoll", 5), 78: ("readlinkat", 4), 79: ("newfstatat", 4), 80: ("fstat", 2),
+    68: ("pwrite64", 4), 69: ("preadv", 5), 70: ("pwritev", 5), 71: ("sendfile", 4), 72: ("pselect6", 6), 73: ("ppoll", 5), 78: ("readlinkat", 4), 79: ("newfstatat", 4), 80: ("fstat", 2),
     52: ("fchmod", 2), 53: ("fchmodat", 3), 54: ("fchownat", 5), 55: ("fchown", 3),
     82: ("fsync", 1), 83: ("fdatasync", 1), 88: ("utimensat", 4), 223: ("fadvise64", 4), 166: ("umask", 1), 276: ("renameat2", 5),
     291: ("statx", 5), 43: ("statfs", 2), 44: ("fstatfs", 2), 439: ("faccessat2", 4), 452: ("fchmodat2", 4),

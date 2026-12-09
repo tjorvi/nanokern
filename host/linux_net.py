@@ -274,6 +274,11 @@ unix_listeners = {}  # Host path -> (pid, uid, gid)
 unix_pending = {}    # Host path -> deque of (pid, uid, gid)
 
 
+def caller_cred(calls):
+    uid, gid = linux_files.creds(calls.call) if linux_files.creds else (0, 0)
+    return (calls.call.tgid, uid, gid)
+
+
 def abstract_path(name):
     global abstract_directory
     with abstract_lock:
@@ -457,7 +462,7 @@ def socketpair(calls, domain, kind, protocol, address):
     except OSError as error:
         return failed(error)
     fds = []
-    cred = (calls.call.tgid, 0, 0)
+    cred = caller_cred(calls)
     for end in ends:
         net = Socket(AF_UNIX, kind, 0)
         net.peercred = cred
@@ -554,7 +559,7 @@ def listen(calls, fd, backlog):
         net.listening = True
         if net.domain == AF_UNIX and net.bound_host:
             with unix_peers_lock:
-                unix_listeners[net.bound_host] = (calls.call.tgid, 0, 0)
+                unix_listeners[net.bound_host] = caller_cred(calls)
                 unix_pending.setdefault(net.bound_host, collections.deque())
         description.notify()
         return 0
@@ -608,7 +613,7 @@ def connect(calls, fd, address, length):
         where, _ = target
         queued = False
         if net.domain == AF_UNIX:
-            cred = (calls.call.tgid, 0, 0)
+            cred = caller_cred(calls)
             with unix_peers_lock:
                 queue = unix_pending.get(where)
                 if queue is not None:
@@ -1162,14 +1167,30 @@ def getsockopt(calls, fd, level, option, address, length_address):
     return 0
 
 
+def sendmmsg(calls, fd, msgvec, vlen, flags):
+    # struct mmsghdr { struct msghdr msg_hdr; unsigned int msg_len; /* pad 4 */ };
+    count = min(vlen & 0xFFFFFFFF, 1024)
+    stride = MSGHDR.size + 8
+    sent = 0
+    while sent < count:
+        entry = msgvec + sent * stride
+        result = sendmsg(calls, fd, entry, flags)
+        if result < 0:
+            return sent if sent > 0 else result
+        if not linux_files.memory.write(calls.root, entry + MSGHDR.size, struct.pack("<I", result)):
+            return sent if sent > 0 else -EFAULT
+        sent += 1
+    return sent
+
+
 # Syscall number -> (function, argument count).
 SYSCALLS = {198: (socket_call, 3), 199: (socketpair, 4), 200: (bind, 3), 201: (listen, 2), 202: (accept, 3),
             203: (connect, 3), 204: (getsockname, 3), 205: (getpeername, 3), 206: (sendto, 6),
             207: (recvfrom, 6), 208: (setsockopt, 5), 209: (getsockopt, 5), 210: (shutdown, 2),
-            211: (sendmsg, 3), 212: (recvmsg, 3), 242: (accept4, 4)}
+            211: (sendmsg, 3), 212: (recvmsg, 3), 242: (accept4, 4), 269: (sendmmsg, 4)}
 NAMES = {198: "socket", 199: "socketpair", 200: "bind", 201: "listen", 202: "accept", 203: "connect",
          204: "getsockname", 205: "getpeername", 206: "sendto", 207: "recvfrom", 208: "setsockopt",
-         209: "getsockopt", 210: "shutdown", 211: "sendmsg", 212: "recvmsg", 242: "accept4"}
+         209: "getsockopt", 210: "shutdown", 211: "sendmsg", 212: "recvmsg", 242: "accept4", 269: "sendmmsg"}
 
 
 def handle(call, files):

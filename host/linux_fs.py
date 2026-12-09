@@ -14,9 +14,11 @@ operations over path components relative to its root:
 MountTable maps guest mount points to FS instances with longest-prefix
 resolution and injects virtual /proc, /dev, and synthetic mountpoint parents.
 """
+import ctypes
 import errno
 import os
 import stat
+import struct
 import threading
 import time
 
@@ -25,6 +27,9 @@ import linux_proc
 
 WHITEOUT_PREFIX = linux_image.WHITEOUT_PREFIX
 OPAQUE_MARKER = linux_image.OPAQUE_MARKER
+# Reversible fallback: when a guest image has an empty /etc/resolv.conf,
+# read-only opens fall back to the host's /etc/resolv.conf (set to None to disable).
+HOST_RESOLV_CONF = "/etc/resolv.conf"
 
 EPERM, ENOENT, EIO, EACCES, EBUSY, EEXIST, EXDEV = 1, 2, 5, 13, 16, 17, 18
 ENOTDIR, EISDIR, EINVAL, EROFS, ENOTEMPTY, ELOOP, EOPNOTSUPP, ENOMEM = 20, 21, 22, 30, 39, 40, 95, 12
@@ -61,6 +66,65 @@ def _host_open_flags(flags):
         if flags & bit:
             host |= getattr(os, name, 0)
     return host | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+OWNER_XATTR = b"user.nano.owner"
+OWNER_PACK = struct.Struct("<II")
+XATTR_NOFOLLOW = 0x0001
+NO_OWNER = 0xFFFFFFFF
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.getxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+_libc.getxattr.restype = ctypes.c_ssize_t
+_libc.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+_libc.setxattr.restype = ctypes.c_int
+_libc.fgetxattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+_libc.fgetxattr.restype = ctypes.c_ssize_t
+_libc.fsetxattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+_libc.fsetxattr.restype = ctypes.c_int
+
+
+class StatWithOwner:
+    __slots__ = ("_st", "guest_uid", "guest_gid")
+
+    def __init__(self, st, uid, gid):
+        self._st = st
+        self.guest_uid = uid
+        self.guest_gid = gid
+
+    def __getattr__(self, name):
+        return getattr(self._st, name)
+
+
+def with_owner(st, uid, gid):
+    return StatWithOwner(st, uid, gid)
+
+
+def get_owner_path(path):
+    buf = ctypes.create_string_buffer(8)
+    n = _libc.getxattr(os.fsencode(path), OWNER_XATTR, buf, 8, 0, XATTR_NOFOLLOW)
+    return OWNER_PACK.unpack(buf.raw) if n == 8 else None
+
+
+def set_owner_path(path, uid, gid):
+    cur = get_owner_path(path) or (0, 0)
+    new_uid = cur[0] if uid == NO_OWNER else (uid & NO_OWNER)
+    new_gid = cur[1] if gid == NO_OWNER else (gid & NO_OWNER)
+    data = OWNER_PACK.pack(new_uid, new_gid)
+    _libc.setxattr(os.fsencode(path), OWNER_XATTR, data, 8, 0, XATTR_NOFOLLOW)
+
+
+def get_owner_fd(fd):
+    buf = ctypes.create_string_buffer(8)
+    n = _libc.fgetxattr(fd, OWNER_XATTR, buf, 8, 0, 0)
+    return OWNER_PACK.unpack(buf.raw) if n == 8 else None
+
+
+def set_owner_fd(fd, uid, gid):
+    cur = get_owner_fd(fd) or (0, 0)
+    new_uid = cur[0] if uid == NO_OWNER else (uid & NO_OWNER)
+    new_gid = cur[1] if gid == NO_OWNER else (gid & NO_OWNER)
+    data = OWNER_PACK.pack(new_uid, new_gid)
+    _libc.fsetxattr(fd, OWNER_XATTR, data, 8, 0, 0)
 
 
 def _apply_utimens(path, pairs, follow_symlinks=True):
@@ -200,6 +264,9 @@ class FS:
     def chmod(self, parts, mode):
         return -EROFS
 
+    def chown(self, parts, uid, gid):
+        return -EROFS
+
     def utimens(self, parts, pairs):
         return -EROFS
 
@@ -238,10 +305,13 @@ class HostFS(FS):
             raise
 
     def lstat(self, parts):
+        path = self._path(parts)
         try:
-            return os.lstat(self._path(parts))
+            st = os.lstat(path)
         except OSError:
             return None
+        owner = get_owner_path(path)
+        return with_owner(st, *owner) if owner is not None else st
 
     def readlink(self, parts):
         if not parts:
@@ -281,6 +351,8 @@ class HostFS(FS):
                 return (None, True)
             if st is not None and (must_dir or (flags & O_DIRECTORY)):
                 return -ENOTDIR
+            if st is not None and stat.S_ISLNK(st.st_mode) and (flags & O_PATH):
+                return (None, False)
             if st is None and (must_dir or (flags & O_DIRECTORY)):
                 return -EISDIR if (flags & O_CREAT) and not (flags & O_PATH) else -ENOENT
             if flags & O_PATH:
@@ -522,6 +594,17 @@ class HostFS(FS):
         except OSError as error:
             return -linux_errno(error)
 
+    def chown(self, parts, uid, gid):
+        if self.read_only:
+            return -EROFS
+        path = self._path(parts)
+        try:
+            os.lstat(path)
+        except OSError as error:
+            return -linux_errno(error)
+        set_owner_path(path, uid, gid)
+        return 0
+
     def utimens(self, parts, pairs):
         if self.read_only:
             return -EROFS
@@ -594,8 +677,12 @@ class ImageFS(FS):
         node = self.image.lookup(parts)
         if node is None:
             return -ENOENT
-        if stat.S_ISLNK(node.mode) and not (flags & O_PATH):
-            return -ELOOP
+        if stat.S_ISLNK(node.mode):
+            if not (flags & O_PATH):
+                return -ELOOP
+            if must_dir or (flags & O_DIRECTORY):
+                return -ENOTDIR
+            return (None, False)
         if stat.S_ISDIR(node.mode):
             return (None, True)
         if must_dir or (flags & O_DIRECTORY):
@@ -738,7 +825,9 @@ class OverlayFS(FS):
             return None, None
         upath = self.upper_path(parts)
         try:
-            return "upper", os.lstat(upath)
+            st = os.lstat(upath)
+            owner = get_owner_path(upath)
+            return "upper", (with_owner(st, *owner) if owner is not None else st)
         except OSError:
             pass
         if self._is_hidden(parts):
@@ -912,8 +1001,12 @@ class OverlayFS(FS):
 
         if not (flags & O_PATH) and (flags & O_CREAT) and (flags & O_EXCL):
             return -EEXIST
-        if stat.S_ISLNK(info.st_mode) and not (flags & O_PATH):
-            return -ELOOP
+        if stat.S_ISLNK(info.st_mode):
+            if not (flags & O_PATH):
+                return -ELOOP
+            if must_dir or (flags & O_DIRECTORY):
+                return -ENOTDIR
+            return (None, False)
         if stat.S_ISDIR(info.st_mode):
             if not (flags & O_PATH) and ((flags & O_ACCMODE) != O_RDONLY or (flags & O_TRUNC)):
                 return -EISDIR
@@ -1222,6 +1315,15 @@ class OverlayFS(FS):
         except OSError as error:
             return -linux_errno(error)
 
+    def chown(self, parts, uid, gid):
+        if self.read_only:
+            return -EROFS
+        upath = self._copy_up(parts)
+        if isinstance(upath, int):
+            return upath
+        set_owner_path(upath, uid, gid)
+        return 0
+
     def utimens(self, parts, pairs):
         if self.read_only:
             return -EROFS
@@ -1460,11 +1562,22 @@ class MountTable:
         ino = 0x70000000 + (hash(tuple(parts)) & 0x0FFFFFFF)
         return linux_image.ImageStat(ino=ino, mode=stat.S_IFDIR | 0o755, nlink=2, size=0, mtime_ns=0)
 
+    def _empty_resolv_conf(self, parts, info):
+        return (HOST_RESOLV_CONF is not None and parts == ["etc", "resolv.conf"]
+                and info is not None and stat.S_ISREG(info.st_mode) and info.st_size == 0)
+
     def lstat(self, parts):
         _, fs, rel = self.resolve(parts)
         if fs is not None:
             info = fs.lstat(rel)
             if info is not None:
+                if self._empty_resolv_conf(parts, info):
+                    try:
+                        host_info = os.stat(HOST_RESOLV_CONF)
+                        if host_info.st_size > 0:
+                            return host_info
+                    except OSError:
+                        pass
                 return info
         if self._is_mount_ancestor(parts):
             return self._synthetic_dir_stat(parts)
@@ -1484,6 +1597,15 @@ class MountTable:
                     return -EROFS
                 return (None, True)
             return -ENOENT
+        if (HOST_RESOLV_CONF is not None and parts == ["etc", "resolv.conf"] and not must_dir
+                and (flags & O_ACCMODE) == O_RDONLY and not (flags & (O_CREAT | O_TRUNC | O_DIRECTORY))):
+            info = fs.lstat(rel)
+            if self._empty_resolv_conf(parts, info):
+                try:
+                    if os.stat(HOST_RESOLV_CONF).st_size > 0:
+                        return (os.open(HOST_RESOLV_CONF, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)), False)
+                except OSError:
+                    pass
         res = fs.open(rel, flags, mode, must_dir)
         if res == -ENOENT and self._is_mount_ancestor(parts):
             if (flags & O_ACCMODE) != O_RDONLY or (flags & (O_CREAT | O_TRUNC)):
@@ -1603,6 +1725,12 @@ class MountTable:
         if fs is None:
             return -EROFS if self._is_mount_ancestor(parts) else -ENOENT
         return fs.chmod(rel, mode)
+
+    def chown(self, parts, uid, gid):
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            return -EROFS if self._is_mount_ancestor(parts) else -ENOENT
+        return fs.chown(rel, uid, gid)
 
     def utimens(self, parts, pairs):
         _, fs, rel = self.resolve(parts)
