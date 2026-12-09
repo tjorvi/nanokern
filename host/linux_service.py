@@ -16,9 +16,9 @@ import time
 import linux_exec
 import linux_events
 import linux_files
+import linux_fs
 import linux_locks
 import linux_net
-import linux_overlay
 import linux_proc
 import linux_shared
 import linux_tty
@@ -2174,23 +2174,25 @@ def load_catalog(channel):
     length = struct.unpack("<I", exactly(4))[0]
     payload = json.loads(exactly(length))
     if isinstance(payload, list):
-        apps, root_cfg = payload, None
+        apps, mount_specs = payload, []
     else:
-        apps, root_cfg = payload.get("apps", []), payload.get("root")
-    if root_cfg:
-        kind = root_cfg.get("kind")
-        if kind == "dir":
-            linux_files.root = os.path.realpath(root_cfg["path"])
-        elif kind == "image":
+        apps, mount_specs = payload.get("apps", []), payload.get("mounts", [])
+    if mount_specs:
+        table = linux_fs.MountTable()
+        for spec in mount_specs:
             try:
-                linux_files.overlay = linux_overlay.Overlay(root_cfg["image"], root_cfg["overlay"])
-                linux_files.root = linux_files.overlay.upper
+                table.apply_spec(spec)
             except Exception as error:
-                return f"mounting image {root_cfg['image']}: {error}"
-        else:
-            return f"unknown root mount kind: {kind}"
+                table.close()
+                return f"{spec.get('op', 'mount')} {spec.get('source', '')}:{spec.get('target', '')}: {error}"
+        linux_files.fs = table
     elif os.environ.get("NANO_ROOT"):
-        linux_files.root = os.path.realpath(os.environ["NANO_ROOT"])
+        table = linux_fs.MountTable()
+        try:
+            table.mount("/", linux_fs.HostFS(os.environ["NANO_ROOT"], read_only=False))
+        except Exception as error:
+            return f"NANO_ROOT {os.environ['NANO_ROOT']}: {error}"
+        linux_files.fs = table
     for app in apps:
         argv = [os.fsencode(word) for word in app["argv"]]
         guest = bool(app.get("guest", False))

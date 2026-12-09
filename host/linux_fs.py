@@ -1,0 +1,1643 @@
+"""Composable guest filesystems and mount table.
+
+Every mount point holds an FS implementing the same small set of path
+operations over path components relative to its root:
+  - HostFS(dir, read_only=False): plain host directory (O_NOFOLLOW_ANY).
+  - ImageFS(image_path): read-only OCI/Docker image.
+  - OverlayFS(lower, upper_dir, read_only=False): host-directory overlay with
+    .wh.<name> / .wh..wh..opq whiteouts over any lower FS.
+  - ImageOverlayFS(lower, image_path): read-only OCI/Docker image layered over
+    any lower FS.
+  - SubtreeFS(fs, prefix): view of a subdirectory within an outer FS, used when
+    stacking an overlay onto a subdirectory of an existing mount.
+
+MountTable maps guest mount points to FS instances with longest-prefix
+resolution and injects virtual /proc, /dev, and synthetic mountpoint parents.
+"""
+import errno
+import os
+import stat
+import threading
+import time
+
+import linux_image
+import linux_proc
+
+WHITEOUT_PREFIX = linux_image.WHITEOUT_PREFIX
+OPAQUE_MARKER = linux_image.OPAQUE_MARKER
+
+EPERM, ENOENT, EIO, EACCES, EBUSY, EEXIST, EXDEV = 1, 2, 5, 13, 16, 17, 18
+ENOTDIR, EISDIR, EINVAL, EROFS, ENOTEMPTY, ELOOP, EOPNOTSUPP, ENOMEM = 20, 21, 22, 30, 39, 40, 95, 12
+O_ACCMODE, O_RDONLY, O_WRONLY, O_RDWR = 3, 0, 1, 2
+O_CREAT, O_EXCL, O_TRUNC, O_APPEND = 0o100, 0o200, 0o1000, 0o2000
+O_NONBLOCK, O_DIRECTORY, O_NOFOLLOW, O_PATH = 0o4000, 0o40000, 0o100000, 0o10000000
+NOFOLLOW_ANY = getattr(os, "O_NOFOLLOW_ANY", 0x20000000)
+UTIME_NOW, UTIME_OMIT = (1 << 30) - 1, (1 << 30) - 2
+S_IFMT, S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG = 0o170000, 0o010000, 0o020000, 0o060000, 0o100000
+
+LINUX_ERRNO = {
+    "EAGAIN": 11, "EDEADLK": 35, "ENAMETOOLONG": 36, "ENOLCK": 37, "ENOSYS": 38,
+    "ENOTEMPTY": 39, "ELOOP": 40, "ENOTSUP": 95, "EOPNOTSUPP": 95,
+    "ETIMEDOUT": 110, "EDQUOT": 122, "EILSEQ": 84, "EOVERFLOW": 75,
+}
+
+
+def linux_errno(error):
+    code = error.errno or 0
+    if 0 < code <= 34 and code != errno.EDEADLK:
+        return code
+    return LINUX_ERRNO.get(errno.errorcode.get(code, ""), EIO)
+
+
+def dtype_from_mode(mode):
+    return (mode & S_IFMT) >> 12
+
+
+def _host_open_flags(flags):
+    host = flags & O_ACCMODE
+    for bit, name in ((O_CREAT, "O_CREAT"), (O_EXCL, "O_EXCL"), (O_TRUNC, "O_TRUNC"),
+                      (O_APPEND, "O_APPEND"), (O_NONBLOCK, "O_NONBLOCK"),
+                      (O_DIRECTORY, "O_DIRECTORY"), (O_NOFOLLOW, "O_NOFOLLOW")):
+        if flags & bit:
+            host |= getattr(os, name, 0)
+    return host | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def _apply_utimens(path, pairs, follow_symlinks=True):
+    now_ns = time.time_ns()
+    if all(ns == UTIME_OMIT for _, ns in pairs):
+        return 0
+    current = os.stat(path, follow_symlinks=follow_symlinks)
+    vals = []
+    for (sec, nsec), cur in zip(pairs, (current.st_atime_ns, current.st_mtime_ns)):
+        if nsec == UTIME_NOW:
+            vals.append(now_ns)
+        elif nsec == UTIME_OMIT:
+            vals.append(cur)
+        else:
+            vals.append(sec * 1_000_000_000 + nsec)
+    os.utime(path, ns=tuple(vals), follow_symlinks=follow_symlinks)
+    return 0
+
+
+class ImageFile:
+    """Read-only open file backed directly by an ImageNode."""
+
+    is_dir = False
+
+    def __init__(self, image, node):
+        self.image = image
+        self.node = node
+        self.position = 0
+        self._lock = threading.Lock()
+
+    def read(self, count, offset=None):
+        if offset is not None:
+            return self.image.read(self.node, offset, count)
+        with self._lock:
+            data = self.image.read(self.node, self.position, count)
+            self.position += len(data)
+            return data
+
+    def lseek(self, offset, whence):
+        with self._lock:
+            if whence == 0:
+                target = offset
+            elif whence == 1:
+                target = self.position + offset
+            elif whence == 2:
+                target = self.node.size + offset
+            else:
+                return -EINVAL
+            if target < 0:
+                return -EINVAL
+            self.position = target
+            return target
+
+    def stat(self):
+        return self.node.stat()
+
+    def dup_handle(self):
+        return ImageFile(self.image, self.node)
+
+
+class DirHandle:
+    """Open directory handle backed by the MountTable."""
+
+    is_dir = True
+
+    def __init__(self, table, parts):
+        self.table = table
+        self.parts = list(parts)
+
+    def stat(self):
+        info = self.table.lstat(self.parts)
+        return info if info is not None else -ENOENT
+
+    def listing(self, tty_mod=None):
+        return self.table.listing(self.parts, tty_mod=tty_mod)
+
+    def dup_handle(self):
+        return DirHandle(self.table, self.parts)
+
+
+class FS:
+    """Base interface for composable guest filesystems."""
+
+    read_only = False
+
+    def close(self):
+        pass
+
+    def lstat(self, parts):
+        return None
+
+    def readlink(self, parts):
+        return -ENOENT
+
+    def open(self, parts, flags, mode, must_dir):
+        return -ENOENT
+
+    def copy_to_fd(self, parts, dst_fd):
+        return -ENOENT
+
+    def read_program(self, parts, limit):
+        return -ENOENT
+
+    def listing(self, parts):
+        return -ENOENT
+
+    def access(self, parts, mode, must_dir):
+        info = self.lstat(parts)
+        if info is None:
+            return -ENOENT
+        if must_dir and not stat.S_ISDIR(info.st_mode):
+            return -ENOTDIR
+        if (mode & os.W_OK) and self.read_only:
+            return -EROFS
+        if (mode & os.X_OK) and not stat.S_ISDIR(info.st_mode) and not (info.st_mode & 0o111):
+            return -EACCES
+        return 0
+
+    def mkdir(self, parts, mode):
+        return -EROFS
+
+    def symlink(self, target, parts):
+        return -EROFS
+
+    def link(self, old_parts, new_parts):
+        return -EROFS
+
+    def mknod(self, parts, kind, permissions):
+        return -EROFS
+
+    def unlink(self, parts, rmdir):
+        return -EROFS
+
+    def rename(self, old_parts, new_parts):
+        return -EROFS
+
+    def chmod(self, parts, mode):
+        return -EROFS
+
+    def utimens(self, parts, pairs):
+        return -EROFS
+
+    def statfs(self, parts):
+        return None
+
+    def unix_path(self, parts, binding=False):
+        return -EROFS if binding else -ENOENT
+
+    def host_root(self):
+        return None
+
+
+class HostFS(FS):
+    """Plain host directory mounted as a guest filesystem."""
+
+    def __init__(self, root_dir, read_only=False):
+        if not os.path.isdir(root_dir):
+            raise FileNotFoundError(f"not a directory: {root_dir}")
+        self.root = os.path.realpath(root_dir)
+        self.read_only = bool(read_only)
+
+    def _path(self, parts):
+        return self.root + "".join("/" + part for part in parts)
+
+    def _open_parent(self, parts):
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in parts:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW_ANY, dir_fd=fd)
+                os.close(fd)
+                fd = next_fd
+            return fd
+        except OSError:
+            os.close(fd)
+            raise
+
+    def lstat(self, parts):
+        try:
+            return os.lstat(self._path(parts))
+        except OSError:
+            return None
+
+    def readlink(self, parts):
+        if not parts:
+            return -EINVAL
+        try:
+            parent = self._open_parent(parts[:-1])
+            try:
+                return os.readlink(parts[-1], dir_fd=parent)
+            finally:
+                os.close(parent)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def open(self, parts, flags, mode, must_dir):
+        writing = not (flags & O_PATH) and ((flags & O_ACCMODE) != O_RDONLY or bool(flags & (O_CREAT | O_TRUNC)))
+        if writing and self.read_only:
+            return -EROFS
+        if not parts:
+            if not (flags & O_PATH) and (flags & O_ACCMODE) != O_RDONLY:
+                return -EISDIR
+            return (None, True)
+        try:
+            parent = self._open_parent(parts[:-1])
+        except OSError as error:
+            return -linux_errno(error)
+        try:
+            name = parts[-1]
+            try:
+                st = os.lstat(name, dir_fd=parent)
+            except FileNotFoundError:
+                st = None
+            if st is not None and stat.S_ISDIR(st.st_mode):
+                if not (flags & O_PATH) and (flags & O_CREAT) and (flags & O_EXCL):
+                    return -EEXIST
+                if not (flags & O_PATH) and ((flags & O_ACCMODE) != O_RDONLY or (flags & O_TRUNC)):
+                    return -EISDIR
+                return (None, True)
+            if st is not None and (must_dir or (flags & O_DIRECTORY)):
+                return -ENOTDIR
+            if st is None and (must_dir or (flags & O_DIRECTORY)):
+                return -EISDIR if (flags & O_CREAT) and not (flags & O_PATH) else -ENOENT
+            if flags & O_PATH:
+                host_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+            else:
+                host_flags = _host_open_flags(flags)
+            fd = os.open(name, host_flags, mode, dir_fd=parent)
+            return (fd, False)
+        except OSError as error:
+            return -linux_errno(error)
+        finally:
+            os.close(parent)
+
+    def copy_to_fd(self, parts, dst_fd):
+        if not parts:
+            return -EISDIR
+        try:
+            parent = self._open_parent(parts[:-1])
+        except OSError as error:
+            return -linux_errno(error)
+        try:
+            src_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+        except OSError as error:
+            return -linux_errno(error)
+        finally:
+            os.close(parent)
+        try:
+            while True:
+                chunk = os.read(src_fd, 262144)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(dst_fd, view):]
+            return 0
+        except OSError as error:
+            return -linux_errno(error)
+        finally:
+            os.close(src_fd)
+
+    def read_program(self, parts, limit):
+        if not parts:
+            return -EACCES
+        try:
+            parent = self._open_parent(parts[:-1])
+        except OSError as error:
+            return -linux_errno(error)
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+        except OSError as error:
+            return -linux_errno(error)
+        finally:
+            os.close(parent)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not (info.st_mode & 0o111):
+                return -EACCES
+            if info.st_size > limit:
+                return -ENOMEM
+            chunks = []
+            while True:
+                part = os.read(fd, 65536)
+                if not part:
+                    break
+                chunks.append(part)
+            return b"".join(chunks)
+        except OSError as error:
+            return -linux_errno(error)
+        finally:
+            os.close(fd)
+
+    def listing(self, parts):
+        try:
+            fd = self._open_parent(parts)
+        except OSError as error:
+            return -linux_errno(error)
+        try:
+            entries = {}
+            with os.scandir(fd) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        entries[entry.name] = (st.st_ino, dtype_from_mode(st.st_mode))
+                    except OSError:
+                        pass
+            return entries
+        except OSError as error:
+            return -linux_errno(error)
+        finally:
+            os.close(fd)
+
+    def access(self, parts, mode, must_dir):
+        if not parts:
+            if (mode & os.W_OK) and self.read_only:
+                return -EROFS
+            return 0 if (not mode or os.access(self.root, mode)) else -EACCES
+        try:
+            parent = self._open_parent(parts[:-1])
+        except OSError as error:
+            return -linux_errno(error)
+        try:
+            info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            if must_dir and not stat.S_ISDIR(info.st_mode):
+                return -ENOTDIR
+            if (mode & os.W_OK) and self.read_only:
+                return -EROFS
+            if mode and not os.access(parts[-1], mode, dir_fd=parent, follow_symlinks=False):
+                return -EACCES
+            return 0
+        except OSError as error:
+            return -linux_errno(error)
+        finally:
+            os.close(parent)
+
+    def mkdir(self, parts, mode):
+        if self.read_only:
+            return -EROFS
+        if not parts:
+            return -EEXIST
+        try:
+            parent = self._open_parent(parts[:-1])
+            try:
+                os.mkdir(parts[-1], mode, dir_fd=parent)
+                return 0
+            finally:
+                os.close(parent)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def symlink(self, target, parts):
+        if self.read_only:
+            return -EROFS
+        if not parts:
+            return -EEXIST
+        try:
+            parent = self._open_parent(parts[:-1])
+            try:
+                os.symlink(target, parts[-1], dir_fd=parent)
+                return 0
+            finally:
+                os.close(parent)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def link(self, old_parts, new_parts):
+        if self.read_only:
+            return -EROFS
+        if not old_parts or not new_parts:
+            return -EPERM
+        try:
+            src_parent = self._open_parent(old_parts[:-1])
+            try:
+                if stat.S_ISDIR(os.lstat(old_parts[-1], dir_fd=src_parent).st_mode):
+                    return -EPERM
+                dst_parent = self._open_parent(new_parts[:-1])
+                try:
+                    os.link(old_parts[-1], new_parts[-1],
+                            src_dir_fd=src_parent, dst_dir_fd=dst_parent, follow_symlinks=False)
+                    return 0
+                finally:
+                    os.close(dst_parent)
+            finally:
+                os.close(src_parent)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def mknod(self, parts, kind, permissions):
+        if self.read_only:
+            return -EROFS
+        if not parts:
+            return -EEXIST
+        try:
+            parent = self._open_parent(parts[:-1])
+            try:
+                if kind == S_IFIFO:
+                    os.mkfifo(parts[-1], permissions, dir_fd=parent)
+                else:
+                    fd = os.open(parts[-1], os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                 permissions, dir_fd=parent)
+                    os.close(fd)
+                return 0
+            finally:
+                os.close(parent)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def unlink(self, parts, rmdir):
+        if self.read_only:
+            return -EROFS
+        if not parts:
+            return -EBUSY
+        try:
+            parent = self._open_parent(parts[:-1])
+            try:
+                if rmdir:
+                    os.rmdir(parts[-1], dir_fd=parent)
+                else:
+                    if stat.S_ISDIR(os.lstat(parts[-1], dir_fd=parent).st_mode):
+                        return -EISDIR  # macOS reports EPERM.
+                    os.unlink(parts[-1], dir_fd=parent)
+                return 0
+            finally:
+                os.close(parent)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def rename(self, old_parts, new_parts):
+        if self.read_only:
+            return -EROFS
+        if not old_parts or not new_parts:
+            return -EBUSY
+        try:
+            src_parent = self._open_parent(old_parts[:-1])
+            try:
+                dst_parent = self._open_parent(new_parts[:-1])
+                try:
+                    os.rename(old_parts[-1], new_parts[-1], src_dir_fd=src_parent, dst_dir_fd=dst_parent)
+                    return 0
+                finally:
+                    os.close(dst_parent)
+            finally:
+                os.close(src_parent)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def chmod(self, parts, mode):
+        if self.read_only:
+            return -EROFS
+        try:
+            if not parts:
+                os.chmod(self.root, mode)
+                return 0
+            parent = self._open_parent(parts[:-1])
+            try:
+                os.chmod(parts[-1], mode, dir_fd=parent)
+                return 0
+            finally:
+                os.close(parent)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def utimens(self, parts, pairs):
+        if self.read_only:
+            return -EROFS
+        try:
+            if not parts:
+                return _apply_utimens(self.root, pairs, follow_symlinks=True)
+            parent = self._open_parent(parts[:-1])
+            try:
+                now_ns = time.time_ns()
+                if all(ns == UTIME_OMIT for _, ns in pairs):
+                    return 0
+                current = os.lstat(parts[-1], dir_fd=parent)
+                vals = []
+                for (sec, nsec), cur in zip(pairs, (current.st_atime_ns, current.st_mtime_ns)):
+                    if nsec == UTIME_NOW:
+                        vals.append(now_ns)
+                    elif nsec == UTIME_OMIT:
+                        vals.append(cur)
+                    else:
+                        vals.append(sec * 1_000_000_000 + nsec)
+                os.utime(parts[-1], ns=tuple(vals), dir_fd=parent, follow_symlinks=False)
+                return 0
+            finally:
+                os.close(parent)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def statfs(self, parts):
+        try:
+            return os.statvfs(self.root)
+        except OSError:
+            return None
+
+    def unix_path(self, parts, binding=False):
+        if binding and self.read_only:
+            return -EROFS
+        return self._path(parts)
+
+    def host_root(self):
+        return self.root
+
+
+class ImageFS(FS):
+    """Read-only OCI/Docker image filesystem."""
+
+    read_only = True
+
+    def __init__(self, image_path):
+        self.image = linux_image.Image(image_path)
+
+    def close(self):
+        self.image.close()
+
+    def lstat(self, parts):
+        node = self.image.lookup(parts)
+        return node.stat() if node is not None else None
+
+    def readlink(self, parts):
+        node = self.image.lookup(parts)
+        if node is None:
+            return -ENOENT
+        if not stat.S_ISLNK(node.mode):
+            return -EINVAL
+        return node.target
+
+    def open(self, parts, flags, mode, must_dir):
+        writing = not (flags & O_PATH) and ((flags & O_ACCMODE) != O_RDONLY or bool(flags & (O_CREAT | O_TRUNC)))
+        if writing:
+            return -EROFS
+        node = self.image.lookup(parts)
+        if node is None:
+            return -ENOENT
+        if stat.S_ISLNK(node.mode) and not (flags & O_PATH):
+            return -ELOOP
+        if stat.S_ISDIR(node.mode):
+            return (None, True)
+        if must_dir or (flags & O_DIRECTORY):
+            return -ENOTDIR
+        if stat.S_ISREG(node.mode):
+            return (ImageFile(self.image, node), False)
+        return -EOPNOTSUPP
+
+    def copy_to_fd(self, parts, dst_fd):
+        node = self.image.lookup(parts)
+        if node is None:
+            return -ENOENT
+        if not stat.S_ISREG(node.mode):
+            return -EINVAL
+        offset = 0
+        remaining = node.size
+        try:
+            while remaining > 0:
+                chunk = self.image.read(node, offset, min(262144, remaining))
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(dst_fd, view):]
+                offset += len(chunk)
+                remaining -= len(chunk)
+            return 0
+        except OSError as error:
+            return -linux_errno(error)
+
+    def read_program(self, parts, limit):
+        node = self.image.lookup(parts)
+        if node is None:
+            return -ENOENT
+        if not stat.S_ISREG(node.mode) or not (node.mode & 0o111):
+            return -EACCES
+        if node.size > limit:
+            return -ENOMEM
+        return self.image.read(node, 0, node.size)
+
+    def listing(self, parts):
+        node = self.image.lookup(parts)
+        if node is None:
+            return -ENOENT
+        if not stat.S_ISDIR(node.mode):
+            return -ENOTDIR
+        return {name: (child.ino, dtype_from_mode(child.mode))
+                for name, child in node.children.items()}
+
+
+class SubtreeFS(FS):
+    """View of a subdirectory inside another FS (used for submount overlays)."""
+
+    def __init__(self, fs, prefix):
+        self.fs = fs
+        self.prefix = list(prefix)
+
+    @property
+    def read_only(self):
+        return self.fs.read_only
+
+    def _p(self, parts):
+        return self.prefix + list(parts)
+
+    def lstat(self, parts):
+        return self.fs.lstat(self._p(parts))
+
+    def readlink(self, parts):
+        return self.fs.readlink(self._p(parts))
+
+    def open(self, parts, flags, mode, must_dir):
+        return self.fs.open(self._p(parts), flags, mode, must_dir)
+
+    def copy_to_fd(self, parts, dst_fd):
+        return self.fs.copy_to_fd(self._p(parts), dst_fd)
+
+    def read_program(self, parts, limit):
+        return self.fs.read_program(self._p(parts), limit)
+
+    def listing(self, parts):
+        return self.fs.listing(self._p(parts))
+
+    def access(self, parts, mode, must_dir):
+        return self.fs.access(self._p(parts), mode, must_dir)
+
+    def statfs(self, parts):
+        return self.fs.statfs(self._p(parts))
+
+
+class OverlayFS(FS):
+    """Host-directory overlay (with whiteouts) stacked over any lower FS."""
+
+    def __init__(self, lower, upper_dir, read_only=False):
+        self.lower = lower
+        self.read_only = bool(read_only)
+        if self.read_only:
+            if not os.path.isdir(upper_dir):
+                raise FileNotFoundError(f"not a directory: {upper_dir}")
+        else:
+            os.makedirs(upper_dir, exist_ok=True)
+        self.upper = os.path.realpath(upper_dir)
+
+    def upper_path(self, parts):
+        return self.upper + "".join("/" + part for part in parts)
+
+    def _whiteout_path(self, parent_parts, name):
+        return self.upper_path(list(parent_parts) + [WHITEOUT_PREFIX + name])
+
+    def _opaque_path(self, dir_parts):
+        return self.upper_path(list(dir_parts) + [OPAQUE_MARKER])
+
+    def _is_whiteout_name(self, name):
+        return name.startswith(WHITEOUT_PREFIX)
+
+    def _is_hidden(self, parts):
+        for i in range(1, len(parts) + 1):
+            name = parts[i - 1]
+            if self._is_whiteout_name(name):
+                return True
+            if os.path.lexists(self._whiteout_path(parts[:i - 1], name)):
+                return True
+            if i < len(parts):
+                upath = self.upper_path(parts[:i])
+                try:
+                    st = os.lstat(upath)
+                except OSError:
+                    st = None
+                if st is not None:
+                    if not stat.S_ISDIR(st.st_mode):
+                        return True
+                    if os.path.lexists(self._opaque_path(parts[:i])):
+                        return True
+        if os.path.lexists(self._opaque_path([])) and parts:
+            return True
+        return False
+
+    def _lookup(self, parts):
+        """Returns ('upper', stat), ('lower', stat), or (None, None)."""
+        if any(self._is_whiteout_name(part) for part in parts):
+            return None, None
+        upath = self.upper_path(parts)
+        try:
+            return "upper", os.lstat(upath)
+        except OSError:
+            pass
+        if self._is_hidden(parts):
+            return None, None
+        info = self.lower.lstat(parts)
+        if info is not None:
+            return "lower", info
+        return None, None
+
+    def _lower_visible(self, parts):
+        if not parts:
+            return self.lower.lstat([]) is not None
+        if self._is_hidden(parts[:-1]):
+            return False
+        if os.path.lexists(self._opaque_path(parts[:-1])):
+            return False
+        return self.lower.lstat(parts) is not None
+
+    def _ensure_upper_dir(self, parts):
+        for i in range(1, len(parts) + 1):
+            sub = parts[:i]
+            upath = self.upper_path(sub)
+            try:
+                st = os.lstat(upath)
+                if not stat.S_ISDIR(st.st_mode):
+                    raise OSError(errno.ENOTDIR, "not a directory")
+                continue
+            except FileNotFoundError:
+                pass
+            info = self.lower.lstat(sub)
+            if info is None or not stat.S_ISDIR(info.st_mode):
+                raise OSError(errno.ENOENT, "missing parent directory")
+            mode = (stat.S_IMODE(info.st_mode) & 0o7777) | 0o700
+            os.mkdir(upath, mode)
+
+    def _clear_whiteout(self, parts):
+        if not parts:
+            return
+        wh = self._whiteout_path(parts[:-1], parts[-1])
+        try:
+            os.unlink(wh)
+        except FileNotFoundError:
+            pass
+
+    def _create_whiteout(self, parts):
+        if not parts:
+            return
+        self._ensure_upper_dir(parts[:-1])
+        wh = self._whiteout_path(parts[:-1], parts[-1])
+        fd = os.open(wh, os.O_CREAT | os.O_WRONLY, 0o644)
+        os.close(fd)
+
+    def _copy_up(self, parts, for_write=False):
+        """Ensures `parts` exists in `upper`, copying from `lower` if needed."""
+        upath = self.upper_path(parts)
+        if os.path.lexists(upath):
+            return upath
+        if self._is_hidden(parts):
+            return -ENOENT
+        info = self.lower.lstat(parts)
+        if info is None:
+            return -ENOENT
+        try:
+            self._ensure_upper_dir(parts[:-1])
+            self._clear_whiteout(parts)
+            mode = stat.S_IMODE(info.st_mode)
+            if stat.S_ISDIR(info.st_mode):
+                os.mkdir(upath, (mode & 0o7777) | 0o700)
+                return upath
+            if stat.S_ISLNK(info.st_mode):
+                target = self.lower.readlink(parts)
+                if isinstance(target, int):
+                    return target
+                os.symlink(target, upath)
+                return upath
+            if stat.S_ISREG(info.st_mode):
+                create_mode = (mode & 0o7777) | 0o600
+                fd = os.open(upath, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, create_mode)
+                try:
+                    rc = self.lower.copy_to_fd(parts, fd)
+                    if rc < 0:
+                        os.unlink(upath)
+                        return rc
+                finally:
+                    os.close(fd)
+                if not for_write:
+                    try:
+                        os.chmod(upath, mode & 0o7777)
+                    except OSError:
+                        pass
+                try:
+                    os.utime(upath, ns=(info.st_atime_ns, info.st_mtime_ns))
+                except OSError:
+                    pass
+                return upath
+            if stat.S_ISFIFO(info.st_mode):
+                os.mkfifo(upath, mode & 0o7777)
+                return upath
+            return -EOPNOTSUPP
+        except OSError as error:
+            return -linux_errno(error)
+
+    def _copy_up_tree(self, parts):
+        """Materializes an entire directory subtree into `upper` (for directory rename)."""
+        rc = self._copy_up(parts)
+        if isinstance(rc, int):
+            return rc
+        entries = self.listing(parts)
+        if isinstance(entries, int):
+            return entries
+        for name, (_, dtype) in entries.items():
+            child = list(parts) + [name]
+            if dtype == 4:  # DT_DIR
+                sub = self._copy_up_tree(child)
+            else:
+                sub = self._copy_up(child)
+            if isinstance(sub, int):
+                return sub
+        return 0
+
+    def _remove_upper_tree(self, upath):
+        st = os.lstat(upath)
+        if stat.S_ISDIR(st.st_mode):
+            for entry in os.listdir(upath):
+                self._remove_upper_tree(os.path.join(upath, entry))
+            os.rmdir(upath)
+        else:
+            os.unlink(upath)
+
+    def lstat(self, parts):
+        _, info = self._lookup(parts)
+        return info
+
+    def readlink(self, parts):
+        source, info = self._lookup(parts)
+        if source is None:
+            return -ENOENT
+        if not stat.S_ISLNK(info.st_mode):
+            return -EINVAL
+        if source == "upper":
+            try:
+                return os.readlink(self.upper_path(parts))
+            except OSError as error:
+                return -linux_errno(error)
+        return self.lower.readlink(parts)
+
+    def open(self, parts, flags, mode, must_dir):
+        writing = not (flags & O_PATH) and ((flags & O_ACCMODE) != O_RDONLY or bool(flags & (O_CREAT | O_TRUNC)))
+        if writing and self.read_only:
+            return -EROFS
+        if any(self._is_whiteout_name(part) for part in parts):
+            return -ENOENT
+        source, info = self._lookup(parts)
+        if source is None:
+            if not (flags & O_CREAT) or (flags & O_PATH):
+                return -ENOENT
+            if must_dir or (flags & O_DIRECTORY):
+                return -EISDIR
+            parent_src, parent_info = self._lookup(parts[:-1])
+            if parent_src is None:
+                return -ENOENT
+            if not stat.S_ISDIR(parent_info.st_mode):
+                return -ENOTDIR
+            try:
+                self._ensure_upper_dir(parts[:-1])
+                self._clear_whiteout(parts)
+                fd = os.open(self.upper_path(parts), _host_open_flags(flags), mode)
+                return (fd, False)
+            except OSError as error:
+                return -linux_errno(error)
+
+        if not (flags & O_PATH) and (flags & O_CREAT) and (flags & O_EXCL):
+            return -EEXIST
+        if stat.S_ISLNK(info.st_mode) and not (flags & O_PATH):
+            return -ELOOP
+        if stat.S_ISDIR(info.st_mode):
+            if not (flags & O_PATH) and ((flags & O_ACCMODE) != O_RDONLY or (flags & O_TRUNC)):
+                return -EISDIR
+            return (None, True)
+        if must_dir or (flags & O_DIRECTORY):
+            return -ENOTDIR
+        if source == "upper":
+            try:
+                if flags & O_PATH:
+                    host_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+                else:
+                    host_flags = _host_open_flags(flags)
+                fd = os.open(self.upper_path(parts), host_flags, mode)
+                return (fd, False)
+            except OSError as error:
+                return -linux_errno(error)
+        if not writing:
+            return self.lower.open(parts, flags, mode, must_dir)
+        upath = self._copy_up(parts, for_write=True)
+        if isinstance(upath, int):
+            return upath
+        try:
+            fd = os.open(upath, _host_open_flags(flags), mode)
+            return (fd, False)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def copy_to_fd(self, parts, dst_fd):
+        source, info = self._lookup(parts)
+        if source is None:
+            return -ENOENT
+        if source == "lower":
+            return self.lower.copy_to_fd(parts, dst_fd)
+        try:
+            src_fd = os.open(self.upper_path(parts), os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError as error:
+            return -linux_errno(error)
+        try:
+            while True:
+                chunk = os.read(src_fd, 262144)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(dst_fd, view):]
+            return 0
+        except OSError as error:
+            return -linux_errno(error)
+        finally:
+            os.close(src_fd)
+
+    def read_program(self, parts, limit):
+        source, info = self._lookup(parts)
+        if source is None:
+            return -ENOENT
+        if source == "lower":
+            return self.lower.read_program(parts, limit)
+        if not stat.S_ISREG(info.st_mode) or not (info.st_mode & 0o111):
+            return -EACCES
+        if info.st_size > limit:
+            return -ENOMEM
+        try:
+            with open(self.upper_path(parts), "rb") as f:
+                return f.read(limit + 1)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def listing(self, parts):
+        source, info = self._lookup(parts)
+        if source is None:
+            return -ENOENT
+        if not stat.S_ISDIR(info.st_mode):
+            return -ENOTDIR
+        entries = {}
+        opaque = os.path.lexists(self._opaque_path(parts))
+        if not opaque and not self._is_hidden(parts):
+            lower_entries = self.lower.listing(parts)
+            if isinstance(lower_entries, dict):
+                entries.update(lower_entries)
+        upath = self.upper_path(parts)
+        if os.path.isdir(upath):
+            try:
+                with os.scandir(upath) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name == OPAQUE_MARKER:
+                            continue
+                        if name.startswith(WHITEOUT_PREFIX):
+                            entries.pop(name[len(WHITEOUT_PREFIX):], None)
+                            continue
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            entries[name] = (st.st_ino, dtype_from_mode(st.st_mode))
+                        except OSError:
+                            pass
+            except OSError as error:
+                return -linux_errno(error)
+        return entries
+
+    def mkdir(self, parts, mode):
+        if self.read_only:
+            return -EROFS
+        if not parts:
+            return -EEXIST
+        if any(self._is_whiteout_name(part) for part in parts):
+            return -EINVAL
+        source, _ = self._lookup(parts)
+        if source is not None:
+            return -EEXIST
+        parent_src, parent_info = self._lookup(parts[:-1])
+        if parent_src is None:
+            return -ENOENT
+        if not stat.S_ISDIR(parent_info.st_mode):
+            return -ENOTDIR
+        try:
+            self._ensure_upper_dir(parts[:-1])
+            had_whiteout = os.path.lexists(self._whiteout_path(parts[:-1], parts[-1]))
+            self._clear_whiteout(parts)
+            upath = self.upper_path(parts)
+            os.mkdir(upath, mode)
+            if had_whiteout and self.lower.lstat(parts) is not None:
+                fd = os.open(self._opaque_path(parts), os.O_CREAT | os.O_WRONLY, 0o644)
+                os.close(fd)
+            return 0
+        except OSError as error:
+            return -linux_errno(error)
+
+    def symlink(self, target, parts):
+        if self.read_only:
+            return -EROFS
+        if not parts:
+            return -EEXIST
+        if any(self._is_whiteout_name(part) for part in parts):
+            return -EINVAL
+        source, _ = self._lookup(parts)
+        if source is not None:
+            return -EEXIST
+        parent_src, parent_info = self._lookup(parts[:-1])
+        if parent_src is None:
+            return -ENOENT
+        if not stat.S_ISDIR(parent_info.st_mode):
+            return -ENOTDIR
+        try:
+            self._ensure_upper_dir(parts[:-1])
+            self._clear_whiteout(parts)
+            os.symlink(target, self.upper_path(parts))
+            return 0
+        except OSError as error:
+            return -linux_errno(error)
+
+    def link(self, old_parts, new_parts):
+        if self.read_only:
+            return -EROFS
+        if not old_parts or not new_parts:
+            return -EPERM
+        if any(self._is_whiteout_name(part) for part in new_parts):
+            return -EINVAL
+        src, info = self._lookup(old_parts)
+        if src is None:
+            return -ENOENT
+        if stat.S_ISDIR(info.st_mode):
+            return -EPERM
+        dst, _ = self._lookup(new_parts)
+        if dst is not None:
+            return -EEXIST
+        parent_src, parent_info = self._lookup(new_parts[:-1])
+        if parent_src is None:
+            return -ENOENT
+        if not stat.S_ISDIR(parent_info.st_mode):
+            return -ENOTDIR
+        up_old = self._copy_up(old_parts)
+        if isinstance(up_old, int):
+            return up_old
+        try:
+            self._ensure_upper_dir(new_parts[:-1])
+            self._clear_whiteout(new_parts)
+            os.link(up_old, self.upper_path(new_parts), follow_symlinks=False)
+            return 0
+        except OSError as error:
+            return -linux_errno(error)
+
+    def mknod(self, parts, kind, permissions):
+        if self.read_only:
+            return -EROFS
+        if not parts:
+            return -EEXIST
+        if any(self._is_whiteout_name(part) for part in parts):
+            return -EINVAL
+        source, _ = self._lookup(parts)
+        if source is not None:
+            return -EEXIST
+        parent_src, parent_info = self._lookup(parts[:-1])
+        if parent_src is None:
+            return -ENOENT
+        if not stat.S_ISDIR(parent_info.st_mode):
+            return -ENOTDIR
+        try:
+            self._ensure_upper_dir(parts[:-1])
+            self._clear_whiteout(parts)
+            upath = self.upper_path(parts)
+            if kind == S_IFIFO:
+                os.mkfifo(upath, permissions)
+            else:
+                fd = os.open(upath, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, permissions)
+                os.close(fd)
+            return 0
+        except OSError as error:
+            return -linux_errno(error)
+
+    def unlink(self, parts, rmdir):
+        if self.read_only:
+            return -EROFS
+        if not parts:
+            return -EBUSY
+        source, info = self._lookup(parts)
+        if source is None:
+            return -ENOENT
+        is_dir = stat.S_ISDIR(info.st_mode)
+        if rmdir and not is_dir:
+            return -ENOTDIR
+        if not rmdir and is_dir:
+            return -EISDIR
+        if rmdir:
+            entries = self.listing(parts)
+            if isinstance(entries, int):
+                return entries
+            if entries:
+                return -ENOTEMPTY
+        try:
+            upath = self.upper_path(parts)
+            if os.path.lexists(upath):
+                if is_dir:
+                    self._remove_upper_tree(upath)
+                else:
+                    os.unlink(upath)
+            if self._lower_visible(parts):
+                self._create_whiteout(parts)
+            return 0
+        except OSError as error:
+            return -linux_errno(error)
+
+    def rename(self, old_parts, new_parts):
+        if self.read_only:
+            return -EROFS
+        if not old_parts or not new_parts:
+            return -EBUSY
+        if any(self._is_whiteout_name(part) for part in new_parts):
+            return -EINVAL
+        if old_parts == new_parts:
+            return 0
+        src, src_info = self._lookup(old_parts)
+        if src is None:
+            return -ENOENT
+        parent_src, parent_info = self._lookup(new_parts[:-1])
+        if parent_src is None:
+            return -ENOENT
+        if not stat.S_ISDIR(parent_info.st_mode):
+            return -ENOTDIR
+        dst, dst_info = self._lookup(new_parts)
+        src_is_dir = stat.S_ISDIR(src_info.st_mode)
+        if dst is not None:
+            dst_is_dir = stat.S_ISDIR(dst_info.st_mode)
+            if src_is_dir and not dst_is_dir:
+                return -ENOTDIR
+            if not src_is_dir and dst_is_dir:
+                return -EISDIR
+            if dst_is_dir:
+                entries = self.listing(new_parts)
+                if isinstance(entries, int):
+                    return entries
+                if entries:
+                    return -ENOTEMPTY
+        if src_is_dir:
+            rc = self._copy_up_tree(old_parts)
+            if isinstance(rc, int) and rc < 0:
+                return rc
+        else:
+            rc = self._copy_up(old_parts)
+            if isinstance(rc, int):
+                return rc
+        try:
+            self._ensure_upper_dir(new_parts[:-1])
+            self._clear_whiteout(new_parts)
+            dst_upath = self.upper_path(new_parts)
+            if os.path.lexists(dst_upath) and src_is_dir:
+                self._remove_upper_tree(dst_upath)
+            os.rename(self.upper_path(old_parts), dst_upath)
+            if src_is_dir and self.lower.lstat(new_parts) is not None:
+                fd = os.open(self._opaque_path(new_parts), os.O_CREAT | os.O_WRONLY, 0o644)
+                os.close(fd)
+            if self._lower_visible(old_parts):
+                self._create_whiteout(old_parts)
+            return 0
+        except OSError as error:
+            return -linux_errno(error)
+
+    def chmod(self, parts, mode):
+        if self.read_only:
+            return -EROFS
+        upath = self._copy_up(parts)
+        if isinstance(upath, int):
+            return upath
+        try:
+            os.chmod(upath, mode)
+            return 0
+        except OSError as error:
+            return -linux_errno(error)
+
+    def utimens(self, parts, pairs):
+        if self.read_only:
+            return -EROFS
+        upath = self._copy_up(parts)
+        if isinstance(upath, int):
+            return upath
+        try:
+            return _apply_utimens(upath, pairs, follow_symlinks=False)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def statfs(self, parts):
+        try:
+            return os.statvfs(self.upper)
+        except OSError:
+            return self.lower.statfs(parts)
+
+    def unix_path(self, parts, binding=False):
+        if binding:
+            if self.read_only:
+                return -EROFS
+            parent_src, parent_info = self._lookup(parts[:-1])
+            if parent_src is None:
+                return -ENOENT
+            if not stat.S_ISDIR(parent_info.st_mode):
+                return -ENOTDIR
+            try:
+                self._ensure_upper_dir(parts[:-1])
+                self._clear_whiteout(parts)
+                return self.upper_path(parts)
+            except OSError as error:
+                return -linux_errno(error)
+        upath = self.upper_path(parts)
+        if os.path.lexists(upath):
+            return upath
+        if self._is_hidden(parts):
+            return -ENOENT
+        return self.lower.unix_path(parts, binding=False)
+
+    def host_root(self):
+        return self.upper
+
+
+class ImageOverlayFS(FS):
+    """Read-only OCI/Docker image layered on top of any lower FS."""
+
+    read_only = True
+
+    def __init__(self, lower, image_path):
+        self.lower = lower
+        self.upper = ImageFS(image_path)
+
+    def close(self):
+        self.upper.close()
+
+    def _shadowed(self, parts):
+        for i in range(1, len(parts)):
+            info = self.upper.lstat(parts[:i])
+            if info is not None and not stat.S_ISDIR(info.st_mode):
+                return True
+        return False
+
+    def lstat(self, parts):
+        info = self.upper.lstat(parts)
+        if info is not None:
+            return info
+        if self._shadowed(parts):
+            return None
+        return self.lower.lstat(parts)
+
+    def readlink(self, parts):
+        if self.upper.lstat(parts) is not None:
+            return self.upper.readlink(parts)
+        if self._shadowed(parts):
+            return -ENOENT
+        return self.lower.readlink(parts)
+
+    def open(self, parts, flags, mode, must_dir):
+        writing = not (flags & O_PATH) and ((flags & O_ACCMODE) != O_RDONLY or bool(flags & (O_CREAT | O_TRUNC)))
+        if writing:
+            return -EROFS
+        if self.upper.lstat(parts) is not None:
+            return self.upper.open(parts, flags, mode, must_dir)
+        if self._shadowed(parts):
+            return -ENOENT
+        return self.lower.open(parts, flags, mode, must_dir)
+
+    def copy_to_fd(self, parts, dst_fd):
+        if self.upper.lstat(parts) is not None:
+            return self.upper.copy_to_fd(parts, dst_fd)
+        if self._shadowed(parts):
+            return -ENOENT
+        return self.lower.copy_to_fd(parts, dst_fd)
+
+    def read_program(self, parts, limit):
+        if self.upper.lstat(parts) is not None:
+            return self.upper.read_program(parts, limit)
+        if self._shadowed(parts):
+            return -ENOENT
+        return self.lower.read_program(parts, limit)
+
+    def listing(self, parts):
+        upper_info = self.upper.lstat(parts)
+        if upper_info is not None and not stat.S_ISDIR(upper_info.st_mode):
+            return -ENOTDIR
+        lower_entries = None
+        if not self._shadowed(parts):
+            le = self.lower.listing(parts)
+            if isinstance(le, dict):
+                lower_entries = le
+        upper_entries = self.upper.listing(parts) if upper_info is not None else None
+        if upper_entries is None and lower_entries is None:
+            if not self._shadowed(parts) and self.lower.lstat(parts) is not None:
+                return -ENOTDIR
+            return -ENOENT
+        entries = {}
+        if lower_entries:
+            entries.update(lower_entries)
+        if isinstance(upper_entries, dict):
+            entries.update(upper_entries)
+        return entries
+
+    def statfs(self, parts):
+        return self.lower.statfs(parts)
+
+    def unix_path(self, parts, binding=False):
+        if binding:
+            return -EROFS
+        if self.upper.lstat(parts) is not None or self._shadowed(parts):
+            return -ENOENT
+        return self.lower.unix_path(parts, binding=False)
+
+
+def normalize_target(target):
+    if not target or not target.startswith("/"):
+        raise ValueError(f"mount target must be an absolute path: {target!r}")
+    parts = []
+    for part in target.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+    return tuple(parts)
+
+
+class MountTable:
+    """Routes guest paths to mounted FS instances via longest-prefix matching."""
+
+    def __init__(self):
+        self.mounts = {}  # tuple[str, ...] -> FS
+        self._owned = []
+
+    def close(self):
+        for fs in self._owned:
+            try:
+                fs.close()
+            except Exception:
+                pass
+        self._owned.clear()
+        self.mounts.clear()
+
+    def _register(self, fs):
+        self._owned.append(fs)
+        return fs
+
+    def mount(self, target, fs):
+        """Replaces the directory branch at `target` with `fs`."""
+        mp = normalize_target(target) if isinstance(target, str) else tuple(target)
+        # Drop any existing mounts at or beneath `mp` since this mount replaces the branch.
+        for existing in list(self.mounts):
+            if existing[:len(mp)] == mp:
+                del self.mounts[existing]
+        self.mounts[mp] = self._register(fs)
+
+    def overlay(self, target, upper_dir, read_only=False):
+        """Stacks an OverlayFS on top of whatever is currently mounted at `target`."""
+        mp = normalize_target(target) if isinstance(target, str) else tuple(target)
+        _, base_fs, rel = self.resolve(list(mp))
+        if base_fs is None:
+            raise ValueError(f"cannot overlay {'/' + '/'.join(mp)}: no filesystem mounted beneath it")
+        lower = base_fs if not rel else SubtreeFS(base_fs, rel)
+        self.mounts[mp] = self._register(OverlayFS(lower, upper_dir, read_only=read_only))
+
+    def overlay_image(self, target, image_path):
+        """Stacks a read-only ImageOverlayFS on top of whatever is currently mounted at `target`."""
+        mp = normalize_target(target) if isinstance(target, str) else tuple(target)
+        _, base_fs, rel = self.resolve(list(mp))
+        if base_fs is None:
+            raise ValueError(f"cannot overlay image at {'/' + '/'.join(mp)}: no filesystem mounted beneath it")
+        lower = base_fs if not rel else SubtreeFS(base_fs, rel)
+        self.mounts[mp] = self._register(ImageOverlayFS(lower, image_path))
+
+    def apply_spec(self, spec):
+        op = spec["op"]
+        source = spec["source"]
+        target = spec["target"]
+        ro = bool(spec.get("ro", False))
+        if op == "mount":
+            self.mount(target, HostFS(source, read_only=ro))
+        elif op == "image":
+            self.mount(target, ImageFS(source))
+        elif op == "overlay":
+            self.overlay(target, source, read_only=ro)
+        elif op == "overlay-image":
+            self.overlay_image(target, source)
+        else:
+            raise ValueError(f"unknown mount operation: {op}")
+
+    def resolve(self, parts):
+        """Returns (mountpoint_tuple, fs, rel_parts) or (None, None, parts)."""
+        for i in range(len(parts), -1, -1):
+            mp = tuple(parts[:i])
+            fs = self.mounts.get(mp)
+            if fs is not None:
+                return mp, fs, list(parts[i:])
+        return None, None, list(parts)
+
+    def _is_mount_ancestor(self, parts):
+        key = tuple(parts)
+        n = len(key)
+        return any(len(mp) > n and mp[:n] == key for mp in self.mounts)
+
+    def _child_mounts(self, parts):
+        key = tuple(parts)
+        n = len(key)
+        names = set()
+        for mp in self.mounts:
+            if len(mp) > n and mp[:n] == key:
+                names.add(mp[n])
+        return names
+
+    def _synthetic_dir_stat(self, parts):
+        ino = 0x70000000 + (hash(tuple(parts)) & 0x0FFFFFFF)
+        return linux_image.ImageStat(ino=ino, mode=stat.S_IFDIR | 0o755, nlink=2, size=0, mtime_ns=0)
+
+    def lstat(self, parts):
+        _, fs, rel = self.resolve(parts)
+        if fs is not None:
+            info = fs.lstat(rel)
+            if info is not None:
+                return info
+        if self._is_mount_ancestor(parts):
+            return self._synthetic_dir_stat(parts)
+        return None
+
+    def readlink(self, parts):
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            return -ENOENT
+        return fs.readlink(rel)
+
+    def open(self, parts, flags, mode, must_dir):
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            if self._is_mount_ancestor(parts):
+                if (flags & O_ACCMODE) != O_RDONLY or (flags & (O_CREAT | O_TRUNC)):
+                    return -EROFS
+                return (None, True)
+            return -ENOENT
+        res = fs.open(rel, flags, mode, must_dir)
+        if res == -ENOENT and self._is_mount_ancestor(parts):
+            if (flags & O_ACCMODE) != O_RDONLY or (flags & (O_CREAT | O_TRUNC)):
+                return -EROFS
+            return (None, True)
+        return res
+
+    def read_program(self, parts, limit):
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            return -ENOENT
+        return fs.read_program(rel, limit)
+
+    def listing(self, parts, tty_mod=None):
+        _, fs, rel = self.resolve(parts)
+        entries = {}
+        if fs is not None:
+            res = fs.listing(rel)
+            if isinstance(res, int):
+                if not self._is_mount_ancestor(parts):
+                    return res
+            else:
+                entries.update(res)
+        elif not self._is_mount_ancestor(parts):
+            return -ENOENT
+
+        for name in self._child_mounts(parts):
+            if name not in entries:
+                entries[name] = (self._synthetic_dir_stat(list(parts) + [name]).st_ino, 4)
+
+        if not parts:
+            entries.setdefault("proc", (linux_proc.lookup(["proc"]).ino(), 4))
+            entries.setdefault("dev", (3, 4))
+        elif parts == ["dev"]:
+            entries.setdefault("ptmx", (0xD002, 2))
+            entries.setdefault("pts", (0xD001, 4))
+            entries.setdefault("tty", (0xD003, 2))
+
+        self_info = self.lstat(parts)
+        parent_info = self.lstat(parts[:-1]) if parts else self_info
+        self_ino = self_info.st_ino if self_info is not None else 1
+        parent_ino = parent_info.st_ino if parent_info is not None else self_ino
+        result = [(self_ino, 4, b"."), (parent_ino, 4, b"..")]
+        for name in sorted(entries):
+            ino, dtype = entries[name]
+            result.append((ino, dtype, os.fsencode(name)))
+        return result
+
+    def access(self, parts, mode, must_dir):
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            if self._is_mount_ancestor(parts):
+                return -EROFS if (mode & os.W_OK) else 0
+            return -ENOENT
+        res = fs.access(rel, mode, must_dir)
+        if res == -ENOENT and self._is_mount_ancestor(parts):
+            return -EROFS if (mode & os.W_OK) else 0
+        return res
+
+    def mkdir(self, parts, mode):
+        if tuple(parts) in self.mounts or self._is_mount_ancestor(parts):
+            return -EEXIST
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            return -ENOENT
+        return fs.mkdir(rel, mode)
+
+    def symlink(self, target, parts):
+        if tuple(parts) in self.mounts or self._is_mount_ancestor(parts):
+            return -EEXIST
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            return -ENOENT
+        return fs.symlink(target, rel)
+
+    def link(self, old_parts, new_parts):
+        mp1, fs1, rel1 = self.resolve(old_parts)
+        mp2, fs2, rel2 = self.resolve(new_parts)
+        if fs1 is None or fs2 is None:
+            return -ENOENT
+        if mp1 != mp2:
+            return -EXDEV
+        if not rel1 or not rel2:
+            return -EPERM
+        return fs1.link(rel1, rel2)
+
+    def mknod(self, parts, kind, permissions):
+        if tuple(parts) in self.mounts or self._is_mount_ancestor(parts):
+            return -EEXIST
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            return -ENOENT
+        return fs.mknod(rel, kind, permissions)
+
+    def unlink(self, parts, rmdir):
+        if tuple(parts) in self.mounts or (rmdir and self._is_mount_ancestor(parts)):
+            return -EBUSY
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            return -ENOENT
+        return fs.unlink(rel, rmdir)
+
+    def rename(self, old_parts, new_parts):
+        if tuple(old_parts) in self.mounts or tuple(new_parts) in self.mounts:
+            return -EBUSY
+        mp1, fs1, rel1 = self.resolve(old_parts)
+        mp2, fs2, rel2 = self.resolve(new_parts)
+        if fs1 is None or fs2 is None:
+            return -ENOENT
+        if mp1 != mp2:
+            return -EXDEV
+        if not rel1 or not rel2:
+            return -EBUSY
+        return fs1.rename(rel1, rel2)
+
+    def chmod(self, parts, mode):
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            return -EROFS if self._is_mount_ancestor(parts) else -ENOENT
+        return fs.chmod(rel, mode)
+
+    def utimens(self, parts, pairs):
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            return -EROFS if self._is_mount_ancestor(parts) else -ENOENT
+        return fs.utimens(rel, pairs)
+
+    def statfs(self, parts):
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            return None
+        return fs.statfs(rel)
+
+    def unix_path(self, parts, binding=False):
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            return -ENOENT
+        return fs.unix_path(rel, binding=binding)
+
+    def guest_path_for_host(self, host_path):
+        """Maps a real host path back to a guest path if it sits under a HostFS/OverlayFS mount."""
+        best = None
+        for mp, fs in self.mounts.items():
+            hroot = fs.host_root()
+            if not hroot:
+                continue
+            prefix = hroot.rstrip("/")
+            if host_path == prefix:
+                cand = "/" + "/".join(mp)
+            elif host_path.startswith(prefix + "/"):
+                rel = host_path[len(prefix):]
+                cand = ("/" + "/".join(mp) if mp else "") + rel
+            else:
+                continue
+            if best is None or len(prefix) > best[0]:
+                best = (len(prefix), cand)
+        return best[1] if best is not None else None

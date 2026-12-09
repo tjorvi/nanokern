@@ -9,15 +9,14 @@ struct LinuxApp {
     var guest: Bool = false
 }
 
-enum RootMount {
-    case dir(String)
-    case image(String, overlay: String)
+struct MountSpec {
+    var op: String      // "mount", "image", "overlay", "overlay-image"
+    var source: String
+    var target: String
+    var readOnly: Bool
 
     var json: [String: Any] {
-        switch self {
-        case .dir(let path): return ["kind": "dir", "path": path]
-        case .image(let image, let overlay): return ["kind": "image", "image": image, "overlay": overlay]
-        }
+        ["op": op, "source": source, "target": target, "ro": readOnly]
     }
 }
 
@@ -47,7 +46,7 @@ final class LinuxService: @unchecked Sendable {
         var ops: [ServiceOp]
     }
 
-    init(ram: Int32, apps: [LinuxApp], root: RootMount? = nil) {
+    init(ram: Int32, apps: [LinuxApp], mounts: [MountSpec] = []) {
         var pair = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { fail("Linux service socketpair failed") }
         channel = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
@@ -72,7 +71,7 @@ final class LinuxService: @unchecked Sendable {
         // empty if every app can start.
         let table = apps.map { ["name": $0.name, "path": $0.path, "argv": $0.arguments, "guest": $0.guest] as [String: Any] }
         var payload: [String: Any] = ["apps": table]
-        if let root = root { payload["root"] = root.json }
+        if !mounts.isEmpty { payload["mounts"] = mounts.map(\.json) }
         let json = try! JSONSerialization.data(withJSONObject: payload)
         do {
             try channel.write(contentsOf: withUnsafeBytes(of: UInt32(json.count).littleEndian) { Data($0) } + json)

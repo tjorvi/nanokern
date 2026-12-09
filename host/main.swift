@@ -11,16 +11,38 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [--root-dir dir | --root-image image --overlay dir] kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
-var rootDir: String?
-var rootImage: String?
-var overlayDir: String?
+var mounts: [MountSpec] = []
 
 func takeValue(_ flag: String, _ inline: Substring?) -> String {
     if let inline = inline { return String(inline) }
     guard let next = cliArgs.popFirst() else { fail("missing value for " + flag) }
     return next
+}
+
+func parseMount(_ op: String, _ spec: String, alwaysReadOnly: Bool) -> MountSpec {
+    let rest: String
+    let ro: Bool
+    if spec.hasSuffix(":ro") {
+        ro = true
+        rest = String(spec.dropLast(3))
+    } else if spec.hasSuffix(":rw") {
+        guard !alwaysReadOnly else { fail("--\(op) is always read-only: " + spec) }
+        ro = false
+        rest = String(spec.dropLast(3))
+    } else {
+        ro = alwaysReadOnly
+        rest = spec
+    }
+    guard let colon = rest.lastIndex(of: ":") else {
+        fail("invalid --\(op) spec (expected source:target[:ro|rw]): " + spec)
+    }
+    let source = String(rest[..<colon])
+    let target = String(rest[rest.index(after: colon)...])
+    guard !source.isEmpty else { fail("missing source in --\(op): " + spec) }
+    guard target.hasPrefix("/") else { fail("mount target must start with / in --\(op): " + spec) }
+    return MountSpec(op: op, source: source, target: target, readOnly: ro)
 }
 
 while let arg = cliArgs.first, arg.hasPrefix("--"), arg != "--" {
@@ -29,23 +51,18 @@ while let arg = cliArgs.first, arg.hasPrefix("--"), arg != "--" {
     let flag = eq.map { String(arg[..<$0]) } ?? arg
     let inline = eq.map { arg[arg.index(after: $0)...] }
     switch flag {
-    case "--root-dir":
-        guard rootDir == nil else { fail("duplicate --root-dir") }
-        rootDir = takeValue(flag, inline)
-    case "--root-image":
-        guard rootImage == nil else { fail("duplicate --root-image") }
-        rootImage = takeValue(flag, inline)
+    case "--mount":
+        mounts.append(parseMount("mount", takeValue(flag, inline), alwaysReadOnly: false))
+    case "--image":
+        mounts.append(parseMount("image", takeValue(flag, inline), alwaysReadOnly: true))
     case "--overlay":
-        guard overlayDir == nil else { fail("duplicate --overlay") }
-        overlayDir = takeValue(flag, inline)
+        mounts.append(parseMount("overlay", takeValue(flag, inline), alwaysReadOnly: false))
+    case "--overlay-image":
+        mounts.append(parseMount("overlay-image", takeValue(flag, inline), alwaysReadOnly: true))
     default:
         fail("unknown option: " + flag)
     }
 }
-if rootDir != nil && rootImage != nil { fail("--root-dir and --root-image cannot be used together") }
-if rootImage != nil && overlayDir == nil { fail("--root-image requires --overlay") }
-if overlayDir != nil && rootImage == nil { fail("--overlay requires --root-image") }
-let rootMount: RootMount? = rootDir.map { .dir($0) } ?? rootImage.map { .image($0, overlay: overlayDir!) }
 
 guard let kernelPath = cliArgs.popFirst(), !cliArgs.isEmpty else { fail(usage) }
 let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
@@ -89,7 +106,7 @@ for (argument, extra) in specs {
     let label = parts.count == 2 ? String(parts[0]) : url.deletingPathExtension().lastPathComponent
     let name = Data(label.utf8)
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
-    let guestPath = rootImage != nil && rawPath.hasPrefix("/")
+    let guestPath = !mounts.isEmpty && rawPath.hasPrefix("/")
     let app: App
     if guestPath {
         app = App(linux: true, regions: [])
@@ -157,7 +174,7 @@ signal(SIGPIPE, SIG_IGN)
 // A Linux reply raises the IRQ at once. The kernel takes any IRQ as a tick,
 // which polls for completions, so a woken thread need not wait 10 ms.
 let wake = DispatchSemaphore(value: 0)
-let linuxService = linuxApps.isEmpty ? nil : LinuxService(ram: ramFD, apps: linuxApps, root: rootMount)
+let linuxService = linuxApps.isEmpty ? nil : LinuxService(ram: ramFD, apps: linuxApps, mounts: mounts)
 linuxService?.onReply = {
     var target = cpu
     _ = hv_vcpus_exit(&target, 1)  // Ends a running hv_vcpu_run early.

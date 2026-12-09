@@ -324,13 +324,9 @@ def unix_target(calls, raw, binding):
     parts, _ = resolved
     if linux_proc.inside(parts) or linux_files.device(parts):
         return -EACCES if binding else -ECONNREFUSED
-    if linux_files.overlay is not None:
-        try:
-            host = linux_files.overlay.unix_path(parts, binding=binding)
-        except OSError as error:
-            return -linux_files.linux_errno(error)
-    else:
-        host = linux_files.host_path(parts)
+    host = linux_files.fs.unix_path(parts, binding=binding)
+    if isinstance(host, int):
+        return host
     if len(os.fsencode(host)) > HOST_UNIX_PATH_MAX:
         return -ENAMETOOLONG
     return host, None
@@ -380,9 +376,10 @@ def linux_address(family, address):
         name = abstract_names.get(address)
     if name is not None:
         return unix_address(b"\0" + name)
-    root = linux_files.root
-    if root and address.startswith(root + "/"):
-        return unix_address(os.fsencode(address[len(root):]))
+    if linux_files.fs is not None:
+        mapped = linux_files.fs.guest_path_for_host(address)
+        if mapped:
+            return unix_address(os.fsencode(mapped))
     return unix_address(b"")
 
 

@@ -22,6 +22,7 @@ import termios
 import threading
 import time
 
+import linux_fs
 import linux_locks
 import linux_proc
 import linux_shared
@@ -94,8 +95,7 @@ AT_STATX_SYNC_TYPE = 0x6000
 S_IFMT, S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG = 0o170000, 0o010000, 0o020000, 0o060000, 0o100000
 
 memory = None  # GuestMemory, set by the service
-root = None    # Real path of the host directory, or None
-overlay = None  # linux_overlay.Overlay, or None
+fs = None      # linux_fs.MountTable, or None
 # The service's interruptible poll: block(call, poller, milliseconds) returns
 # poll results, or None once a signal should end the call.
 block = None
@@ -289,10 +289,6 @@ def snapshot(data):
     return fd
 
 
-def host_path(parts):
-    return root + "".join("/" + part for part in parts)
-
-
 def guest_path(parts):
     return "/" + "/".join(parts)
 
@@ -304,7 +300,7 @@ def walk(base, path, follow):
     """
     if not path:
         return -ENOENT
-    if root is None and overlay is None:
+    if fs is None:
         return -ENOENT
     parts = [] if path.startswith("/") else [p for p in base.split("/") if p]
     pending = path.split("/")[::-1]
@@ -341,33 +337,15 @@ def walk(base, path, follow):
             parts = candidate
             continue
         if not last or follow or must_dir:
-            if overlay is not None and not device(candidate):
-                info = overlay.lstat(candidate)
+            if not device(candidate):
+                info = fs.lstat(candidate)
                 if info and stat.S_ISLNK(info.st_mode):
                     links += 1
                     if links > MAX_LINKS:
                         return -ELOOP
-                    try:
-                        target = overlay.readlink(candidate)
-                    except OSError as error:
-                        return -linux_errno(error)
-                    if target.startswith("/"):
-                        parts = []
-                    pending.extend(target.split("/")[::-1])
-                    continue
-            else:
-                try:
-                    info = os.lstat(host_path(candidate))
-                except OSError:
-                    info = None
-                if info and stat.S_ISLNK(info.st_mode):
-                    links += 1
-                    if links > MAX_LINKS:
-                        return -ELOOP
-                    try:
-                        target = os.readlink(host_path(candidate))
-                    except OSError as error:
-                        return -linux_errno(error)
+                    target = fs.readlink(candidate)
+                    if isinstance(target, int):
+                        return target
                     if target.startswith("/"):
                         parts = []
                     pending.extend(target.split("/")[::-1])
@@ -387,25 +365,18 @@ def device(parts):
     return parts[1] if len(parts) == 2 and parts[0] == "dev" and parts[1] in DEVICES else None
 
 
-@contextlib.contextmanager
-def at(parts, change=False):
-    """(parent directory descriptor, name) for host calls on parts. A device
-    is the host's, which calls that change the namespace or the file's
-    metadata (change) may not touch."""
-    parent, name = (parts[:-1], parts[-1]) if parts else ([], ".")
-    if linux_proc.inside(parts):
-        raise PermissionError(errno.EACCES, "proc")  # Callers read /proc through its nodes.
-    if device(parts):
-        if change:
-            raise PermissionError(errno.EPERM, "device")
-        directory = "/dev"
-    else:
-        directory = host_path(parent)
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | NOFOLLOW_ANY)
+def open_device(name, flags, must_dir):
+    if must_dir or (flags & O_DIRECTORY):
+        return -ENOTDIR
+    access = flags & O_ACCMODE
+    host = (os.O_RDONLY if flags & O_PATH else (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)[access])
+    host |= os.O_NOFOLLOW | os.O_CLOEXEC
+    if not (flags & O_PATH) and (flags & O_NONBLOCK):
+        host |= os.O_NONBLOCK
     try:
-        yield fd, name
-    finally:
-        os.close(fd)
+        return os.open("/dev/" + name, host)
+    except OSError as error:
+        return -linux_errno(error)
 
 
 def device_number(rdev):
@@ -523,97 +494,25 @@ class Calls:
             return tty.open_path(self, parts, flags, must_dir)
         if linux_proc.inside(parts):
             return self.open_proc(parts, flags, must_dir)
-        if overlay is not None and not device(parts):
-            return self.open_overlay(parts, flags, mode, must_dir)
-        host = (os.O_RDONLY if flags & O_PATH else (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)[access])
-        host |= os.O_NOFOLLOW | os.O_CLOEXEC
-        if not flags & O_PATH:
-            for linux, native in ((O_CREAT, os.O_CREAT), (O_EXCL, os.O_EXCL), (O_TRUNC, os.O_TRUNC),
-                                  (O_APPEND, os.O_APPEND), (O_NONBLOCK, os.O_NONBLOCK)):
-                if flags & linux:
-                    host |= native
-        if flags & O_DIRECTORY or must_dir:
-            host |= os.O_DIRECTORY
-        try:
-            with at(parts) as (parent, name):
-                fd = os.open(name, host, mode & 0o7777 & ~self.files.umask, dir_fd=parent)
-        except OSError as error:
-            return -linux_errno(error)
-        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
-        description = Description(fd, flags & STATUS_FLAGS, guest_path(parts), directory)
-        return self.files.install(description, bool(flags & O_CLOEXEC))
-
-    def open_overlay(self, parts, flags, mode, must_dir):
-        import linux_overlay
-        access = flags & O_ACCMODE
-        writing = access != O_RDONLY and not (flags & O_PATH)
         status, cloexec = flags & STATUS_FLAGS, bool(flags & O_CLOEXEC)
-        found = overlay.lookup(parts)
-        if (flags & O_CREAT) and (flags & O_EXCL) and not (flags & O_PATH):
-            if found is not None:
-                return -EEXIST
-        try:
-            if found is None:
-                if not (flags & O_CREAT) or (flags & O_PATH):
-                    return -ENOENT
-                if must_dir or (flags & O_DIRECTORY):
-                    return -EISDIR
-                overlay._ensure_upper_dir(parts[:-1])
-                overlay._clear_whiteout(parts)
-                host_flags = (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)[access] | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-                for linux, native in ((O_EXCL, os.O_EXCL), (O_TRUNC, os.O_TRUNC),
-                                      (O_APPEND, os.O_APPEND), (O_NONBLOCK, os.O_NONBLOCK)):
-                    if flags & linux:
-                        host_flags |= native
-                fd = os.open(overlay.upper_path(parts), host_flags, mode & 0o7777 & ~self.files.umask)
-                description = Description(fd, status, guest_path(parts), False)
-                return self.files.install(description, cloexec)
-            if found[0] == "upper":
-                upath, info = found[1], found[2]
-                if stat.S_ISLNK(info.st_mode) and not (flags & O_PATH):
-                    return -ELOOP
-                if stat.S_ISDIR(info.st_mode):
-                    if writing:
-                        return -EISDIR
-                    description = Description(-1, status, guest_path(parts), True,
-                                              image_file=linux_overlay.ImageDir(overlay, parts))
-                    return self.files.install(description, cloexec)
-                if must_dir or (flags & O_DIRECTORY):
-                    return -ENOTDIR
-                host_flags = (os.O_RDONLY if flags & O_PATH else (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)[access])
-                host_flags |= os.O_NOFOLLOW | os.O_CLOEXEC
-                if not (flags & O_PATH):
-                    for linux, native in ((O_TRUNC, os.O_TRUNC), (O_APPEND, os.O_APPEND), (O_NONBLOCK, os.O_NONBLOCK)):
-                        if flags & linux:
-                            host_flags |= native
-                fd = os.open(upath, host_flags)
-                description = Description(fd, status, guest_path(parts), False)
-                return self.files.install(description, cloexec)
-            node = found[1]
-            if stat.S_ISLNK(node.mode) and not (flags & O_PATH):
-                return -ELOOP
-            if stat.S_ISDIR(node.mode):
-                if writing:
-                    return -EISDIR
-                description = Description(-1, status, guest_path(parts), True,
-                                          image_file=linux_overlay.ImageDir(overlay, parts))
-                return self.files.install(description, cloexec)
-            if must_dir or (flags & O_DIRECTORY):
-                return -ENOTDIR
-            if writing or ((flags & O_TRUNC) and not (flags & O_PATH)):
-                upath = overlay.copy_up(parts, for_write=True)
-                host_flags = (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)[access] | os.O_NOFOLLOW | os.O_CLOEXEC
-                for linux, native in ((O_TRUNC, os.O_TRUNC), (O_APPEND, os.O_APPEND), (O_NONBLOCK, os.O_NONBLOCK)):
-                    if flags & linux:
-                        host_flags |= native
-                fd = os.open(upath, host_flags)
-                description = Description(fd, status, guest_path(parts), False)
-                return self.files.install(description, cloexec)
-            description = Description(-1, status, guest_path(parts), False,
-                                      image_file=linux_overlay.ImageFile(overlay.image, node))
-            return self.files.install(description, cloexec)
-        except OSError as error:
-            return -linux_errno(error)
+        dev = device(parts)
+        if dev:
+            fd = open_device(dev, flags, must_dir)
+            if fd < 0:
+                return fd
+            return self.files.install(Description(fd, status, guest_path(parts), False), cloexec)
+        res = fs.open(parts, flags, mode & 0o7777 & ~self.files.umask, must_dir)
+        if isinstance(res, int):
+            return res
+        handle, is_dir = res
+        if is_dir:
+            description = Description(-1, status, guest_path(parts), True,
+                                      image_file=linux_fs.DirHandle(fs, parts))
+        elif isinstance(handle, int):
+            description = Description(handle, status, guest_path(parts), False)
+        else:
+            description = Description(-1, status, guest_path(parts), False, image_file=handle)
+        return self.files.install(description, cloexec)
 
     def open_proc(self, parts, flags, must_dir):
         node = linux_proc.lookup(parts)
@@ -869,7 +768,10 @@ class Calls:
                         if description.virtual:
                             description.entries = description.virtual.listing()
                         elif description.image_file is not None:
-                            description.entries = description.image_file.listing(tty_mod=tty)
+                            entries = description.image_file.listing(tty_mod=tty)
+                            if isinstance(entries, int):
+                                return entries
+                            description.entries = entries
                         else:
                             description.entries = self.listing(description.host, description.path)
                     except OSError as error:
@@ -937,13 +839,13 @@ class Calls:
                 if isinstance(node, Description):
                     return self.description_stat(node)
                 return node if isinstance(node, int) else node.stat()
-            if overlay is not None and not device(parts):
-                info = overlay.lstat(parts)
+            dev = device(parts)
+            if dev:
+                info = os.lstat("/dev/" + dev)
+            else:
+                info = fs.lstat(parts)
                 if info is None:
                     return -ENOENT
-            else:
-                with at(parts) as (parent, name):
-                    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         except OSError as error:
             return -linux_errno(error)
         if must_dir and not stat.S_ISDIR(info.st_mode):
@@ -1024,17 +926,12 @@ class Calls:
                 return node
             permitted = 6 if isinstance(node, Description) else 5 if node.kind == "dir" else 4
             return -EACCES if mode & ~permitted else 0
-        if overlay is not None and not device(parts):
-            return overlay.access(parts, mode, must_dir)
-        try:
-            with at(parts) as (parent, name):
-                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                if must_dir and not stat.S_ISDIR(info.st_mode):
-                    return -ENOTDIR
-                allowed = os.access(name, mode, dir_fd=parent, follow_symlinks=False)
-        except OSError as error:
-            return -linux_errno(error)
-        return 0 if allowed else -EACCES
+        dev = device(parts)
+        if dev:
+            if must_dir:
+                return -ENOTDIR
+            return 0 if (not mode or os.access("/dev/" + dev, mode)) else -EACCES
+        return fs.access(parts, mode, must_dir)
 
     def faccessat(self, dirfd, address, mode):
         return self.faccessat2(dirfd, address, mode)
@@ -1052,17 +949,13 @@ class Calls:
             if node.kind != "link":
                 return -EINVAL
             target = os.fsencode(node.target)
-        elif overlay is not None and not device(found[0]):
-            try:
-                target = os.fsencode(overlay.readlink(found[0]))
-            except OSError as error:
-                return -linux_errno(error)
+        elif device(found[0]):
+            return -EINVAL
         else:
-            try:
-                with at(found[0]) as (parent, name):
-                    target = os.fsencode(os.readlink(name, dir_fd=parent))
-            except OSError as error:
-                return -linux_errno(error)
+            res = fs.readlink(found[0])
+            if isinstance(res, int):
+                return res
+            target = os.fsencode(res)
         target = target[:size]
         return len(target) if memory.write(self.root, buffer, target) else -EFAULT
 
@@ -1082,18 +975,12 @@ class Calls:
                 return -ENOTDIR
             if isinstance(node, int):
                 return node
-        elif overlay is not None:
-            info = overlay.lstat(found[0])
+        elif device(found[0]):
+            return -ENOTDIR
+        else:
+            info = fs.lstat(found[0])
             if info is None:
                 return -ENOENT
-            if not stat.S_ISDIR(info.st_mode):
-                return -ENOTDIR
-        else:
-            try:
-                with at(found[0]) as (parent, name):
-                    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            except OSError as error:
-                return -linux_errno(error)
             if not stat.S_ISDIR(info.st_mode):
                 return -ENOTDIR
         self.files.cwd = guest_path(found[0])
@@ -1114,18 +1001,11 @@ class Calls:
             return found
         if not found[0]:
             return -EEXIST
-        try:
-            if overlay is not None:
-                if linux_proc.inside(found[0]):
-                    return -EACCES
-                if device(found[0]):
-                    return -EPERM
-                return overlay.mkdir(found[0], mode & 0o7777 & ~self.files.umask)
-            with at(found[0], True) as (parent, name):
-                os.mkdir(name, mode & 0o7777 & ~self.files.umask, dir_fd=parent)
-        except OSError as error:
-            return -linux_errno(error)
-        return 0
+        if linux_proc.inside(found[0]):
+            return -EACCES
+        if device(found[0]):
+            return -EPERM
+        return fs.mkdir(found[0], mode & 0o7777 & ~self.files.umask)
 
     def symlinkat(self, target, newdirfd, address):
         """The target is stored as given and read in the guest's namespace
@@ -1142,18 +1022,11 @@ class Calls:
             return found
         if not found[0]:
             return -EEXIST
-        try:
-            if overlay is not None:
-                if linux_proc.inside(found[0]):
-                    return -EACCES
-                if device(found[0]):
-                    return -EPERM
-                return overlay.symlink(os.fsdecode(text), found[0])
-            with at(found[0], True) as (parent, name):
-                os.symlink(os.fsdecode(text), name, dir_fd=parent)
-        except OSError as error:
-            return -linux_errno(error)
-        return 0
+        if linux_proc.inside(found[0]):
+            return -EACCES
+        if device(found[0]):
+            return -EPERM
+        return fs.symlink(os.fsdecode(text), found[0])
 
     def linkat(self, olddirfd, old, newdirfd, new, flags):
         if flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH):
@@ -1170,21 +1043,11 @@ class Calls:
             return -EPERM
         if not target[0]:
             return -EEXIST
-        try:
-            if overlay is not None:
-                if linux_proc.inside(source[0]) or linux_proc.inside(target[0]):
-                    return -EACCES
-                if device(source[0]) or device(target[0]):
-                    return -EPERM
-                return overlay.link(source[0], target[0])
-            with at(source[0], True) as (source_dir, source_name), at(target[0], True) as (target_dir, target_name):
-                if stat.S_ISDIR(os.stat(source_name, dir_fd=source_dir, follow_symlinks=False).st_mode):
-                    return -EPERM
-                os.link(source_name, target_name, src_dir_fd=source_dir, dst_dir_fd=target_dir,
-                        follow_symlinks=False)
-        except OSError as error:
-            return -linux_errno(error)
-        return 0
+        if linux_proc.inside(source[0]) or linux_proc.inside(target[0]):
+            return -EACCES
+        if device(source[0]) or device(target[0]):
+            return -EPERM
+        return fs.link(source[0], target[0])
 
     def mknodat(self, dirfd, address, mode, dev):
         """Regular files and FIFOs. Devices need the host's privileges."""
@@ -1199,22 +1062,11 @@ class Calls:
         if not found[0] or found[1]:
             return -EEXIST if not found[0] else -ENOENT
         permissions = mode & 0o7777 & ~self.files.umask
-        try:
-            if overlay is not None:
-                if linux_proc.inside(found[0]):
-                    return -EACCES
-                if device(found[0]):
-                    return -EPERM
-                return overlay.mknod(found[0], kind, permissions)
-            with at(found[0], True) as (parent, name):
-                if kind == S_IFIFO:
-                    os.mkfifo(name, permissions, dir_fd=parent)
-                else:
-                    os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                     permissions, dir_fd=parent))
-        except OSError as error:
-            return -linux_errno(error)
-        return 0
+        if linux_proc.inside(found[0]):
+            return -EACCES
+        if device(found[0]):
+            return -EPERM
+        return fs.mknod(found[0], kind, permissions)
 
     def unlinkat(self, dirfd, address, flags):
         if flags & ~AT_REMOVEDIR:
@@ -1227,23 +1079,11 @@ class Calls:
             return -EBUSY
         if must_dir and not flags & AT_REMOVEDIR:
             return -EISDIR
-        try:
-            if overlay is not None:
-                if linux_proc.inside(parts):
-                    return -EACCES
-                if device(parts):
-                    return -EPERM
-                return overlay.unlink(parts, bool(flags & AT_REMOVEDIR))
-            with at(parts, True) as (parent, name):
-                if flags & AT_REMOVEDIR:
-                    os.rmdir(name, dir_fd=parent)
-                else:
-                    if stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
-                        return -EISDIR  # macOS reports EPERM.
-                    os.unlink(name, dir_fd=parent)
-        except OSError as error:
-            return -linux_errno(error)
-        return 0
+        if linux_proc.inside(parts):
+            return -EACCES
+        if device(parts):
+            return -EPERM
+        return fs.unlink(parts, bool(flags & AT_REMOVEDIR))
 
     def renameat2(self, olddirfd, old, newdirfd, new, flags=0):
         if flags:
@@ -1256,18 +1096,11 @@ class Calls:
             return target
         if not source[0] or not target[0]:
             return -EBUSY
-        try:
-            if overlay is not None:
-                if linux_proc.inside(source[0]) or linux_proc.inside(target[0]):
-                    return -EACCES
-                if device(source[0]) or device(target[0]):
-                    return -EPERM
-                return overlay.rename(source[0], target[0])
-            with at(source[0], True) as (source_dir, source_name), at(target[0], True) as (target_dir, target_name):
-                os.rename(source_name, target_name, src_dir_fd=source_dir, dst_dir_fd=target_dir)
-        except OSError as error:
-            return -linux_errno(error)
-        return 0
+        if linux_proc.inside(source[0]) or linux_proc.inside(target[0]):
+            return -EACCES
+        if device(source[0]) or device(target[0]):
+            return -EPERM
+        return fs.rename(source[0], target[0])
 
     def renameat(self, olddirfd, old, newdirfd, new):
         return self.renameat2(olddirfd, old, newdirfd, new)
@@ -1338,11 +1171,8 @@ class Calls:
                 return -EPERM
             if description.anon:
                 return 0
-            if description.image_file is not None and overlay is not None and description.path:
-                try:
-                    return overlay.chmod([p for p in description.path.split("/") if p], mode)
-                except OSError as error:
-                    return -linux_errno(error)
+            if description.image_file is not None and fs is not None and description.path:
+                return fs.chmod([p for p in description.path.split("/") if p], mode & 0o7777)
             try:
                 os.fchmod(description.host, mode & 0o7777)
             except OSError as error:
@@ -1360,20 +1190,16 @@ class Calls:
         if tty and tty.handles(found[0]):
             info = tty.stat_path(found[0], found[1])
             return info if isinstance(info, int) else 0
-        try:
-            if overlay is not None:
-                if linux_proc.inside(found[0]):
-                    return -EACCES
-                if device(found[0]):
-                    return -EPERM
-                return overlay.chmod(found[0], mode)
-            with at(found[0], True) as (parent, name):
-                if stat.S_ISLNK(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
-                    return -EOPNOTSUPP  # As Linux: a symlink's mode cannot change.
-                os.chmod(name, mode & 0o7777, dir_fd=parent, follow_symlinks=False)
-        except OSError as error:
-            return -linux_errno(error)
-        return 0
+        if linux_proc.inside(found[0]):
+            return -EACCES
+        if device(found[0]):
+            return -EPERM
+        info = fs.lstat(found[0])
+        if info is None:
+            return -ENOENT
+        if stat.S_ISLNK(info.st_mode):
+            return -EOPNOTSUPP  # As Linux: a symlink's mode cannot change.
+        return fs.chmod(found[0], mode & 0o7777)
 
     def fchmodat(self, dirfd, address, mode):
         return self.fchmodat2(dirfd, address, mode)
@@ -1420,21 +1246,18 @@ class Calls:
                         return -EBADF
                     if description.virtual:
                         return -EPERM
-                    if description.image_file is not None and overlay is not None and description.path:
-                        return overlay.utimens([p for p in description.path.split("/") if p], pairs)
+                    if description.image_file is not None and fs is not None and description.path:
+                        return fs.utimens([p for p in description.path.split("/") if p], pairs)
                     apply(description.host)
                 return 0
             found = self.resolve(dirfd, address, not flags & AT_SYMLINK_NOFOLLOW)
             if isinstance(found, int):
                 return found
-            if overlay is not None:
-                if linux_proc.inside(found[0]):
-                    return -EACCES
-                if device(found[0]):
-                    return -EPERM
-                return overlay.utimens(found[0], pairs)
-            with at(found[0], True) as (parent, name):
-                apply(name, dir_fd=parent, follow_symlinks=False)
+            if linux_proc.inside(found[0]):
+                return -EACCES
+            if device(found[0]):
+                return -EPERM
+            return fs.utimens(found[0], pairs)
         except OSError as error:
             return -linux_errno(error)
         return 0
@@ -1760,23 +1583,18 @@ class Calls:
             if isinstance(node, int):
                 return node
             kind = "proc" if (not isinstance(node, Description) or node.virtual) else None
-        elif overlay is not None and not device(parts):
-            info = overlay.lstat(parts)
+        elif device(parts):
+            if must_dir:
+                return -ENOTDIR
+            kind = None
+        else:
+            info = fs.lstat(parts)
             if info is None:
                 return -ENOENT
             if must_dir and not stat.S_ISDIR(info.st_mode):
                 return -ENOTDIR
             kind = None
-        else:
-            try:
-                with at(parts) as (parent, name):
-                    info = os.stat(name, dir_fd=parent)
-            except OSError as error:
-                return -linux_errno(error)
-            if must_dir and not stat.S_ISDIR(info.st_mode):
-                return -ENOTDIR
-            kind = None
-        return self.put_statfs(buffer, kind)
+        return self.put_statfs(buffer, kind, parts)
 
     def fstatfs(self, fd, buffer):
         with described(self.files, fd) as description:
@@ -1788,22 +1606,22 @@ class Calls:
                 kind = "proc"
             else:
                 kind = None
-            return self.put_statfs(buffer, kind)
+            parts = [p for p in (description.path or "").split("/") if p]
+            return self.put_statfs(buffer, kind, parts)
 
-    def put_statfs(self, buffer, kind):
-        """/proc's or /dev/pts's statfs, or the root's: every other file lives
-        on the root's host file system, which reports as ext4."""
+    def put_statfs(self, buffer, kind, parts=()):
+        """/proc's or /dev/pts's statfs, or the mount's statvfs (reporting as ext4)."""
         if kind == "proc":
             values = linux_proc.PROC_STATFS
         elif kind == "devpts":
             values = tty.DEVPTS_STATFS
         else:
-            try:
-                info = os.statvfs(overlay.upper if overlay is not None else root)
-            except OSError as error:
-                return -linux_errno(error)
-            values = (EXT4_SUPER_MAGIC, info.f_frsize, info.f_blocks, info.f_bfree, info.f_bavail,
-                      info.f_files, info.f_ffree, 0, 0, NAME_MAX, info.f_frsize, ST_VALID)
+            info = fs.statfs(list(parts)) if fs is not None else None
+            if info is not None:
+                values = (EXT4_SUPER_MAGIC, info.f_frsize, info.f_blocks, info.f_bfree, info.f_bavail,
+                          info.f_files, info.f_ffree, 0, 0, NAME_MAX, info.f_frsize, ST_VALID)
+            else:
+                values = (EXT4_SUPER_MAGIC, 4096, 0, 0, 0, 0, 0, 0, 0, NAME_MAX, 4096, ST_VALID)
         return 0 if memory.write(self.root, buffer, STATFS.pack(*values)) else -EFAULT
 
     def umask(self, mask):

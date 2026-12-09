@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for linux_image (OCI & Docker layouts) and linux_overlay."""
+"""Unit tests for linux_image (OCI & Docker layouts) and linux_fs (composable mounts & overlays)."""
 import gzip
 import hashlib
 import io
@@ -12,8 +12,8 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "host"))
 
+import linux_fs
 import linux_image
-import linux_overlay
 
 try:
     from compression import zstd as _zstd
@@ -95,6 +95,35 @@ def write_docker_layout(root, layer_blobs):
         json.dump([{"Config": "cfg.json", "Layers": names}], f)
 
 
+def read_all(table, parts):
+    res = table.open(parts, linux_fs.O_RDONLY, 0, False)
+    assert not isinstance(res, int), f"open failed: {res}"
+    handle, is_dir = res
+    assert not is_dir
+    if isinstance(handle, int):
+        try:
+            chunks = []
+            while chunk := os.read(handle, 4096):
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            os.close(handle)
+    return handle.read(1 << 20)
+
+
+def write_all(table, parts, data, flags=linux_fs.O_WRONLY | linux_fs.O_CREAT | linux_fs.O_TRUNC):
+    res = table.open(parts, flags, 0o644, False)
+    if isinstance(res, int):
+        return res
+    fd, is_dir = res
+    assert not is_dir and isinstance(fd, int)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    return 0
+
+
 def test_oci_layers_and_overlay():
     layer0 = make_tar_bytes([
         ("etc", "dir", b"", 0o755),
@@ -117,53 +146,163 @@ def test_oci_layers_and_overlay():
         oci_dir = os.path.join(tmp, "oci")
         ovl_dir = os.path.join(tmp, "ovl")
         write_oci_layout(oci_dir, [layer0, layer1])
-        ovl = linux_overlay.Overlay(oci_dir, ovl_dir)
-        try:
-            # Layer whiteout & opaque dir from OCI image
-            assert ovl.lookup(["etc", "gone.txt"]) is None
-            assert ovl.lookup(["var", "old.txt"]) is None
-            assert ovl.lookup(["var", "new.txt"])[0] == "image"
-            assert ovl.readlink(["etc", "link.txt"]) == "keep.txt"
 
-            # Hardlink shares same ImageNode & inode
-            keep_node = ovl.lookup(["etc", "keep.txt"])[1]
-            hard_node = ovl.lookup(["etc", "hard.txt"])[1]
-            assert keep_node is hard_node
-            assert keep_node.nlink == 2
-            assert ovl.image.read(keep_node, 0, 100) == b"lower-keep\n"
+        # Pure read-only image mount (no overlay)
+        ro_table = linux_fs.MountTable()
+        ro_table.mount("/", linux_fs.ImageFS(oci_dir))
+        try:
+            assert ro_table.lstat(["etc", "gone.txt"]) is None
+            assert ro_table.lstat(["var", "old.txt"]) is None
+            assert read_all(ro_table, ["var", "new.txt"]) == b"new-var\n"
+            assert write_all(ro_table, ["etc", "x"], b"nope") == -linux_fs.EROFS
+            assert ro_table.mkdir(["newdir"], 0o755) == -linux_fs.EROFS
+            assert ro_table.unlink(["var", "new.txt"], False) == -linux_fs.EROFS
+        finally:
+            ro_table.close()
+
+        # Image + writable overlay
+        table = linux_fs.MountTable()
+        table.mount("/", linux_fs.ImageFS(oci_dir))
+        table.overlay("/", ovl_dir, read_only=False)
+        try:
+            assert table.lstat(["etc", "gone.txt"]) is None
+            assert table.lstat(["var", "old.txt"]) is None
+            assert read_all(table, ["var", "new.txt"]) == b"new-var\n"
+            assert table.readlink(["etc", "link.txt"]) == "keep.txt"
+
+            # Hardlink shares same inode
+            st_keep = table.lstat(["etc", "keep.txt"])
+            st_hard = table.lstat(["etc", "hard.txt"])
+            assert st_keep.st_ino == st_hard.st_ino
+            assert st_keep.st_nlink == 2
 
             # Executable check
-            assert ovl.read_program(["bin", "prog"], 1024) == b"#!/bin/sh\necho hi\n"
-            assert ovl.read_program(["etc", "keep.txt"], 1024) == -linux_overlay.EACCES
+            assert table.read_program(["bin", "prog"], 1024) == b"#!/bin/sh\necho hi\n"
+            assert table.read_program(["etc", "keep.txt"], 1024) == -linux_fs.EACCES
 
-            # Copy-up on write
-            upath = ovl.copy_up(["etc", "keep.txt"], for_write=True)
-            assert os.path.isfile(upath)
-            with open(upath, "ab") as f:
-                f.write(b"upper-append\n")
-            assert ovl.lookup(["etc", "keep.txt"])[0] == "upper"
+            # Copy-up on append
+            assert write_all(table, ["etc", "keep.txt"], b"upper-append\n",
+                             linux_fs.O_WRONLY | linux_fs.O_APPEND) == 0
+            assert read_all(table, ["etc", "keep.txt"]) == b"lower-keep\nupper-append\n"
 
             # Delete image file -> whiteout created & hidden in listing
-            assert ovl.unlink(["var", "new.txt"], False) == 0
-            assert ovl.lookup(["var", "new.txt"]) is None
+            assert table.unlink(["var", "new.txt"], False) == 0
+            assert table.lstat(["var", "new.txt"]) is None
             assert os.path.exists(os.path.join(ovl_dir, "var", ".wh.new.txt"))
-            names = [n for _, _, n in ovl.listing(["var"])]
+            names = [n for _, _, n in table.listing(["var"])]
             assert b"new.txt" not in names
             assert not any(n.startswith(b".wh.") for n in names)
 
             # Remove image dir and recreate -> opaque dir hides lower entries
-            assert ovl.unlink(["var"], True) == 0
-            assert ovl.lookup(["var"]) is None
-            assert ovl.mkdir(["var"], 0o755) == 0
-            assert ovl.lookup(["var", "new.txt"]) is None
+            assert table.unlink(["var"], True) == 0
+            assert table.lstat(["var"]) is None
+            assert table.mkdir(["var"], 0o755) == 0
+            assert table.lstat(["var", "new.txt"]) is None
             assert os.path.exists(os.path.join(ovl_dir, "var", ".wh..wh..opq"))
 
             # Rename image directory
-            assert ovl.rename(["bin"], ["bin2"]) == 0
-            assert ovl.lookup(["bin"]) is None
-            assert ovl.lookup(["bin2", "prog"])[0] == "upper"
+            assert table.rename(["bin"], ["bin2"]) == 0
+            assert table.lstat(["bin"]) is None
+            assert read_all(table, ["bin2", "prog"]) == b"#!/bin/sh\necho hi\n"
         finally:
-            ovl.close()
+            table.close()
+
+
+def test_stacked_overlays_submounts_and_image_overlay():
+    base_layer = make_tar_bytes([
+        ("etc", "dir", b"", 0o755),
+        ("etc/a.txt", "file", b"base-a\n", 0o644),
+        ("etc/b.txt", "file", b"base-b\n", 0o644),
+        ("var", "dir", b"", 0o755),
+        ("var/state.txt", "file", b"v0\n", 0o644),
+    ])
+    ext_layer = make_tar_bytes([
+        ("usr", "dir", b"", 0o755),
+        ("usr/tool.txt", "file", b"from-ext-image\n", 0o644),
+        ("etc", "dir", b"", 0o755),
+        ("etc/b.txt", "file", b"ext-b\n", 0o644),
+    ])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base_img = os.path.join(tmp, "base-oci")
+        ext_img = os.path.join(tmp, "ext-oci")
+        ovl_root_1 = os.path.join(tmp, "ovl-root-1")
+        ovl_root_2 = os.path.join(tmp, "ovl-root-2")
+        ovl_var_1 = os.path.join(tmp, "ovl-var-1")
+        ovl_var_2 = os.path.join(tmp, "ovl-var-2")
+        host_work = os.path.join(tmp, "host-work")
+        os.makedirs(host_work)
+        with open(os.path.join(host_work, "code.txt"), "wb") as f:
+            f.write(b"host-code\n")
+
+        write_oci_layout(base_img, [base_layer])
+        write_oci_layout(ext_img, [ext_layer])
+
+        # Run 1: base image + ext image overlay + root overlay + /var overlay + ro host mount at /work
+        t1 = linux_fs.MountTable()
+        t1.mount("/", linux_fs.ImageFS(base_img))
+        t1.overlay_image("/", ext_img)
+        t1.overlay("/", ovl_root_1, read_only=False)
+        t1.overlay("/var", ovl_var_1, read_only=False)
+        t1.mount("/work", linux_fs.HostFS(host_work, read_only=True))
+        try:
+            # ext image layered over base image without replacing base files
+            assert read_all(t1, ["etc", "a.txt"]) == b"base-a\n"
+            assert read_all(t1, ["etc", "b.txt"]) == b"ext-b\n"
+            assert read_all(t1, ["usr", "tool.txt"]) == b"from-ext-image\n"
+
+            # Mutate root overlay and /var overlay
+            assert write_all(t1, ["etc", "a.txt"], b"run1-a\n") == 0
+            assert t1.unlink(["etc", "b.txt"], False) == 0
+            assert write_all(t1, ["var", "state.txt"], b"v1\n") == 0
+            assert os.path.isfile(os.path.join(ovl_var_1, "state.txt"))
+
+            # /work is synthetic mountpoint in / listing, readable, and read-only
+            root_names = [n for _, _, n in t1.listing([])]
+            assert b"work" in root_names
+            assert read_all(t1, ["work", "code.txt"]) == b"host-code\n"
+            assert write_all(t1, ["work", "new.txt"], b"nope") == -linux_fs.EROFS
+
+            # Cross-mount rename returns EXDEV
+            assert t1.rename(["etc", "a.txt"], ["var", "a.txt"]) == -linux_fs.EXDEV
+        finally:
+            t1.close()
+
+        # Run 2: freeze ovl-root-1 and ovl-var-1 as ro, stack ovl-root-2 and ovl-var-2 on top
+        t2 = linux_fs.MountTable()
+        t2.mount("/", linux_fs.ImageFS(base_img))
+        t2.overlay_image("/", ext_img)
+        t2.overlay("/", ovl_root_1, read_only=True)
+        t2.overlay("/", ovl_root_2, read_only=False)
+        t2.overlay("/var", ovl_var_1, read_only=True)
+        t2.overlay("/var", ovl_var_2, read_only=False)
+        try:
+            # Sees frozen run 1 state (including whiteout of etc/b.txt)
+            assert read_all(t2, ["etc", "a.txt"]) == b"run1-a\n"
+            assert t2.lstat(["etc", "b.txt"]) is None
+            assert read_all(t2, ["var", "state.txt"]) == b"v1\n"
+
+            # Writing in run 2 modifies ovl-*-2 and leaves frozen ovl-*-1 untouched
+            assert write_all(t2, ["var", "state.txt"], b"v2\n") == 0
+            assert write_all(t2, ["etc", "a.txt"], b"run2-a\n") == 0
+            assert read_all(t2, ["var", "state.txt"]) == b"v2\n"
+            assert read_all(t2, ["etc", "a.txt"]) == b"run2-a\n"
+            with open(os.path.join(ovl_var_1, "state.txt"), "rb") as f:
+                assert f.read() == b"v1\n"
+            with open(os.path.join(ovl_root_1, "etc", "a.txt"), "rb") as f:
+                assert f.read() == b"run1-a\n"
+        finally:
+            t2.close()
+
+        # Read-only overlay without writable layer above rejects writes
+        t3 = linux_fs.MountTable()
+        t3.mount("/", linux_fs.ImageFS(base_img))
+        t3.overlay("/", ovl_root_1, read_only=True)
+        try:
+            assert read_all(t3, ["etc", "a.txt"]) == b"run1-a\n"
+            assert write_all(t3, ["etc", "a.txt"], b"fail") == -linux_fs.EROFS
+        finally:
+            t3.close()
 
 
 def test_classic_docker_layout_and_tar():
@@ -181,7 +320,6 @@ def test_classic_docker_layout_and_tar():
         finally:
             img.close()
 
-        # Pack the classic Docker layout into a single .tar archive
         dkr_tar = os.path.join(tmp, "docker.tar")
         with tarfile.open(dkr_tar, "w") as tar:
             tar.add(dkr_dir, arcname=".")
@@ -196,5 +334,6 @@ def test_classic_docker_layout_and_tar():
 
 if __name__ == "__main__":
     test_oci_layers_and_overlay()
+    test_stacked_overlays_submounts_and_image_overlay()
     test_classic_docker_layout_and_tar()
     print("overlay unit tests passed")

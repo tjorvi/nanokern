@@ -115,15 +115,13 @@ def read_program(cwd, path):
                 return data, node.description.path or path
             fd = os.dup(node.description.host)
             where = node.description.path or path
-        elif linux_files.overlay is not None and not linux_files.device(parts):
-            data = linux_files.overlay.read_program(parts, FILE_LIMIT)
+        elif linux_files.device(parts):
+            return -EACCES
+        else:
+            data = linux_files.fs.read_program(parts, FILE_LIMIT)
             if isinstance(data, int):
                 return data
             return data, linux_files.guest_path(parts)
-        else:
-            with linux_files.at(parts) as (parent, name):
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
-            where = linux_files.guest_path(parts)
     except OSError as error:
         return -linux_files.linux_errno(error)
     try:
@@ -278,8 +276,10 @@ def launch(host_path, argv, guest=False):
         return -ENOEXEC
     exe = os.fsdecode(argv[0])
     real = os.path.realpath(host_path)
-    if linux_files.root and real.startswith(linux_files.root.rstrip("/") + "/"):
-        exe = real[len(linux_files.root.rstrip("/")):]
+    if linux_files.fs is not None:
+        mapped = linux_files.fs.guest_path_for_host(real)
+        if mapped:
+            exe = mapped
     return image_ops("/", data, argv[0], argv, LAUNCH_ENV, exe)
 
 
