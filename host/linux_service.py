@@ -20,6 +20,7 @@ import linux_locks
 import linux_net
 import linux_proc
 import linux_shared
+import linux_tty
 
 # Linux errno values. Python's errno module has the host's, which differ
 # (ENOSYS is 78 on macOS).
@@ -787,6 +788,7 @@ class Group:
             self.actions = {}
             self.files = linux_files.Files(standard)
             self.parent, self.pgid, self.sid = 0, tgid, tgid
+            self.ctty = linux_tty.console
             self.limits = dict(DEFAULT_LIMITS)
             self.exe, self.argv, self.envp, self.images = "/", [], [], []
         else:
@@ -795,6 +797,7 @@ class Group:
                 self.actions = dict(parent.actions)
             self.files = parent.files.fork()
             self.parent, self.pgid, self.sid = parent.tgid, parent.pgid, parent.sid
+            self.ctty = parent.ctty
             self.limits = dict(parent.limits)
             self.exe, self.argv, self.envp, self.images = parent.exe, parent.argv, parent.envp, parent.images
         self.start = time.monotonic_ns()
@@ -1490,6 +1493,8 @@ def exited(tgid, status):
             group.space.release()
             linux_shared.settle()
         group.files.close_all()
+        if group.ctty and group.ctty.sid == group.tgid:
+            group.ctty.detach_session(group.tgid, hangup=True)
     for call, result in replies:
         call.reply(result)
     run(actions)
@@ -1582,6 +1587,7 @@ def processes(call, group):
             if group.pgid == group.tgid:
                 return -EPERM
             group.pgid = group.sid = group.tgid
+            group.ctty = None
             return group.tgid
     pid = linux_files.signed(args[0], 32)
     with records_lock:
@@ -2103,7 +2109,7 @@ class Call:
             self.done = True
         result, ops = on_return(self, result, ops)
         run(self.actions)
-        if trace and (not linux_files.terminal or os.environ.get("NANO_TRACE")):
+        if trace and (not linux_tty.console or os.environ.get("NANO_TRACE")):
             name = NAMES.get(self.number, "unknown")
             values = ",".join(map(str, self.args))
             shown = hex(result) if self.number == 222 and result > 0 else result
@@ -2204,17 +2210,18 @@ def serve(channel):
     memory = linux_files.memory = GuestMemory(fds[0], fds[1], fds[3])
     linux_shared.window = memory.host
     linux_proc.service = sys.modules[__name__]
+    linux_tty.init(sys.modules[__name__])
+    linux_files.tty = linux_tty
     linux_files.block = block_poll
     linux_locks.block = block
     standard.extend(linux_files.standard_descriptions(fds[2]))
     if os.environ.get("NANO_ROOT"):
         linux_files.root = os.path.realpath(os.environ["NANO_ROOT"])
     if os.environ.get("NANO_TTY") == "1":
-        import linux_tty
-        linux_files.terminal = linux_tty.Terminal(sys.modules[__name__], fds[2])
-        for description in standard:
+        console = linux_tty.attach_console(fds[2], 1)
+        for i, description in enumerate(standard):
             if os.isatty(description.host):
-                description.tty = linux_files.terminal
+                standard[i] = linux_tty.make_slave_description(console, description.flags, refs=2)
         linux_exec.LAUNCH_ENV.append(b"TERM=" + os.fsencode(os.environ.get("TERM") or "xterm"))
     timers = Timers()
     error = load_catalog(channel)

@@ -4,9 +4,7 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Next
 
-Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, Perl, Python (including `asyncio`), git, GNU coreutils, gcc (compiling and running its output), Node (timers, `fs`, `child_process`, worker threads, signals, `net`, `http`, and `fetch`), curl (including HTTPS), Python sockets, `http.server`, and `asyncio` streams, SQLite databases shared between processes (rollback and WAL journals), and Python's `multiprocessing` (fork, spawn, and forkserver, with locks, values, queues, pools, managers, and `shared_memory`) already run from an Alpine root. Interactive Bash can run Vim, GCC, and less with job control.
-
-- **Guest-created terminals.** The launcher supplies one controlling terminal. Add /dev/ptmx, /dev/pts, and controlling terminal acquisition for nested shells, tmux, and Python pty users.
+Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, Perl, Python (including `asyncio`), git, GNU coreutils, gcc (compiling and running its output), Node (timers, `fs`, `child_process`, worker threads, signals, `net`, `http`, and `fetch`), curl (including HTTPS), Python sockets, `http.server`, and `asyncio` streams, SQLite databases shared between processes (rollback and WAL journals), and Python's `multiprocessing` (fork, spawn, and forkserver, with locks, values, queues, pools, managers, and `shared_memory`) already run from an Alpine root. Interactive Bash can run Vim, GCC, and less with job control, and guest programs can allocate Unix98 PTYs through `/dev/ptmx` and `/dev/pts`.
 
 ## Signals
 

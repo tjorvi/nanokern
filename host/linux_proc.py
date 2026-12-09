@@ -38,9 +38,12 @@ LIMIT_NAMES = [("Max cpu time", "seconds"), ("Max file size", "bytes"), ("Max da
                ("Max address space", "bytes"), ("Max file locks", "locks"), ("Max pending signals", "signals"),
                ("Max msgqueue size", "bytes"), ("Max nice priority", ""), ("Max realtime priority", ""),
                ("Max realtime timeout", "us")]
-MOUNTS = "/dev/root / ext4 rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\n"
+MOUNTS = ("/dev/root / ext4 rw 0 0\n"
+          "proc /proc proc rw,nosuid,nodev,noexec 0 0\n"
+          "devpts /dev/pts devpts rw,nosuid,noexec,relatime,mode=620,ptmxmode=000 0 0\n")
 MOUNTINFO = ("1 0 0:1 / / rw - ext4 /dev/root rw\n"
-             "2 1 0:22 / /proc rw,nosuid,nodev,noexec - proc proc rw\n")
+             "2 1 0:22 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
+             "3 1 0:14 / /dev/pts rw,nosuid,noexec - devpts devpts rw,mode=620,ptmxmode=000\n")
 
 
 class Node:
@@ -222,8 +225,8 @@ def stat_line(group, tid):
     used = Memory(group)
     pending, shared, blocked, ignored, caught = signal_sets(group, thread)
     started = (group.start - service.BOOT) // (1_000_000_000 // HZ)
-    tty = linux_files.terminal
-    device, foreground = (136 << 8, tty.foreground) if tty and tty.sid == group.sid else (0, -1)
+    tty = group.ctty
+    device, foreground = ((136 << 8) | tty.number, tty.foreground) if tty and tty.sid == group.sid else (0, -1)
     fields = [tid, f"({comm(group, tid)})", state(thread)[0], group.parent, group.pgid, group.sid, device, foreground,
               0x400040, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, len(members(group)), 0, started, used.size,
               used.rss // service.PAGE, group.limits[5][0], 0, 0, 0, 0, 0, pending | shared, blocked,

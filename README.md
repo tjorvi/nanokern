@@ -45,7 +45,7 @@ After `./boot`, start Docker on arm64 and run these commands from a terminal.
 
 The first command builds a writable Alpine root in `build/interactive` once. The second starts Bash there. Files persist between runs. Try `vim hello.c`, `gcc hello.c -o hello`, and `./hello`. Use Ctrl-Z to stop a foreground command, `jobs` to inspect it, `fg` to resume it, and Ctrl-C to interrupt it. Try `seq 100 | less` and press `q` to quit. Type `exit` to leave the VM.
 
-The launcher uses a private pseudo-terminal, forwards window changes and sets the guest's `TERM`. It hides syscall traces unless you set `NANO_TRACE=1`. Set `NANO_ROOT` to use an existing Alpine tree or pass a different command, for example `./examples/interactive sh=build/interactive/bin/busybox -- -i`. The ordinary runner keeps its original redirected I/O. With the development root installed, `./tests/processes` also runs `tests/interactive.py` to edit, compile, stop and resume a program through Bash.
+The launcher uses a private pseudo-terminal, forwards window changes and sets the guest's `TERM`. Inside the service, all terminals are self-contained Unix98 PTYs (`/dev/ptmx`, `/dev/pts/N`, and `/dev/tty`, with the interactive console attached to `/dev/pts/0`). It hides syscall traces unless you set `NANO_TRACE=1`. Set `NANO_ROOT` to use an existing Alpine tree or pass a different command, for example `./examples/interactive sh=build/interactive/bin/busybox -- -i`. The ordinary runner keeps its original redirected I/O. With the development root installed, `./tests/processes` also runs `tests/interactive.py` to edit, compile, stop and resume a program through Bash.
 
 ## First Linux executable
 

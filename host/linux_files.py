@@ -105,7 +105,7 @@ def signed(value, bits=64):
     return value - (1 << bits) if value >> (bits - 1) else value
 
 
-terminal = None
+tty = None  # linux_tty module, set by the service.
 
 
 class Description:
@@ -118,7 +118,6 @@ class Description:
 
     def __init__(self, host, flags, path, directory, refs=1, virtual=None, anon=None):
         self.host, self.flags, self.path, self.directory = host, flags, path, directory
-        self.tty = None
         self.virtual = virtual  # The /proc node it was opened from, if any.
         self.anon = anon  # An eventfd or epoll the service implements, if any.
         self.net = None  # A socket's linux_net.Socket, if any.
@@ -497,14 +496,8 @@ class Calls:
         if isinstance(found, int):
             return found
         parts, must_dir = found
-        if terminal and parts == ["dev", "tty"]:
-            if must_dir or flags & O_DIRECTORY:
-                return -ENOTDIR
-            if not terminal.controls(self.call):
-                return -6  # ENXIO
-            description = Description(os.dup(terminal.fd), flags & STATUS_FLAGS, "/dev/tty", False)
-            description.tty = terminal
-            return self.files.install(description, bool(flags & O_CLOEXEC))
+        if tty and tty.handles(parts):
+            return tty.open_path(self, parts, flags, must_dir)
         if linux_proc.inside(parts):
             return self.open_proc(parts, flags, must_dir)
         host = (os.O_RDONLY if flags & O_PATH else (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)[access])
@@ -636,10 +629,6 @@ class Calls:
         description is blocking. Pipes the service creates are nonblocking on
         the host; inherited ones are polled first. A signal ends the wait, and
         so does a socket's SO_RCVTIMEO or SO_SNDTIMEO, with EAGAIN."""
-        if description.tty:
-            result = description.tty.check_io(self.call, events == select.POLLIN)
-            if result:
-                return result
         nonblocking = nonblocking or description.flags & O_NONBLOCK
         timeout = description.net.timeout(events) if description.net else None
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -773,7 +762,7 @@ class Calls:
                 if description.entries is None:
                     try:
                         description.entries = (description.virtual.listing() if description.virtual
-                                               else self.listing(description.host, description.path == "/"))
+                                               else self.listing(description.host, description.path))
                     except OSError as error:
                         return -linux_errno(error)
                 entries, index, out = description.entries, description.position, b""
@@ -793,14 +782,20 @@ class Calls:
                 return len(out)
 
     @staticmethod
-    def listing(fd, top=False):
+    def listing(fd, path=""):
         """(inode, d_type, name) for ".", "..", and each entry. d_type is
-        S_IFMT >> 12. The top directory lists proc whatever the root holds."""
+        S_IFMT >> 12. The top directory lists proc whatever the root holds,
+        and /dev lists ptmx, pts, and tty."""
         here = os.fstat(fd)
         entries = [(here.st_ino, 4, b"."), (here.st_ino, 4, b"..")]
         names = set(os.listdir(fd))
+        top = path == "/"
         if top and "proc" not in names:
             entries.append((linux_proc.lookup(["proc"]).ino(), 4, b"proc"))
+        if path == "/dev" and tty:
+            for name, kind, ino in (("ptmx", 2, 2), ("pts", 4, 1), ("tty", 2, 3)):
+                if name not in names:
+                    entries.append((ino, kind, name.encode()))
         for name in sorted(names):
             if top and name == "proc":
                 entries.append((linux_proc.lookup(["proc"]).ino(), 4, b"proc"))
@@ -826,6 +821,8 @@ class Calls:
                 if isinstance(found, int):
                     return found
             parts, must_dir = found
+            if tty and tty.handles(parts):
+                return tty.stat_path(parts, must_dir)
             if linux_proc.inside(parts):
                 node = self.proc_node(parts, must_dir, follow)
                 if isinstance(node, Description):
@@ -899,6 +896,12 @@ class Calls:
         if isinstance(found, int):
             return found
         parts, must_dir = found
+        if tty and tty.handles(parts):
+            info = tty.stat_path(parts, must_dir)
+            if isinstance(info, int):
+                return info
+            permitted = 5 if stat.S_ISDIR(info.st_mode) else 6
+            return -EACCES if mode & ~permitted else 0
         if linux_proc.inside(parts):
             node = self.proc_node(parts, must_dir, not flags & AT_SYMLINK_NOFOLLOW)
             if isinstance(node, int):
@@ -1132,6 +1135,8 @@ class Calls:
                 return -EBADF
             if description.virtual:
                 return -EPERM
+            if description.anon:
+                return 0
             try:
                 os.fchmod(description.host, mode & 0o7777)
             except OSError as error:
@@ -1146,6 +1151,9 @@ class Calls:
             return found
         if found == "":
             return self.fchmod(dirfd, mode)
+        if tty and tty.handles(found[0]):
+            info = tty.stat_path(found[0], found[1])
+            return info if isinstance(info, int) else 0
         try:
             with at(found[0], True) as (parent, name):
                 if stat.S_ISLNK(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
@@ -1305,11 +1313,8 @@ class Calls:
                 except OSError as error:
                     return -linux_errno(error)
                 return 0 if memory.write(self.root, argument, struct.pack("<i", count)) else -EFAULT
-            if description.tty:
-                try:
-                    return description.tty.ioctl(self.call, request, argument)
-                except (OSError, termios.error) as error:
-                    return -linux_errno(OSError(*error.args))
+            if description.anon and hasattr(description.anon, "ioctl"):
+                return description.anon.ioctl(self.call, request, argument)
             return -ENOTTY
 
     def pipe2(self, address, flags):
@@ -1342,12 +1347,8 @@ class Calls:
             denied = self.readable(source) or self.writable(target)
             if denied:
                 return denied
-            if source.tty:
+            if source.anon:
                 return -EINVAL  # sendfile needs a seekable input.
-            if target.tty:
-                denied = target.tty.check_io(self.call, False)
-                if denied:
-                    return denied
             offset = None
             if offset_address:
                 data = memory.read(self.root, offset_address, 8)
@@ -1358,9 +1359,21 @@ class Calls:
                     return -EINVAL
             try:
                 data = os.read(source.host, count) if offset is None else os.pread(source.host, count, offset)
-                written = os.write(target.host, data) if data else 0
             except OSError as error:
                 return -linux_errno(error)
+            if not data:
+                written = 0
+            elif target.anon:
+                written = target.anon.write(self, target, data)
+                if written < 0:
+                    if offset is None:
+                        os.lseek(source.host, -len(data), os.SEEK_CUR)
+                    return written
+            else:
+                try:
+                    written = os.write(target.host, data)
+                except OSError as error:
+                    return -linux_errno(error)
             if offset is None:
                 if written < len(data):
                     os.lseek(source.host, written - len(data), os.SEEK_CUR)
@@ -1496,11 +1509,16 @@ class Calls:
         if isinstance(found, int):
             return found
         parts, must_dir = found
+        if tty and tty.handles(parts):
+            info = tty.stat_path(parts, must_dir)
+            if isinstance(info, int):
+                return info
+            return self.put_statfs(buffer, "devpts" if parts[:2] == ["dev", "pts"] else None)
         if linux_proc.inside(parts):
             node = self.proc_node(parts, must_dir, True)
             if isinstance(node, int):
                 return node
-            proc = not isinstance(node, Description) or node.virtual
+            kind = "proc" if (not isinstance(node, Description) or node.virtual) else None
         else:
             try:
                 with at(parts) as (parent, name):
@@ -1509,20 +1527,28 @@ class Calls:
                 return -linux_errno(error)
             if must_dir and not stat.S_ISDIR(info.st_mode):
                 return -ENOTDIR
-            proc = False
-        return self.put_statfs(buffer, proc)
+            kind = None
+        return self.put_statfs(buffer, kind)
 
     def fstatfs(self, fd, buffer):
         with described(self.files, fd) as description:
             if description is None:
                 return -EBADF
-            return self.put_statfs(buffer, description.virtual is not None)
+            if tty and tty.is_devpts(description):
+                kind = "devpts"
+            elif description.virtual is not None:
+                kind = "proc"
+            else:
+                kind = None
+            return self.put_statfs(buffer, kind)
 
-    def put_statfs(self, buffer, proc):
-        """/proc's statfs, or the root's: every other file lives on the
-        root's host file system, which reports as ext4."""
-        if proc:
+    def put_statfs(self, buffer, kind):
+        """/proc's or /dev/pts's statfs, or the root's: every other file lives
+        on the root's host file system, which reports as ext4."""
+        if kind == "proc":
             values = linux_proc.PROC_STATFS
+        elif kind == "devpts":
+            values = tty.DEVPTS_STATFS
         else:
             try:
                 info = os.statvfs(root)

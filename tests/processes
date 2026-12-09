@@ -161,6 +161,15 @@ NANO_ROOT="$tmp/lroot" perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano
 printf '%s\n' 'hello from nano' 'lock checks passed' 'back in kernel' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/locks-out"
 
+# Guest-created Unix98 PTYs: /dev/ptmx, /dev/pts, /dev/tty, line discipline,
+# controlling terminal acquisition, SIGWINCH, ISIG, poll, and hangup.
+BUILD_DIR="$tmp" ./examples/build-linux linux-pty
+mkdir -p "$tmp/ptyroot/dev"
+NANO_ROOT="$tmp/ptyroot" perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
+    "$tmp/linux-pty" > "$tmp/pty-out" 2> "$tmp/pty-trace"
+printf '%s\n' 'hello from nano' 'pty checks passed' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/pty-out"
+
 # BusyBox applets, when examples/build-busybox has built one (it needs Docker).
 if [ -x "$build_dir/busybox" ]; then
     mkdir "$tmp/bb"
