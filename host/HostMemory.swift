@@ -11,8 +11,9 @@ let hostMemorySize = 8 << 30
 
 // Operation kinds shared by the Python reply and the kernel completion.
 // Load is the service's alone: a map whose pages start with given bytes.
+// Kill ends the thread group with a signal status in the address word.
 enum MemoryOp: UInt32 {
-    case unmap = 1, map = 2, protect = 3, spawn = 4, fork = 5, exec = 6, load = 7
+    case unmap = 1, map = 2, protect = 3, spawn = 4, fork = 5, exec = 6, load = 7, kill = 8
 }
 
 // One operation in a service reply. A load carries the byte offset into its
@@ -118,7 +119,7 @@ final class HostMemory {
             case .unmap:
                 drop(pid, first, op.pages)
                 result.append(KernelOp(kind: op.kind, flags: 0, address: op.address, pages: op.pages, physical: 0))
-            case .protect, .spawn, .fork:
+            case .protect, .spawn, .fork, .kill:
                 // Spawn and fork carry the new thread's stack and thread pointer.
                 result.append(KernelOp(kind: op.kind, flags: op.flags, address: op.address, pages: op.pages, physical: 0))
             case .exec:

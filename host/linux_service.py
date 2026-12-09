@@ -4,6 +4,7 @@ import concurrent.futures
 import heapq
 import mmap
 import os
+import select
 import socket
 import struct
 import threading
@@ -18,13 +19,19 @@ EPERM, EINTR, EBADF, EAGAIN, ENOMEM, EFAULT, EEXIST, EINVAL, EPIPE, ENOSYS = \
     1, 4, 9, 11, 12, 14, 17, 22, 32, 38
 EIO, ESRCH, ENOTTY, ETIMEDOUT, ECHILD = 5, 3, 25, 110, 10
 
-# request, thread ID, number, six args, root table, thread group ID, and the
-# ID the kernel set aside for a clone's new thread.
-HEADER = struct.Struct("<12Q")
+# request, thread ID, number, six args, root table, thread group ID, the ID
+# the kernel set aside for a clone's new thread, and the guest address of the
+# thread's saved registers (its kernel bookkeeping page).
+HEADER = struct.Struct("<13Q")
 REPLY = struct.Struct("<QqQI")
 OP = struct.Struct("<IIQQ")
 EXITED = 0xFFFFFFFFFFFFFFFF  # Pseudo syscall number: the process is gone.
 NOT_STARTED = 0xFFFFFFFFFFFFFFFF  # Its exit status when a fork failed in the kernel.
+# Pseudo calls from the kernel: check a thread that was not in a call for
+# signals, and report a synchronous exception (ESR and FAR as arguments).
+CHECK, FAULTED = 0x1000, 0x1001
+NUDGE = 0xFFFFFFFFFFFFFFFF  # Reply request ID that asks the kernel for a CHECK.
+FAULT_STATUS = 256  # Kernel exit statuses from here up are deaths by signal.
 NAMES = {number: name for number, (name, _) in linux_files.SYSCALLS.items()}
 NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          98: "futex", 101: "nanosleep", 113: "clock_gettime", 115: "clock_nanosleep",
@@ -33,7 +40,9 @@ NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          160: "uname", 173: "getppid", 174: "getuid", 175: "geteuid", 176: "getgid", 177: "getegid", 158: "getgroups",
          215: "munmap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise",
          129: "kill", 154: "setpgid", 155: "getpgid", 156: "getsid", 157: "setsid",
-         214: "brk", 221: "execve", 260: "wait4"})
+         214: "brk", 221: "execve", 260: "wait4", 130: "tkill", 131: "tgkill",
+         133: "rt_sigsuspend", 136: "rt_sigpending", 139: "rt_sigreturn",
+         CHECK: "signal-check", FAULTED: "fault"})
 
 # Address-space operations returned to the runner, which backs MAP with
 # zeroed host pages. Flags use ELF PF_X (1), PF_W (2), PF_R (4).
@@ -42,7 +51,9 @@ UNMAP, MAP, PROTECT = 1, 2, 3
 # count, and SET_TLS in the flags. FORK starts a child the same way on a copy
 # of the address space. EXEC and LOAD come from linux_exec.
 SPAWN, SET_TLS, FORK = 4, 1, 5
-LOAD = linux_exec.LOAD
+LOAD, EXEC = linux_exec.LOAD, linux_exec.EXEC
+# Ends the thread group as killed by the signal in the address word.
+KILL = 8
 
 PAGE = 16384
 STACK_TOP = 1 << 47
@@ -63,6 +74,12 @@ RAM_BASE, RAM_SIZE = 0x40000000, 32 << 20
 HOST_BASE, HOST_SIZE = 0x1_0000_0000, 8 << 30
 ADDRESS = 0x0000_FFFF_FFFF_C000
 USER, READ_ONLY, OWNED = 1 << 6, 1 << 7, 1 << 55
+# A blocked thread's saved state in its kernel bookkeeping page: x0-x30, sp,
+# pc, pstate, and the thread pointer, then at offset 288 the FP registers as
+# 64 words, FPCR, and FPSR.
+FRAME = struct.Struct("<35Q")
+FPSTATE = struct.Struct("<66Q")
+FP_OFFSET = 288
 
 
 class GuestMemory:
@@ -149,6 +166,19 @@ class GuestMemory:
             data += chunk
             va += count
         return -linux_files.ENAMETOOLONG
+
+    def frame(self, base):
+        """A blocked thread's registers: x0-x30, sp, pc, pstate, thread pointer."""
+        return list(FRAME.unpack_from(self.ram, base - RAM_BASE))
+
+    def set_frame(self, base, frame):
+        FRAME.pack_into(self.ram, base - RAM_BASE, *frame)
+
+    def fp(self, base):
+        return list(FPSTATE.unpack_from(self.ram, base - RAM_BASE + FP_OFFSET))
+
+    def set_fp(self, base, state):
+        FPSTATE.pack_into(self.ram, base - RAM_BASE + FP_OFFSET, *state)
 
     def write(self, root, va, data):
         """Copies data to va. Fails without writing if any byte is inaccessible."""
@@ -312,10 +342,24 @@ class AddressSpace:
         return 0
 
 
-# Signal state for one process. Nothing delivers signals yet; these calls
-# record and report what the program asks for, as Linux would.
-SIGKILL, SIGSTOP = 9, 19
+# Signal state. Each thread has a mask, pending set, and alternate stack;
+# its group shares actions and a pending set of its own. Signals are
+# delivered when the service replies to a thread's call, so a thread that is
+# running gets a CHECK call from the kernel first (see kick).
+SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE = 1, 2, 3, 4, 5, 6, 7, 8
+SIGKILL, SIGUSR1, SIGSEGV, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM = 9, 10, 11, 12, 13, 14, 15
+SIGCHLD, SIGCONT, SIGSTOP, SIGSYS = 17, 18, 19, 31
+SIG_DFL, SIG_IGN = 0, 1
 SIG_BLOCK, SIG_UNBLOCK, SIG_SETMASK = 0, 1, 2
+SA_NOCLDWAIT, SA_SIGINFO, SA_RESTORER, SA_ONSTACK = 2, 4, 0x04000000, 0x08000000
+SA_RESTART, SA_NODEFER, SA_RESETHAND = 0x10000000, 0x40000000, 0x80000000
+SI_USER, SI_TKILL, CLD_EXITED, CLD_KILLED = 0, -6, 1, 2
+ERESTARTSYS, ERESTARTNOHAND = linux_files.ERESTARTSYS, linux_files.ERESTARTNOHAND
+# Signals whose default action is to do nothing. Stopping is not supported,
+# so the stop signals are among them.
+DEFAULT_IGNORE = {SIGCHLD, SIGCONT, SIGSTOP, 20, 21, 22, 23, 28}
+# Taken before others, so a fault is handled before a queued signal.
+URGENT = [SIGKILL, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGSYS]
 SS_ONSTACK, SS_DISABLE = 1, 2
 MINSIGSTKSZ = 5120
 SIGACTION = struct.Struct("<QQQQ")  # handler, flags, restorer, mask
@@ -323,13 +367,30 @@ STACK_T = struct.Struct("<QiiQ")     # sp, flags, padding, size
 UNBLOCKABLE = (1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1))
 
 
+def bit(sig):
+    return 1 << (sig - 1)
+
+
+def siginfo(sig, code, *fields, form="<iI"):
+    """A 128-byte siginfo: number, errno, code, then the union's fields."""
+    info = bytearray(128)
+    struct.pack_into("<iii", info, 0, sig, 0, code)
+    struct.pack_into(form, info, 16, *fields)
+    return bytes(info)
+
+
 class Signals:
-    """One thread's mask and alternate stack, plus its group's actions."""
+    """One thread's mask, pending signals, and alternate stack, plus its
+    group's actions. saved_mask holds the mask that rt_sigsuspend or ppoll
+    replaced for the length of the call."""
 
     def __init__(self, actions, mask=0):
         self.mask = mask
         self.actions = actions  # signal number -> packed sigaction, shared
         self.altstack = STACK_T.pack(0, SS_DISABLE, 0, 0)
+        self.pending = 0
+        self.info = {}  # signal number -> siginfo, while pending
+        self.saved_mask = None
 
     def sigaction(self, memory, root, sig, act, oact, size):
         if size != 8 or not 1 <= sig <= 64:
@@ -347,6 +408,10 @@ class Signals:
             handler, flags, restorer, mask = SIGACTION.unpack(new)
             self.actions[sig] = SIGACTION.pack(handler, flags, restorer, mask & ~UNBLOCKABLE)
         return 0
+
+    def handler(self, sig):
+        action = self.actions.get(sig)
+        return SIGACTION.unpack(action)[0] if action else SIG_DFL
 
     def sigprocmask(self, memory, root, how, set_, oldset, size):
         if size != 8:
@@ -470,21 +535,24 @@ class Futexes:
                 return -EFAULT
             if struct.unpack("<I", data)[0] != expected:
                 return -EAGAIN
-            waiter = [call, bitset]
+            waiter = [call, bitset, key]
             self.waiters.setdefault(key, []).append(waiter)
         if deadline is not None:
-            timers.add(deadline, lambda: self.expire(key, waiter))
+            timers.add(deadline, lambda: self.cancel(waiter, -ETIMEDOUT))
+        # Linux restarts an untimed wait after a handler with SA_RESTART.
+        block(call, lambda: self.cancel(waiter, -ERESTARTNOHAND if deadline else -ERESTARTSYS))
         return None
 
-    def expire(self, key, waiter):
+    def cancel(self, waiter, result):
+        """Ends a wait that timed out or a signal interrupted."""
         with self.lock:
-            queue = self.waiters.get(key, [])
-            if waiter not in queue:
+            queue = self.waiters.get(waiter[2], [])
+            if not any(w is waiter for w in queue):
                 return
             queue.remove(waiter)
             if not queue:
-                del self.waiters[key]
-        waiter[0].reply(-ETIMEDOUT)
+                del self.waiters[waiter[2]]
+        waiter[0].reply(result)
 
     def _take(self, key, count, bitset=BITSET_ANY):
         queue = self.waiters.get(key, [])
@@ -498,7 +566,7 @@ class Futexes:
     def wake(self, tgid, address, count, bitset=BITSET_ANY):
         with self.lock:
             taken = self._take((tgid, address), count, bitset)
-        for call, _ in taken:
+        for call, *_ in taken:
             call.reply(0)
         return len(taken)
 
@@ -513,9 +581,11 @@ class Futexes:
                     return -EAGAIN
             taken = self._take(key, count)
             shifted = self._take(key, moved)
+            for waiter in shifted:
+                waiter[2] = (call.tgid, target)
             if shifted:
                 self.waiters.setdefault((call.tgid, target), []).extend(shifted)
-        for waiter, _ in taken:
+        for waiter, *_ in taken:
             waiter.reply(0)
         return len(taken) + len(shifted)
 
@@ -582,7 +652,7 @@ class Group:
             self.files = linux_files.Files(standard)
             self.parent, self.pgid, self.sid = 0, tgid, tgid
         else:
-            with parent.lock:
+            with parent.lock, records_lock:
                 self.space = parent.space.copy()
                 self.actions = dict(parent.actions)
             self.files = parent.files.fork()
@@ -590,18 +660,55 @@ class Group:
         self.children = {}  # pid -> Group, kept after exit until reaped
         self.waiters = []   # pending wait4 calls
         self.status = None  # wait status once the process has exited
+        self.pending = 0    # process-directed signals, and their siginfo
+        self.info = {}
+
+
+class Wake:
+    """A pipe a thread's interruptible poll watches, so a signal can end it."""
+
+    def __init__(self):
+        self.read, self.write = os.pipe()
+        os.set_blocking(self.read, False)
+        os.set_blocking(self.write, False)
+
+    def ring(self):
+        try:
+            os.write(self.write, b"!")
+        except OSError:
+            pass  # Full: it is already ringing.
+
+    def drain(self):
+        try:
+            while os.read(self.read, 64):
+                pass
+        except OSError:
+            pass
+
+    def __del__(self):
+        os.close(self.read)
+        os.close(self.write)
 
 
 class Thread:
-    def __init__(self, group, mask=0):
-        self.group = group
+    """call is the thread's pending call, if any. cancel, while set, ends a
+    wait that replies later (a sleep, futex, wait4, or rt_sigsuspend)."""
+
+    def __init__(self, tid, group, mask=0):
+        self.tid, self.group = tid, group
         self.signals = Signals(group.actions, mask)
         self.clear_child_tid = 0
+        self.call = None
+        self.cancel = None
+        self.wake = None
+        self.dead = False  # Its process is gone; any wait should end.
 
 
 groups = {}   # thread group ID -> Group
 threads = {}  # thread ID -> Thread
-records_lock = threading.Lock()
+# Guards process records and all signal state. Code that holds it never
+# takes another lock that might be held while calling into here.
+records_lock = threading.RLock()
 memory = None
 standard = []  # Descriptions of the runner's stdin, stdout, and stderr
 futexes = Futexes()
@@ -615,8 +722,323 @@ def thread_for(call):
             group = groups.get(call.tgid)
             if group is None:
                 group = groups[call.tgid] = Group(call.tgid)
-            thread = threads[call.tid] = Thread(group)
+            thread = threads[call.tid] = Thread(call.tid, group)
         return thread
+
+
+def ignored(group, sig):
+    """Whether sig would be thrown away on arrival. Holds records_lock."""
+    if sig == SIGKILL:
+        return False
+    action = group.actions.get(sig)
+    handler = SIGACTION.unpack(action)[0] if action else SIG_DFL
+    return handler == SIG_IGN or handler == SIG_DFL and sig in DEFAULT_IGNORE
+
+
+def members(group):
+    return [thread for thread in threads.values() if thread.group is group]
+
+
+def deliverable(thread):
+    """Whether a reply to this thread would act on a signal now, or its
+    process has gone. Holds records_lock."""
+    if thread.dead:
+        return True
+    s = thread.signals
+    bits = (s.pending | thread.group.pending) & ~s.mask
+    return any(bits & bit(sig) and not ignored(thread.group, sig) for sig in range(1, 65))
+
+
+def take(thread):
+    """Removes the next signal for the thread to act on: (sig, siginfo) or
+    None. Signals that became ignored while blocked are dropped."""
+    s, group = thread.signals, thread.group
+    while True:
+        bits = (s.pending | group.pending) & ~s.mask
+        if not bits:
+            return None
+        sig = next((n for n in URGENT if bits & bit(n)), (bits & -bits).bit_length())
+        if s.pending & bit(sig):
+            s.pending &= ~bit(sig)
+            info = s.info.pop(sig)
+        else:
+            group.pending &= ~bit(sig)
+            info = group.info.pop(sig)
+        if not ignored(group, sig):
+            return sig, info
+
+
+def nudge(thread_id, tgid):
+    Call.send(REPLY.pack(NUDGE, thread_id, tgid, 0))
+
+
+def kick(thread):
+    """Gets the thread to act on a signal soon. Returns what to run once
+    records_lock is released."""
+    if thread.cancel:
+        cancel, thread.cancel = thread.cancel, None
+        return [cancel]
+    if thread.call is None:
+        # Running, or about to: the kernel will hand it over in a CHECK.
+        return [lambda: nudge(thread.tid, thread.group.tgid)]
+    return [thread.wake.ring] if thread.wake else []
+
+
+def send_thread(thread, sig, info):
+    """Queues a thread-directed signal. Holds records_lock; returns the
+    follow-up actions."""
+    s = thread.signals
+    if sig == 0 or s.pending & bit(sig):
+        return []
+    if ignored(thread.group, sig) and not s.mask & bit(sig):
+        return []
+    s.pending |= bit(sig)
+    s.info[sig] = info
+    return [] if s.mask & bit(sig) else kick(thread)
+
+
+def send_group(group, sig, info):
+    """Queues a process-directed signal for the first thread that does not
+    block it. Holds records_lock; returns the follow-up actions."""
+    if sig == 0 or group.pending & bit(sig):
+        return []
+    found = members(group)
+    open_to = [thread for thread in found if not thread.signals.mask & bit(sig)]
+    if ignored(group, sig) and (open_to or not found):
+        return []
+    group.pending |= bit(sig)
+    group.info[sig] = info
+    return kick(open_to[0]) if open_to else []
+
+
+def run(actions):
+    for action in actions:
+        action()
+
+
+def block(call, cancel):
+    """Lets a signal end a wait that replies later: cancel must reply.
+    Call once the wait is registered where its normal completion finds it."""
+    with records_lock:
+        thread = threads.get(call.tid)
+        if thread is None or thread.call is not call:
+            return  # Already replied, or nothing can signal it.
+        if not deliverable(thread):
+            thread.cancel = cancel
+            return
+    cancel()
+
+
+def block_poll(call, poller, milliseconds):
+    """poller.poll for linux_files, also woken by signals: the results, or
+    None when the call should end so a signal can be acted on."""
+    with records_lock:
+        thread = threads.get(call.tid)
+        if thread is not None and thread.wake is None:
+            thread.wake = Wake()
+    if thread is None:
+        return dict(poller.poll(milliseconds))
+    wake = thread.wake
+    wake.drain()
+    with records_lock:
+        if thread.call is not call or deliverable(thread):
+            return None
+    poller.register(wake.read, select.POLLIN)
+    deadline = None if milliseconds is None else time.monotonic() + milliseconds / 1000
+    while True:
+        remaining = None if deadline is None else max(0, (deadline - time.monotonic()) * 1000)
+        results = dict(poller.poll(remaining))
+        if wake.read not in results:
+            return results
+        del results[wake.read]
+        wake.drain()
+        with records_lock:
+            if thread.call is not call or deliverable(thread):
+                return None
+        if results or remaining == 0:
+            return results
+
+
+SIGFRAME_SIZE = 128 + 4560  # siginfo, then ucontext with 4096 reserved bytes
+UC_MCONTEXT = 176   # Within the ucontext: fault address, x0-x30, sp, pc, pstate
+UC_RESERVED = 464   # The reserved area, holding the FP record
+FPSIMD_MAGIC, FPSIMD_SIZE = 0x46508001, 528
+MASK64 = (1 << 64) - 1
+
+
+def deliver(call, thread, result, sig, info, saved_mask):
+    """Builds a Linux rt_sigframe on the thread's stack and points its saved
+    registers at the handler. Returns the reply's result and operations.
+    Holds records_lock."""
+    s = thread.signals
+    handler, flags, restorer, action_mask = SIGACTION.unpack(s.actions[sig])
+    frame, fp = memory.frame(call.base), memory.fp(call.base)
+    regs, sp, pc, pstate = frame[:31], frame[31], frame[32], frame[33]
+    if result in (-ERESTARTSYS, -ERESTARTNOHAND):
+        if result == -ERESTARTSYS and flags & SA_RESTART:
+            result, pc = linux_files.signed(call.args[0]), pc - 4
+        else:
+            result = -EINTR
+    regs[0] = result & MASK64
+    alt_sp, alt_flags, _, alt_size = STACK_T.unpack(s.altstack)
+    enabled = not alt_flags & SS_DISABLE
+    on_alt = enabled and alt_sp < sp <= alt_sp + alt_size
+    top = alt_sp + alt_size if flags & SA_ONSTACK and enabled and not on_alt else sp
+    base = (top - SIGFRAME_SIZE - 16) & ~15
+    fault_address = struct.unpack_from("<Q", info, 16)[0] if sig in URGENT[1:] else 0
+    uc = bytearray(4560)
+    struct.pack_into("<QQ", uc, 0, 0, 0)
+    uc[16:40] = STACK_T.pack(alt_sp, (SS_ONSTACK if on_alt else 0) | (alt_flags & SS_DISABLE), 0, alt_size)
+    struct.pack_into("<Q", uc, 40, s.mask if saved_mask is None else saved_mask)
+    struct.pack_into("<Q31QQQQ", uc, UC_MCONTEXT, fault_address, *regs, sp, pc, pstate)
+    struct.pack_into("<IIII64Q", uc, UC_RESERVED, FPSIMD_MAGIC, FPSIMD_SIZE, fp[65] & 0xFFFFFFFF,
+                     fp[64] & 0xFFFFFFFF, *fp[:64])
+    record = struct.pack("<QQ", regs[29], regs[30])
+    if not memory.write(call.root, base, info + bytes(uc) + record):
+        return result, [(KILL, 0, SIGSEGV, 0)]  # No room for the frame.
+    regs[0], regs[1], regs[2] = sig, base, base + 128
+    regs[29], regs[30] = base + SIGFRAME_SIZE, restorer if flags & SA_RESTORER else 0
+    memory.set_frame(call.base, regs + [base, handler, pstate, frame[34]])
+    s.mask = (s.mask | action_mask | (0 if flags & SA_NODEFER else bit(sig))) & ~UNBLOCKABLE
+    if flags & SA_RESETHAND:
+        del s.actions[sig]
+    return sig, []
+
+
+def on_return(call, result, ops):
+    """Acts on a pending signal as the call returns: a handler frame, a
+    restart, or the end of the process. Returns the result and operations."""
+    with records_lock:
+        thread = threads.get(call.tid)
+        if thread is None or thread.group.tgid != call.tgid:
+            return result, ops
+        if thread.call is call:
+            thread.call = thread.cancel = None
+        if call.number == 94 or any(op[0] in (EXEC, KILL) for op in ops):
+            return result, ops
+        s = thread.signals
+        picked = take(thread)
+        saved_mask, s.saved_mask = s.saved_mask, None
+        if picked is None:
+            if saved_mask is not None:
+                s.mask = saved_mask
+            if result in (-ERESTARTSYS, -ERESTARTNOHAND) and call.number < CHECK and call.number != 139:
+                # Nothing to handle: run the call again.
+                frame = memory.frame(call.base)
+                frame[32] -= 4
+                memory.set_frame(call.base, frame)
+                result = linux_files.signed(call.args[0])
+            return result, ops
+        sig, info = picked
+        if s.handler(sig) == SIG_DFL:
+            return result, list(ops) + [(KILL, 0, sig, 0)]
+        result, extra = deliver(call, thread, result, sig, info, saved_mask)
+        return result, list(ops) + extra
+
+
+def sigreturn(call, thread):
+    """Restores the registers, FP state, and mask a handler's frame saved."""
+    frame = memory.frame(call.base)
+    sp = frame[31]
+    data = memory.read(call.root, sp, SIGFRAME_SIZE) if sp % 16 == 0 else None
+    if data is None:
+        call.reply(0, [(KILL, 0, SIGSEGV, 0)])
+        return None
+    uc = data[128:]
+    mask = struct.unpack_from("<Q", uc, 40)[0]
+    values = struct.unpack_from("<31QQQQ", uc, UC_MCONTEXT + 8)
+    # Only the condition flags come from the frame; EL0 cannot raise its level.
+    pstate = values[33] & 0xF000_0000 | frame[33] & ~0xF000_0000 & MASK64
+    memory.set_frame(call.base, list(values[:33]) + [pstate, frame[34]])
+    magic, size, fpsr, fpcr = struct.unpack_from("<IIII", uc, UC_RESERVED)
+    if magic == FPSIMD_MAGIC and size == FPSIMD_SIZE:
+        vregs = struct.unpack_from("<64Q", uc, UC_RESERVED + 16)
+        memory.set_fp(call.base, list(vregs) + [fpcr, fpsr])
+    with records_lock:
+        thread.signals.mask = mask & ~UNBLOCKABLE
+    return linux_files.signed(values[0])
+
+
+def fault(call, thread):
+    """A synchronous exception: queues the matching signal, which a handler
+    may catch. Like Linux, a blocked or ignored one takes its default action."""
+    esr, address = call.args[0], call.args[1]
+    frame = memory.frame(call.base)
+    kind = esr >> 26
+    if kind in (0x20, 0x21, 0x24, 0x25):
+        sig, code = SIGSEGV, 2 if esr & 0x3C == 0x0C else 1  # SEGV_ACCERR or SEGV_MAPERR
+    elif kind in (0x22, 0x26):
+        sig, code, address = SIGBUS, 1, frame[32] if kind == 0x22 else frame[31]
+    elif kind == 0x3C:
+        sig, code, address = SIGTRAP, 1, frame[32]
+    elif kind == 0x2C:
+        sig, code, address = SIGFPE, 0, frame[32]
+    else:
+        sig, code, address = SIGILL, 1, frame[32]
+    with records_lock:
+        s = thread.signals
+        if s.mask & bit(sig) or s.handler(sig) == SIG_IGN:
+            s.actions.pop(sig, None)
+            s.mask &= ~bit(sig)
+        s.pending |= bit(sig)
+        s.info[sig] = siginfo(sig, code, address, form="<Q")
+    return linux_files.signed(frame[0])
+
+
+def suspend(call, thread):
+    """rt_sigsuspend: waits under a temporary mask until a signal is acted on."""
+    if call.args[1] != 8:
+        return -EINVAL
+    data = memory.read(call.root, call.args[0], 8)
+    if data is None:
+        return -EFAULT
+    with records_lock:
+        s = thread.signals
+        s.saved_mask, s.mask = s.mask, struct.unpack("<Q", data)[0] & ~UNBLOCKABLE
+    block(call, lambda: call.reply(-ERESTARTNOHAND))
+    return None
+
+
+def signal_calls(call, thread):
+    """kill, tkill, tgkill, and rt_sigpending."""
+    number, args = call.number, call.args
+    if number == 136:
+        if args[1] > 8:
+            return -EINVAL
+        with records_lock:
+            s = thread.signals
+            pending = (s.pending | thread.group.pending) & s.mask
+        return 0 if memory.write(call.root, args[0], struct.pack("<Q", pending)[:args[1]]) else -EFAULT
+    sig = args[{129: 1, 130: 1, 131: 2}[number]] & 0xFFFFFFFF
+    if sig > 64:
+        return -EINVAL
+    actions = []
+    with records_lock:
+        if number == 129:
+            pid = linux_files.signed(args[0], 32)
+            group = thread.group
+            if pid > 0:
+                targets = [groups[pid]] if pid in groups else []
+            elif pid == -1:
+                targets = [g for g in groups.values() if g.tgid != 1 and g is not group]
+            else:
+                pgid = group.pgid if pid == 0 else -pid
+                targets = [g for g in groups.values() if g.pgid == pgid]
+            if not targets:
+                return -ESRCH
+            info = siginfo(sig, SI_USER, call.tgid, 0)
+            for target in targets:
+                actions += send_group(target, sig, info)
+        else:
+            tid = linux_files.signed(args[1 if number == 131 else 0], 32)
+            target = threads.get(tid)
+            if tid <= 0 or number == 131 and linux_files.signed(args[0], 32) <= 0:
+                return -EINVAL
+            if target is None or number == 131 and target.group.tgid != args[0] & 0xFFFFFFFF:
+                return -ESRCH
+            actions = send_thread(target, sig, siginfo(sig, SI_TKILL, call.tgid, 0))
+    run(actions)
+    return 0
 
 
 def fork(call, thread, flags, stack, tls):
@@ -627,7 +1049,7 @@ def fork(call, thread, flags, stack, tls):
         return -EAGAIN
     parent = thread.group
     child = Group(pid, parent)
-    leader = Thread(child, thread.signals.mask)
+    leader = Thread(pid, child, thread.signals.mask)
     leader.signals.altstack = thread.signals.altstack
     with records_lock:
         groups[pid] = child
@@ -640,7 +1062,7 @@ def fork(call, thread, flags, stack, tls):
 def clone(call, thread):
     flags, stack, parent_tid, tls, child_tid = call.args[:5]
     if not flags & CLONE_THREAD:
-        # The exit signal is accepted; nothing delivers it yet.
+        # The exit signal is accepted; children always send SIGCHLD.
         allowed = CLONE_VFORK | CLONE_SETTLS | (CLONE_VM if flags & CLONE_VFORK else 0)
         if flags & ~0xFF & ~allowed:
             return -ENOSYS
@@ -657,7 +1079,7 @@ def clone(call, thread):
         return -EFAULT
     if flags & CLONE_CHILD_SETTID and not memory.write(call.root, child_tid, packed):
         return -EFAULT
-    child = Thread(thread.group, thread.signals.mask)
+    child = Thread(tid, thread.group, thread.signals.mask)
     if flags & CLONE_CHILD_CLEARTID:
         child.clear_child_tid = child_tid
     with records_lock:
@@ -675,9 +1097,6 @@ def exit_thread(call, thread):
     with records_lock:
         threads.pop(call.tid, None)
     return 0
-
-
-SIG_IGN = 1
 
 
 def execve(call, thread):
@@ -702,13 +1121,14 @@ def execve(call, thread):
     with records_lock:
         for tid in [t for t, other in threads.items() if other.group is group and t != call.tid]:
             del threads[tid]
-    with group.lock:
+    with group.lock, records_lock:
         group.space = AddressSpace()
         # Handlers point into the old image; ignored signals stay ignored.
         for sig in [sig for sig, action in group.actions.items() if SIGACTION.unpack(action)[0] != SIG_IGN]:
             del group.actions[sig]
         group.files.exec()
         thread.signals.altstack = STACK_T.pack(0, SS_DISABLE, 0, 0)
+        thread.signals.saved_mask = None
         thread.clear_child_tid = 0
         call.reply(0, ops)
     return None
@@ -717,12 +1137,14 @@ def execve(call, thread):
 WNOHANG, WUNTRACED, WCONTINUED = 1, 2, 8
 WAIT_OPTIONS = WNOHANG | WUNTRACED | WCONTINUED | 0x20000000 | 0x40000000 | 0x80000000
 RUSAGE_SIZE = 144
-SIGSEGV = 11
 
 
 def wait_status(status):
-    """A kernel exit status as a wait status: an exit code, or a fault as SIGSEGV."""
-    return (status & 0xFF) << 8 if status < 256 else SIGSEGV
+    """A kernel exit status as a wait status: an exit code, a death by the
+    signal FAULT_STATUS above, or a bare fault as SIGSEGV."""
+    if status < FAULT_STATUS:
+        return (status & 0xFF) << 8
+    return status - FAULT_STATUS if status > FAULT_STATUS else SIGSEGV
 
 
 class Waiter:
@@ -769,16 +1191,28 @@ def wait4(call, group):
             if options & WNOHANG:
                 return 0
             group.waiters.append(waiter)
+    if result is None:
+        def cancel():
+            with records_lock:
+                if waiter not in group.waiters:
+                    return
+                group.waiters.remove(waiter)
+            call.reply(-ERESTARTSYS)
+        block(call, cancel)
     return result
 
 
 def exited(tgid, status):
     """The kernel tore down tgid's address space after it exited with status."""
-    replies = []
+    replies, actions = [], []
     with records_lock:
         group = groups.pop(tgid, None)
         for gone in [t for t, thread in threads.items() if thread.group is group]:
-            del threads[gone]
+            # End any poll the thread was in, now that nobody gets the reply.
+            thread = threads.pop(gone)
+            thread.dead = True
+            if thread.wake:
+                thread.wake.ring()
         if group:
             parent = groups.get(group.parent)
             if status == NOT_STARTED:
@@ -786,6 +1220,15 @@ def exited(tgid, status):
                     parent.children.pop(tgid, None)
             elif parent and tgid in parent.children:
                 group.status = wait_status(status)
+                killed = status >= FAULT_STATUS
+                code = group.status if killed else status & 0xFF
+                actions = send_group(parent, SIGCHLD, siginfo(
+                    SIGCHLD, CLD_KILLED if killed else CLD_EXITED, tgid, 0, code, form="<iIi"))
+                # A parent ignoring SIGCHLD leaves no zombies to collect.
+                action = parent.actions.get(SIGCHLD)
+                handler, flags = SIGACTION.unpack(action)[:2] if action else (SIG_DFL, 0)
+                if handler == SIG_IGN or flags & SA_NOCLDWAIT:
+                    del parent.children[tgid]
                 for waiter in list(parent.waiters):
                     result = reap(parent, waiter)
                     if result is not None:
@@ -801,10 +1244,11 @@ def exited(tgid, status):
         group.files.close_all()
     for call, result in replies:
         call.reply(result)
+    run(actions)
 
 
 def processes(call, group):
-    """getppid, process groups, sessions, and kill's existence check."""
+    """getppid, process groups, and sessions."""
     number, args = call.number, call.args
     if number == 173:
         with records_lock:
@@ -817,18 +1261,6 @@ def processes(call, group):
             return group.tgid
     pid = linux_files.signed(args[0], 32)
     with records_lock:
-        if number == 129:
-            sig = args[1] & 0xFFFFFFFF
-            if sig > 64:
-                return -EINVAL
-            if pid > 0:
-                targets = [groups[pid]] if pid in groups else []
-            else:
-                targets = [g for g in groups.values()
-                           if pid == -1 or g.pgid == (group.pgid if pid == 0 else -pid)]
-            if not targets:
-                return -ESRCH
-            return 0 if sig == 0 else -ENOSYS  # Nothing delivers signals yet.
         target = group if pid in (0, group.tgid) else groups.get(pid)
         if number == 154:
             pgid = linux_files.signed(args[1], 32)
@@ -843,8 +1275,17 @@ def processes(call, group):
         return target.pgid if number == 155 else target.sid
 
 
-def sleep(call, deadline):
+def sleep(call, deadline, remaining):
+    """Replies at the deadline, or early with -EINTR for a signal, storing
+    the time left at remaining if that is nonzero."""
     timers.add(deadline, lambda: call.reply(0))
+
+    def interrupt():
+        left = max(0, deadline - time.monotonic_ns())
+        if remaining:
+            memory.write(call.root, remaining, TIMESPEC.pack(*divmod(left, 1_000_000_000)))
+        call.reply(-EINTR)
+    block(call, interrupt)
     return None
 
 
@@ -880,7 +1321,9 @@ def dispatch(call):
         nanoseconds = read_timespec(root, request)
         if nanoseconds < 0:
             return nanoseconds
-        return sleep(call, monotonic_deadline(clock, nanoseconds, flags & TIMER_ABSTIME))
+        absolute = flags & TIMER_ABSTIME
+        return sleep(call, monotonic_deadline(clock, nanoseconds, absolute),
+                     0 if absolute else args[1 if number == 101 else 3])
     if number == 123:
         # One virtual CPU.
         size, mask = args[1], args[2]
@@ -892,8 +1335,33 @@ def dispatch(call):
     if number == 98:
         return futexes.futex(call, *args[:6])
     thread = thread_for(call)
+    if number == CHECK:
+        return linux_files.signed(memory.frame(call.base)[0])
+    if number == FAULTED:
+        return fault(call, thread)
+    if number == 139:
+        return sigreturn(call, thread)
+    if number == 133:
+        return suspend(call, thread)
+    if number in (129, 130, 131, 136):
+        return signal_calls(call, thread)
     if number in linux_files.SYSCALLS:
-        return linux_files.handle(call, thread.group.files)
+        if number == 73 and call.args[3]:
+            # ppoll's mask applies while it waits, as rt_sigsuspend's does.
+            if call.args[4] != 8:
+                return -EINVAL
+            data = memory.read(root, call.args[3], 8)
+            if data is None:
+                return -EFAULT
+            with records_lock:
+                s = thread.signals
+                s.saved_mask, s.mask = s.mask, struct.unpack("<Q", data)[0] & ~UNBLOCKABLE
+        result = linux_files.handle(call, thread.group.files)
+        if result == -EPIPE and number in (64, 66, 68, 71):
+            with records_lock:
+                actions = send_thread(thread, SIGPIPE, siginfo(SIGPIPE, SI_USER, call.tgid, 0))
+            run(actions)
+        return result
     if number == 93:
         return exit_thread(call, thread)
     if number == 94:
@@ -907,16 +1375,23 @@ def dispatch(call):
         return execve(call, thread)
     if number == 260:
         return wait4(call, thread.group)
-    if number in (129, 154, 155, 156, 157, 173):
+    if number in (154, 155, 156, 157, 173):
         return processes(call, thread.group)
     if number in (132, 134, 135):
         signals = thread.signals
-        if number == 132:
-            return signals.sigaltstack(memory, root, args[0], args[1])
-        with thread.group.lock:  # Actions are shared by the group.
+        with records_lock:
+            if number == 132:
+                return signals.sigaltstack(memory, root, args[0], args[1])
             if number == 134:
-                return signals.sigaction(memory, root, *args[:4])
-        return signals.sigprocmask(memory, root, *args[:4])
+                result = signals.sigaction(memory, root, *args[:4])
+                sig = args[0]
+                if result == 0 and args[1] and ignored(thread.group, sig):
+                    # Setting a signal to be ignored discards it where pending.
+                    for holder in [thread.group] + [t.signals for t in members(thread.group)]:
+                        holder.pending &= ~bit(sig)
+                        holder.info.pop(sig, None)
+                return result
+            return signals.sigprocmask(memory, root, *args[:4])
     if number in (214, 215, 222, 226, 233):
         group = thread.group
         with group.lock:
@@ -938,15 +1413,28 @@ def dispatch(call):
 
 
 class Call:
-    """One pending syscall. reply() sends its completion exactly once."""
+    """One pending syscall. reply() sends its completion exactly once:
+    later replies, from a wait a signal already ended, do nothing."""
     channel = None
     lock = threading.Lock()
+    claim = threading.Lock()
 
-    def __init__(self, request, tid, number, args, root, tgid, reserved):
+    def __init__(self, request, tid, number, args, root, tgid, reserved, base):
         self.request, self.tid, self.number, self.args = request, tid, number, args
-        self.root, self.tgid, self.reserved = root, tgid, reserved
+        self.root, self.tgid, self.reserved, self.base = root, tgid, reserved, base
+        self.done = False
+
+    @staticmethod
+    def send(packet):
+        with Call.lock:
+            Call.channel.sendall(packet)
 
     def reply(self, result, ops=()):
+        with Call.claim:
+            if self.done:
+                return
+            self.done = True
+        result, ops = on_return(self, result, ops)
         name = NAMES.get(self.number, "unknown")
         values = ",".join(map(str, self.args))
         shown = hex(result) if self.number == 222 and result > 0 else result
@@ -958,8 +1446,7 @@ class Call:
             packet += OP.pack(*op[:4])
             if op[0] == LOAD:  # Byte offset, length, and the bytes.
                 packet += struct.pack("<QQ", op[4], len(op[5])) + op[5]
-        with Call.lock:
-            Call.channel.sendall(packet)
+        Call.send(packet)
 
 
 def serve(channel):
@@ -968,6 +1455,7 @@ def serve(channel):
     if len(fds) != 3:
         raise RuntimeError("expected guest RAM, host memory, and stdin descriptors")
     memory = linux_files.memory = GuestMemory(*fds[:2])
+    linux_files.block = block_poll
     standard.extend(linux_files.standard_descriptions(fds[2]))
     if os.environ.get("NANO_ROOT"):
         linux_files.root = os.path.realpath(os.environ["NANO_ROOT"])
@@ -976,6 +1464,9 @@ def serve(channel):
 
     def handle(call):
         try:
+            thread = thread_for(call)
+            with records_lock:
+                thread.call = call
             result = dispatch(call)
             if result is not None:
                 call.reply(result)
@@ -986,11 +1477,11 @@ def serve(channel):
         while header := stream.read(HEADER.size):
             if len(header) != HEADER.size:
                 raise EOFError("truncated syscall request")
-            request, tid, number, *args, root, tgid, reserved = HEADER.unpack(header)
+            request, tid, number, *args, root, tgid, reserved, base = HEADER.unpack(header)
             if number == EXITED:
                 exited(tid, args[0])
                 continue
-            pool.submit(handle, Call(request, tid, number, args, root, tgid, reserved))
+            pool.submit(handle, Call(request, tid, number, args, root, tgid, reserved, base))
         os._exit(0)  # The VM has gone away, including any blocked callers.
 
 

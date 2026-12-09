@@ -21,6 +21,16 @@ const FORK: usize = 5;
 // the entry in the VA word with SP from the pages word. INSTALL operations
 // after it fill the new space.
 const EXEC: usize = 6;
+// Ends the caller's thread group, as killed by a signal: FAULT plus the
+// signal number in the VA word.
+const KILL: usize = 8;
+// Pseudo call numbers, above any Linux syscall. CHECK lets the service
+// deliver signals to a thread that was not in a call; FAULTED reports a
+// synchronous exception, with ESR and FAR as the first two arguments.
+pub const CHECK: usize = 0x1000;
+pub const FAULTED: usize = 0x1001;
+// Request ID of a reply that only asks to check the thread in its result.
+const NUDGE: usize = usize::MAX;
 // Release status for a forked child that never ran.
 pub const NOT_STARTED: usize = usize::MAX;
 const CLONE: usize = 220;
@@ -54,9 +64,10 @@ pub fn duplicate(child: usize, pairs: &mut [[usize; 2]]) -> bool {
 
 impl Scheduler {
     // Applies a completion's operations to the caller's address space. Each
-    // is four words: kind | flags << 32, va, pages, physical. Some(false)
-    // means a requested thread or child could not be started.
-    unsafe fn apply(&mut self, caller: usize, page: *const usize) -> Option<bool> {
+    // is four words: kind | flags << 32, va, pages, physical. Ok(false)
+    // means a requested thread or child could not be started, Err a status
+    // to end the thread group with.
+    unsafe fn apply(&mut self, caller: usize, page: *const usize) -> Option<Result<bool, usize>> {
         let count = unsafe { page.add(OPS - 1).read_volatile() };
         if count > (PAGE - 8 * OPS) / 32 { return None }
         let mut spawned = true;
@@ -73,19 +84,21 @@ impl Scheduler {
                 SPAWN => spawned &= self.spawn(caller, va, pages, flags).is_some(),
                 FORK => spawned &= self.fork(caller, va, pages, flags).is_some(),
                 EXEC => self.exec(caller, va, pages)?,
+                KILL => return Some(Err(FAULT + (va & 127))),
                 _ => return None,
             }
         }
-        Some(spawned)
+        Some(Ok(spawned))
     }
 
-    pub fn forward_linux(&mut self, frame: &mut Frame) {
+    // Sends a call to the service and blocks the current thread until its
+    // reply. args replace the first two argument registers.
+    pub fn forward_linux(&mut self, frame: &mut Frame, number: usize, args: [usize; 2]) {
         let Some(request) = self.last_request.checked_add(1) else {
             frame.regs[0] = (-11isize) as usize;
             return;
         };
         self.last_request = request;
-        let number = frame.regs[8] as u32 as usize;
         // A clone learns its new thread's ID before the thread exists, so the
         // service can store it in guest memory as Linux does.
         let mut reserved = 0;
@@ -100,16 +113,23 @@ impl Scheduler {
             p.reserved = reserved;
             p.frame = *frame;
             p.request = request;
+            p.call = number;
+            // The service may read and replace the saved registers, so save
+            // the FP state too and restore it whenever the thread resumes.
+            save_fp(&raw mut p.fp);
+            self.current = 0;
             let page = (&raw mut __log_buffer).cast::<usize>();
             page.write(request);
             page.add(1).write(p.id);
             page.add(2).write(number);
-            page.add(3).copy_from_nonoverlapping(frame.regs.as_ptr(), 6);
+            page.add(3).copy_from_nonoverlapping(args.as_ptr(), 2);
+            page.add(5).copy_from_nonoverlapping(frame.regs.as_ptr().add(2), 4);
             // The service reads and writes process memory itself, walking
             // this root table in shared guest RAM.
             page.add(9).write(p.root);
             page.add(10).write(p.group);
             page.add(11).write(reserved);
+            page.add(12).write(p as *mut Process as usize);
             messages::exchange(SUBMIT, 0);
         }
         self.resume_next(frame);
@@ -126,6 +146,13 @@ impl Scheduler {
                 let request = page.read_volatile();
                 if request == 0 { return }
                 let mut result = page.add(1).read_volatile();
+                if request == NUDGE {
+                    for base in self.processes() {
+                        let p = &mut *process(base);
+                        if p.linux && p.id == result && p.root != 0 { p.signal = true; }
+                    }
+                    continue;
+                }
                 for base in self.processes() {
                     let p = &mut *process(base);
                     if p.id == 0 || p.request != request { continue }
@@ -136,11 +163,12 @@ impl Scheduler {
                     p.reserved = 0;
                     match applied {
                         None => self.exit_linux(base, FAULT, true),
-                        Some(_) if matches!(p.frame.regs[8] as u32, 93 | 94) => {
+                        Some(Err(status)) => self.exit_linux(base, status, true),
+                        Some(Ok(_)) if matches!(p.call, 93 | 94) => {
                             let status = p.frame.regs[0] as u8 as usize;
-                            self.exit_linux(base, status, p.frame.regs[8] as u32 == 94);
+                            self.exit_linux(base, status, p.call == 94);
                         }
-                        Some(spawned) => {
+                        Some(Ok(spawned)) => {
                             if !spawned { result = EAGAIN; }
                             p.frame.regs[0] = result;
                             self.enqueue(base);

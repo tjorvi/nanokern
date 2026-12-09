@@ -62,12 +62,12 @@ printf '%s\n' 'hello from nano' 'snprintf 42 nano 0xff 3.142' 'back in kernel' >
 diff -u "$tmp/expected" "$tmp/snprintf-out"
 
 # Anonymous memory comes from the runner's host window. The last step
-# touches an unmapped page, so the VM ends with the fault status.
+# touches an unmapped page, so SIGSEGV ends the VM with status 128 + 11.
 BUILD_DIR="$tmp" ./examples/build-linux linux-mmap
 status=0
 perl -e 'alarm 10; exec @ARGV' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-mmap" \
     > "$tmp/mmap-out" 2> "$tmp/mmap-trace" || status=$?
-test "$status" = 1
+test "$status" = 139
 printf '%s\n' 'hello from nano' 'mmap checks passed' 'touching unmapped page' 'back in kernel' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/mmap-out"
 
@@ -114,6 +114,14 @@ NANO_ROOT="$tmp/proot" perl -e 'alarm 30; exec @ARGV or die $!' \
 printf '%s\n' 'hello from nano' 'process checks passed' 'back in kernel' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/procs-out"
 
+# Signal delivery: handlers, faults, EINTR and restarts, and signals that
+# end other processes.
+BUILD_DIR="$tmp" ./examples/build-linux linux-delivery
+perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-delivery" \
+    > "$tmp/delivery-out" 2> "$tmp/delivery-trace"
+printf '%s\n' 'hello from nano' 'delivery checks passed' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/delivery-out"
+
 # BusyBox applets, when examples/build-busybox has built one (it needs Docker).
 if [ -x "$build_dir/busybox" ]; then
     mkdir "$tmp/bb"
@@ -146,9 +154,15 @@ if [ -x "$build_dir/busybox" ]; then
         for applet in sh ls sort tr wc head cat; do ln -s busybox "$tmp/bb/bin/$applet"; done
         busybox sh -c 'echo hi | tr a-z A-Z; sort -r /hello.txt | head -1; ls /bin | wc -l
             sh -c "exit 3"; echo "status $?"; cat /missing 2>&1 | wc -l; false || echo or'
+        # Background jobs, which read /dev/null, traps, and kill.
+        mkdir "$tmp/bb/dev"
+        : > "$tmp/bb/dev/null"
+        ln -s busybox "$tmp/bb/bin/sleep"
+        busybox sh -c 'sleep 0.2 & (exit 7) & wait $!; echo "job $?"; wait
+            trap "echo trapped" USR1; kill -USR1 $$; sleep 5 & kill $!; wait $!; echo "killed $?"'
     } > "$tmp/busybox-out"
     printf '%s\n' 'hello world' 'first hello' 'n 7' 'n 14' /a /a/b /a/moved world hello \
         '4a1e67f2fe1d1cc7b31d0ca2ec441da4778203a036a77da10344c85e24ff0f92  /hello.txt' \
-        a/ a/b/ a/moved hello.txt HI world 8 'status 3' 1 or > "$tmp/expected"
+        a/ a/b/ a/moved hello.txt HI world 8 'status 3' 1 or 'job 7' trapped 'killed 143' > "$tmp/expected"
     diff -u "$tmp/expected" "$tmp/busybox-out"
 fi

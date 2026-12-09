@@ -4,19 +4,10 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Next
 
-- **Signal delivery.** Signals are recorded but never delivered. `rt_sigaction`, `rt_sigprocmask`, and `sigaltstack` only store state. Needed:
-  - Delivery on return from a syscall or tick: a signal frame on the user or alternate stack, then `rt_sigreturn`.
-  - `kill` and `tgkill` with real signals. Today `kill` only handles signal 0.
-  - SIGCHLD on child exit.
-  - SIGPIPE on writes to a pipe with no reader.
-  - SIGSEGV to a handler instead of an immediate fault.
-  - Default actions: terminate, ignore, stop.
-  - `rt_sigsuspend` and `pause`.
-  - `-EINTR` from blocking calls: sleeps, futex waits, `wait4`, blocking reads, `ppoll`.
-  - `ppoll` honouring its signal mask.
-
-  This unblocks BusyBox `sh` job control, `trap`, and the `wait` builtin with background jobs. `cmd & wait` currently hangs.
-- **Exit status for signals.** Once kill works, report signal deaths. The kernel's release status already leaves room above 256 (see `wait_status` in host/linux_service.py).
+- **Job control.** Stop signals (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) are ignored and SIGCONT does nothing. Stopping needs the kernel to park a thread group, plus `WUNTRACED` and `WCONTINUED` in wait4. There is no terminal, so no foreground process group either.
+- **Signal queueing and waiting calls.** Each signal is pending at most once, so real-time signals do not queue. `rt_sigtimedwait`, `rt_sigqueueinfo`, `pselect6`, and `signalfd` are missing.
+- **Uninterruptible waits.** `sendfile` and opening a FIFO block without watching for signals. A restarted call starts its full timeout again, where Linux would use `restart_syscall` with the time left, but that only happens when no handler ran.
+- **PID 1** has no protection from default actions: a stray SIGTERM ends the VM.
 
 ## Processes
 
@@ -40,10 +31,9 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Service internals
 
-- **Blocking reads hold a Python worker thread** until they return. The pool has 64 workers, so long pipelines or many blocked readers could exhaust it. A read blocked on the runner's stdin keeps its worker even after its group exits.
+- **Blocking reads, writes, and polls hold a Python worker thread** until they return or a signal ends them. The pool has 64 workers, so long pipelines or many blocked readers could exhaust it.
 - **Memory replies apply asynchronously.** A thread's `munmap` can free pages while Python is still copying for a sibling thread's call on the same range.
 - **Late map replies leak.** A reply with map operations that arrives after its group's address space is gone leaves those host pages allocated until the runner exits.
-- **Sleeps and futex waits** cannot be interrupted, which ties in with signal delivery.
 
 ## Machine
 

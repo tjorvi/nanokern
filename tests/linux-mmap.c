@@ -68,7 +68,7 @@ static int check(void) {
 void _start(void) {
     long status = check();
     if (status == 0) {
-        // Touch a page after munmap. The fault ends the VM with status 1.
+        // Touch a page after munmap. SIGSEGV ends the VM with status 139.
         char *gone = map(0, PAGE, RW, ANON);
         gone[0] = 1;
         call(215, (long)gone, PAGE, 0, 0, 0, 0);

@@ -202,6 +202,9 @@ struct FpState {
 const _: () = assert!(core::mem::offset_of!(FpState, control) == 512);
 const _: () = assert!(core::mem::offset_of!(FpState, status) == 520);
 
+// The Linux service reads and writes frame and fp of a thread blocked in a
+// call, at offsets 0 and 288 of this page, so the layout is fixed.
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct Process {
     frame: Frame,
@@ -224,7 +227,10 @@ struct Process {
     group: usize,
     reserved: usize, // ID set aside for the thread a pending clone creates.
     zombie: bool,    // A Linux leader that exited while its threads run on.
+    call: usize,     // Linux call number of the pending request.
+    signal: bool,    // The service asked to check this thread's signals.
 }
+const _: () = assert!(core::mem::offset_of!(Process, fp) == 288);
 
 fn process(base: usize) -> *mut Process {
     base as *mut Process
@@ -337,7 +343,7 @@ impl Scheduler {
         }
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         unsafe {
-            process(base).write(Process { frame, fp, linux: image.entry != 0, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false, root, link: self.processes, group: id, reserved: 0, zombie: false });
+            process(base).write(Process { frame, fp, linux: image.entry != 0, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false, root, link: self.processes, group: id, reserved: 0, zombie: false, call: 0, signal: false });
         }
         self.processes = base;
         self.enqueue(base);
@@ -529,6 +535,7 @@ impl Scheduler {
             child.inbox_len = 0;
             child.receiving = false;
             child.request = 0;
+            child.signal = false;
             child.link = self.processes;
             process(base).write(child);
         }
@@ -568,6 +575,7 @@ impl Scheduler {
             child.inbox_len = 0;
             child.receiving = false;
             child.request = 0;
+            child.signal = false;
             child.zombie = false;
             child.link = self.processes;
             process(base).write(child);
@@ -605,7 +613,8 @@ impl Scheduler {
     fn retire(&mut self, exiting_base: usize, status: usize) {
         if unsafe { (*process(exiting_base)).id } == 1 {
             log(b"back in kernel\n");
-            stop_guest(if status == FAULT { 1 } else { status as u8 });
+            // A death by signal (FAULT plus its number) exits as 128 plus it.
+            stop_guest(match status { FAULT => 1, s if s > FAULT => (128 + s - FAULT) as u8, s => s as u8 });
         }
         for index in 0..pipes::COUNT {
             for end in [pipes::End::Read, pipes::End::Write] {
@@ -671,18 +680,34 @@ fn arm_timer() {
 #[unsafe(no_mangle)]
 extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
+    handle(scheduler, frame, syndrome);
+    // Before a Linux thread the service flagged returns to EL0, hand it to
+    // the service, which may deliver a signal.
+    while scheduler.current != 0 && unsafe { core::mem::take(&mut (*process(scheduler.current)).signal) } {
+        scheduler.forward_linux(frame, linux::CHECK, [frame.regs[0], frame.regs[1]]);
+    }
+}
+
+fn handle(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
     if syndrome == usize::MAX {
         scheduler.tick(frame);
         return;
     }
     let base = scheduler.current;
-    if syndrome >> 26 != 0x15 {
-        scheduler.finish(frame, FAULT);
+    if unsafe { (*process(base)).linux } {
+        let number = frame.regs[8] as u32 as usize;
+        if syndrome >> 26 == 0x15 && syndrome & 0xffff == 0 {
+            scheduler.forward_linux(frame, number, [frame.regs[0], frame.regs[1]]);
+        } else {
+            // The service turns a fault into a signal, which a handler may catch.
+            let address: usize;
+            unsafe { asm!("mrs {}, far_el1", out(reg) address, options(nostack)); }
+            scheduler.forward_linux(frame, linux::FAULTED, [syndrome, address]);
+        }
         return;
     }
-    if unsafe { (*process(base)).linux } {
-        if syndrome & 0xffff == 0 { scheduler.forward_linux(frame); }
-        else { scheduler.finish(frame, FAULT); }
+    if syndrome >> 26 != 0x15 {
+        scheduler.finish(frame, FAULT);
         return;
     }
     match syndrome & 0xffff {

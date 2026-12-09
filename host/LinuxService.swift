@@ -53,10 +53,11 @@ final class LinuxService: @unchecked Sendable {
         worker.waitUntilExit()
     }
 
-    // A request is twelve u64 words from the scratch page: request ID,
+    // A request is thirteen u64 words from the scratch page: request ID,
     // thread ID, syscall number, six arguments, the caller's root table, its
-    // thread group ID, and the ID reserved for a clone's new thread.
-    static let requestSize = 96
+    // thread group ID, the ID reserved for a clone's new thread, and the
+    // guest address of the thread's saved registers.
+    static let requestSize = 104
 
     func submit(_ page: UnsafeRawPointer) {
         let request = Data(bytes: page, count: Self.requestSize)
@@ -85,7 +86,8 @@ final class LinuxService: @unchecked Sendable {
     }
 
     // Each reply is a u64 request ID, i64 result, u64 PID, and u32 operation
-    // count, followed by that many (u32 kind, u32 flags, u64 VA, u64 pages).
+    // count (a request ID of all ones asks the kernel to check the thread
+    // named by the result for signals), followed by that many (u32 kind, u32 flags, u64 VA, u64 pages).
     // A load operation is followed by a u64 byte offset into its pages, a u64
     // length, and that many bytes.
     private func readReplies() {

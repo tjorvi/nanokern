@@ -22,6 +22,9 @@ import threading
 EPERM, ENOENT, EIO, EBADF, EAGAIN, EFAULT, EBUSY, EEXIST = 1, 2, 5, 9, 11, 14, 16, 17
 ENOTDIR, EISDIR, EINVAL, EMFILE, ENOTTY, ESPIPE, ERANGE = 20, 21, 22, 24, 25, 29, 34
 ENAMETOOLONG, ENOSYS, ELOOP, EOPNOTSUPP = 36, 38, 40, 95
+# Kernel-internal: a signal interrupted the call. The service turns these
+# into a restart or EINTR, depending on the handler.
+ERESTARTSYS, ERESTARTNOHAND = 512, 514
 
 # Errno values 1-34 agree between macOS and Linux except 11 (EDEADLK on
 # macOS, EAGAIN on Linux). Others go by name.
@@ -66,6 +69,9 @@ DIRENT = struct.Struct("<QqHB")  # d_ino, d_off, d_reclen, d_type; name follows
 
 memory = None  # GuestMemory, set by the service
 root = None    # Real path of the host directory, or None
+# The service's interruptible poll: block(call, poller, milliseconds) returns
+# poll results, or None once a signal should end the call.
+block = None
 
 
 def signed(value, bits=64):
@@ -87,6 +93,17 @@ class Description:
         self.entries = None  # Directory listing, taken by the first getdents64.
         self.position = 0
         self.listing = threading.Lock()
+        self._special = None
+
+    @property
+    def special(self):
+        """Whether reads or writes can wait: pipes, sockets, and devices."""
+        if self._special is None:
+            try:
+                self._special = not stat.S_ISREG(os.fstat(self.host).st_mode) and not self.directory
+            except OSError:
+                self._special = False
+        return self._special
 
     def get(self):
         with Description.lock:
@@ -370,10 +387,37 @@ class Calls:
             data = self.gather(pieces)
             if isinstance(data, int) or not data:
                 return data or 0
+            if offset is None:
+                return self.transfer(description, select.POLLOUT, lambda: os.write(description.host, data))
             try:
-                if offset is None:
-                    return os.write(description.host, data)
                 return os.pwrite(description.host, data, offset)
+            except OSError as error:
+                return -linux_errno(error)
+
+    def transfer(self, description, events, operation):
+        """Runs a read or write, waiting for the descriptor while the guest's
+        description is blocking. Pipes the service creates are nonblocking on
+        the host; inherited ones are polled first. A signal ends the wait."""
+        nonblocking = description.flags & O_NONBLOCK
+        while True:
+            if description.special:
+                poller = select.poll()
+                poller.register(description.host, events)
+                if os.get_blocking(description.host) and not poller.poll(0):
+                    if nonblocking:
+                        return -EAGAIN
+                    if block(self.call, poller, None) is None:
+                        return -ERESTARTSYS
+                    continue
+            try:
+                return operation()
+            except BlockingIOError:
+                if nonblocking:
+                    return -EAGAIN
+                poller = select.poll()
+                poller.register(description.host, events)
+                if block(self.call, poller, None) is None:
+                    return -ERESTARTSYS
             except OSError as error:
                 return -linux_errno(error)
 
@@ -388,13 +432,15 @@ class Calls:
                 return 0
             if not memory.writable(self.root, pieces, total):
                 return -EFAULT
-            try:
-                if offset is None:
-                    data = os.read(description.host, total)
-                else:
+            if offset is None:
+                data = self.transfer(description, select.POLLIN, lambda: os.read(description.host, total))
+                if isinstance(data, int):
+                    return data
+            else:
+                try:
                     data = os.pread(description.host, total, offset)
-            except OSError as error:
-                return -linux_errno(error)
+                except OSError as error:
+                    return -linux_errno(error)
         done = 0
         for address, length in pieces:
             if done == len(data):
@@ -705,12 +751,11 @@ class Calls:
             if command == F_GETFL:
                 return description.flags
             if command == F_SETFL:
+                # O_NONBLOCK stays the guest's: transfer emulates it.
                 native = os.O_APPEND if argument & O_APPEND else 0
-                native |= os.O_NONBLOCK if argument & O_NONBLOCK else 0
                 try:
                     current = fcntl.fcntl(description.host, fcntl.F_GETFL)
-                    fcntl.fcntl(description.host, fcntl.F_SETFL,
-                                current & ~(os.O_APPEND | os.O_NONBLOCK) | native)
+                    fcntl.fcntl(description.host, fcntl.F_SETFL, current & ~os.O_APPEND | native)
                 except OSError as error:
                     return -linux_errno(error)
                 description.flags = description.flags & ~SETFL_FLAGS | argument & SETFL_FLAGS
@@ -725,10 +770,11 @@ class Calls:
     def pipe2(self, address, flags):
         if flags & ~(O_CLOEXEC | O_NONBLOCK):
             return -EINVAL
+        # Blocking is the guest's flag; the host ends never block, so a
+        # waiting call can be interrupted (see transfer).
         reader, writer = os.pipe()
-        if flags & O_NONBLOCK:
-            os.set_blocking(reader, False)
-            os.set_blocking(writer, False)
+        os.set_blocking(reader, False)
+        os.set_blocking(writer, False)
         status = flags & O_NONBLOCK
         first = self.files.install(Description(reader, O_RDONLY | status, None, False), bool(flags & O_CLOEXEC))
         if first < 0:
@@ -773,8 +819,8 @@ class Calls:
 
     def ppoll(self, address, count, timeout, sigmask, sigsetsize):
         """Polls the host descriptors behind the guest's. POLLIN, POLLOUT, and
-        the other event bits have the same values on macOS. The signal mask
-        is ignored, since nothing delivers signals."""
+        the other event bits have the same values on macOS. The service
+        applies the signal mask around the call."""
         if count > MAX_FDS:
             return -EINVAL
         table = memory.read(self.root, address, POLLFD.size * count)
@@ -806,7 +852,9 @@ class Calls:
                 poller.register(description.host, events | POLLERR | POLLHUP)
                 entry.append(description.host)
             if not ready:
-                results = dict(poller.poll(milliseconds))
+                results = block(self.call, poller, milliseconds)
+                if results is None:
+                    return -ERESTARTNOHAND
                 for entry in entries:
                     if len(entry) == 4 and entry[3] in results:
                         entry[2] = results[entry[3]] & (entry[1] | POLLERR | POLLHUP | POLLNVAL)
