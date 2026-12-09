@@ -10,8 +10,6 @@ pub const RAM_BASE: usize = 0x4000_0000;
 pub const RAM_END: usize = 0x4200_0000;
 pub const NATIVE_ENTRY: usize = 0x4000_8000;
 pub const NATIVE_STACK_TOP: usize = 0x4001_4000;
-pub const LINUX_STACK_TOP: usize = 1 << 47;
-pub const LINUX_STACK_SIZE: usize = 128 * 1024;
 // Linux anonymous memory the runner maps into the guest physical address
 // space. The kernel identity maps it for EL1 copies; EL0 sees it only
 // through pages the runner asks the kernel to install.

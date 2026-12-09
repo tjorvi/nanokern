@@ -4,7 +4,7 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Next
 
-- **Dynamic and position-independent executables.** `PT_INTERP`, `PT_DYNAMIC`, and `ET_DYN` are rejected, both by the catalog loader and by exec (`-ELIBBAD`).
+- **Dynamic and position-independent executables.** `PT_INTERP`, `PT_DYNAMIC`, and `ET_DYN` are rejected by the service's loader, at startup for catalog apps and with `-ELIBBAD` from exec. Catalog apps already load through `linux_exec.launch()`, so supporting them in `image_ops()` covers both.
 - **File-backed `mmap`.** Only anonymous mappings exist, and file requests return `-EBADF`. Dynamically linked programs and larger runtimes need this.
 
 ## Signals
@@ -38,5 +38,5 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 - **CPU features are fixed, not probed.** `AT_HWCAP` is a constant list that every Apple silicon guest supports, so newer features go unreported. EL0 reads of ID registers trap and raise SIGILL, where Linux emulates them and sets `HWCAP_CPUID`.
 - **No real vDSO.** Only the signal return trampoline page exists, with no `AT_SYSINFO_EHDR`. `clock_gettime` always takes a full trip to the Python service.
-- **One vCPU and 32 MiB of guest RAM.** RAM holds the catalog, page tables, and processes loaded from the catalog. Images loaded by exec and anonymous memory use the 8 GiB host window.
+- **One vCPU and 32 MiB of guest RAM.** RAM holds the catalog, page tables, bookkeeping, and native apps. Linux images and anonymous memory use the 8 GiB host window.
 - **Native app limits:** 16 kernel pipes of 256 bytes each, and eight 256-byte messages per inbox.

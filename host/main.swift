@@ -29,7 +29,7 @@ guard ram != MAP_FAILED else { fail("mmap failed") }
 image.copyBytes(to: ram.assumingMemoryBound(to: UInt8.self), count: image.count)
 sys_icache_invalidate(ram, image.count)
 
-var hasLinuxApp = false
+var linuxApps: [LinuxApp] = []
 var cursor = catalogOffset + 8
 var names = Set<Data>()
 // Words between a lone "--" and the next "--" (or the end) are extra
@@ -53,9 +53,8 @@ for (argument, extra) in specs {
     let name = Data(label.utf8)
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
     let app = loadApp(try Data(contentsOf: url, options: .mappedIfSafe))
-    guard app.entry != 0 || extra.isEmpty else { fail("arguments are only for Linux apps: " + argument) }
-    let start = app.entry == 0 ? Data() : linuxStartBlock([label] + extra, app)
-    if app.entry != 0 { hasLinuxApp = true }
+    guard app.linux || extra.isEmpty else { fail("arguments are only for Linux apps: " + argument) }
+    if app.linux { linuxApps.append(LinuxApp(name: label, path: url.path, arguments: [label] + extra)) }
     func put<T: FixedWidthInteger>(_ value: T) {
         withUnsafeBytes(of: value.littleEndian) { ram.advanced(by: cursor).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         cursor += MemoryLayout<T>.size
@@ -64,16 +63,14 @@ for (argument, extra) in specs {
         bytes.copyBytes(to: ram.advanced(by: cursor).assumingMemoryBound(to: UInt8.self), count: bytes.count)
         cursor += bytes.count
     }
-    let size = 20 + name.count + start.count + app.regions.reduce(0) { $0 + 20 + $1.bytes.count }
+    let size = 12 + name.count + app.regions.reduce(0) { $0 + 20 + $1.bytes.count }
     // Leave the first process room for its pages, stack, tables, and bookkeeping.
-    let firstProcess = cursor == catalogOffset + 8 ? (app.pages + Int(linuxStackSize) / pageSize + 16) * pageSize : 0
+    let firstProcess = cursor == catalogOffset + 8 ? (app.pages + 16) * pageSize : 0
     guard name.count <= UInt32.max, size + firstProcess <= ramSize - pageSize - cursor else { fail("app catalog exceeds RAM") }
     put(UInt32(name.count))
     put(UInt32(app.regions.count))
-    put(app.entry)
-    put(UInt32(start.count))
+    put(UInt32(app.linux ? 1 : 0))
     put(name)
-    put(start)
     for region in app.regions {
         put(region.address)
         put(UInt32(region.pages))
@@ -116,7 +113,7 @@ signal(SIGPIPE, SIG_IGN)
 // A Linux reply raises the IRQ at once. The kernel takes any IRQ as a tick,
 // which polls for completions, so a woken thread need not wait 10 ms.
 let wake = DispatchSemaphore(value: 0)
-let linuxService = hasLinuxApp ? LinuxService(ram: ramFD) : nil
+let linuxService = linuxApps.isEmpty ? nil : LinuxService(ram: ramFD, apps: linuxApps)
 linuxService?.onReply = {
     var target = cpu
     _ = hv_vcpus_exit(&target, 1)  // Ends a running hv_vcpu_run early.

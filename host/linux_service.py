@@ -2,6 +2,7 @@
 import bisect
 import concurrent.futures
 import heapq
+import json
 import mmap
 import os
 import select
@@ -167,6 +168,12 @@ class GuestMemory:
             data += chunk
             va += count
         return -linux_files.ENAMETOOLONG
+
+    def physical(self, address, length):
+        """Bytes of guest RAM at a physical address, or None outside it."""
+        if not RAM_BASE <= address <= address + length <= RAM_BASE + RAM_SIZE:
+            return None
+        return self.ram[address - RAM_BASE:address - RAM_BASE + length]
 
     def frame(self, base):
         """A blocked thread's registers: x0-x30, sp, pc, pstate, thread pointer."""
@@ -1521,17 +1528,19 @@ class Call:
         with Call.lock:
             Call.channel.sendall(packet)
 
-    def reply(self, result, ops=()):
+    def reply(self, result, ops=(), trace=True):
+        """trace=False leaves the call out of the syscall trace on stderr."""
         with Call.claim:
             if self.done:
                 return
             self.done = True
         result, ops = on_return(self, result, ops)
-        name = NAMES.get(self.number, "unknown")
-        values = ",".join(map(str, self.args))
-        shown = hex(result) if self.number == 222 and result > 0 else result
-        os.write(2, f"linux pid={self.tgid} tid={self.tid} req={self.request} "
-                    f"{name}[{self.number}]({values}) -> {shown}\n".encode())
+        if trace:
+            name = NAMES.get(self.number, "unknown")
+            values = ",".join(map(str, self.args))
+            shown = hex(result) if self.number == 222 and result > 0 else result
+            os.write(2, f"linux pid={self.tgid} tid={self.tid} req={self.request} "
+                        f"{name}[{self.number}]({values}) -> {shown}\n".encode())
         # Memory pages belong to the thread group, so the reply names it.
         packet = REPLY.pack(self.request, result, self.tgid, len(ops))
         for op in ops:
@@ -1539,6 +1548,51 @@ class Call:
             if op[0] == LOAD:  # Byte offset, length, and the bytes.
                 packet += struct.pack("<QQ", op[4], len(op[5])) + op[5]
         Call.send(packet)
+
+
+catalog = {}  # Linux app name -> (host path, argv)
+LAUNCH_ERRORS = {linux_exec.ENOEXEC: "not a static AArch64 Linux executable",
+                 linux_exec.ELIBBAD: "dynamic and position-independent executables are unsupported",
+                 linux_exec.E2BIG: "arguments exceed 64 KiB", linux_exec.ENOMEM: "file too large",
+                 linux_files.ENOENT: "no such file", linux_exec.EACCES: "permission denied"}
+
+
+def load_catalog(channel):
+    """Reads the runner's Linux apps and checks that each can start. Returns
+    an error message, empty if all can."""
+    def exactly(count):
+        data = b""
+        while len(data) < count:
+            chunk = channel.recv(count - len(data))
+            if not chunk:
+                raise EOFError("runner closed the channel")
+            data += chunk
+        return data
+    length = struct.unpack("<I", exactly(4))[0]
+    for app in json.loads(exactly(length)):
+        argv = [os.fsencode(word) for word in app["argv"]]
+        result = linux_exec.launch(app["path"], argv)
+        if isinstance(result, int):
+            reason = LAUNCH_ERRORS.get(-result, f"error {-result}")
+            return f"{app['path']}: {reason}"
+        catalog[os.fsencode(app["name"])] = (app["path"], argv)
+    return ""
+
+
+def start(call):
+    """The first check from a Linux app the kernel launched: x0 and x1 name
+    its catalog entry in guest RAM. The reply execs the app's file."""
+    name = memory.physical(call.args[0], call.args[1])
+    app = catalog.get(name)
+    ops = linux_exec.launch(*app) if app else -ENOEXEC
+    thread = thread_for(call)
+    thread.name = (name or b"")[:15]
+    # A launch is not a syscall, so it stays out of the trace.
+    if isinstance(ops, int):
+        # The file changed since startup.
+        call.reply(0, [(KILL, 0, SIGKILL, 0)], trace=False)
+    else:
+        call.reply(0, ops, trace=False)
 
 
 def serve(channel):
@@ -1552,10 +1606,20 @@ def serve(channel):
     if os.environ.get("NANO_ROOT"):
         linux_files.root = os.path.realpath(os.environ["NANO_ROOT"])
     timers = Timers()
+    error = load_catalog(channel)
+    channel.sendall(struct.pack("<I", len(error.encode())) + error.encode())
+    if error:
+        return
     Call.channel = channel
 
     def handle(call):
         try:
+            if call.number == CHECK:
+                with records_lock:
+                    new = call.tid not in threads
+                if new:
+                    start(call)
+                    return
             thread = thread_for(call)
             with records_lock:
                 thread.call = call

@@ -2,10 +2,11 @@
 
 prepare() returns the reply operations that replace a process's address
 space: one EXEC with the entry point and stack pointer, then a LOAD per run of
-pages, whose bytes the runner copies into fresh host pages. The rules match
-the runner's catalog loader (host/LinuxELF.swift): static little-endian
-AArch64 ET_EXEC images whose PT_LOAD segments sit below the mmap area and
-avoid the kernel's addresses. Scripts starting with #! run their interpreter.
+pages, whose bytes the runner copies into fresh host pages. Images are static
+little-endian AArch64 ET_EXEC files whose PT_LOAD segments sit below the mmap
+area and avoid the kernel's addresses. Scripts starting with #! run their
+interpreter. launch() does the same for a catalog app's host file, which is
+how every Linux app the kernel launches gets its first image.
 """
 import os
 import stat
@@ -26,7 +27,7 @@ START_LIMIT = 64 * 1024  # Arguments, environment, and their pointers.
 FILE_LIMIT = 256 << 20
 # The signal return trampoline, mov x8, #139 (rt_sigreturn); svc #0, on the
 # page below the stack. Linux keeps it in the vDSO; a handler installed
-# without SA_RESTORER returns through it. host/LinuxELF.swift maps the same.
+# without SA_RESTORER returns through it.
 TRAMPOLINE = STACK_TOP - STACK_SIZE - PAGE
 TRAMPOLINE_CODE = bytes.fromhex("681180d2010000d4")
 SCRIPT_DEPTH = 4
@@ -37,7 +38,6 @@ AT_SECURE, AT_RANDOM, AT_HWCAP2, AT_EXECFN = 23, 25, 26, 31
 # Features every Apple silicon guest has, which the delivery test exercises:
 # FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, FPHP, ASIMDHP,
 # ASIMDRDM, JSCVT, FCMA, LRCPC, DCPOP, SHA3, ASIMDDP, SHA512, ASIMDFHM.
-# host/LinuxELF.swift passes the same value.
 HWCAP = 0xB3F7FB
 
 ELF_HEADER = struct.Struct("<HHIQQQIHHHHHH")  # from e_type at offset 16
@@ -199,6 +199,26 @@ def prepare(cwd, path, argv, envp, depth=0):
     data = read_program(cwd, os.fsdecode(path))
     if isinstance(data, int):
         return data
+    return image_ops(cwd, data, path, argv, envp, depth)
+
+
+def launch(host_path, argv):
+    """Reply operations that start a catalog app from its host file, with an
+    empty environment and argv[0] as AT_EXECFN, or a negative errno. Catalog
+    apps must be ELF images: a script's path would mean nothing in the guest."""
+    try:
+        with open(host_path, "rb") as file:
+            data = file.read(FILE_LIMIT + 1)
+    except OSError as error:
+        return -linux_files.linux_errno(error)
+    if len(data) > FILE_LIMIT:
+        return -ENOMEM
+    if data.startswith(b"#!"):
+        return -ENOEXEC
+    return image_ops("/", data, argv[0], argv, [])
+
+
+def image_ops(cwd, data, path, argv, envp, depth=0):
     if data.startswith(b"#!"):
         if depth == SCRIPT_DEPTH:
             return -ELOOP

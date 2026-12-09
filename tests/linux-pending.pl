@@ -7,6 +7,7 @@ pipe(my $logs, my $trace) or die $!;
 pipe(my $console, my $output) or die $!;
 socketpair(my $host, my $runner, AF_UNIX, SOCK_DGRAM, 0) or die $!;
 # Hold the worker in its trace write, before it posts the write completion.
+# Request 1 is the app's start, which the service does not trace.
 fcntl($trace, F_SETFL, O_NONBLOCK) or die $!;
 my $filled = 0;
 for my $size (4096, 1) {
@@ -39,8 +40,8 @@ while ($filled) {
 }
 my $write = <$logs>;
 my $exit = <$logs>;
-die "write trace: $write" unless $write =~ /pid=2 tid=2 req=1 write\[64\].* -> 6/;
-die "exit trace: $exit" unless $exit =~ /pid=2 tid=2 req=2 exit\[93\]\(42,/;
+die "write trace: $write" unless $write =~ /pid=2 tid=2 req=2 write\[64\].* -> 6/;
+die "exit trace: $exit" unless $exit =~ /pid=2 tid=2 req=3 exit\[93\]\(42,/;
 die "guest shutdown" unless <$console> eq "back in kernel\n";
 waitpid($child, 0);
 die "guest failed: $?" if $?;

@@ -83,11 +83,11 @@ fn read_u64(address: usize) -> usize {
     unsafe { (address as *const u64).read_unaligned() as usize }
 }
 
-// A catalog record: the entry address (zero for a native app), a Linux
-// app's initial stack block, and its page-aligned regions, each a header
-// followed by its file bytes.
+// A catalog record: whether the app runs Linux code, its name, and a native
+// app's page-aligned regions, each a header followed by its file bytes. The
+// Linux service builds a Linux app's image itself.
 #[derive(Clone, Copy)]
-struct Image { entry: usize, start: usize, start_len: usize, regions: usize, count: usize }
+struct Image { linux: bool, name: usize, name_len: usize, regions: usize, count: usize }
 
 // The trusted runner packs the catalog before boot. EL0 has no mapping for it.
 fn find_image(matches: impl Fn(&[u8]) -> bool) -> Option<Image> {
@@ -95,27 +95,18 @@ fn find_image(matches: impl Fn(&[u8]) -> bool) -> Option<Image> {
     while cursor < catalog_end() {
         let name_len = read_u32(cursor);
         let count = read_u32(cursor + 4);
-        let entry = read_u64(cursor + 8);
-        let start_len = read_u32(cursor + 16);
-        cursor += 20;
-        let name = unsafe { core::slice::from_raw_parts(cursor as *const u8, name_len) };
-        cursor += name_len;
-        let start = cursor;
-        cursor += start_len;
-        let image = Image { entry, start, start_len, regions: cursor, count };
+        let linux = read_u32(cursor + 8) != 0;
+        let name = cursor + 12;
+        cursor = name + name_len;
+        let image = Image { linux, name, name_len, regions: cursor, count };
         for _ in 0..count { cursor += 20 + read_u32(cursor + 16); }
-        if matches(name) { return Some(image) }
+        if matches(unsafe { core::slice::from_raw_parts(name as *const u8, name_len) }) { return Some(image) }
     }
     None
 }
 
-// Bytes the start block occupies at the stack top, keeping SP 16-byte
-// aligned. The runner limits the block to one page.
-fn start_size(image: Image) -> usize {
-    image.start_len.next_multiple_of(16)
-}
-
-// Builds a fresh address space holding the image's regions and a zeroed stack.
+// Builds a fresh address space holding the image's regions and, for a native
+// app, a zeroed stack page. A Linux app's space starts empty.
 fn load_image(image: Image) -> Option<usize> {
     let root = memory::new_space()?;
     let map_all = || -> Option<()> {
@@ -137,18 +128,7 @@ fn load_image(image: Image) -> Option<usize> {
             }
             cursor += length;
         }
-        let (top, size) = if image.entry == 0 { (memory::NATIVE_STACK_TOP, PAGE) }
-                          else { (memory::LINUX_STACK_TOP, memory::LINUX_STACK_SIZE) };
-        let mut top_page = 0;
-        for va in (top - size..top).step_by(PAGE) {
-            top_page = memory::map(root, va, memory::WRITE)?;
-        }
-        if image.entry != 0 {
-            // argc, argv, envp, the auxiliary vector, and the strings they
-            // point to, laid out by the runner for this stack address.
-            let sp = (top_page + PAGE - start_size(image)) as *mut u8;
-            unsafe { sp.copy_from_nonoverlapping(image.start as *const u8, image.start_len); }
-        }
+        if !image.linux { memory::map(root, memory::NATIVE_STACK_TOP - PAGE, memory::WRITE)?; }
         Some(())
     };
     if map_all().is_none() {
@@ -337,13 +317,12 @@ impl Scheduler {
         };
         self.last_id = id;
         let mut frame = Frame::initial();
-        if image.entry != 0 {
-            frame.pc = image.entry;
-            frame.sp = memory::LINUX_STACK_TOP - start_size(image);
-        }
+        // A Linux app first asks the service to start it: the pending check
+        // carries its catalog name in x0 and x1, and the reply execs it.
+        if image.linux { [frame.regs[0], frame.regs[1]] = [image.name, image.name_len]; }
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         unsafe {
-            process(base).write(Process { frame, fp, linux: image.entry != 0, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false, root, link: self.processes, group: id, reserved: 0, zombie: false, call: 0, signal: false });
+            process(base).write(Process { frame, fp, linux: image.linux, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false, root, link: self.processes, group: id, reserved: 0, zombie: false, call: 0, signal: image.linux });
         }
         self.processes = base;
         self.enqueue(base);
@@ -681,8 +660,12 @@ fn arm_timer() {
 extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     handle(scheduler, frame, syndrome);
-    // Before a Linux thread the service flagged returns to EL0, hand it to
-    // the service, which may deliver a signal.
+    check_flagged(scheduler, frame);
+}
+
+// Before a flagged Linux thread returns to EL0, hand it to the service,
+// which may deliver a signal or, for a new app, exec it.
+fn check_flagged(scheduler: &mut Scheduler, frame: &mut Frame) {
     while scheduler.current != 0 && unsafe { core::mem::take(&mut (*process(scheduler.current)).signal) } {
         scheduler.forward_linux(frame, linux::CHECK, [frame.regs[0], frame.regs[1]]);
     }
@@ -777,8 +760,9 @@ extern "C" fn kernel() -> ! {
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     assert!(scheduler.create(image, 0, 0).is_some());
     let mut frame = Frame::initial();
-    scheduler.resume_next(&mut frame);
     arm_timer();
+    scheduler.resume_next(&mut frame);
+    check_flagged(scheduler, &mut frame);
     unsafe { enter_user(&frame) }
 }
 

@@ -1,6 +1,13 @@
 import Darwin
 import Foundation
 
+// A Linux catalog entry as the service sees it: the host file and argv.
+struct LinuxApp {
+    var name: String
+    var path: String
+    var arguments: [String]
+}
+
 // The VM thread only snapshots requests and picks up finished replies.
 final class LinuxService: @unchecked Sendable {
     private let worker = Process()
@@ -26,7 +33,7 @@ final class LinuxService: @unchecked Sendable {
         var ops: [ServiceOp]
     }
 
-    init(ram: Int32) {
+    init(ram: Int32, apps: [LinuxApp]) {
         var pair = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { fail("Linux service socketpair failed") }
         channel = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
@@ -42,6 +49,20 @@ final class LinuxService: @unchecked Sendable {
         // First message: guest RAM, the host memory window, and the runner's stdin, in that order.
         let shared = [ram, memory.descriptor, FileHandle.standardInput.fileDescriptor]
         guard nano_send_fds(pair[0], shared, Int32(shared.count)) == 0 else { fail("sending guest memory to the Linux service") }
+        // Second message: the Linux apps as a u32 length and JSON. The service
+        // checks each file and answers with a u32 length and an error message,
+        // empty if every app can start.
+        let table = apps.map { ["name": $0.name, "path": $0.path, "argv": $0.arguments] as [String: Any] }
+        let json = try! JSONSerialization.data(withJSONObject: table)
+        do {
+            try channel.write(contentsOf: withUnsafeBytes(of: UInt32(json.count).littleEndian) { Data($0) } + json)
+        } catch { fail("sending the Linux apps to the service: \(error)") }
+        guard let head = readExactly(4) else { fail("Linux service disconnected") }
+        let length = head.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
+        if length > 0 {
+            guard let message = readExactly(length) else { fail("Linux service disconnected") }
+            fail(String(decoding: message, as: UTF8.self))
+        }
         DispatchQueue.global().async { self.readReplies() }
     }
 
