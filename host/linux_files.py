@@ -37,7 +37,12 @@ LINUX_ERRNO = {"EAGAIN": 11, "EDEADLK": 35, "ENAMETOOLONG": 36, "ENOLCK": 37, "E
                "ENOTEMPTY": 39, "ELOOP": 40, "ENOTSUP": 95, "EOPNOTSUPP": 95,
                "ETIMEDOUT": 110, "EDQUOT": 122, "EILSEQ": 84, "EOVERFLOW": 75,
                "ENOTSOCK": 88, "EMSGSIZE": 90, "ENOPROTOOPT": 92, "ENOBUFS": 105, "EISCONN": 106,
-               "ENOTCONN": 107, "ECONNRESET": 104, "ECONNREFUSED": 111, "EADDRINUSE": 98}
+               "ENOTCONN": 107, "ECONNRESET": 104, "ECONNREFUSED": 111, "EADDRINUSE": 98,
+               "EDESTADDRREQ": 89, "EPROTOTYPE": 91, "EPROTONOSUPPORT": 93, "ESOCKTNOSUPPORT": 94,
+               "EPFNOSUPPORT": 96, "EAFNOSUPPORT": 97, "EADDRNOTAVAIL": 99, "ENETDOWN": 100,
+               "ENETUNREACH": 101, "ENETRESET": 102, "ECONNABORTED": 103, "ESHUTDOWN": 108,
+               "ETOOMANYREFS": 109, "EHOSTDOWN": 112, "EHOSTUNREACH": 113, "EALREADY": 114,
+               "EINPROGRESS": 115}
 
 
 def linux_errno(error):
@@ -110,6 +115,7 @@ class Description:
         self.host, self.flags, self.path, self.directory = host, flags, path, directory
         self.virtual = virtual  # The /proc node it was opened from, if any.
         self.anon = anon  # An eventfd or epoll the service implements, if any.
+        self.net = None  # A socket's linux_net.Socket, if any.
         self.refs = refs
         self.closed = False
         self.watchers = set()  # Wakes of threads waiting for a change.
@@ -143,6 +149,8 @@ class Description:
         if last:
             if self.anon:
                 self.anon.close()
+            if self.net:
+                self.net.close()
             os.close(self.host)
 
     def watch(self, wake):
@@ -605,8 +613,20 @@ class Calls:
     def transfer(self, description, events, operation, nonblocking=False):
         """Runs a read or write, waiting for the descriptor while the guest's
         description is blocking. Pipes the service creates are nonblocking on
-        the host; inherited ones are polled first. A signal ends the wait."""
+        the host; inherited ones are polled first. A signal ends the wait, and
+        so does a socket's SO_RCVTIMEO or SO_SNDTIMEO, with EAGAIN."""
         nonblocking = nonblocking or description.flags & O_NONBLOCK
+        timeout = description.net.timeout(events) if description.net else None
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def wait(poller):
+            remaining = None if deadline is None else max(0, (deadline - time.monotonic()) * 1000)
+            results = block(self.call, poller, remaining)
+            if results is None:
+                return -ERESTARTSYS
+            if not results and deadline is not None and time.monotonic() >= deadline:
+                return -EAGAIN
+            return 0
         while True:
             if description.special:
                 poller = select.poll()
@@ -615,8 +635,9 @@ class Calls:
                     if nonblocking:
                         description.rearm()
                         return -EAGAIN
-                    if block(self.call, poller, None) is None:
-                        return -ERESTARTSYS
+                    ended = wait(poller)
+                    if ended:
+                        return ended
                     continue
             try:
                 return operation()
@@ -626,8 +647,9 @@ class Calls:
                     return -EAGAIN
                 poller = select.poll()
                 poller.register(description.host, events)
-                if block(self.call, poller, None) is None:
-                    return -ERESTARTSYS
+                ended = wait(poller)
+                if ended:
+                    return ended
             except OSError as error:
                 return -linux_errno(error)
 

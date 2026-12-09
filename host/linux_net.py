@@ -1,50 +1,344 @@
-"""Sockets, backed by host sockets. So far only connected AF_UNIX pairs
-from socketpair, which event loops use to wake themselves and to talk to
-child processes. Host ends are nonblocking, as pipes are, so a wait can be
-interrupted (see linux_files.Calls.transfer)."""
+"""Sockets, backed by host sockets: AF_UNIX, AF_INET, and AF_INET6 streams
+and datagrams. The service translates Linux socket addresses, flags, and
+options to the host's and back, resolves Unix socket paths inside the root,
+and passes descriptors over Unix sockets itself. Host sockets are
+nonblocking, as pipes are, so a wait can be interrupted (see
+linux_files.Calls.transfer)."""
+import array
+import hashlib
 import os
+import secrets
 import select
+import shutil
 import socket
 import stat
 import struct
+import tempfile
+import threading
+import time
 
 import linux_files
-from linux_files import EBADF, EFAULT, EINVAL, O_CLOEXEC, O_NONBLOCK, O_RDWR, Description, described
+import linux_proc
+from linux_files import (EBADF, EFAULT, EINVAL, EAGAIN, EACCES, ENAMETOOLONG, O_CLOEXEC, O_NONBLOCK, O_RDWR,
+                         Description, described)
 
-ENOTSOCK, ENOPROTOOPT, EPROTONOSUPPORT, ESOCKTNOSUPPORT, EAFNOSUPPORT = 88, 92, 93, 94, 97
-AF_UNIX = 1
-SOCK_TYPES = {1: socket.SOCK_STREAM, 2: socket.SOCK_DGRAM, 5: socket.SOCK_SEQPACKET}
+EINTR, ENOTSOCK, ENOPROTOOPT = 4, 88, 92
+EPROTONOSUPPORT, ESOCKTNOSUPPORT, EOPNOTSUPP, EAFNOSUPPORT = 93, 94, 95, 97
+EADDRINUSE, ECONNREFUSED, EINPROGRESS = 98, 111, 115
+AF_UNSPEC, AF_UNIX, AF_INET, AF_INET6 = 0, 1, 2, 10
+HOST_FAMILIES = {AF_UNIX: socket.AF_UNIX, AF_INET: socket.AF_INET, AF_INET6: socket.AF_INET6}
+LINUX_FAMILIES = {host: linux for linux, host in HOST_FAMILIES.items()}
+SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET = 1, 2, 5
+HOST_TYPES = {SOCK_STREAM: socket.SOCK_STREAM, SOCK_DGRAM: socket.SOCK_DGRAM, SOCK_SEQPACKET: socket.SOCK_SEQPACKET}
 SOCK_NONBLOCK, SOCK_CLOEXEC = O_NONBLOCK, O_CLOEXEC
-# Linux MSG_ flags this layer handles. MSG_PEEK and MSG_OOB match macOS.
-MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_DONTWAIT, MSG_WAITALL, MSG_NOSIGNAL = 1, 2, 0x20, 0x40, 0x100, 0x4000
-SENDS = MSG_DONTWAIT | MSG_NOSIGNAL
-RECEIVES = MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC | MSG_WAITALL
-SOL_SOCKET = 1
-SO_TYPE, SO_ERROR, SO_SNDBUF, SO_RCVBUF, SO_PROTOCOL, SO_DOMAIN = 3, 4, 7, 8, 38, 39
-HOST_OPTIONS = {SO_TYPE: socket.SO_TYPE, SO_ERROR: socket.SO_ERROR,
-                SO_SNDBUF: socket.SO_SNDBUF, SO_RCVBUF: socket.SO_RCVBUF}
+IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IPPROTO_IPV6 = 0, 6, 17, 41
+SOCKADDR_MAX = 128  # sizeof(struct sockaddr_storage)
+UNIX_PATH_MAX = 108
+HOST_UNIX_PATH_MAX = 103  # macOS's sun_path holds 104 bytes with the NUL.
+
+# Linux MSG_ flags. MSG_OOB, MSG_PEEK, and MSG_DONTROUTE match macOS.
+MSG_OOB, MSG_PEEK, MSG_DONTROUTE, MSG_CTRUNC, MSG_TRUNC = 1, 2, 4, 8, 0x20
+MSG_DONTWAIT, MSG_EOR, MSG_WAITALL, MSG_CONFIRM = 0x40, 0x80, 0x100, 0x800
+MSG_ERRQUEUE, MSG_NOSIGNAL, MSG_MORE, MSG_CMSG_CLOEXEC = 0x2000, 0x4000, 0x8000, 0x40000000
+SENDS = MSG_OOB | MSG_DONTROUTE | MSG_DONTWAIT | MSG_EOR | MSG_CONFIRM | MSG_NOSIGNAL | MSG_MORE
+RECEIVES = MSG_OOB | MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL | MSG_ERRQUEUE | MSG_CMSG_CLOEXEC
+HOST_MSG_EOR, HOST_MSG_TRUNC, HOST_MSG_CTRUNC = 0x8, 0x10, 0x20
+
+SOL_SOCKET, SCM_RIGHTS, SCM_CREDENTIALS = 1, 1, 2
+SCM_MAX_FD = 253
+SO_TYPE, SO_ERROR, SO_SNDBUF, SO_RCVBUF, SO_LINGER = 3, 4, 7, 8, 13
+SO_RCVTIMEO, SO_SNDTIMEO, SO_SNDBUFFORCE, SO_RCVBUFFORCE = 20, 21, 32, 33
+SO_ACCEPTCONN, SO_PROTOCOL, SO_DOMAIN = 30, 38, 39
+HOST_SO_NREAD, HOST_SO_LINGER_SEC = 0x1020, 0x1080
+# (Linux level, option) -> (host level, option) for int options the host has.
+HOST_OPTIONS = {
+    (SOL_SOCKET, 1): (socket.SOL_SOCKET, socket.SO_DEBUG),
+    (SOL_SOCKET, 2): (socket.SOL_SOCKET, socket.SO_REUSEADDR),
+    (SOL_SOCKET, 5): (socket.SOL_SOCKET, socket.SO_DONTROUTE),
+    (SOL_SOCKET, 6): (socket.SOL_SOCKET, socket.SO_BROADCAST),
+    (SOL_SOCKET, SO_SNDBUF): (socket.SOL_SOCKET, socket.SO_SNDBUF),
+    (SOL_SOCKET, SO_RCVBUF): (socket.SOL_SOCKET, socket.SO_RCVBUF),
+    (SOL_SOCKET, SO_SNDBUFFORCE): (socket.SOL_SOCKET, socket.SO_SNDBUF),
+    (SOL_SOCKET, SO_RCVBUFFORCE): (socket.SOL_SOCKET, socket.SO_RCVBUF),
+    (SOL_SOCKET, 9): (socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+    (SOL_SOCKET, 10): (socket.SOL_SOCKET, socket.SO_OOBINLINE),
+    (SOL_SOCKET, 15): (socket.SOL_SOCKET, socket.SO_REUSEPORT),
+    (SOL_SOCKET, 18): (socket.SOL_SOCKET, socket.SO_RCVLOWAT),
+    (SOL_SOCKET, 19): (socket.SOL_SOCKET, socket.SO_SNDLOWAT),
+    (IPPROTO_TCP, 1): (IPPROTO_TCP, socket.TCP_NODELAY),
+    (IPPROTO_TCP, 2): (IPPROTO_TCP, socket.TCP_MAXSEG),
+    (IPPROTO_TCP, 4): (IPPROTO_TCP, socket.TCP_KEEPALIVE),  # TCP_KEEPIDLE
+    (IPPROTO_TCP, 5): (IPPROTO_TCP, socket.TCP_KEEPINTVL),
+    (IPPROTO_TCP, 6): (IPPROTO_TCP, socket.TCP_KEEPCNT),
+    (IPPROTO_IP, 1): (IPPROTO_IP, socket.IP_TOS),
+    (IPPROTO_IP, 2): (IPPROTO_IP, socket.IP_TTL),
+    (IPPROTO_IP, 33): (IPPROTO_IP, socket.IP_MULTICAST_TTL),
+    (IPPROTO_IP, 34): (IPPROTO_IP, socket.IP_MULTICAST_LOOP),
+    (IPPROTO_IPV6, 16): (IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS),
+    (IPPROTO_IPV6, 18): (IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS),
+    (IPPROTO_IPV6, 19): (IPPROTO_IPV6, socket.IPV6_MULTICAST_LOOP),
+    (IPPROTO_IPV6, 26): (IPPROTO_IPV6, socket.IPV6_V6ONLY),
+    (IPPROTO_IPV6, 67): (IPPROTO_IPV6, socket.IPV6_TCLASS),
+}
+# Int options the host lacks or that change nothing here. setsockopt keeps
+# the value and getsockopt reads it back.
+KEPT_OPTIONS = {
+    (SOL_SOCKET, 12),  # SO_PRIORITY
+    (SOL_SOCKET, 16),  # SO_PASSCRED
+    (SOL_SOCKET, 29),  # SO_TIMESTAMP
+    (SOL_SOCKET, 36),  # SO_MARK
+    (IPPROTO_TCP, 3), (IPPROTO_TCP, 9), (IPPROTO_TCP, 12), (IPPROTO_TCP, 18),  # CORK, DEFER_ACCEPT, QUICKACK, USER_TIMEOUT
+    (IPPROTO_IP, 8), (IPPROTO_IP, 10), (IPPROTO_IP, 11), (IPPROTO_IP, 13),  # PKTINFO, MTU_DISCOVER, RECVERR, RECVTOS
+    (IPPROTO_IP, 15),  # IP_FREEBIND
+    (IPPROTO_IPV6, 23), (IPPROTO_IPV6, 25), (IPPROTO_IPV6, 49),  # MTU_DISCOVER, RECVERR, RECVPKTINFO
+}
+TIMEVAL = struct.Struct("<qq")
+LINGER = struct.Struct("<ii")
+MSGHDR = struct.Struct("<QI4xQQQQi4x")  # name, namelen, iov, iovlen, control, controllen, flags
+CMSGHDR = struct.Struct("<Qii")  # len, level, type
+
+
+class Socket:
+    """What the service knows about a socket beyond its host descriptor."""
+
+    def __init__(self, domain, kind, protocol):
+        self.domain, self.kind, self.protocol = domain, kind, protocol
+        self.name = None  # The Linux address a Unix socket was bound to.
+        self.peer = None  # The Linux address a Unix socket connected to.
+        self.abstract = None  # Host path behind an abstract name, removed on close.
+        self.timeouts = {select.POLLIN: None, select.POLLOUT: None}  # Seconds, from SO_RCVTIMEO and SO_SNDTIMEO.
+        self.kept = {}
+        self.listening = False  # The host cannot say, for SO_ACCEPTCONN.
+
+    def timeout(self, events):
+        return self.timeouts[select.POLLIN if events & select.POLLIN else select.POLLOUT]
+
+    def close(self):
+        if self.abstract:
+            with abstract_lock:
+                abstract_names.pop(self.abstract, None)
+            try:
+                os.unlink(self.abstract)
+            except OSError:
+                pass
+
+
+def info(description):
+    """The description's Socket, or None if it is not a socket. A host
+    socket the runner passed in gets one on first use."""
+    if description.net:
+        return description.net
+    try:
+        if not stat.S_ISSOCK(os.fstat(description.host).st_mode):
+            return None
+        with socket.socket(fileno=os.dup(description.host)) as sock:
+            family, kind = LINUX_FAMILIES.get(sock.family, AF_UNSPEC), sock.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+    except OSError:
+        return None
+    description.net = Socket(family, kind, 0)
+    return description.net
+
+
+def checked(description):
+    """(Socket, 0), or (None, negative errno)."""
+    if description is None:
+        return None, -EBADF
+    net = info(description)
+    return (net, 0) if net else (None, -ENOTSOCK)
+
+
+def on_socket(host, action):
+    """action(socket) on a host descriptor the caller still owns."""
+    sock = socket.socket(fileno=host)
+    try:
+        return action(sock)
+    finally:
+        sock.detach()
+
+
+def failed(error):
+    return -linux_files.linux_errno(error)
+
+
+# Abstract Unix names live as sockets in a private host directory.
+abstract_lock = threading.Lock()
+abstract_names = {}  # Host path -> Linux name, without the leading NUL.
+abstract_directory = None
+
+
+def abstract_path(name):
+    global abstract_directory
+    with abstract_lock:
+        if abstract_directory is None:
+            remove_stale_directories()
+            # In /tmp, as $TMPDIR is too long for a Unix socket path.
+            abstract_directory = tempfile.mkdtemp(prefix=f"nano-abstract-{os.getpid()}-", dir="/tmp")
+    return os.path.join(abstract_directory, hashlib.sha256(name).hexdigest()[:24])
+
+
+def remove_stale_directories():
+    """Removes the abstract directories of services that have ended."""
+    for entry in os.listdir("/tmp"):
+        parts = entry.split("-")
+        if entry.startswith("nano-abstract-") and len(parts) == 4 and parts[2].isdigit():
+            try:
+                os.kill(int(parts[2]), 0)
+            except ProcessLookupError:
+                shutil.rmtree(os.path.join("/tmp", entry), True)
+            except OSError:
+                pass
+
+
+def cleanup():
+    """Removes this service's abstract names, before it exits."""
+    if abstract_directory:
+        shutil.rmtree(abstract_directory, True)
+
+
+def read_address(calls, address, length):
+    if length > SOCKADDR_MAX or length < 2:
+        return -EINVAL
+    raw = linux_files.memory.read(calls.root, address, length)
+    return -EFAULT if raw is None else raw
+
+
+def unix_target(calls, raw, binding):
+    """(host path, abstract name or None) for a Linux sockaddr_un, or a negative errno."""
+    path = raw[2:UNIX_PATH_MAX + 2]
+    if path[:1] == b"\0":
+        return abstract_path(path[1:]), path[1:]
+    path = path.split(b"\0", 1)[0]
+    if not path:
+        return -EINVAL
+    resolved = linux_files.walk(calls.files.cwd, os.fsdecode(path), not binding)
+    if isinstance(resolved, int):
+        return resolved
+    parts, _ = resolved
+    if linux_proc.inside(parts) or linux_files.device(parts):
+        return -EACCES if binding else -ECONNREFUSED
+    host = linux_files.host_path(parts)
+    if len(os.fsencode(host)) > HOST_UNIX_PATH_MAX:
+        return -ENAMETOOLONG
+    return host, None
+
+
+def host_address(calls, net, raw, binding=False):
+    """The host address for a Linux one, as Python's socket module takes it,
+    or a negative errno. A Unix address also gives its abstract name."""
+    family = struct.unpack_from("<H", raw)[0]
+    if family != net.domain:
+        return -EAFNOSUPPORT if net.domain != AF_UNIX else -EINVAL
+    if family == AF_INET:
+        if len(raw) < 16:
+            return -EINVAL
+        port, = struct.unpack_from(">H", raw, 2)
+        return (socket.inet_ntop(socket.AF_INET, raw[4:8]), port), None
+    if family == AF_INET6:
+        if len(raw) < 24:
+            return -EINVAL
+        port, flow = struct.unpack_from(">HI", raw, 2)
+        scope = struct.unpack_from("<I", raw, 24)[0] if len(raw) >= 28 else 0
+        return (socket.inet_ntop(socket.AF_INET6, raw[8:24]), port, flow, scope), None
+    return unix_target(calls, raw, binding)
+
+
+def unix_address(name):
+    """Linux's sockaddr_un for a path (bytes) or abstract name (b"\\0" + name)."""
+    if not name:
+        return struct.pack("<H", AF_UNIX)
+    return struct.pack("<H", AF_UNIX) + name + (b"" if name[:1] == b"\0" else b"\0")
+
+
+def linux_address(family, address):
+    """Linux's sockaddr for an address Python's socket module returned."""
+    if family == socket.AF_INET:
+        return struct.pack("<H", AF_INET) + struct.pack(">H", address[1]) + \
+            socket.inet_pton(socket.AF_INET, address[0]) + bytes(8)
+    if family == socket.AF_INET6:
+        host = address[0].split("%", 1)[0]
+        return struct.pack("<H", AF_INET6) + struct.pack(">HI", address[1], address[2]) + \
+            socket.inet_pton(socket.AF_INET6, host) + struct.pack("<I", address[3])
+    if isinstance(address, bytes):
+        address = os.fsdecode(address)
+    if not address:
+        return unix_address(b"")
+    with abstract_lock:
+        name = abstract_names.get(address)
+    if name is not None:
+        return unix_address(b"\0" + name)
+    root = linux_files.root
+    if root and address.startswith(root + "/"):
+        return unix_address(os.fsencode(address[len(root):]))
+    return unix_address(b"")
+
+
+def put_address(calls, address, length_address, data):
+    """Writes a Linux sockaddr where the guest asked for one, truncated to its
+    buffer, with the full length, as Linux does."""
+    if not address or not length_address:
+        return 0
+    raw = linux_files.memory.read(calls.root, length_address, 4)
+    if raw is None:
+        return -EFAULT
+    room = struct.unpack("<i", raw)[0]
+    if room < 0:
+        return -EINVAL
+    if not linux_files.memory.write(calls.root, address, data[:room]) or \
+            not linux_files.memory.write(calls.root, length_address, struct.pack("<I", len(data))):
+        return -EFAULT
+    return 0
+
+
+def new_socket(calls, host, net, flags):
+    host.setblocking(False)
+    description = Description(host.detach(), O_RDWR | flags & SOCK_NONBLOCK, None, False)
+    description.net = net
+    return calls.files.install(description, bool(flags & SOCK_CLOEXEC))
+
+
+def kind_and_flags(kind):
+    flags = kind & (SOCK_NONBLOCK | SOCK_CLOEXEC)
+    if kind & ~0xF & ~flags:
+        return None, None
+    return kind & 0xF, flags
+
+
+def socket_call(calls, domain, kind, protocol):
+    kind, flags = kind_and_flags(kind)
+    if kind is None:
+        return -EINVAL
+    if domain not in HOST_FAMILIES:
+        return -EAFNOSUPPORT
+    if kind not in HOST_TYPES or domain != AF_UNIX and kind == SOCK_SEQPACKET:
+        return -ESOCKTNOSUPPORT
+    allowed = {AF_UNIX: (0, AF_UNIX)}.get(domain) or {SOCK_STREAM: (0, IPPROTO_TCP), SOCK_DGRAM: (0, IPPROTO_UDP)}[kind]
+    if protocol not in allowed:
+        return -EPROTONOSUPPORT
+    try:
+        host = socket.socket(HOST_FAMILIES[domain], HOST_TYPES[kind], 0)
+    except OSError as error:
+        return failed(error)
+    standard = 0 if domain == AF_UNIX else IPPROTO_TCP if kind == SOCK_STREAM else IPPROTO_UDP
+    return new_socket(calls, host, Socket(domain, kind, standard), flags)
 
 
 def socketpair(calls, domain, kind, protocol, address):
     if domain != AF_UNIX:
         return -EAFNOSUPPORT
-    if kind & ~0xF & ~(SOCK_NONBLOCK | SOCK_CLOEXEC):
+    kind, flags = kind_and_flags(kind)
+    if kind is None:
         return -EINVAL
-    host_kind = SOCK_TYPES.get(kind & 0xF)
-    if host_kind is None:
+    if kind not in HOST_TYPES:
         return -ESOCKTNOSUPPORT
-    if protocol:
+    if protocol not in (0, AF_UNIX):
         return -EPROTONOSUPPORT
     try:
-        ends = socket.socketpair(socket.AF_UNIX, host_kind)
+        ends = socket.socketpair(socket.AF_UNIX, HOST_TYPES[kind])
     except OSError as error:
-        return -linux_files.linux_errno(error)
-    status, cloexec = kind & SOCK_NONBLOCK, bool(kind & SOCK_CLOEXEC)
+        return failed(error)
     fds = []
     for end in ends:
-        end.setblocking(False)
-        description = Description(end.detach(), O_RDWR | status, None, False)
-        fd = calls.files.install(description, cloexec)
+        fd = new_socket(calls, end, Socket(AF_UNIX, kind, 0), flags)
         if fd < 0:
             for installed in fds:
                 calls.files.close(installed)
@@ -57,157 +351,637 @@ def socketpair(calls, domain, kind, protocol, address):
     return 0
 
 
-def checked(description):
-    if description is None:
-        return -EBADF
-    try:
-        if not stat.S_ISSOCK(os.fstat(description.host).st_mode):
-            return -ENOTSOCK
-    except OSError:
-        return -EBADF
+def bind(calls, fd, address, length):
+    raw = read_address(calls, address, length)
+    if isinstance(raw, int):
+        return raw
+    with described(calls.files, fd) as description:
+        net, denied = checked(description)
+        if denied:
+            return denied
+        if net.domain == AF_UNIX and len(raw) == 2:
+            return autobind(description, net)
+        target = host_address(calls, net, raw, binding=True)
+        if isinstance(target, int):
+            return target
+        where, abstract = target
+        if net.domain == AF_UNIX and net.name is not None:
+            return -EINVAL
+        try:
+            if abstract is not None:
+                return bind_abstract(description, net, abstract, where)
+            on_socket(description.host, lambda s: s.bind(where))
+        except OSError as error:
+            return failed(error)
+        if net.domain == AF_UNIX:
+            net.name = raw[2:UNIX_PATH_MAX + 2].split(b"\0", 1)[0]
+        return 0
+
+
+def bind_abstract(description, net, name, where):
+    """Binds to an abstract name's host path. A leftover socket nothing
+    listens on, from a service that ended uncleanly, is replaced."""
+    with abstract_lock:
+        if where in abstract_names:
+            return -EADDRINUSE
+        if os.path.lexists(where):
+            os.unlink(where)
+        on_socket(description.host, lambda s: s.bind(where))
+        abstract_names[where] = name
+    net.name, net.abstract = b"\0" + name, where
     return 0
 
 
-def on_socket(host, action):
-    """action(socket) on a host descriptor the caller still owns."""
-    sock = socket.socket(fileno=host)
-    try:
-        return action(sock)
-    finally:
-        sock.detach()
+def autobind(description, net):
+    """Linux names a Unix socket bound to an empty address: five hex digits
+    in the abstract namespace."""
+    if net.name is not None:
+        return -EINVAL
+    for _ in range(64):
+        name = secrets.token_hex(3)[:5].encode()
+        try:
+            if bind_abstract(description, net, name, abstract_path(name)) == 0:
+                return 0
+        except OSError as error:
+            return failed(error)
+    return -EADDRINUSE
 
 
-def sendto(calls, fd, buffer, length, flags, address, address_length):
-    """The address is ignored: every socket here is connected."""
+def listen(calls, fd, backlog):
+    with described(calls.files, fd) as description:
+        net, denied = checked(description)
+        if denied:
+            return denied
+        if net.kind == SOCK_DGRAM:
+            return -EOPNOTSUPP
+        try:
+            on_socket(description.host, lambda s: s.listen(max(0, min(linux_files.signed(backlog, 32), 4096))))
+        except OSError as error:
+            return failed(error)
+        net.listening = True
+        description.notify()
+        return 0
+
+
+def accept4(calls, fd, address, length_address, flags=0):
+    if flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC):
+        return -EINVAL
+    with described(calls.files, fd) as description:
+        net, denied = checked(description)
+        if denied:
+            return denied
+        if net.kind == SOCK_DGRAM:
+            return -EOPNOTSUPP
+        accepted = calls.transfer(description, select.POLLIN,
+                                  lambda: on_socket(description.host, lambda s: s._accept()))
+        if isinstance(accepted, int):
+            return accepted
+        host, peer = accepted
+        child = Socket(net.domain, net.kind, net.protocol)
+        child.name = net.name
+        family = HOST_FAMILIES[net.domain]
+        fd = new_socket(calls, socket.socket(family, HOST_TYPES[net.kind], 0, host), child, flags)
+        if fd < 0:
+            return fd
+    if address and length_address and put_address(calls, address, length_address, linux_address(family, peer)):
+        calls.files.close(fd)
+        return -EFAULT
+    return fd
+
+
+def accept(calls, fd, address, length_address):
+    return accept4(calls, fd, address, length_address)
+
+
+def connect(calls, fd, address, length):
+    raw = read_address(calls, address, length)
+    if isinstance(raw, int):
+        return raw
+    with described(calls.files, fd) as description:
+        net, denied = checked(description)
+        if denied:
+            return denied
+        target = host_address(calls, net, raw)
+        if isinstance(target, int):
+            return target
+        where, _ = target
+        try:
+            on_socket(description.host, lambda s: s.connect(where))
+        except BlockingIOError:
+            if description.flags & O_NONBLOCK:
+                description.rearm()
+                return -EINPROGRESS
+            done = finish_connect(calls, description, net)
+            if done:
+                return done
+        except OSError as error:
+            return failed(error)
+        if net.domain == AF_UNIX:
+            net.peer = raw[2:UNIX_PATH_MAX + 2]
+            if net.peer[:1] != b"\0":
+                net.peer = net.peer.split(b"\0", 1)[0]
+        description.notify()
+        return 0
+
+
+def finish_connect(calls, description, net):
+    """Waits for a blocking connect the host started: 0 or a negative errno.
+    A signal ends the wait with EINTR, and SO_SNDTIMEO with EINPROGRESS."""
+    timeout = net.timeout(select.POLLOUT)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        poller = select.poll()
+        poller.register(description.host, select.POLLOUT)
+        remaining = None if deadline is None else max(0, (deadline - time.monotonic()) * 1000)
+        results = linux_files.block(calls.call, poller, remaining)
+        if results is None:
+            return -EINTR
+        if results:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            return -EINPROGRESS
+    error = on_socket(description.host, lambda s: s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
+    return failed(OSError(error, "")) if error else 0
+
+
+def host_send_flags(flags):
+    return flags & (MSG_OOB | MSG_DONTROUTE) | (HOST_MSG_EOR if flags & MSG_EOR else 0)
+
+
+def linux_message_flags(flags):
+    return flags & MSG_OOB | (MSG_EOR if flags & HOST_MSG_EOR else 0) | \
+        (MSG_TRUNC if flags & HOST_MSG_TRUNC else 0) | (MSG_CTRUNC if flags & HOST_MSG_CTRUNC else 0)
+
+
+def send(calls, fd, pieces, flags, address=0, address_length=0, rights=()):
+    """Sends gathered pieces, with an optional destination and descriptions
+    to pass. Returns the count sent or a negative errno."""
     if flags & ~SENDS:
         return -EINVAL
     with described(calls.files, fd) as description:
-        denied = checked(description) or calls.writable(description)
+        net, denied = checked(description)
+        denied = denied or calls.writable(description)
         if denied:
             return denied
-        data = calls.gather([(buffer, length)])
-        if isinstance(data, int) or not data:
-            return data or 0
-        return calls.transfer(description, select.POLLOUT,
-                              lambda: on_socket(description.host, lambda s: s.send(data)),
-                              flags & MSG_DONTWAIT)
+        where = None
+        if address:
+            raw = read_address(calls, address, address_length)
+            if isinstance(raw, int):
+                return raw
+            target = host_address(calls, net, raw)
+            if isinstance(target, int):
+                return target
+            where = target[0]
+        data = calls.gather(pieces)
+        if isinstance(data, int):
+            return data
+        if not data and not rights and net.kind == SOCK_STREAM:
+            return 0
+        try:
+            tokens = in_flight(rights) if rights else []
+        except OSError as error:
+            return failed(error)
+        ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", tokens))] if tokens else []
+        host_flags = host_send_flags(flags)
+
+        def operation():
+            return on_socket(description.host, lambda s: s.sendmsg([data], ancillary, host_flags, where)
+                             if where is not None or ancillary else s.send(data, host_flags))
+        try:
+            result = calls.transfer(description, select.POLLOUT, operation, flags & MSG_DONTWAIT)
+        finally:
+            for token in tokens:
+                os.close(token)
+        if isinstance(result, int) and result < 0 and tokens:
+            discard_tokens(tokens)
+        return result
 
 
-def recvfrom(calls, fd, buffer, length, flags, address, address_length):
+def receive(calls, fd, pieces, flags):
+    """(data, real length, host message flags, host address, received
+    descriptions, Socket) or a negative errno."""
     if flags & ~RECEIVES:
         return -EINVAL
     with described(calls.files, fd) as description:
-        denied = checked(description) or calls.readable(description)
+        net, denied = checked(description)
+        denied = denied or calls.readable(description)
         if denied:
             return denied
-        length = min(length, linux_files.IO_LIMIT)
-        if length and not linux_files.memory.writable(calls.root, [(buffer, length)], length):
+        if flags & MSG_ERRQUEUE:
+            return -EAGAIN
+        total = min(sum(length for _, length in pieces), linux_files.IO_LIMIT)
+        if total and not linux_files.memory.writable(calls.root, pieces, total):
             return -EFAULT
-        host_flags = socket.MSG_PEEK if flags & MSG_PEEK else 0
-        data = calls.transfer(description, select.POLLIN,
-                              lambda: on_socket(description.host, lambda s: s.recv(length, host_flags)),
-                              flags & MSG_DONTWAIT)
-        if isinstance(data, int):
-            return data
-    if not linux_files.memory.write(calls.root, buffer, data):
+        host_flags = flags & (MSG_OOB | MSG_PEEK)
+        space = socket.CMSG_SPACE(4 * SCM_MAX_FD) if net.domain == AF_UNIX else 0
+        datagrams = net.kind != SOCK_STREAM
+
+        def operation():
+            def act(s):
+                size = s.getsockopt(socket.SOL_SOCKET, HOST_SO_NREAD) if datagrams and flags & MSG_TRUNC else 0
+                return (*s.recvmsg(total, space, host_flags), size)
+            return on_socket(description.host, act)
+        result = calls.transfer(description, select.POLLIN, operation, flags & MSG_DONTWAIT)
+        if isinstance(result, int):
+            return result
+        data, ancillary, message_flags, address, size = result
+        received = received_rights(ancillary)
+        # MSG_WAITALL on a stream reads until the buffer fills, the stream
+        # ends, or something interrupts it.
+        while flags & MSG_WAITALL and not datagrams and data and len(data) < total and not flags & MSG_PEEK:
+            more = calls.transfer(description, select.POLLIN, lambda: on_socket(
+                description.host, lambda s: s.recv(total - len(data))))
+            if isinstance(more, int) or not more:
+                break
+            data += more
+        family = HOST_FAMILIES.get(net.domain)
+        return data, max(size, len(data)), message_flags, (family, address), received, net
+
+
+def scatter(calls, pieces, data):
+    offset = 0
+    for address, length in pieces:
+        if offset >= len(data):
+            break
+        chunk = data[offset:offset + length]
+        if not linux_files.memory.write(calls.root, address, chunk):
+            return -EFAULT
+        offset += len(chunk)
+    return 0
+
+
+def peer_address(net, family, address):
+    """Linux's sockaddr for where a message came from, or None when Linux
+    reports none: a stream socket's peer, which recvfrom leaves alone."""
+    if net.kind == SOCK_STREAM and net.domain != AF_UNIX:
+        return None
+    if net.domain == AF_UNIX and not address:
+        return unix_address(net.peer or b"")
+    return None if address is None else linux_address(family, address)
+
+
+def sendto(calls, fd, buffer, length, flags, address, address_length):
+    return send(calls, fd, [(buffer, length)], flags, address, address_length)
+
+
+def recvfrom(calls, fd, buffer, length, flags, address, length_address):
+    if flags & MSG_CMSG_CLOEXEC:
+        return -EINVAL
+    pieces = [(buffer, min(length, linux_files.IO_LIMIT))]
+    result = receive(calls, fd, pieces, flags)
+    if isinstance(result, int):
+        return result
+    data, real, _, (family, source), received, net = result
+    for description in received:
+        description.put()
+    if scatter(calls, pieces, data):
         return -EFAULT
-    if address and address_length:
-        # The peer of a socketpair end is unnamed: just the family.
-        if not linux_files.memory.write(calls.root, address, struct.pack("<H", AF_UNIX)) or \
-                not linux_files.memory.write(calls.root, address_length, struct.pack("<I", 2)):
+    peer = peer_address(net, family, source)
+    if peer is not None and put_address(calls, address, length_address, peer):
+        return -EFAULT
+    return real if flags & MSG_TRUNC else len(data)
+
+
+def sendmsg(calls, fd, header, flags):
+    raw = linux_files.memory.read(calls.root, header, MSGHDR.size)
+    if raw is None:
+        return -EFAULT
+    name, name_length, iov, iov_count, control, control_length, _ = MSGHDR.unpack(raw)
+    pieces = calls.iovecs(iov, iov_count)
+    if isinstance(pieces, int):
+        return pieces
+    rights = control_rights(calls, control, control_length)
+    if isinstance(rights, int):
+        return rights
+    try:
+        return send(calls, fd, pieces, flags, name, name_length, rights)
+    finally:
+        for description in rights:
+            description.put()
+
+
+def control_rights(calls, control, length):
+    """The descriptions an SCM_RIGHTS message passes, each with a reference
+    the caller puts, or a negative errno. SCM_CREDENTIALS is ignored."""
+    if not control or not length:
+        return []
+    if length > 1 << 16:
+        return -EINVAL
+    raw = linux_files.memory.read(calls.root, control, length)
+    if raw is None:
+        return -EFAULT
+    rights, offset = [], 0
+    try:
+        while offset + CMSGHDR.size <= len(raw):
+            size, level, kind = CMSGHDR.unpack_from(raw, offset)
+            if size < CMSGHDR.size or offset + size > len(raw):
+                raise ValueError
+            if level == SOL_SOCKET and kind == SCM_RIGHTS:
+                body = raw[offset + CMSGHDR.size:offset + size]
+                for fd in struct.unpack(f"<{len(body) // 4}i", body[:len(body) // 4 * 4]):
+                    description = calls.files.get(fd)
+                    if description is None:
+                        raise LookupError
+                    rights.append(description)
+                if len(rights) > SCM_MAX_FD:
+                    raise ValueError
+            elif not (level == SOL_SOCKET and kind == SCM_CREDENTIALS):
+                raise ValueError
+            offset += size + 7 & ~7
+    except (ValueError, LookupError) as error:
+        for description in rights:
+            description.put()
+        return -EBADF if isinstance(error, LookupError) else -EINVAL
+    return rights
+
+
+# Descriptions in flight over Unix sockets. Each travels as the read end of
+# a fresh host pipe, which the host kernel queues with the data; the
+# receiver looks the pipe up here to find the description. Once a message
+# carrying a pipe is dropped unread, its write end hangs up, and the next
+# send lets the description go.
+flight_lock = threading.Lock()
+flights = {}  # Pipe (device, inode) -> (description, write end)
+
+
+def in_flight(rights):
+    """Host descriptors that stand for the descriptions, which each take a
+    reference. The caller closes the descriptors once they are sent."""
+    sweep()
+    tokens = []
+    try:
+        for description in rights:
+            reader, writer = os.pipe()
+            tokens.append(reader)
+            info = os.fstat(reader)
+            with flight_lock:
+                flights[(info.st_dev, info.st_ino)] = (description.get(), writer)
+    except OSError:
+        discard_tokens(tokens)
+        for token in tokens:
+            os.close(token)
+        raise
+    return tokens
+
+
+def discard_tokens(tokens):
+    """Drops the flights of tokens that were never sent. The caller still
+    has them open."""
+    for token in tokens:
+        info = os.fstat(token)
+        with flight_lock:
+            entry = flights.pop((info.st_dev, info.st_ino), None)
+        if entry:
+            entry[0].put()
+            os.close(entry[1])
+
+
+def sweep():
+    with flight_lock:
+        entries = list(flights.items())
+    if not entries:
+        return
+    poller = select.poll()
+    for _, (_, writer) in entries:
+        poller.register(writer, 0)
+    hung = {fd for fd, events in poller.poll(0) if events & (select.POLLHUP | select.POLLERR)}
+    for key, (description, writer) in entries:
+        if writer in hung:
+            with flight_lock:
+                if flights.pop(key, None) is None:
+                    continue
+            os.close(writer)
+            description.put()
+
+
+def received_rights(ancillary):
+    """Descriptions for the host descriptors an SCM_RIGHTS message brought."""
+    received = []
+    for level, kind, data in ancillary:
+        if level != socket.SOL_SOCKET or kind != socket.SCM_RIGHTS:
+            continue
+        for host in struct.unpack(f"{len(data) // 4}i", data[:len(data) // 4 * 4]):
+            info = os.fstat(host)
+            with flight_lock:
+                entry = flights.pop((info.st_dev, info.st_ino), None)
+            if entry:
+                os.close(host)
+                os.close(entry[1])
+                received.append(entry[0])
+            else:
+                os.set_blocking(host, False)
+                received.append(Description(host, O_RDWR, None, False))
+    return received
+
+
+def recvmsg(calls, fd, header, flags):
+    raw = linux_files.memory.read(calls.root, header, MSGHDR.size)
+    if raw is None:
+        return -EFAULT
+    name, name_length, iov, iov_count, control, control_length, _ = MSGHDR.unpack(raw)
+    pieces = calls.iovecs(iov, iov_count)
+    if isinstance(pieces, int):
+        return pieces
+    result = receive(calls, fd, pieces, flags)
+    if isinstance(result, int):
+        return result
+    data, real, message_flags, (family, source), received, net = result
+    out_flags = linux_message_flags(message_flags) & ~MSG_CTRUNC
+    if datagram_truncated(net, real, data):
+        out_flags |= MSG_TRUNC
+    control_bytes = b""
+    if received:
+        room = (control_length - CMSGHDR.size) // 4 if control and control_length >= CMSGHDR.size else 0
+        kept, dropped = received[:max(room, 0)], received[max(room, 0):]
+        for description in dropped:
+            description.put()
+        if dropped:
+            out_flags |= MSG_CTRUNC
+        fds = []
+        for description in kept:
+            installed = calls.files.install(description, bool(flags & MSG_CMSG_CLOEXEC))
+            if installed < 0:
+                out_flags |= MSG_CTRUNC
+                continue
+            fds.append(installed)
+        if fds:
+            control_bytes = CMSGHDR.pack(CMSGHDR.size + 4 * len(fds), SOL_SOCKET, SCM_RIGHTS) + \
+                struct.pack(f"<{len(fds)}i", *fds)
+    if scatter(calls, pieces, data):
+        return -EFAULT
+    peer = peer_address(net, family, source) if name else None
+    written_name = b"" if peer is None else peer[:name_length]
+    if written_name and not linux_files.memory.write(calls.root, name, written_name):
+        return -EFAULT
+    if control_bytes and not linux_files.memory.write(calls.root, control, control_bytes):
+        return -EFAULT
+    update = [(8, struct.pack("<I", 0 if peer is None else len(peer))),
+              (40, struct.pack("<Q", len(control_bytes))), (48, struct.pack("<i", out_flags))]
+    for offset, value in update:
+        if not linux_files.memory.write(calls.root, header + offset, value):
             return -EFAULT
-    return len(data)
+    return real if flags & MSG_TRUNC else len(data)
+
+
+def datagram_truncated(net, real, data):
+    return net.kind != SOCK_STREAM and real > len(data)
 
 
 def shutdown(calls, fd, how):
     if how not in (socket.SHUT_RD, socket.SHUT_WR, socket.SHUT_RDWR):
         return -EINVAL
     with described(calls.files, fd) as description:
-        denied = checked(description)
+        net, denied = checked(description)
         if denied:
             return denied
         try:
             on_socket(description.host, lambda s: s.shutdown(how))
         except OSError as error:
-            return -linux_files.linux_errno(error)
+            return failed(error)
         description.notify()
         return 0
 
 
-def name(calls, fd, address, length_address):
-    """getsockname and getpeername: every socket here is unnamed."""
+def getsockname(calls, fd, address, length_address):
     with described(calls.files, fd) as description:
-        denied = checked(description)
+        net, denied = checked(description)
         if denied:
             return denied
+        if net.domain == AF_UNIX:
+            data = unix_address(net.name or b"")
+        else:
+            try:
+                data = linux_address(HOST_FAMILIES[net.domain], on_socket(description.host, lambda s: s.getsockname()))
+            except OSError as error:
+                return failed(error)
+    return put_address(calls, address, length_address, data) if length_address else -EFAULT
+
+
+def getpeername(calls, fd, address, length_address):
+    with described(calls.files, fd) as description:
+        net, denied = checked(description)
+        if denied:
+            return denied
+        try:
+            peer = on_socket(description.host, lambda s: s.getpeername())
+        except OSError as error:
+            return failed(error)
+        if net.domain == AF_UNIX and net.peer is not None:
+            data = unix_address(net.peer)
+        else:
+            data = linux_address(HOST_FAMILIES.get(net.domain, socket.AF_UNIX), peer)
+    return put_address(calls, address, length_address, data) if length_address else -EFAULT
+
+
+def option_length(calls, length_address):
     raw = linux_files.memory.read(calls.root, length_address, 4)
     if raw is None:
         return -EFAULT
     length = struct.unpack("<i", raw)[0]
-    if length < 0:
-        return -EINVAL
-    family = struct.pack("<H", AF_UNIX)[:length]
-    if not linux_files.memory.write(calls.root, address, family) or \
-            not linux_files.memory.write(calls.root, length_address, struct.pack("<I", 2)):
-        return -EFAULT
-    return 0
+    return -EINVAL if length < 0 else length
 
 
 def setsockopt(calls, fd, level, option, address, length):
+    level, option = linux_files.signed(level, 32), linux_files.signed(option, 32)
     with described(calls.files, fd) as description:
-        denied = checked(description)
+        net, denied = checked(description)
         if denied:
             return denied
-        if level != SOL_SOCKET or option not in (SO_SNDBUF, SO_RCVBUF):
+        key = (level, option)
+        if key in ((SOL_SOCKET, SO_RCVTIMEO), (SOL_SOCKET, SO_SNDTIMEO)):
+            if length < TIMEVAL.size:
+                return -EINVAL
+            raw = linux_files.memory.read(calls.root, address, TIMEVAL.size)
+            if raw is None:
+                return -EFAULT
+            seconds, micros = TIMEVAL.unpack(raw)
+            if seconds < 0 or not 0 <= micros < 1_000_000:
+                return -EINVAL if seconds >= 0 or micros < 0 else 0
+            value = seconds + micros / 1_000_000 or None
+            net.timeouts[select.POLLIN if option == SO_RCVTIMEO else select.POLLOUT] = value
+            return 0
+        if key == (SOL_SOCKET, SO_LINGER):
+            if length < LINGER.size:
+                return -EINVAL
+            raw = linux_files.memory.read(calls.root, address, LINGER.size)
+            if raw is None:
+                return -EFAULT
+            try:
+                on_socket(description.host, lambda s: s.setsockopt(socket.SOL_SOCKET, HOST_SO_LINGER_SEC, raw))
+            except OSError as error:
+                return failed(error)
+            return 0
+        if key not in HOST_OPTIONS and key not in KEPT_OPTIONS:
             return -ENOPROTOOPT
         if length < 4:
             return -EINVAL
         raw = linux_files.memory.read(calls.root, address, 4)
         if raw is None:
             return -EFAULT
+        value = struct.unpack("<i", raw)[0]
+        if key in KEPT_OPTIONS:
+            net.kept[key] = value
+            return 0
+        if option in (SO_SNDBUF, SO_RCVBUF, SO_SNDBUFFORCE, SO_RCVBUFFORCE) and level == SOL_SOCKET:
+            value = max(value, 1024)
         try:
-            on_socket(description.host, lambda s: s.setsockopt(
-                socket.SOL_SOCKET, HOST_OPTIONS[option], max(struct.unpack("<i", raw)[0], 1024)))
+            on_socket(description.host, lambda s: s.setsockopt(*HOST_OPTIONS[key], value))
         except OSError as error:
-            return -linux_files.linux_errno(error)
+            return failed(error)
         return 0
 
 
 def getsockopt(calls, fd, level, option, address, length_address):
+    level, option = linux_files.signed(level, 32), linux_files.signed(option, 32)
     with described(calls.files, fd) as description:
-        denied = checked(description)
+        net, denied = checked(description)
         if denied:
             return denied
-        if level != SOL_SOCKET or option not in (*HOST_OPTIONS, SO_DOMAIN, SO_PROTOCOL):
-            return -ENOPROTOOPT
-        if option == SO_DOMAIN:
-            value = AF_UNIX
-        elif option == SO_PROTOCOL:
-            value = 0
-        else:
-            try:
-                value = on_socket(description.host, lambda s: s.getsockopt(socket.SOL_SOCKET, HOST_OPTIONS[option]))
-            except OSError as error:
-                return -linux_files.linux_errno(error)
-            if option == SO_ERROR:
-                value = linux_files.linux_errno(OSError(value, "")) if value else 0
-    raw = linux_files.memory.read(calls.root, length_address, 4)
-    if raw is None:
-        return -EFAULT
-    length = struct.unpack("<i", raw)[0]
+        key = (level, option)
+        try:
+            if key == (SOL_SOCKET, SO_TYPE):
+                value = struct.pack("<i", net.kind)
+            elif key == (SOL_SOCKET, SO_DOMAIN):
+                value = struct.pack("<i", net.domain)
+            elif key == (SOL_SOCKET, SO_ACCEPTCONN):
+                value = struct.pack("<i", net.listening)
+            elif key == (SOL_SOCKET, SO_PROTOCOL):
+                value = struct.pack("<i", net.protocol)
+            elif key == (SOL_SOCKET, SO_ERROR):
+                error = on_socket(description.host, lambda s: s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
+                value = struct.pack("<i", -failed(OSError(error, "")) if error else 0)
+            elif key in ((SOL_SOCKET, SO_RCVTIMEO), (SOL_SOCKET, SO_SNDTIMEO)):
+                seconds = net.timeouts[select.POLLIN if option == SO_RCVTIMEO else select.POLLOUT] or 0
+                value = TIMEVAL.pack(int(seconds), round(seconds % 1 * 1_000_000))
+            elif key == (SOL_SOCKET, SO_LINGER):
+                value = on_socket(description.host,
+                                  lambda s: s.getsockopt(socket.SOL_SOCKET, HOST_SO_LINGER_SEC, LINGER.size))
+            elif key in KEPT_OPTIONS:
+                value = struct.pack("<i", net.kept.get(key, 0))
+            elif key in HOST_OPTIONS:
+                number = on_socket(description.host, lambda s: s.getsockopt(*HOST_OPTIONS[key]))
+                value = struct.pack("<i", number)
+            else:
+                return -ENOPROTOOPT
+        except OSError as error:
+            return failed(error)
+    length = option_length(calls, length_address)
     if length < 0:
-        return -EINVAL
-    if not linux_files.memory.write(calls.root, address, struct.pack("<i", value)[:length]) or \
-            not linux_files.memory.write(calls.root, length_address, struct.pack("<I", min(length, 4))):
+        return length
+    if not linux_files.memory.write(calls.root, address, value[:length]) or \
+            not linux_files.memory.write(calls.root, length_address, struct.pack("<I", min(length, len(value)))):
         return -EFAULT
     return 0
 
 
 # Syscall number -> (function, argument count).
-SYSCALLS = {199: (socketpair, 4), 204: (name, 3), 205: (name, 3), 206: (sendto, 6), 207: (recvfrom, 6),
-            208: (setsockopt, 5), 209: (getsockopt, 5), 210: (shutdown, 2)}
-NAMES = {199: "socketpair", 204: "getsockname", 205: "getpeername", 206: "sendto", 207: "recvfrom",
-         208: "setsockopt", 209: "getsockopt", 210: "shutdown"}
+SYSCALLS = {198: (socket_call, 3), 199: (socketpair, 4), 200: (bind, 3), 201: (listen, 2), 202: (accept, 3),
+            203: (connect, 3), 204: (getsockname, 3), 205: (getpeername, 3), 206: (sendto, 6),
+            207: (recvfrom, 6), 208: (setsockopt, 5), 209: (getsockopt, 5), 210: (shutdown, 2),
+            211: (sendmsg, 3), 212: (recvmsg, 3), 242: (accept4, 4)}
+NAMES = {198: "socket", 199: "socketpair", 200: "bind", 201: "listen", 202: "accept", 203: "connect",
+         204: "getsockname", 205: "getpeername", 206: "sendto", 207: "recvfrom", 208: "setsockopt",
+         209: "getsockopt", 210: "shutdown", 211: "sendmsg", 212: "recvmsg", 242: "accept4"}
 
 
 def handle(call, files):

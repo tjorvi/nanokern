@@ -4,9 +4,8 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Next
 
-Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, SQLite, Perl, Python (including `asyncio`), git, GNU coreutils, gcc (compiling and running its output), and Node (timers, `fs`, `child_process`, worker threads, and signals) already run from an Alpine root.
+Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, SQLite, Perl, Python (including `asyncio`), git, GNU coreutils, gcc (compiling and running its output), Node (timers, `fs`, `child_process`, worker threads, signals, `net`, `http`, and `fetch`), curl (including HTTPS), and Python sockets, `http.server`, and `asyncio` streams already run from an Alpine root.
 
-- **Networking.** Only AF_UNIX `socketpair` exists. `socket` (198), `bind`, `listen`, `accept4`, `connect`, `sendmsg`, and `recvmsg` are missing, so curl, Python sockets, and Node's `net` and `http` fail. The service could back Unix and TCP sockets with host sockets, as `host/linux_net.py` does for pairs. Node's IPC channel needs `sendmsg` with `SCM_RIGHTS`.
 - **Shared memory between processes.** `MAP_SHARED` anonymous memory is copied at fork rather than shared, and shared writable file mappings are refused (below), so Python's `multiprocessing` locks fail in `sem_open`. SysV `shmget` (194) is missing.
 - **Interactive terminals.** No pty or tty, window size, or foreground process group, so vim, an interactive shell prompt, and `less` as a pager cannot run. Needs job control (below).
 
@@ -35,6 +34,13 @@ Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, 
 - **`/proc` gaps.** It is read-only, so writes under `/proc/sys` and to files such as `oom_score_adj` fail. There is no `smaps`, `pagemap`, `auxv`, `/proc/net`, or `/sys`. `maps` shows no file offsets or inodes, `fd` links to deleted files lack ` (deleted)`, and exited children awaiting `wait4` have no directory, so `ps` shows no zombies.
 - **No stack guard gap.** Only the trampoline page separates the stack's reservation from the mmap area below, so a frame larger than 16 KiB could skip past it into a mapping.
 - **`linkat` with `AT_EMPTY_PATH`** returns `-ENOENT`, so a descriptor cannot be given a name.
+
+## Networking
+
+- **No netlink or interface list.** AF_NETLINK returns `-EAFNOSUPPORT`, so musl's `getifaddrs` and `if_nameindex`, and Node's `os.networkInterfaces()`, fail. The service could answer `RTM_GETLINK` and `RTM_GETADDR` from the host's interfaces.
+- **Missing socket calls and options.** `sendmmsg` and `recvmmsg` return `-ENOSYS`. There is no SO_PEERCRED, SCM_CREDENTIALS, IP_PKTINFO control message, multicast membership, or raw and ICMP socket. Socket ioctls such as `SIOCGIFCONF` return `-ENOTTY`, and `/proc/net` does not exist.
+- **Unix socket paths bind by absolute host path.** macOS's `bindat` and `connectat` are not reachable from Python, so a resolved path is used whole: it must fit in 103 bytes, and a symlink swapped into it between resolution and bind is followed. Binding through a parent descriptor, as other path calls do, would close that gap.
+- **Blocking connect** ends with `-EINTR` on any signal, where Linux restarts it under SA_RESTART.
 
 ## Service internals
 

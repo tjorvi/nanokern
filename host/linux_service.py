@@ -6,6 +6,7 @@ import json
 import mmap
 import os
 import select
+import signal
 import socket
 import struct
 import sys
@@ -1566,6 +1567,8 @@ def sleep(call, deadline, remaining):
 
 # Calls that take a signal mask to apply while they wait -> its argument index.
 # The size follows it.
+# sendto and sendmsg: where their flags are, which may hold MSG_NOSIGNAL.
+SEND_FLAGS = {206: 3, 211: 2}
 WAIT_MASKS = {73: 3, 22: 4, 441: 4}
 # Calls on descriptors, by the module that implements them.
 FILE_MODULES = {number: module for module in (linux_files, linux_events, linux_net)
@@ -1657,7 +1660,8 @@ def dispatch(call):
                 s = thread.signals
                 s.saved_mask, s.mask = s.mask, struct.unpack("<Q", data)[0] & ~UNBLOCKABLE
         result = module.handle(call, thread.group.files)
-        if result == -EPIPE and (number in (64, 66, 68, 71) or number == 206 and not args[3] & linux_net.MSG_NOSIGNAL):
+        flags_at = SEND_FLAGS.get(number)
+        if result == -EPIPE and (number in (64, 66, 68, 71) or flags_at and not args[flags_at] & linux_net.MSG_NOSIGNAL):
             with records_lock:
                 actions = send_thread(thread, SIGPIPE, siginfo(SIGPIPE, SI_USER, call.tgid, 0))
             run(actions)
@@ -1874,6 +1878,7 @@ def serve(channel):
             if result is not None:
                 call.reply(result)
         except Exception:
+            linux_net.cleanup()
             os._exit(1)  # Disconnect the runner instead of stranding a pending call.
 
     with channel.makefile("rb") as stream, concurrent.futures.ThreadPoolExecutor(64) as pool:
@@ -1885,8 +1890,15 @@ def serve(channel):
                 exited(tid, args[0])
                 continue
             pool.submit(handle, Call(request, tid, number, args, root, tgid, reserved, base))
+        linux_net.cleanup()
         os._exit(0)  # The VM has gone away, including any blocked callers.
 
 
+def terminated(signum, frame):
+    linux_net.cleanup()
+    os._exit(0)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminated)  # The runner ends the service so.
     serve(socket.socket(fileno=0))
