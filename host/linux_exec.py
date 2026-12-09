@@ -105,8 +105,21 @@ def read_program(cwd, path):
                 return -linux_files.ENOENT
             if node.description is None or node.description.virtual:
                 return -EACCES
+            if node.description.image_file is not None:
+                info = node.description.image_file.stat()
+                if isinstance(info, int) or not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111:
+                    return -EACCES
+                if info.st_size > FILE_LIMIT:
+                    return -ENOMEM
+                data = node.description.image_file.image.read(node.description.image_file.node, 0, info.st_size)
+                return data, node.description.path or path
             fd = os.dup(node.description.host)
             where = node.description.path or path
+        elif linux_files.overlay is not None and not linux_files.device(parts):
+            data = linux_files.overlay.read_program(parts, FILE_LIMIT)
+            if isinstance(data, int):
+                return data
+            return data, linux_files.guest_path(parts)
         else:
             with linux_files.at(parts) as (parent, name):
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
@@ -248,12 +261,12 @@ def prepare(cwd, path, argv, envp, depth=0):
     return image_ops(cwd, data, path, argv, envp, exe, depth)
 
 
-def launch(host_path, argv):
-    """The Program that starts a catalog app from its host file, with
-    LAUNCH_ENV and argv[0] as AT_EXECFN, or a negative errno. Catalog
-    apps must be ELF images: a script's path would mean nothing in the guest.
-    /proc names the file by its guest path when it lies in the root, else
-    by argv[0]."""
+def launch(host_path, argv, guest=False):
+    """The Program that starts a catalog app from its host file (or guest path
+    when guest=True), with LAUNCH_ENV and argv[0] as AT_EXECFN, or a negative
+    errno."""
+    if guest:
+        return prepare("/", os.fsencode(host_path), argv, LAUNCH_ENV)
     try:
         with open(host_path, "rb") as file:
             data = file.read(FILE_LIMIT + 1)

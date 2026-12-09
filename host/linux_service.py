@@ -18,6 +18,7 @@ import linux_events
 import linux_files
 import linux_locks
 import linux_net
+import linux_overlay
 import linux_proc
 import linux_shared
 import linux_tty
@@ -1287,17 +1288,21 @@ def signal_calls(call, thread):
     return 0
 
 
-def fork(call, thread, flags, stack, tls):
+def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
     """Starts a child process on a copy of the caller's memory and state.
     vfork runs as fork: the parent does not wait for the child's exec."""
     pid = call.reserved
     if pid == 0:
         return -EAGAIN
+    if flags & CLONE_PARENT_SETTID and not memory.write(call.root, parent_tid, struct.pack("<i", pid)):
+        return -EFAULT
     parent = thread.group
     child = Group(pid, parent)
     leader = Thread(pid, child, thread.signals.mask, thread.name)
     leader.signals.altstack = thread.signals.altstack
     leader.no_new_privs = thread.no_new_privs
+    if flags & CLONE_CHILD_CLEARTID:
+        leader.clear_child_tid = child_tid
     child.dumpable = parent.dumpable
     with records_lock:
         groups[pid] = child
@@ -1311,10 +1316,12 @@ def clone(call, thread):
     flags, stack, parent_tid, tls, child_tid = call.args[:5]
     if not flags & CLONE_THREAD:
         # The exit signal is accepted; children always send SIGCHLD.
-        allowed = CLONE_VFORK | CLONE_SETTLS | (CLONE_VM if flags & CLONE_VFORK else 0)
+        allowed = (CLONE_VFORK | CLONE_SETTLS | CLONE_PARENT_SETTID |
+                   CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID |
+                   (CLONE_VM if flags & CLONE_VFORK else 0))
         if flags & ~0xFF & ~allowed:
             return -ENOSYS
-        return fork(call, thread, flags, stack, tls)
+        return fork(call, thread, flags, stack, tls, parent_tid, child_tid)
     if flags & 0xFF or flags & ~CLONE_KNOWN & ~0xFF:
         return -EINVAL if flags & 0xFF and flags & CLONE_THREAD else -ENOSYS
     if flags & THREAD_FLAGS != THREAD_FLAGS:
@@ -2153,8 +2160,9 @@ LAUNCH_ERRORS = {linux_exec.ENOEXEC: "not a static AArch64 Linux executable",
 
 
 def load_catalog(channel):
-    """Reads the runner's Linux apps and checks that each can start. Returns
-    an error message, empty if all can."""
+    """Reads the runner's startup payload (root mount config and Linux apps),
+    mounts the root filesystem, and checks that each app can start. Returns an
+    error message, empty if all can."""
     def exactly(count):
         data = b""
         while len(data) < count:
@@ -2164,13 +2172,33 @@ def load_catalog(channel):
             data += chunk
         return data
     length = struct.unpack("<I", exactly(4))[0]
-    for app in json.loads(exactly(length)):
+    payload = json.loads(exactly(length))
+    if isinstance(payload, list):
+        apps, root_cfg = payload, None
+    else:
+        apps, root_cfg = payload.get("apps", []), payload.get("root")
+    if root_cfg:
+        kind = root_cfg.get("kind")
+        if kind == "dir":
+            linux_files.root = os.path.realpath(root_cfg["path"])
+        elif kind == "image":
+            try:
+                linux_files.overlay = linux_overlay.Overlay(root_cfg["image"], root_cfg["overlay"])
+                linux_files.root = linux_files.overlay.upper
+            except Exception as error:
+                return f"mounting image {root_cfg['image']}: {error}"
+        else:
+            return f"unknown root mount kind: {kind}"
+    elif os.environ.get("NANO_ROOT"):
+        linux_files.root = os.path.realpath(os.environ["NANO_ROOT"])
+    for app in apps:
         argv = [os.fsencode(word) for word in app["argv"]]
-        result = linux_exec.launch(app["path"], argv)
+        guest = bool(app.get("guest", False))
+        result = linux_exec.launch(app["path"], argv, guest=guest)
         if isinstance(result, int):
             reason = LAUNCH_ERRORS.get(-result, f"error {-result}")
             return f"{app['path']}: {reason}"
-        catalog[os.fsencode(app["name"])] = (app["path"], argv)
+        catalog[os.fsencode(app["name"])] = (app["path"], argv, guest)
     return ""
 
 
@@ -2227,8 +2255,6 @@ def serve(channel):
     linux_files.block = block_poll
     linux_locks.block = block
     standard.extend(linux_files.standard_descriptions(fds[2]))
-    if os.environ.get("NANO_ROOT"):
-        linux_files.root = os.path.realpath(os.environ["NANO_ROOT"])
     if os.environ.get("NANO_TTY") == "1":
         console = linux_tty.attach_console(fds[2], 1)
         tty_desc = linux_tty.make_slave_description(console, linux_files.O_RDWR, refs=2)

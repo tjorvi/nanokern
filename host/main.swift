@@ -11,8 +11,44 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-guard CommandLine.arguments.count >= 3 else { fail("usage: nano kernel.bin [name=]app [-- arg ... [--]] ...") }
-let image = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+let usage = "usage: nano [--root-dir dir | --root-image image --overlay dir] kernel.bin [name=]app [-- arg ... [--]] ..."
+var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
+var rootDir: String?
+var rootImage: String?
+var overlayDir: String?
+
+func takeValue(_ flag: String, _ inline: Substring?) -> String {
+    if let inline = inline { return String(inline) }
+    guard let next = cliArgs.popFirst() else { fail("missing value for " + flag) }
+    return next
+}
+
+while let arg = cliArgs.first, arg.hasPrefix("--"), arg != "--" {
+    cliArgs.removeFirst()
+    let eq = arg.firstIndex(of: "=")
+    let flag = eq.map { String(arg[..<$0]) } ?? arg
+    let inline = eq.map { arg[arg.index(after: $0)...] }
+    switch flag {
+    case "--root-dir":
+        guard rootDir == nil else { fail("duplicate --root-dir") }
+        rootDir = takeValue(flag, inline)
+    case "--root-image":
+        guard rootImage == nil else { fail("duplicate --root-image") }
+        rootImage = takeValue(flag, inline)
+    case "--overlay":
+        guard overlayDir == nil else { fail("duplicate --overlay") }
+        overlayDir = takeValue(flag, inline)
+    default:
+        fail("unknown option: " + flag)
+    }
+}
+if rootDir != nil && rootImage != nil { fail("--root-dir and --root-image cannot be used together") }
+if rootImage != nil && overlayDir == nil { fail("--root-image requires --overlay") }
+if overlayDir != nil && rootImage == nil { fail("--overlay requires --root-image") }
+let rootMount: RootMount? = rootDir.map { .dir($0) } ?? rootImage.map { .image($0, overlay: overlayDir!) }
+
+guard let kernelPath = cliArgs.popFirst(), !cliArgs.isEmpty else { fail(usage) }
+let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
 let ramBase: UInt64 = 0x4000_0000
 let ramSize = 32 * 1024 * 1024
 let catalogOffset = 2 * 1024 * 1024
@@ -35,7 +71,7 @@ var names = Set<Data>()
 // Words between a lone "--" and the next "--" (or the end) are extra
 // arguments for the app before them. A Linux app's argv[0] is its name.
 var specs: [(argument: String, extra: [String])] = []
-var rest = Array(CommandLine.arguments.dropFirst(2))[...]
+var rest = cliArgs
 while let argument = rest.popFirst() {
     guard argument != "--" else { fail("expected an app before --") }
     var extra: [String] = []
@@ -48,13 +84,21 @@ while let argument = rest.popFirst() {
 }
 for (argument, extra) in specs {
     let parts = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-    let url = URL(fileURLWithPath: String(parts.last!))
+    let rawPath = String(parts.last!)
+    let url = URL(fileURLWithPath: rawPath)
     let label = parts.count == 2 ? String(parts[0]) : url.deletingPathExtension().lastPathComponent
     let name = Data(label.utf8)
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
-    let app = loadApp(try Data(contentsOf: url, options: .mappedIfSafe))
-    guard app.linux || extra.isEmpty else { fail("arguments are only for Linux apps: " + argument) }
-    if app.linux { linuxApps.append(LinuxApp(name: label, path: url.path, arguments: [label] + extra)) }
+    let guestPath = rootImage != nil && rawPath.hasPrefix("/")
+    let app: App
+    if guestPath {
+        app = App(linux: true, regions: [])
+        linuxApps.append(LinuxApp(name: label, path: rawPath, arguments: [label] + extra, guest: true))
+    } else {
+        app = loadApp(try Data(contentsOf: url, options: .mappedIfSafe))
+        guard app.linux || extra.isEmpty else { fail("arguments are only for Linux apps: " + argument) }
+        if app.linux { linuxApps.append(LinuxApp(name: label, path: url.path, arguments: [label] + extra)) }
+    }
     func put<T: FixedWidthInteger>(_ value: T) {
         withUnsafeBytes(of: value.littleEndian) { ram.advanced(by: cursor).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         cursor += MemoryLayout<T>.size
@@ -113,7 +157,7 @@ signal(SIGPIPE, SIG_IGN)
 // A Linux reply raises the IRQ at once. The kernel takes any IRQ as a tick,
 // which polls for completions, so a woken thread need not wait 10 ms.
 let wake = DispatchSemaphore(value: 0)
-let linuxService = linuxApps.isEmpty ? nil : LinuxService(ram: ramFD, apps: linuxApps)
+let linuxService = linuxApps.isEmpty ? nil : LinuxService(ram: ramFD, apps: linuxApps, root: rootMount)
 linuxService?.onReply = {
     var target = cpu
     _ = hv_vcpus_exit(&target, 1)  // Ends a running hv_vcpu_run early.

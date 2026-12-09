@@ -244,3 +244,5 @@ fi
 if [ -x "$build_dir/interactive/bin/bash" ]; then
     "$build_dir/nano-python" tests/interactive.py
 fi
+
+"$build_dir/nano-python" tests/test_overlay.py

@@ -1,11 +1,24 @@
 import Darwin
 import Foundation
 
-// A Linux catalog entry as the service sees it: the host file and argv.
+// A Linux catalog entry as the service sees it: the host or guest path and argv.
 struct LinuxApp {
     var name: String
     var path: String
     var arguments: [String]
+    var guest: Bool = false
+}
+
+enum RootMount {
+    case dir(String)
+    case image(String, overlay: String)
+
+    var json: [String: Any] {
+        switch self {
+        case .dir(let path): return ["kind": "dir", "path": path]
+        case .image(let image, let overlay): return ["kind": "image", "image": image, "overlay": overlay]
+        }
+    }
 }
 
 // The VM thread only snapshots requests and picks up finished replies.
@@ -34,7 +47,7 @@ final class LinuxService: @unchecked Sendable {
         var ops: [ServiceOp]
     }
 
-    init(ram: Int32, apps: [LinuxApp]) {
+    init(ram: Int32, apps: [LinuxApp], root: RootMount? = nil) {
         var pair = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { fail("Linux service socketpair failed") }
         channel = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
@@ -57,8 +70,10 @@ final class LinuxService: @unchecked Sendable {
         // Second message: the Linux apps as a u32 length and JSON. The service
         // checks each file and answers with a u32 length and an error message,
         // empty if every app can start.
-        let table = apps.map { ["name": $0.name, "path": $0.path, "argv": $0.arguments] as [String: Any] }
-        let json = try! JSONSerialization.data(withJSONObject: table)
+        let table = apps.map { ["name": $0.name, "path": $0.path, "argv": $0.arguments, "guest": $0.guest] as [String: Any] }
+        var payload: [String: Any] = ["apps": table]
+        if let root = root { payload["root"] = root.json }
+        let json = try! JSONSerialization.data(withJSONObject: payload)
         do {
             try channel.write(contentsOf: withUnsafeBytes(of: UInt32(json.count).littleEndian) { Data($0) } + json)
         } catch { fail("sending the Linux apps to the service: \(error)") }

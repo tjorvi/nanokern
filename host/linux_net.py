@@ -324,7 +324,13 @@ def unix_target(calls, raw, binding):
     parts, _ = resolved
     if linux_proc.inside(parts) or linux_files.device(parts):
         return -EACCES if binding else -ECONNREFUSED
-    host = linux_files.host_path(parts)
+    if linux_files.overlay is not None:
+        try:
+            host = linux_files.overlay.unix_path(parts, binding=binding)
+        except OSError as error:
+            return -linux_files.linux_errno(error)
+    else:
+        host = linux_files.host_path(parts)
     if len(os.fsencode(host)) > HOST_UNIX_PATH_MAX:
         return -ENAMETOOLONG
     return host, None
