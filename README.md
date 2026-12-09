@@ -59,4 +59,4 @@ for applet in sh ls sort tr wc; do ln -sf busybox /tmp/nano-root/bin/$applet; do
 NANO_ROOT=/tmp/nano-root build/nano build/kernel.bin sh=build/busybox -- -c 'ls /bin | sort -r | wc -l'
 ```
 
-Background jobs, `wait`, `trap`, and `kill` work; stop signals are ignored, so there is no job control. Background jobs read `/dev/null`, so create an empty `/tmp/nano-root/dev/null` for them. `tests/processes` runs BusyBox checks when `build/busybox` exists.
+Background jobs, `wait`, `trap`, and `kill` work; stop signals are ignored, so there is no job control. `tests/processes` runs BusyBox checks when `build/busybox` exists.

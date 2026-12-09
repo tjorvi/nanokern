@@ -161,9 +161,7 @@ if [ -x "$build_dir/busybox" ]; then
         for applet in sh ls sort tr wc head cat; do ln -s busybox "$tmp/bb/bin/$applet"; done
         busybox sh -c 'echo hi | tr a-z A-Z; sort -r /hello.txt | head -1; ls /bin | wc -l
             sh -c "exit 3"; echo "status $?"; cat /missing 2>&1 | wc -l; false || echo or'
-        # Background jobs, which read /dev/null, traps, and kill.
-        mkdir "$tmp/bb/dev"
-        : > "$tmp/bb/dev/null"
+        # Background jobs, which read the service's /dev/null, traps, and kill.
         busybox ln -s busybox /bin/sleep  # A link made in the guest.
         busybox sh -c 'sleep 0.2 & (exit 7) & wait $!; echo "job $?"; wait
             trap "echo trapped" USR1; kill -USR1 $$; sleep 5 & kill $!; wait $!; echo "killed $?"'
@@ -179,8 +177,6 @@ fi
 # with file-backed mmap.
 if [ -d "$build_dir/alpine" ]; then
     cp -R "$build_dir/alpine" "$tmp/alpine"
-    mkdir "$tmp/alpine/dev"
-    : > "$tmp/alpine/dev/null"
     printf 'hello\nworld\n' > "$tmp/alpine/hello.txt"
     for applet in sh tr sort head ls wc sleep; do ln -s busybox "$tmp/alpine/bin/$applet"; done
     NANO_ROOT="$tmp/alpine" perl -e 'alarm 20; exec @ARGV or die $!' \

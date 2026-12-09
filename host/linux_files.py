@@ -18,6 +18,7 @@ import select
 import stat
 import struct
 import threading
+import time
 
 EPERM, ENOENT, EIO, EBADF, EAGAIN, EFAULT, EBUSY, EEXIST = 1, 2, 5, 9, 11, 14, 16, 17
 ENOTDIR, EISDIR, EINVAL, EMFILE, ENOTTY, ESPIPE, ERANGE = 20, 21, 22, 24, 25, 29, 34
@@ -71,6 +72,8 @@ DIRENT = struct.Struct("<QqHB")  # d_ino, d_off, d_reclen, d_type; name follows
 STATX = struct.Struct("<IIQIIIHxxQQQQ" + "qIxxxx" * 4 + "IIIIQ")
 STATX_SIZE = 256
 STATX_BASIC_STATS, STATX_BTIME = 0x7FF, 0x800
+TIMESPEC = struct.Struct("<qq")
+UTIME_NOW, UTIME_OMIT = (1 << 30) - 1, (1 << 30) - 2
 AT_STATX_SYNC_TYPE = 0x6000
 S_IFMT, S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG = 0o170000, 0o010000, 0o020000, 0o060000, 0o100000
 
@@ -262,22 +265,55 @@ def walk(base, path, follow):
     return parts, must_dir
 
 
+# Character devices every guest sees in /dev, whatever the root holds: the
+# host's own, and their Linux device numbers.
+DEVICES = {"null": (1, 3), "zero": (1, 5), "random": (1, 8), "urandom": (1, 9)}
+HOST_DEVICES = {name: os.stat("/dev/" + name).st_rdev for name in DEVICES}
+
+
+def device(parts):
+    """The device name if parts is one of /dev's DEVICES, else None."""
+    return parts[1] if len(parts) == 2 and parts[0] == "dev" and parts[1] in DEVICES else None
+
+
 @contextlib.contextmanager
-def at(parts):
-    """(parent directory descriptor, name) for host calls on parts."""
+def at(parts, change=False):
+    """(parent directory descriptor, name) for host calls on parts. A device
+    is the host's, which calls that change the namespace or the file's
+    metadata (change) may not touch."""
     parent, name = (parts[:-1], parts[-1]) if parts else ([], ".")
-    fd = os.open(host_path(parent), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | NOFOLLOW_ANY)
+    if device(parts):
+        if change:
+            raise PermissionError(errno.EPERM, "device")
+        directory = "/dev"
+    else:
+        directory = host_path(parent)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | NOFOLLOW_ANY)
     try:
         yield fd, name
     finally:
         os.close(fd)
 
 
+def device_number(rdev):
+    """(major, minor) of a device the guest may see: Linux's numbers for the
+    DEVICES, the host's for anything else."""
+    for name, numbers in DEVICES.items():
+        if HOST_DEVICES.get(name) == rdev:
+            return numbers
+    return os.major(rdev), os.minor(rdev)
+
+
+def linux_dev(rdev):
+    major, minor = device_number(rdev)
+    return (major & 0xFFF) << 8 | minor & 0xFF | (minor & ~0xFF) << 12 | (major & ~0xFFF) << 32
+
+
 def pack_stat(info):
     def split(ns):
         return ns // 1_000_000_000, ns % 1_000_000_000
     return STAT.pack(info.st_dev & (2**64 - 1), info.st_ino, info.st_mode, info.st_nlink, 0, 0,
-                     info.st_rdev & (2**64 - 1), 0, info.st_size, info.st_blksize or 4096, 0,
+                     linux_dev(info.st_rdev) if info.st_rdev else 0, 0, info.st_size, info.st_blksize or 4096, 0,
                      info.st_blocks, *split(info.st_atime_ns), *split(info.st_mtime_ns),
                      *split(info.st_ctime_ns), 0, 0)
 
@@ -608,7 +644,7 @@ class Calls:
                          info.st_blksize or 4096, 0, info.st_nlink, 0, 0, info.st_mode, info.st_ino,
                          info.st_size, info.st_blocks, 0, *time(info.st_atime_ns), *time(birth or 0),
                          *time(info.st_ctime_ns), *time(info.st_mtime_ns),
-                         os.major(info.st_rdev), os.minor(info.st_rdev),
+                         *(device_number(info.st_rdev) if info.st_rdev else (0, 0)),
                          os.major(info.st_dev), os.minor(info.st_dev), 0)
         return 0 if memory.write(self.root, buffer, out.ljust(STATX_SIZE, b"\0")) else -EFAULT
 
@@ -682,7 +718,7 @@ class Calls:
         if not found[0]:
             return -EEXIST
         try:
-            with at(found[0]) as (parent, name):
+            with at(found[0], True) as (parent, name):
                 os.mkdir(name, mode & 0o7777 & ~self.files.umask, dir_fd=parent)
         except OSError as error:
             return -linux_errno(error)
@@ -704,7 +740,7 @@ class Calls:
         if not found[0]:
             return -EEXIST
         try:
-            with at(found[0]) as (parent, name):
+            with at(found[0], True) as (parent, name):
                 os.symlink(os.fsdecode(text), name, dir_fd=parent)
         except OSError as error:
             return -linux_errno(error)
@@ -726,7 +762,7 @@ class Calls:
         if not target[0]:
             return -EEXIST
         try:
-            with at(source[0]) as (source_dir, source_name), at(target[0]) as (target_dir, target_name):
+            with at(source[0], True) as (source_dir, source_name), at(target[0], True) as (target_dir, target_name):
                 if stat.S_ISDIR(os.stat(source_name, dir_fd=source_dir, follow_symlinks=False).st_mode):
                     return -EPERM
                 os.link(source_name, target_name, src_dir_fd=source_dir, dst_dir_fd=target_dir,
@@ -749,7 +785,7 @@ class Calls:
             return -EEXIST if not found[0] else -ENOENT
         permissions = mode & 0o7777 & ~self.files.umask
         try:
-            with at(found[0]) as (parent, name):
+            with at(found[0], True) as (parent, name):
                 if kind == S_IFIFO:
                     os.mkfifo(name, permissions, dir_fd=parent)
                 else:
@@ -771,7 +807,7 @@ class Calls:
         if must_dir and not flags & AT_REMOVEDIR:
             return -EISDIR
         try:
-            with at(parts) as (parent, name):
+            with at(parts, True) as (parent, name):
                 if flags & AT_REMOVEDIR:
                     os.rmdir(name, dir_fd=parent)
                 else:
@@ -794,7 +830,7 @@ class Calls:
         if not source[0] or not target[0]:
             return -EBUSY
         try:
-            with at(source[0]) as (source_dir, source_name), at(target[0]) as (target_dir, target_name):
+            with at(source[0], True) as (source_dir, source_name), at(target[0], True) as (target_dir, target_name):
                 os.rename(source_name, target_name, src_dir_fd=source_dir, dst_dir_fd=target_dir)
         except OSError as error:
             return -linux_errno(error)
@@ -824,6 +860,96 @@ class Calls:
         return 0
 
     fdatasync = fsync
+
+    def fchmod(self, fd, mode):
+        with described(self.files, fd) as description:
+            if description is None or description.flags & O_PATH:
+                return -EBADF
+            try:
+                os.fchmod(description.host, mode & 0o7777)
+            except OSError as error:
+                return -linux_errno(error)
+        return 0
+
+    def fchmodat2(self, dirfd, address, mode, flags=0):
+        if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH):
+            return -EINVAL
+        found = self.resolve(dirfd, address, not flags & AT_SYMLINK_NOFOLLOW, flags & AT_EMPTY_PATH)
+        if isinstance(found, int):
+            return found
+        if found == "":
+            return self.fchmod(dirfd, mode)
+        try:
+            with at(found[0], True) as (parent, name):
+                if stat.S_ISLNK(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
+                    return -EOPNOTSUPP  # As Linux: a symlink's mode cannot change.
+                os.chmod(name, mode & 0o7777, dir_fd=parent, follow_symlinks=False)
+        except OSError as error:
+            return -linux_errno(error)
+        return 0
+
+    def fchmodat(self, dirfd, address, mode):
+        return self.fchmodat2(dirfd, address, mode)
+
+    def fchown(self, fd, owner, group):
+        """Every file belongs to uid and gid 0, and ownership is not stored,
+        so changing it succeeds without effect."""
+        with described(self.files, fd) as description:
+            return -EBADF if description is None else 0
+
+    def fchownat(self, dirfd, address, owner, group, flags):
+        if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH):
+            return -EINVAL
+        found = self.stat_at(dirfd, address, flags)
+        return found if isinstance(found, int) else 0
+
+    def utimensat(self, dirfd, address, times, flags):
+        """Access and modification times; a null path names dirfd itself."""
+        if flags & ~AT_SYMLINK_NOFOLLOW:
+            return -EINVAL
+        now = None
+        if times:
+            data = memory.read(self.root, times, 2 * TIMESPEC.size)
+            if data is None:
+                return -EFAULT
+            pairs = [TIMESPEC.unpack_from(data, i * TIMESPEC.size) for i in range(2)]
+            if any(ns not in (UTIME_NOW, UTIME_OMIT) and not 0 <= ns < 1_000_000_000 for _, ns in pairs):
+                return -EINVAL
+        else:
+            pairs = [(0, UTIME_NOW)] * 2
+
+        def apply(target, **where):
+            info = os.stat(target, **where)
+            current = (info.st_atime_ns, info.st_mtime_ns)
+            stamp = time.time_ns()
+            chosen = tuple(old if ns == UTIME_OMIT else stamp if ns == UTIME_NOW else seconds * 1_000_000_000 + ns
+                           for (seconds, ns), old in zip(pairs, current))
+            if chosen != current:
+                os.utime(target, ns=chosen, **where)
+        try:
+            if address == 0:
+                with described(self.files, dirfd) as description:
+                    if description is None:
+                        return -EBADF
+                    apply(description.host)
+                return 0
+            found = self.resolve(dirfd, address, not flags & AT_SYMLINK_NOFOLLOW)
+            if isinstance(found, int):
+                return found
+            with at(found[0], True) as (parent, name):
+                apply(name, dir_fd=parent, follow_symlinks=False)
+        except OSError as error:
+            return -linux_errno(error)
+        return 0
+
+    def fadvise64(self, fd, offset, length, advice):
+        """Advice is accepted and ignored."""
+        with described(self.files, fd) as description:
+            if description is None:
+                return -EBADF
+            if description.special:
+                return -ESPIPE
+        return 0 if advice <= 5 else -EINVAL
 
     def dup(self, fd):
         description = self.files.get(fd)
@@ -1021,8 +1147,9 @@ SYSCALLS = {
     57: ("close", 1), 59: ("pipe2", 2), 61: ("getdents64", 3), 62: ("lseek", 3), 63: ("read", 3),
     64: ("write", 3), 65: ("readv", 3), 66: ("writev", 3), 67: ("pread64", 4),
     68: ("pwrite64", 4), 71: ("sendfile", 4), 73: ("ppoll", 5), 78: ("readlinkat", 4), 79: ("newfstatat", 4), 80: ("fstat", 2),
-    82: ("fsync", 1), 83: ("fdatasync", 1), 166: ("umask", 1), 276: ("renameat2", 5),
-    291: ("statx", 5), 439: ("faccessat2", 4),
+    52: ("fchmod", 2), 53: ("fchmodat", 3), 54: ("fchownat", 5), 55: ("fchown", 3),
+    82: ("fsync", 1), 83: ("fdatasync", 1), 88: ("utimensat", 4), 223: ("fadvise64", 4), 166: ("umask", 1), 276: ("renameat2", 5),
+    291: ("statx", 5), 439: ("faccessat2", 4), 452: ("fchmodat2", 4),
 }
 
 

@@ -20,7 +20,8 @@ EFAULT = 14
 
 PAGE = 16384
 STACK_TOP = 1 << 47
-STACK_SIZE = 128 * 1024
+STACK_SIZE = 128 * 1024  # Mapped at exec; the service grows it on demand.
+STACK_LIMIT = 8 << 20  # The stack's reservation, as Linux's default RLIMIT_STACK.
 MMAP_BASE = 1 << 36
 # Where position-independent programs and their interpreters load: below the
 # mmap area, clear of the kernel's ranges, far enough apart for either to
@@ -32,10 +33,12 @@ PF_X, PF_W, PF_R = 1, 2, 4
 START_LIMIT = 64 * 1024  # Arguments, environment, and their pointers.
 FILE_LIMIT = 256 << 20
 # The signal return trampoline, mov x8, #139 (rt_sigreturn); svc #0, on the
-# page below the stack. Linux keeps it in the vDSO; a handler installed
+# page below the stack's reservation. Linux keeps it in the vDSO; a handler installed
 # without SA_RESTORER returns through it.
-TRAMPOLINE = STACK_TOP - STACK_SIZE - PAGE
+TRAMPOLINE = STACK_TOP - STACK_LIMIT - PAGE
 TRAMPOLINE_CODE = bytes.fromhex("681180d2010000d4")
+# A catalog app starts as Linux's init would after setting PATH.
+LAUNCH_ENV = [b"HOME=/", b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
 SCRIPT_DEPTH = 4
 SHEBANG_LIMIT = 256
 AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_ENTRY = 0, 3, 4, 5, 6, 7, 9
@@ -223,8 +226,8 @@ def prepare(cwd, path, argv, envp, depth=0):
 
 
 def launch(host_path, argv):
-    """Reply operations that start a catalog app from its host file, with an
-    empty environment and argv[0] as AT_EXECFN, or a negative errno. Catalog
+    """Reply operations that start a catalog app from its host file, with
+    LAUNCH_ENV and argv[0] as AT_EXECFN, or a negative errno. Catalog
     apps must be ELF images: a script's path would mean nothing in the guest."""
     try:
         with open(host_path, "rb") as file:
@@ -235,7 +238,7 @@ def launch(host_path, argv):
         return -ENOMEM
     if data.startswith(b"#!"):
         return -ENOEXEC
-    return image_ops("/", data, argv[0], argv, [])
+    return image_ops("/", data, argv[0], argv, LAUNCH_ENV)
 
 
 def image_ops(cwd, data, path, argv, envp, depth=0):

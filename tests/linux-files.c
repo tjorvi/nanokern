@@ -9,6 +9,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 static int failures;
@@ -168,11 +170,55 @@ int main(int argc, char **argv) {
     CHECK(mmap(0, 16384, PROT_READ, MAP_PRIVATE, 99, 0) == MAP_FAILED && errno == EBADF);
     CHECK(unlink("/mapped") == 0);
 
+    // Modes, ownership, and times. Ownership is not stored: every file
+    // stays owned by 0.
+    fd = open("/meta", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0);
+    CHECK(chmod("/meta", 0751) == 0 && stat("/meta", &st) == 0 && (st.st_mode & 07777) == 0751);
+    CHECK(fchmod(fd, 0640) == 0 && fstat(fd, &st) == 0 && (st.st_mode & 07777) == 0640);
+    CHECK(fchmodat(AT_FDCWD, "/meta", 0700, 0) == 0 && stat("/meta", &st) == 0 && (st.st_mode & 07777) == 0700);
+    CHECK(symlink("/meta", "/metalink") == 0);
+    CHECK(syscall(SYS_fchmodat2, AT_FDCWD, "/metalink", 0600, AT_SYMLINK_NOFOLLOW) == -1 && errno == EOPNOTSUPP);
+    CHECK(syscall(SYS_fchmodat2, AT_FDCWD, "/metalink", 0644, 0) == 0 && stat("/meta", &st) == 0 && (st.st_mode & 07777) == 0644);
+    CHECK(chmod("/missing", 0644) < 0 && errno == ENOENT);
+    CHECK(chown("/meta", 1000, 1000) == 0 && fchown(fd, 5, 5) == 0 && lchown("/metalink", 7, 7) == 0);
+    CHECK(stat("/meta", &st) == 0 && st.st_uid == 0 && st.st_gid == 0);
+    CHECK(chown("/missing", 0, 0) < 0 && errno == ENOENT);
+    struct timespec times[2] = {{1000, 0}, {2000, 5}};
+    CHECK(utimensat(AT_FDCWD, "/meta", times, 0) == 0 && stat("/meta", &st) == 0);
+    CHECK(st.st_atim.tv_sec == 1000 && st.st_mtim.tv_sec == 2000 && st.st_mtim.tv_nsec == 5);
+    times[0].tv_nsec = UTIME_NOW;
+    times[1].tv_nsec = UTIME_OMIT;
+    CHECK(utimensat(AT_FDCWD, "/meta", times, 0) == 0 && stat("/meta", &st) == 0);
+    CHECK(st.st_atim.tv_sec > 1000000000 && st.st_mtim.tv_sec == 2000);
+    CHECK(futimens(fd, NULL) == 0 && fstat(fd, &st) == 0 && st.st_mtim.tv_sec > 1000000000);
+    times[0].tv_nsec = 1000000000;
+    CHECK(utimensat(AT_FDCWD, "/meta", times, 0) < 0 && errno == EINVAL);
+    CHECK(posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL) == 0);
+    close(fd);
+    CHECK(unlink("/metalink") == 0 && unlink("/meta") == 0);
+
+    // The devices in /dev, which the root need not hold.
+    fd = open("/dev/null", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0 && write(fd, "gone", 4) == 4 && read(fd, buffer, 4) == 0);
+    CHECK(fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) && major(st.st_rdev) == 1 && minor(st.st_rdev) == 3);
+    close(fd);
+    memset(buffer, 1, 8);
+    CHECK(slurp("/dev/zero", buffer, 9) == 8 && !memcmp(buffer, "\0\0\0\0\0\0\0\0", 8));
+    char noise[64] = {0}, zeros[64] = {0};
+    fd = open("/dev/urandom", O_RDONLY);
+    CHECK(fd >= 0 && read(fd, noise, sizeof noise) == sizeof noise && memcmp(noise, zeros, sizeof noise));
+    close(fd);
+    CHECK(stat("/dev/random", &st) == 0 && S_ISCHR(st.st_mode) && minor(st.st_rdev) == 8);
+    CHECK(unlink("/dev/null") < 0 && errno == EPERM);
+    CHECK(chmod("/dev/zero", 0600) < 0 && errno == EPERM);
+
     // A pipe within the process.
     int ends[2];
     CHECK(pipe(ends) == 0);
     CHECK(write(ends[1], "ping", 4) == 4);
     CHECK(read(ends[0], buffer, 4) == 4 && !memcmp(buffer, "ping", 4));
+    CHECK(syscall(SYS_fadvise64, ends[0], 0, 0, POSIX_FADV_NORMAL) == -1 && errno == ESPIPE);
     close(ends[0]);
     close(ends[1]);
 

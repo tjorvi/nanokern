@@ -4,7 +4,12 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Next
 
-- **`/proc`.** Nothing exists, so BusyBox `df` and `ps` fail, and there is no `/proc/self/exe`, which `busybox --install` reads.
+Workloads in order of difficulty. BusyBox, bash, make, Lua, SQLite, Perl, Python, git, GNU coreutils, and gcc (compiling and running its output) already run from an Alpine root.
+
+- **`/proc`.** Nothing exists, so BusyBox `ps`, `df`, and `free` print nothing useful, and there is no `/proc/self/exe` (which `busybox --install` reads), `/proc/self/maps`, or `/proc/self/fd`.
+- **Event-loop runtimes.** Node stops at `epoll_create1` (20). It also calls `eventfd2` (19), `capget` (90), and `shmget` (194). Python's `selectors` and `asyncio` want epoll too.
+- **Networking.** `socket` (198) and the rest are missing, so curl and Python sockets fail. The service could back Unix and TCP sockets with host sockets.
+- **Interactive terminals.** No pty or tty, window size, or foreground process group, so vim, an interactive shell prompt, and `less` as a pager cannot run. Needs job control (below).
 
 ## Signals
 
@@ -26,7 +31,8 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 - **Shared writable file mappings.** `MAP_SHARED` with `PROT_WRITE` on a file returns `-ENODEV`, because file mappings are private copies read at `mmap` time. Writes through the file are not seen by an existing mapping either.
 - **Lazy file mappings.** Every file mapping is read in full when it is made, up to 256 MiB, and `MADV_DONTNEED` keeps its pages rather than rereading the file.
 - **`membarrier`** returns `-ENOSYS`; musl's loader falls back without it.
-- **Environment for catalog launches.** The initial process always gets an empty envp, and its thread name starts empty.
+- **Resource limits and usage.** Limits are stored but not enforced, `getrusage` reports zero usage, and `sysinfo` cannot see free memory.
+- **No stack guard gap.** Only the trampoline page separates the stack's reservation from the mmap area below, so a frame larger than 16 KiB could skip past it into a mapping.
 - **`linkat` with `AT_EMPTY_PATH`** returns `-ENOENT`, so a descriptor cannot be given a name.
 
 ## Service internals

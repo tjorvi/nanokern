@@ -12,6 +12,9 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
+#include <sys/resource.h>
+#include <sys/sysinfo.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -23,6 +26,33 @@ extern char **environ;
 
 #define CHECK(cond) do { if (!(cond)) { \
     printf("FAIL line %d: %s (errno %d)\n", __LINE__, #cond, errno); failures++; } } while (0)
+
+// A system call made with SP 3 MiB down, far below the 128 KiB mapped at
+// exec, into a buffer nothing has touched: the service grows the stack and
+// runs the call again. Faulting writes grow it too.
+static long deep_call(void) {
+    long result;
+    __asm__ volatile("mov x9, sp\n"
+                     "sub sp, sp, #0x300, lsl #12\n"
+                     "mov x0, sp\n"
+                     "mov x1, #64\n"
+                     "mov x2, #0\n"
+                     "mov x8, #278\n"  // getrandom
+                     "svc #0\n"
+                     "mov sp, x9\n"
+                     "mov %0, x0\n"
+                     : "=r"(result) : : "x0", "x1", "x2", "x8", "x9", "memory");
+    return result;
+}
+
+// Frames that stay live until the stack runs past its 8 MiB reservation,
+// writing every page so none skips the trampoline page below it.
+__attribute__((noinline)) static int recurse(volatile char *above, int depth) {
+    volatile char frame[64 << 10];
+    for (size_t i = 0; i < sizeof frame; i += 4096) frame[i] = (char)depth;
+    int deeper = depth < 1000 ? recurse(frame, depth + 1) : 0;
+    return deeper + frame[0] + (above ? above[1] : 0);
+}
 
 static int status_of(pid_t pid) {
     int status = -1;
@@ -135,6 +165,46 @@ int main(int argc, char **argv) {
     CHECK(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0);
     CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1);
     CHECK(prctl(0x7fff) == -1 && errno == EINVAL);
+
+    // The environment a catalog app starts with.
+    CHECK(getenv("HOME") && !strcmp(getenv("HOME"), "/"));
+    CHECK(getenv("PATH") && !strcmp(getenv("PATH"), "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"));
+
+    // The stack grows on demand within its 8 MiB, and overflowing it faults.
+    CHECK(deep_call() == 64);
+    pid_t deep = fork();
+    if (deep == 0) _exit(recurse(0, 0));
+    int deep_status = status_of(deep);
+    CHECK(WIFSIGNALED(deep_status) && WTERMSIG(deep_status) == SIGSEGV);
+
+    // Resource limits are stored, reported, and inherited.
+    struct rlimit limit;
+    CHECK(getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur == 8 << 20 && limit.rlim_max == RLIM_INFINITY);
+    CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur == 1024 && limit.rlim_max == 1024);
+    limit.rlim_cur = 256;
+    CHECK(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+    limit.rlim_max = 2048;
+    CHECK(setrlimit(RLIMIT_NOFILE, &limit) < 0 && errno == EPERM);
+    limit.rlim_cur = 300, limit.rlim_max = 200;
+    CHECK(setrlimit(RLIMIT_CORE, &limit) < 0 && errno == EINVAL);
+    CHECK(prlimit(0, RLIMIT_CORE, NULL, &limit) == 0 && limit.rlim_cur == 0);
+    CHECK(prlimit(99999, RLIMIT_CORE, NULL, &limit) < 0 && errno == ESRCH);
+    CHECK(getrlimit(99, &limit) < 0 && errno == EINVAL);
+    pid_t limited = fork();
+    if (limited == 0) _exit(getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur == 256 ? 4 : 1);
+    int limited_status = status_of(limited);
+    CHECK(WIFEXITED(limited_status) && WEXITSTATUS(limited_status) == 4);
+
+    // Random bytes, usage, and system information.
+    unsigned char random[32] = {0}, none[32] = {0};
+    CHECK(getrandom(random, sizeof random, 0) == sizeof random && memcmp(random, none, sizeof random));
+    CHECK(getrandom(random, 1, GRND_NONBLOCK | GRND_INSECURE) == 1);
+    CHECK(getrandom(random, 1, 0x100) < 0 && errno == EINVAL);
+    struct rusage usage;
+    CHECK(getrusage(RUSAGE_SELF, &usage) == 0 && getrusage(RUSAGE_CHILDREN, &usage) == 0);
+    CHECK(getrusage(5, &usage) < 0 && errno == EINVAL);
+    struct sysinfo info;
+    CHECK(sysinfo(&info) == 0 && info.totalram == 8UL << 30 && info.mem_unit == 1 && info.procs >= 1);
 
     // As PID 1, signals without a handler are discarded, SIGKILL included.
     CHECK(kill(self, SIGTERM) == 0 && kill(self, SIGKILL) == 0 && raise(SIGUSR1) == 0);

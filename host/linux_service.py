@@ -43,6 +43,8 @@ NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          129: "kill", 154: "setpgid", 155: "getpgid", 156: "getsid", 157: "setsid",
          214: "brk", 221: "execve", 260: "wait4", 130: "tkill", 131: "tgkill",
          133: "rt_sigsuspend", 136: "rt_sigpending", 139: "rt_sigreturn", 167: "prctl",
+         163: "getrlimit", 164: "setrlimit", 165: "getrusage", 179: "sysinfo",
+         261: "prlimit64", 278: "getrandom",
          CHECK: "signal-check", FAULTED: "fault"})
 
 # Address-space operations returned to the runner, which backs MAP with
@@ -58,13 +60,14 @@ KILL = 8
 
 PAGE = 16384
 STACK_TOP = 1 << 47
-TRAMPOLINE = linux_exec.TRAMPOLINE  # One page below the stack.
+TRAMPOLINE = linux_exec.TRAMPOLINE  # One page below the stack's reservation.
 AREA_TOP = TRAMPOLINE  # mmap areas and the program break stay below it.
 MMAP_BASE = 1 << 36  # Executables load below; mmap without MAP_FIXED stays above.
 BRK_BASE = MMAP_BASE  # The program break grows up from here.
 # Virtual ranges a process cannot map (see SPEC.md).
 RESERVED = [(0x10000000, 0x12000000), (0x40000000, 0x42000000),
             (0x1_0000_0000, 0x3_0000_0000), (TRAMPOLINE, STACK_TOP)]
+STACK_BOTTOM = STACK_TOP - linux_exec.STACK_LIMIT
 
 PROT_READ, PROT_WRITE, PROT_EXEC = 1, 2, 4
 MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS = 0x1, 0x2, 0x10, 0x20
@@ -222,13 +225,25 @@ class AddressSpace:
         self.areas = []
         self.ops = []
         self.brk_end = BRK_BASE
+        self.stack_low = STACK_TOP - linux_exec.STACK_SIZE  # Lowest mapped stack page
 
     def copy(self):
         """The areas of a forked child, whose pages the kernel copies."""
         space = AddressSpace()
         space.areas = [list(area) for area in self.areas]
         space.brk_end = self.brk_end
+        space.stack_low = self.stack_low
         return space
+
+    def grow_stack(self, address):
+        """Maps the stack's reservation down to address, if address lies in
+        its unmapped part. Returns whether it did."""
+        low = address // PAGE * PAGE
+        if not STACK_TOP - linux_exec.STACK_LIMIT <= low < self.stack_low:
+            return False
+        self.emit(MAP, low, self.stack_low, PROT_READ | PROT_WRITE)
+        self.stack_low = low
+        return True
 
     def brk(self, addr):
         """Moves the break to addr if it can; returns the break either way."""
@@ -671,12 +686,14 @@ class Group:
             self.actions = {}
             self.files = linux_files.Files(standard)
             self.parent, self.pgid, self.sid = 0, tgid, tgid
+            self.limits = dict(DEFAULT_LIMITS)
         else:
             with parent.lock, records_lock:
                 self.space = parent.space.copy()
                 self.actions = dict(parent.actions)
             self.files = parent.files.fork()
             self.parent, self.pgid, self.sid = parent.tgid, parent.pgid, parent.sid
+            self.limits = dict(parent.limits)
         self.children = {}  # pid -> Group, kept after exit until reaped
         self.waiters = []   # pending wait4 calls
         self.status = None  # wait status once the process has exited
@@ -994,6 +1011,16 @@ def fault(call, thread):
     esr, address = call.args[0], call.args[1]
     frame = memory.frame(call.base)
     kind = esr >> 26
+    if kind == 0x24 and esr & 0x3C == 0x04:
+        # A translation fault below the mapped stack grows it, and the
+        # instruction runs again.
+        group = thread.group
+        with group.lock:
+            space = group.space
+            space.ops = []
+            if space.grow_stack(address):
+                call.reply(linux_files.signed(frame[0]), space.ops)
+                return None
     if kind in (0x20, 0x21, 0x24, 0x25):
         sig, code = SIGSEGV, 2 if esr & 0x3C == 0x0C else 1  # SEGV_ACCERR or SEGV_MAPERR
     elif kind in (0x22, 0x26):
@@ -1384,6 +1411,93 @@ def processes(call, group):
         return target.pgid if number == 155 else target.sid
 
 
+RLIM_INFINITY = (1 << 64) - 1
+RLIMIT = struct.Struct("<QQ")  # soft, hard
+# Linux's defaults for an init process, by resource number: CPU, FSIZE, DATA,
+# STACK, CORE, RSS, NPROC, NOFILE, MEMLOCK, AS, LOCKS, SIGPENDING, MSGQUEUE,
+# NICE, RTPRIO, RTTIME. The service enforces none of them, though the
+# descriptor table's own size matches NOFILE's hard limit.
+DEFAULT_LIMITS = {
+    0: (RLIM_INFINITY, RLIM_INFINITY), 1: (RLIM_INFINITY, RLIM_INFINITY),
+    2: (RLIM_INFINITY, RLIM_INFINITY), 3: (linux_exec.STACK_LIMIT, RLIM_INFINITY),
+    4: (0, RLIM_INFINITY), 5: (RLIM_INFINITY, RLIM_INFINITY), 6: (4096, 4096),
+    7: (linux_files.MAX_FDS, linux_files.MAX_FDS), 8: (8 << 20, 8 << 20),
+    9: (RLIM_INFINITY, RLIM_INFINITY), 10: (RLIM_INFINITY, RLIM_INFINITY),
+    11: (4096, 4096), 12: (819200, 819200), 13: (0, 0), 14: (0, 0),
+    15: (RLIM_INFINITY, RLIM_INFINITY),
+}
+RLIMIT_NOFILE = 7
+GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE = 1, 2, 4
+RUSAGE_SELF, RUSAGE_CHILDREN, RUSAGE_THREAD = 0, -1, 1
+# struct sysinfo: uptime, three loads, six memory sizes, procs, padding, two
+# high-memory sizes, mem_unit, padded to 112 bytes.
+SYSINFO = struct.Struct("<q3Q6QH6x2QI4x")
+WINDOW_SIZE = 8 << 30  # The host memory window, which holds Linux memory.
+BOOT = time.monotonic_ns()
+
+
+def limits(call, group):
+    """getrlimit (163), setrlimit (164), and prlimit64 (261). Limits are
+    stored, inherited, and reported; see DEFAULT_LIMITS."""
+    number, args, root = call.number, call.args, call.root
+    if number == 261:
+        pid, resource, new, old = linux_files.signed(args[0], 32), args[1], args[2], args[3]
+        with records_lock:
+            target = group if pid in (0, group.tgid) else groups.get(pid)
+            if target is None or target.status is not None:
+                return -ESRCH
+    else:
+        target, resource = group, args[0]
+        new, old = (args[1], 0) if number == 164 else (0, args[1])
+    resource &= 0xFFFFFFFF
+    if resource not in DEFAULT_LIMITS:
+        return -EINVAL
+    value = None
+    if new:
+        data = memory.read(root, new, RLIMIT.size)
+        if data is None:
+            return -EFAULT
+        value = RLIMIT.unpack(data)
+        if value[0] > value[1]:
+            return -EINVAL
+        if resource == RLIMIT_NOFILE and value[1] > linux_files.MAX_FDS:
+            return -EPERM
+    with records_lock:
+        current = target.limits[resource]
+        if old and not memory.write(root, old, RLIMIT.pack(*current)):
+            return -EFAULT
+        if value is not None:
+            target.limits[resource] = value
+    return 0
+
+
+def getrandom(call):
+    """getrandom (278): the host's random bytes, at most IO_LIMIT per call."""
+    buffer, length, flags = call.args[0], call.args[1], call.args[2] & 0xFFFFFFFF
+    if flags & ~(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) or flags & GRND_RANDOM and flags & GRND_INSECURE:
+        return -EINVAL
+    length = min(length, linux_files.IO_LIMIT)
+    return length if memory.write(call.root, buffer, os.urandom(length)) else -EFAULT
+
+
+def getrusage(call):
+    """getrusage (165): usage is not measured, so every field reads zero."""
+    who = linux_files.signed(call.args[0], 32)
+    if who not in (RUSAGE_SELF, RUSAGE_CHILDREN, RUSAGE_THREAD):
+        return -EINVAL
+    return 0 if memory.write(call.root, call.args[1], bytes(RUSAGE_SIZE)) else -EFAULT
+
+
+def sysinfo(call):
+    """sysinfo (179): uptime since the service started and the host window
+    as memory. Free memory is not tracked, so it reads as the total."""
+    with records_lock:
+        count = len(threads)
+    uptime = (time.monotonic_ns() - BOOT) // 1_000_000_000
+    out = SYSINFO.pack(uptime, 0, 0, 0, WINDOW_SIZE, WINDOW_SIZE, 0, 0, 0, 0, min(count, 0xFFFF), 0, 0, 1)
+    return 0 if memory.write(call.root, call.args[0], out) else -EFAULT
+
+
 def sleep(call, deadline, remaining):
     """Replies at the deadline, or early with -EINTR for a signal, storing
     the time left at remaining if that is nonzero."""
@@ -1443,6 +1557,12 @@ def dispatch(call):
         return 8
     if number == 98:
         return futexes.futex(call, *args[:6])
+    if number == 278:
+        return getrandom(call)
+    if number == 165:
+        return getrusage(call)
+    if number == 179:
+        return sysinfo(call)
     thread = thread_for(call)
     if number == CHECK:
         return linux_files.signed(memory.frame(call.base)[0])
@@ -1488,6 +1608,8 @@ def dispatch(call):
         return wait4(call, thread.group)
     if number in (154, 155, 156, 157, 173):
         return processes(call, thread.group)
+    if number in (163, 164, 261):
+        return limits(call, thread.group)
     if number in (132, 134, 135):
         signals = thread.signals
         with records_lock:
@@ -1619,6 +1741,24 @@ def start(call):
         call.reply(0, ops, trace=False)
 
 
+def grow_for_call(call, thread):
+    """A call made with SP below the mapped stack, whose buffers may lie
+    there, first grows the stack and runs again. Returns whether it did."""
+    frame = memory.frame(call.base)
+    if not STACK_BOTTOM <= frame[31] < STACK_TOP:
+        return False
+    group = thread.group
+    with group.lock:
+        space = group.space
+        space.ops = []
+        if not space.grow_stack(frame[31]):
+            return False
+        frame[32] -= 4
+        memory.set_frame(call.base, frame)
+        call.reply(linux_files.signed(call.args[0]), space.ops, trace=False)
+    return True
+
+
 def serve(channel):
     global memory, timers
     _, fds, _, _ = socket.recv_fds(channel, 1, 3)
@@ -1647,6 +1787,8 @@ def serve(channel):
             thread = thread_for(call)
             with records_lock:
                 thread.call = call
+            if call.number < CHECK and grow_for_call(call, thread):
+                return
             result = dispatch(call)
             if result is not None:
                 call.reply(result)
