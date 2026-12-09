@@ -95,6 +95,8 @@ MAX_SHARE_RUNS = 256  # A reply carries at most 511 operations in all.
 RAM_BASE, RAM_SIZE = 0x40000000, 32 << 20
 HOST_BASE, HOST_SIZE = 0x1_0000_0000, 8 << 30
 ADDRESS = 0x0000_FFFF_FFFF_C000
+COW_WRITE = 1 << 57
+COPYOUT = NUDGE - 1  # Synchronous write preparation, or a fork barrier for root zero.
 USER, READ_ONLY, OWNED = 1 << 6, 1 << 7, 1 << 55
 # A blocked thread's saved state in its kernel bookkeeping page: x0-x30, sp,
 # pc, pstate, and the thread pointer, then at offset 288 the FP registers as
@@ -109,10 +111,12 @@ class GuestMemory:
 
     Translation walks the caller's stage-1 tables in shared RAM. Only pages the
     process owns and EL0 may access count; writes also need EL0 write access.
-    The caller is blocked in its syscall, so its tables are stable here.
+    Siblings can still run while the caller is blocked in its syscall.
     """
 
-    def __init__(self, ram_fd, host_fd):
+    def __init__(self, ram_fd, host_fd, ack_fd):
+        self.ack = ack_fd
+        self.copyout = threading.Lock()
         self.ram = mmap.mmap(ram_fd, RAM_SIZE)
         self.host = mmap.mmap(host_fd, HOST_SIZE)
 
@@ -121,7 +125,13 @@ class GuestMemory:
             return 0
         return struct.unpack_from("<Q", self.ram, table - RAM_BASE + index * 8)[0]
 
-    def _page(self, root, va, write):
+    def prepare(self, root, va):
+        # Called under copyout. A separate pipe lets even the request reader
+        # wait for the vCPU without depending on itself to dispatch the ack.
+        Call.send(REPLY.pack(COPYOUT, root, va, 0))
+        return os.read(self.ack, 1) == b"\x01"
+
+    def _page(self, root, va, write, resolve=False):
         """(buffer, offset) for the page holding va, or None."""
         if va >> 47:
             return None
@@ -132,8 +142,20 @@ class GuestMemory:
                 return None
             table = descriptor & ADDRESS
         leaf = self._descriptor(table, (va >> 14) & 2047)
-        if leaf & 3 != 3 or not leaf & OWNED or not leaf & USER or (write and leaf & READ_ONLY):
+        # The vCPU briefly clears VALID between the old and new mappings.
+        while leaf & COW_WRITE and not leaf & 1:
+            leaf = self._descriptor(table, (va >> 14) & 2047)
+        if leaf & 3 != 3 or not leaf & OWNED or not leaf & USER:
             return None
+        if write and leaf & READ_ONLY:
+            if not leaf & COW_WRITE:
+                return None
+            if resolve:
+                if not self.prepare(root, va):
+                    return None
+                leaf = self._descriptor(table, (va >> 14) & 2047)
+                if leaf & (3 | OWNED | USER | READ_ONLY) != (3 | OWNED | USER):
+                    return None
         physical = (leaf & ADDRESS) | (va & (PAGE - 1))
         if RAM_BASE <= physical < RAM_BASE + RAM_SIZE:
             return self.ram, physical - RAM_BASE
@@ -141,11 +163,11 @@ class GuestMemory:
             return self.host, physical - HOST_BASE
         return None
 
-    def _pieces(self, root, va, length, write):
+    def _pieces(self, root, va, length, write, resolve=False):
         """Page-sized (buffer, offset, count) pieces of the accessible prefix."""
         pieces = []
         while length > 0:
-            page = self._page(root, va, write)
+            page = self._page(root, va, write, resolve)
             if page is None:
                 break
             count = min(length, PAGE - va % PAGE)
@@ -218,14 +240,15 @@ class GuestMemory:
 
     def write(self, root, va, data):
         """Copies data to va. Fails without writing if any byte is inaccessible."""
-        pieces = self._pieces(root, va, len(data), True)
-        if sum(count for *_, count in pieces) != len(data):
-            return False
-        done = 0
-        for buffer, offset, count in pieces:
-            buffer[offset:offset + count] = data[done:done + count]
-            done += count
-        return True
+        with self.copyout:
+            pieces = self._pieces(root, va, len(data), True, resolve=True)
+            if sum(count for *_, count in pieces) != len(data):
+                return False
+            done = 0
+            for buffer, offset, count in pieces:
+                buffer[offset:offset + count] = data[done:done + count]
+                done += count
+            return True
 
 
 def page_flags(prot):
@@ -2094,7 +2117,14 @@ class Call:
                 packet += struct.pack("<QQ", op[4], len(op[5])) + op[5]
             elif op[0] == SHARE:  # The first page's physical address.
                 packet += struct.pack("<Q", op[4])
-        Call.send(packet)
+        if any(op[0] == FORK for op in ops):
+            # A direct write must finish before fork protects the PTEs, or
+            # walk them after protection. Order the barrier on the same stream.
+            with memory.copyout:
+                Call.send(packet)
+                memory.prepare(0, 0)
+        else:
+            Call.send(packet)
 
 
 catalog = {}  # Linux app name -> (host path, argv)
@@ -2168,10 +2198,10 @@ def grow_for_call(call, thread):
 
 def serve(channel):
     global memory, timers
-    _, fds, _, _ = socket.recv_fds(channel, 1, 3)
-    if len(fds) != 3:
-        raise RuntimeError("expected guest RAM, host memory, and stdin descriptors")
-    memory = linux_files.memory = GuestMemory(*fds[:2])
+    _, fds, _, _ = socket.recv_fds(channel, 1, 4)
+    if len(fds) != 4:
+        raise RuntimeError("expected guest RAM, host memory, stdin and copyout descriptors")
+    memory = linux_files.memory = GuestMemory(fds[0], fds[1], fds[3])
     linux_shared.window = memory.host
     linux_proc.service = sys.modules[__name__]
     linux_files.block = block_poll

@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/select.h>
@@ -276,6 +277,57 @@ static void proc_checks(int argc, char **argv) {
     CHECK(read_file("/proc/mounts", buf, sizeof buf) > 0 && strstr(buf, "proc /proc proc"));
 }
 
+// Three generations cannot each have a private copy of this sparse mapping
+// in the runner's 6 GiB private window. Only a few pages should be touched.
+static void cow_checks(void) {
+    const size_t page = 16384, size = 3UL << 30;
+    int rw = PROT_READ | PROT_WRITE;
+    unsigned char *p = mmap(NULL, size, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(p != MAP_FAILED);
+    if (p == MAP_FAILED) return;
+    p[0] = 1;
+    p[page] = 9;
+    p[size - 1] = 2;
+    CHECK(mprotect(p, page, PROT_READ) == 0);
+    CHECK(mprotect(p + page, page, PROT_NONE) == 0);
+    int gate[2];
+    CHECK(pipe(gate) == 0);
+    pid_t child = fork();
+    if (child == 0) {
+        char byte;
+        if (read(gate[0], &byte, 1) != 1 || p[size - 1] != 2) _exit(1);
+        if (getrandom(p, 1, 0) != -1 || errno != EFAULT) _exit(2);
+        if (getrandom(p + page, 1, 0) != -1 || errno != EFAULT) _exit(2);
+        if (mprotect(p, 2 * page, rw) != 0) _exit(3);
+        if (p[page] != 9) _exit(3);
+        p[0] = 3;
+        p[page] = 10;
+        // A syscall writes across two otherwise untouched private pages.
+        if (read(gate[0], p + 3 * page - 16, 32) != 32 ||
+            memcmp(p + 3 * page - 16, "0123456789abcdef0123456789abcdef", 32)) _exit(4);
+        pid_t grandchild = fork();
+        if (grandchild == 0) {
+            if (p[0] != 3 || p[page] != 10 || p[size - 1] != 2) _exit(5);
+            p[0] = 4;
+            p[size - 1] = 5;
+            _exit(0);
+        }
+        _exit(grandchild > 0 && status_of(grandchild) == 0 && p[0] == 3 && p[page] == 10 && p[size - 1] == 2 ? 0 : 6);
+    }
+    p[size - 1] = 7;
+    CHECK(write(gate[1], "x0123456789abcdef0123456789abcdef", 33) == 33);
+    CHECK(child > 0 && status_of(child) == 0);
+    CHECK(p[0] == 1 && p[size - 1] == 7);
+    CHECK(!memcmp(p + 3 * page - 16, (char[32]){0}, 32));
+    CHECK(mprotect(p, 2 * page, rw) == 0);
+    CHECK(p[page] == 9);
+    p[0] = 8;
+    p[page] = 11;
+    CHECK(munmap(p, size) == 0);
+    close(gate[0]);
+    close(gate[1]);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "exec-child")) return exec_child();
     // The kernel runs /script as /bin/procs script-arg /script x.
@@ -533,6 +585,7 @@ int main(int argc, char **argv) {
     CHECK(syscall(SYS_brk, base + 100000) == base + 100000);
     memset((void *)base, 0x5a, 100000);
     CHECK(syscall(SYS_brk, base + 10) == base + 10);
+    cow_checks();
 
     if (failures) return 1;
     printf("process checks passed\n");

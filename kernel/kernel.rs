@@ -532,13 +532,14 @@ impl Scheduler {
         if id == 0 { return None }
         let source = unsafe { (*process(parent)).root };
         let base = memory::alloc_page();
-        let root = base.and_then(|_| memory::copy_space(source, &mut |pairs| linux::duplicate(id, pairs)));
+        let root = base.and_then(|_| memory::copy_space(source));
         let (Some(base), Some(root)) = (base, root) else {
             if let Some(base) = base { memory::free_page(base); }
             linux::released(id, linux::NOT_STARTED);
             return None;
         };
         unsafe {
+            linux::inherit((*process(parent)).group, id);
             if parent == self.current { save_fp(&raw mut (*process(parent)).fp); }
             let mut child = *process(parent);
             child.frame.regs[0] = 0;
@@ -685,6 +686,11 @@ fn handle(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
             // The service turns a fault into a signal, which a handler may catch.
             let address: usize;
             unsafe { asm!("mrs {}, far_el1", out(reg) address, options(nostack)); }
+            // Lower-EL data abort, write, L3 permission fault. Retry the store.
+            if syndrome >> 26 == 0x24 && syndrome & 0x7f == 0x4f {
+                let p = unsafe { &*process(base) };
+                if memory::make_writable(p.root, p.group, address) { return }
+            }
             scheduler.forward_linux(frame, linux::FAULTED, [syndrome, address]);
         }
         return;

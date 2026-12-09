@@ -214,7 +214,11 @@ while true {
         linuxService?.released(ram.advanced(by: logOffset))
     case (0x1000_0020, 4):
         guard let linuxService else { fail("fork without a Linux service") }
-        linuxService.duplicate(ram.advanced(by: logOffset))
+        linuxService.inherit(ram.advanced(by: logOffset))
+    case (0x1000_0024, 4):
+        linuxService?.split(ram.advanced(by: logOffset))
+    case (0x1000_0028, 4):
+        linuxService?.acknowledge(UInt8(truncatingIfNeeded: value))
     default:
         fail("unhandled guest write at \(String(fault.physical_address, radix: 16))")
     }

@@ -3,7 +3,10 @@ use super::*;
 const SUBMIT: *mut u32 = 0x1000_0014 as *mut u32;
 const POLL: *mut u32 = 0x1000_0018 as *mut u32;
 const RELEASED: *mut u32 = 0x1000_001c as *mut u32;
-const DUPLICATE: *mut u32 = 0x1000_0020 as *mut u32;
+const INHERIT: *mut u32 = 0x1000_0020 as *mut u32;
+const SPLIT: *mut u32 = 0x1000_0024 as *mut u32;
+const ACK: *mut u32 = 0x1000_0028 as *mut u32;
+const COPYOUT: usize = usize::MAX - 1;
 const OPS: usize = 3; // Completion word index of the operation count.
 
 // Address-space operations the runner attaches to a completion.
@@ -47,19 +50,24 @@ pub fn released(id: usize, status: usize) {
     }
 }
 
-// Asks the runner to copy host window pages for a forked child: the page
-// holds the child's ID, a count, then [va, physical] pairs, and the runner
-// replaces each physical address with its copy's, or zero if full.
-pub fn duplicate(child: usize, pairs: &mut [[usize; 2]]) -> bool {
+pub fn inherit(parent: usize, child: usize) {
     unsafe {
         let page = (&raw mut __log_buffer).cast::<usize>();
-        page.write(child);
-        page.add(1).write(pairs.len());
-        page.add(2).cast::<[usize; 2]>().copy_from_nonoverlapping(pairs.as_ptr(), pairs.len());
-        messages::exchange(DUPLICATE, 0);
-        page.add(2).cast::<[usize; 2]>().copy_to_nonoverlapping(pairs.as_mut_ptr(), pairs.len());
+        page.write(parent);
+        page.add(1).write(child);
+        messages::exchange(INHERIT, 0);
     }
-    pairs.iter().all(|&[_, physical]| physical != 0)
+}
+
+pub fn split(pid: usize, va: usize, source: usize) -> usize {
+    unsafe {
+        let page = (&raw mut __log_buffer).cast::<usize>();
+        page.write(pid);
+        page.add(1).write(va);
+        page.add(2).write(source);
+        messages::exchange(SPLIT, 0);
+        page.read_volatile()
+    }
 }
 
 impl Scheduler {
@@ -146,6 +154,17 @@ impl Scheduler {
                 let request = page.read_volatile();
                 if request == 0 { return }
                 let mut result = page.add(1).read_volatile();
+                if request == COPYOUT {
+                    // Root zero is a barrier after fork. Otherwise the third
+                    // word is the VA, saved before split reuses the scratch page.
+                    let va = page.add(2).read_volatile();
+                    let ok = result == 0 || self.processes().find(|&base| {
+                        let p = &*process(base);
+                        p.linux && p.root == result
+                    }).is_some_and(|base| memory::make_writable(result, (*process(base)).group, va));
+                    messages::exchange(ACK, ok as u32);
+                    continue;
+                }
                 if request == NUDGE {
                     for base in self.processes() {
                         let p = &mut *process(base);

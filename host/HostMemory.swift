@@ -44,6 +44,8 @@ final class HostMemory {
     private let host: UnsafeMutableRawPointer
     let descriptor: Int32
     private let pages = Int(sharedMemoryBase - hostMemoryBase) / pageSize
+    // Additional owners beyond the first. All updates run on the VM thread.
+    private var extra = [Int](repeating: 0, count: Int(sharedMemoryBase - hostMemoryBase) / pageSize)
     private var nextFresh = 0              // Never-used pages are already zero.
     private var recycled: [Int] = []       // Returned pages, zeroed on reuse.
     private var owners: [UInt64: [UInt64: Int]] = [:]  // pid -> VA page -> window page
@@ -61,6 +63,10 @@ final class HostMemory {
     private func physical(_ page: Int) -> UInt64 { hostMemoryBase + UInt64(page * pageSize) }
 
     private func free(_ page: Int) {
+        if extra[page] > 0 {
+            extra[page] -= 1
+            return
+        }
         madvise(host.advanced(by: page * pageSize), pageSize, MADV_FREE)
         recycled.append(page)
     }
@@ -165,21 +171,23 @@ final class HostMemory {
         return result
     }
 
-    // Copies the window page at physical for a forked child's page at va.
-    // Returns the copy's physical address, or zero when the window is full.
-    // The child shares a page of the service's instead.
-    func duplicate(_ pid: UInt64, _ va: UInt64, _ source: UInt64) -> UInt64 {
-        if source >= sharedMemoryBase, source - hostMemoryBase < UInt64(hostMemorySize) {
-            drop(pid, va / UInt64(pageSize), 1)
-            return source
-        }
-        guard source >= hostMemoryBase, source - hostMemoryBase < UInt64(hostMemorySize),
-              let run = allocate(1)?.first else { return 0 }
-        let from = Int(source - hostMemoryBase) & ~(pageSize - 1)
-        host.advanced(by: run.first * pageSize).copyMemory(from: host.advanced(by: from), byteCount: pageSize)
-        sys_icache_invalidate(host.advanced(by: run.first * pageSize), pageSize)  // It may hold code.
-        drop(pid, va / UInt64(pageSize), 1)
-        owners[pid, default: [:]][va / UInt64(pageSize)] = run.first
+    func inherit(_ parent: UInt64, _ child: UInt64) {
+        guard let mappings = owners[parent] else { return }
+        owners[child] = mappings
+        for page in mappings.values { extra[page] += 1 }
+    }
+
+    // A sole owner can recover write access without allocating or copying.
+    func split(_ pid: UInt64, _ va: UInt64, _ source: UInt64) -> UInt64 {
+        let key = va / UInt64(pageSize)
+        guard let old = owners[pid]?[key], physical(old) == source else { return 0 }
+        if extra[old] == 0 { return source }
+        guard let run = allocate(1)?.first else { return 0 }
+        let target = host.advanced(by: run.first * pageSize)
+        target.copyMemory(from: host.advanced(by: old * pageSize), byteCount: pageSize)
+        sys_icache_invalidate(target, pageSize)
+        extra[old] -= 1
+        owners[pid]?[key] = run.first
         return physical(run.first)
     }
 

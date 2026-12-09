@@ -39,6 +39,11 @@ const READ_ONLY: usize = 1 << 7;
 const PXN: usize = 1 << 53;
 // Software-defined descriptor bit marking pages that belong to the process.
 const OWNED: usize = 1 << 55;
+// A private page inherited across fork, even if currently PROT_NONE.
+// COW_WRITE records logical writability while the hardware sees read-only.
+const COW: usize = 1 << 56;
+const COW_WRITE: usize = 1 << 57;
+const SHARED_MEMORY: usize = 0x2_8000_0000; // sharedMemoryBase in HostMemory.swift
 const UXN: usize = 1 << 54;
 const ADDRESS: usize = 0x0000_ffff_ffff_c000;
 const ENTRIES: usize = PAGE / 8;
@@ -217,7 +222,10 @@ pub fn unmap(root: usize, va: usize, pages: usize) {
 }
 
 pub fn protect(root: usize, va: usize, pages: usize, flags: u32) {
-    each_owned(root, va, pages, |l3, index, descriptor| entry(l3, index, leaf(descriptor & ADDRESS, flags)));
+    each_owned(root, va, pages, |l3, index, descriptor| {
+        let new = leaf(descriptor & ADDRESS, flags);
+        entry(l3, index, if descriptor & COW != 0 { inherited(new) } else { new });
+    });
 }
 
 // Releases every pool page and private table reachable from root.
@@ -238,30 +246,40 @@ pub fn destroy(root: usize) {
     free_page(root);
 }
 
-// Host window pages a fork copies per round trip to the runner.
-pub const BATCH: usize = 64;
+fn inherited(descriptor: usize) -> usize {
+    if descriptor & (USER | READ_ONLY) == USER {
+        descriptor | COW | COW_WRITE | READ_ONLY
+    } else {
+        descriptor | COW
+    }
+}
 
-// A fresh address space holding a copy of every page root owns. Pool pages
-// are copied here. Host window pages go to duplicate in batches of
-// [va, physical] pairs, which it rewrites with the copies' physical
-// addresses, returning false if the runner could not back them all. On
-// failure the partial copy is destroyed; host copies already made stay
-// with the runner.
-pub fn copy_space(source: usize, duplicate: &mut dyn FnMut(&mut [[usize; 2]]) -> bool) -> Option<usize> {
+// Both EL0 stores and service copyouts go through this path on the vCPU.
+// A sibling may already have resolved the fault before a copyout is polled.
+pub fn make_writable(root: usize, pid: usize, va: usize) -> bool {
+    let Some((l3, index)) = slot(root, va, false) else { return false };
+    let old = unsafe { table(l3).add(index).read() };
+    if old & COW_WRITE == 0 { return old & (OWNED | USER | READ_ONLY) == OWNED | USER }
+    let page = super::linux::split(pid, va & !(PAGE - 1), old & ADDRESS);
+    if !(HOST_MEMORY..SHARED_MEMORY).contains(&page) || page % PAGE != 0 { return false }
+    let new = (old & !(ADDRESS | READ_ONLY | COW | COW_WRITE)) | page;
+    if page != (old & ADDRESS) {
+        // Break before make. Keep the software bits so a concurrent
+        // service walk can distinguish this interval from an unmapped VA.
+        entry(l3, index, old & !VALID);
+        flush();
+    }
+    entry(l3, index, new);
+    flush();
+    true
+}
+
+// Linux images, stacks and private mappings live in the runner's window.
+// Copy the tables and downgrade both sides before either can resume.
+// The caller flushes even on failure; leftover COW leaves upgrade in place.
+pub fn copy_space(source: usize) -> Option<usize> {
     let root = new_space()?;
-    let mut pending = [[0usize; 2]; BATCH];
-    let mut attributes = [0usize; BATCH];
-    let mut count = 0;
-    let mut flush = |pending: &mut [[usize; 2]], attributes: &[usize]| -> Option<()> {
-        if !duplicate(pending) { return None }
-        for (&[va, physical], &attrs) in pending.iter().zip(attributes) {
-            if !(HOST_MEMORY..HOST_MEMORY_END).contains(&physical) { return None }
-            let (l3, index) = slot(root, va, true)?;
-            entry(l3, index, attrs | physical);
-        }
-        Some(())
-    };
-    let mut copy = || -> Option<()> {
+    let copy = || -> Option<()> {
         for i in 0..ENTRIES {
             let d1 = unsafe { table(source).add(i).read() };
             if !private(d1) { continue }
@@ -280,18 +298,17 @@ pub fn copy_space(source: usize, duplicate: &mut dyn FnMut(&mut [[usize; 2]]) ->
                         if leaf & UXN == 0 { clean_for_execution(copy); }
                         entry(l3, index, (leaf & !ADDRESS) | copy);
                     } else {
-                        pending[count] = [va, page];
-                        attributes[count] = leaf & !ADDRESS;
-                        count += 1;
-                        if count == BATCH {
-                            flush(&mut pending, &attributes)?;
-                            count = 0;
-                        }
+                        let (l3, index) = slot(root, va, true)?;
+                        let child = if page < SHARED_MEMORY {
+                            let shared = inherited(leaf);
+                            entry(d2 & ADDRESS, k, shared);
+                            shared
+                        } else { leaf };
+                        entry(l3, index, child);
                     }
                 }
             }
         }
-        if count > 0 { flush(&mut pending[..count], &attributes[..count])?; }
         Some(())
     };
     if copy().is_none() {

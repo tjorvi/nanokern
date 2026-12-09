@@ -17,7 +17,6 @@ Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, 
 
 ## Processes
 
-- **Copy-on-write fork.** Fork copies every private page eagerly, both pool pages and the runner's host window pages. Sharing read-only image pages, at least, would cut fork cost and RAM use.
 - **exec from a non-leader thread.** It returns `-ENOSYS`. Linux makes the caller take over the leader's PID.
 - **exec running out of window memory.** If the host window cannot hold the new image, the call returns `-ENOMEM`, but Python has already reset the process's signal actions, areas, and close-on-exec descriptors. Either check capacity before committing or end the process, as Linux does past the point of no return.
 - **vfork** runs as fork: the parent does not wait for the child's exec or exit.

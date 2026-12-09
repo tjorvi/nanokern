@@ -12,6 +12,7 @@ struct LinuxApp {
 final class LinuxService: @unchecked Sendable {
     private let worker = Process()
     private let channel: FileHandle
+    private let acknowledgments: FileHandle
     private let sends = DispatchQueue(label: "nano.linux.requests")
     private let lock = NSLock()
     private var completed: [Completion] = []
@@ -38,6 +39,10 @@ final class LinuxService: @unchecked Sendable {
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { fail("Linux service socketpair failed") }
         channel = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
         let child = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
+        var ack = [Int32](repeating: -1, count: 2)
+        guard pipe(&ack) == 0 else { fail("Linux copyout pipe failed") }
+        acknowledgments = FileHandle(fileDescriptor: ack[1], closeOnDealloc: true)
+        defer { close(ack[0]) }
         let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
         worker.executableURL = directory.appendingPathComponent("nano-python")
         worker.arguments = [directory.appendingPathComponent("linux_service.py").path]
@@ -46,8 +51,8 @@ final class LinuxService: @unchecked Sendable {
             try worker.run()
             try child.close()
         } catch { fail("starting Linux service: \(error)") }
-        // First message: guest RAM, the host memory window, and the runner's stdin, in that order.
-        let shared = [ram, memory.descriptor, FileHandle.standardInput.fileDescriptor]
+        // First message: guest RAM, the host memory window, stdin, and copyout acknowledgments.
+        let shared = [ram, memory.descriptor, FileHandle.standardInput.fileDescriptor, ack[0]]
         guard nano_send_fds(pair[0], shared, Int32(shared.count)) == 0 else { fail("sending guest memory to the Linux service") }
         // Second message: the Linux apps as a u32 length and JSON. The service
         // checks each file and answers with a u32 length and an error message,
@@ -167,6 +172,14 @@ final class LinuxService: @unchecked Sendable {
         // operations from threads sharing an address space stay ordered.
         let reply = completed.isEmpty ? nil : completed.removeFirst()
         lock.unlock()
+        // A synchronous copyout request carries root and VA in the result
+        // and PID fields. Keep it ordered with ordinary memory completions.
+        if let reply, reply.request == UInt64.max - 1 {
+            page.storeBytes(of: reply.request, as: UInt64.self)
+            page.storeBytes(of: reply.result, toByteOffset: 8, as: Int64.self)
+            page.storeBytes(of: reply.pid, toByteOffset: 16, as: UInt64.self)
+            return
+        }
         var result = reply?.result ?? 0
         var ops: [KernelOp] = []
         if let reply, !reply.ops.isEmpty {
@@ -186,19 +199,20 @@ final class LinuxService: @unchecked Sendable {
         }
     }
 
-    // A fork is copying its parent's host pages: the page holds the child
-    // PID, a count, and [VA, physical] pairs. Each physical address becomes
-    // the copy's, or zero when the window is full.
-    func duplicate(_ page: UnsafeMutableRawPointer) {
-        let pid = page.load(as: UInt64.self)
-        let count = Int(page.load(fromByteOffset: 8, as: UInt64.self))
-        guard count <= (pageSize - 16) / 16 else { fail("too many pages in one fork batch") }
-        for i in 0..<count {
-            let pair = 16 + i * 16
-            let copy = memory.duplicate(pid, page.load(fromByteOffset: pair, as: UInt64.self),
-                                        page.load(fromByteOffset: pair + 8, as: UInt64.self))
-            page.storeBytes(of: copy, toByteOffset: pair + 8, as: UInt64.self)
-        }
+    func inherit(_ page: UnsafeRawPointer) {
+        memory.inherit(page.load(as: UInt64.self), page.load(fromByteOffset: 8, as: UInt64.self))
+    }
+
+    func split(_ page: UnsafeMutableRawPointer) {
+        let physical = memory.split(page.load(as: UInt64.self),
+                                    page.load(fromByteOffset: 8, as: UInt64.self),
+                                    page.load(fromByteOffset: 16, as: UInt64.self))
+        page.storeBytes(of: physical, as: UInt64.self)
+    }
+
+    func acknowledge(_ value: UInt8) {
+        do { try acknowledgments.write(contentsOf: Data([value])) }
+        catch { fail("acknowledging Linux copyout: \(error)") }
     }
 
     // The kernel has torn down a Linux address space. Reclaim its host pages
