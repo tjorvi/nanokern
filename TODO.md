@@ -4,9 +4,15 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Next
 
+- **Dynamic and position-independent executables.** `PT_INTERP`, `PT_DYNAMIC`, and `ET_DYN` are rejected, both by the catalog loader and by exec (`-ELIBBAD`).
+- **File-backed `mmap`.** Only anonymous mappings exist, and file requests return `-EBADF`. Dynamically linked programs and larger runtimes need this.
+
+## Signals
+
 - **Job control.** Stop signals (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) are ignored and SIGCONT does nothing. Stopping needs the kernel to park a thread group, plus `WUNTRACED` and `WCONTINUED` in wait4. There is no terminal, so no foreground process group either.
 - **Signal queueing and waiting calls.** Each signal is pending at most once, so real-time signals do not queue. `rt_sigtimedwait`, `rt_sigqueueinfo`, `pselect6`, and `signalfd` are missing.
 - **Uninterruptible waits.** `sendfile` and opening a FIFO block without watching for signals. A restarted call starts its full timeout again, where Linux would use `restart_syscall` with the time left, but that only happens when no handler ran.
+- **Parent-death signal timing.** `PR_SET_PDEATHSIG` fires when the whole parent process exits. Linux fires it when the parent thread exits.
 
 ## Processes
 
@@ -18,10 +24,9 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Files and memory
 
-- **File-backed `mmap`.** Only anonymous mappings exist, and file requests return `-EBADF`. Dynamically linked programs and larger runtimes need this.
-- **Dynamic and position-independent executables.** `PT_INTERP`, `PT_DYNAMIC`, and `ET_DYN` are rejected, both by the catalog loader and by exec (`-ELIBBAD`).
 - **`/proc`.** Nothing exists, so BusyBox `df` and `ps` fail, and there is no `/proc/self/exe`, which `busybox --install` reads.
-- **Environment for catalog launches.** The initial process always gets an empty envp.
+- **Environment for catalog launches.** The initial process always gets an empty envp, and its thread name starts empty.
+- **`linkat` with `AT_EMPTY_PATH`** returns `-ENOENT`, so a descriptor cannot be given a name.
 
 ## Service internals
 
@@ -31,5 +36,7 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Machine
 
+- **CPU features are fixed, not probed.** `AT_HWCAP` is a constant list that every Apple silicon guest supports, so newer features go unreported. EL0 reads of ID registers trap and raise SIGILL, where Linux emulates them and sets `HWCAP_CPUID`.
+- **No real vDSO.** Only the signal return trampoline page exists, with no `AT_SYSINFO_EHDR`. `clock_gettime` always takes a full trip to the Python service.
 - **One vCPU and 32 MiB of guest RAM.** RAM holds the catalog, page tables, and processes loaded from the catalog. Images loaded by exec and anonymous memory use the 8 GiB host window.
 - **Native app limits:** 16 kernel pipes of 256 bytes each, and eight 256-byte messages per inbox.
