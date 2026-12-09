@@ -16,6 +16,7 @@ import time
 import linux_exec
 import linux_events
 import linux_files
+import linux_locks
 import linux_net
 import linux_proc
 import linux_shared
@@ -1393,6 +1394,7 @@ def exited(tgid, status):
             actions += orphan(group)
             group.waiters.clear()
     futexes.forget(tgid)
+    linux_locks.forget(tgid)
     if group:
         with group.lock, linux_shared.LOCK:
             group.space.release()
@@ -2007,6 +2009,7 @@ def serve(channel):
     linux_shared.window = memory.host
     linux_proc.service = sys.modules[__name__]
     linux_files.block = block_poll
+    linux_locks.block = block
     standard.extend(linux_files.standard_descriptions(fds[2]))
     if os.environ.get("NANO_ROOT"):
         linux_files.root = os.path.realpath(os.environ["NANO_ROOT"])

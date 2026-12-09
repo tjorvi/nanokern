@@ -22,6 +22,7 @@ import termios
 import threading
 import time
 
+import linux_locks
 import linux_proc
 import linux_shared
 
@@ -117,6 +118,7 @@ class Description:
         self.virtual = virtual  # The /proc node it was opened from, if any.
         self.anon = anon  # An eventfd or epoll the service implements, if any.
         self.net = None  # A socket's linux_net.Socket, if any.
+        self.locked = False  # Whether it ever held an OFD lock or flock.
         self.refs = refs
         self.closed = False
         self.watchers = set()  # Wakes of threads waiting for a change.
@@ -148,6 +150,8 @@ class Description:
             if last:
                 self.closed = True
         if last:
+            if self.locked:
+                linux_locks.released(self)
             if self.anon:
                 self.anon.close()
             if self.net:
@@ -217,6 +221,7 @@ class Files:
             old = self.table.get(fd)
             self.table[fd] = [description, cloexec]
         if old:
+            linux_locks.closed(self, old[0])
             old[0].put()
         return fd
 
@@ -225,6 +230,7 @@ class Files:
             entry = self.table.pop(signed(fd, 32), None)
         if entry is None:
             return -EBADF
+        linux_locks.closed(self, entry[0])
         entry[0].put()
         return 0
 
@@ -242,12 +248,14 @@ class Files:
             closing = [fd for fd, (_, cloexec) in self.table.items() if cloexec]
             entries = [self.table.pop(fd) for fd in closing]
         for description, _ in entries:
+            linux_locks.closed(self, description)
             description.put()
 
     def close_all(self):
         with self.lock:
             entries, self.table = list(self.table.values()), {}
         for description, _ in entries:
+            linux_locks.closed(self, description)
             description.put()
 
 
@@ -1220,6 +1228,11 @@ class Calls:
             if description is None:
                 return -EBADF
             return self.files.install(description, command == F_DUPFD_CLOEXEC, argument)
+        if command in linux_locks.COMMANDS:
+            with described(self.files, fd) as description:
+                if description is None:
+                    return -EBADF
+                return linux_locks.fcntl(self, description, command, argument)
         with self.files.lock:
             entry = self.files.table.get(fd)
             if entry is None:
@@ -1243,6 +1256,12 @@ class Calls:
                 description.flags = description.flags & ~SETFL_FLAGS | argument & SETFL_FLAGS
                 return 0
         return -EINVAL
+
+    def flock(self, fd, operation):
+        with described(self.files, fd) as description:
+            if description is None:
+                return -EBADF
+            return linux_locks.flock(self, description, operation & 0xFFFFFFFF)
 
     def ioctl(self, fd, request, argument):
         """The generic file ioctls. No descriptor is a terminal, so stdio
@@ -1447,7 +1466,7 @@ class Calls:
 
 # Syscall number -> (name, Calls method, argument count).
 SYSCALLS = {
-    17: ("getcwd", 2), 23: ("dup", 1), 24: ("dup3", 3), 25: ("fcntl", 3), 29: ("ioctl", 3),
+    17: ("getcwd", 2), 23: ("dup", 1), 32: ("flock", 2), 24: ("dup3", 3), 25: ("fcntl", 3), 29: ("ioctl", 3),
     33: ("mknodat", 4), 34: ("mkdirat", 3), 35: ("unlinkat", 3), 36: ("symlinkat", 3),
     37: ("linkat", 5), 38: ("renameat", 4), 46: ("ftruncate", 2),
     48: ("faccessat", 3), 49: ("chdir", 1), 50: ("fchdir", 1), 56: ("openat", 4),

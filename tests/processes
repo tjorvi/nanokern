@@ -153,6 +153,14 @@ NANO_ROOT="$tmp/sroot" perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano
 printf '%s\n' 'hello from nano' 'shared memory checks passed' 'back in kernel' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/shm-out"
 
+# File locks: record locks, OFD locks, and flock between processes.
+BUILD_DIR="$tmp" ./examples/build-linux linux-locks
+mkdir "$tmp/lroot"
+NANO_ROOT="$tmp/lroot" perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
+    "$tmp/linux-locks" > "$tmp/locks-out" 2> "$tmp/locks-trace"
+printf '%s\n' 'hello from nano' 'lock checks passed' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/locks-out"
+
 # BusyBox applets, when examples/build-busybox has built one (it needs Docker).
 if [ -x "$build_dir/busybox" ]; then
     mkdir "$tmp/bb"
