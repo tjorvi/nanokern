@@ -18,6 +18,7 @@ import select
 import stat
 import struct
 import tempfile
+import termios
 import threading
 import time
 
@@ -34,7 +35,9 @@ ERESTARTSYS, ERESTARTNOHAND = 512, 514
 # macOS, EAGAIN on Linux). Others go by name.
 LINUX_ERRNO = {"EAGAIN": 11, "EDEADLK": 35, "ENAMETOOLONG": 36, "ENOLCK": 37, "ENOSYS": 38,
                "ENOTEMPTY": 39, "ELOOP": 40, "ENOTSUP": 95, "EOPNOTSUPP": 95,
-               "ETIMEDOUT": 110, "EDQUOT": 122, "EILSEQ": 84, "EOVERFLOW": 75}
+               "ETIMEDOUT": 110, "EDQUOT": 122, "EILSEQ": 84, "EOVERFLOW": 75,
+               "ENOTSOCK": 88, "EMSGSIZE": 90, "ENOPROTOOPT": 92, "ENOBUFS": 105, "EISCONN": 106,
+               "ENOTCONN": 107, "ECONNRESET": 104, "ECONNREFUSED": 111, "EADDRINUSE": 98}
 
 
 def linux_errno(error):
@@ -59,6 +62,7 @@ AT_SYMLINK_NOFOLLOW, AT_REMOVEDIR, AT_EACCESS = 0x100, 0x200, 0x200
 AT_SYMLINK_FOLLOW, AT_NO_AUTOMOUNT, AT_EMPTY_PATH = 0x400, 0x800, 0x1000
 F_DUPFD, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_DUPFD_CLOEXEC = 0, 1, 2, 3, 4, 1030
 FD_CLOEXEC = 1
+FIONREAD, FIONBIO, FIONCLEX, FIOCLEX = 0x541B, 0x5421, 0x5450, 0x5451
 
 PATH_MAX, NAME_MAX, MAX_LINKS = 4096, 255, 40
 MAX_FDS = 1024
@@ -102,10 +106,14 @@ class Description:
     """
     lock = threading.Lock()
 
-    def __init__(self, host, flags, path, directory, refs=1, virtual=None):
+    def __init__(self, host, flags, path, directory, refs=1, virtual=None, anon=None):
         self.host, self.flags, self.path, self.directory = host, flags, path, directory
         self.virtual = virtual  # The /proc node it was opened from, if any.
+        self.anon = anon  # An eventfd or epoll the service implements, if any.
         self.refs = refs
+        self.closed = False
+        self.watchers = set()  # Wakes of threads waiting for a change.
+        self.again = 0  # Counts rearm calls.
         self.entries = None  # Directory listing, taken by the first getdents64.
         self.position = 0
         self.listing = threading.Lock()
@@ -130,8 +138,35 @@ class Description:
         with Description.lock:
             self.refs -= 1
             last = self.refs == 0
+            if last:
+                self.closed = True
         if last:
+            if self.anon:
+                self.anon.close()
             os.close(self.host)
+
+    def watch(self, wake):
+        with Description.lock:
+            self.watchers.add(wake)
+
+    def unwatch(self, wake):
+        with Description.lock:
+            self.watchers.discard(wake)
+
+    def notify(self):
+        """Wakes threads waiting in poll or epoll for this description to change."""
+        with Description.lock:
+            waiting = list(self.watchers)
+        for wake in waiting:
+            wake.ring()
+
+    def rearm(self):
+        """Records an event that edge-triggered epoll interests report afresh:
+        an EAGAIN, which says the guest has drained the descriptor, or a
+        change to an eventfd. Also wakes waiters."""
+        with Description.lock:
+            self.again += 1
+        self.notify()
 
 
 def standard_descriptions(stdin):
@@ -355,6 +390,50 @@ def pack_stat(info):
                      *split(info.st_ctime_ns), 0, 0)
 
 
+def poll_now(items):
+    """The ready events of each (description, events) pair, without waiting.
+    The service answers for eventfd and epoll; the host for the rest."""
+    revents, wanted = [0] * len(items), {}
+    for i, (description, events) in enumerate(items):
+        if description.closed:
+            revents[i] = POLLNVAL
+        elif description.anon:
+            revents[i] = description.anon.ready() & (events | POLLERR | POLLHUP)
+        else:
+            wanted.setdefault(description.host, []).append(i)
+    if wanted:
+        poller = select.poll()
+        for host, indexes in wanted.items():
+            events = 0
+            for i in indexes:
+                events |= items[i][1]
+            poller.register(host, events | POLLERR | POLLHUP)
+        for host, result in poller.poll(0):
+            for i in wanted[host]:
+                revents[i] = result & (items[i][1] | POLLERR | POLLHUP | POLLNVAL)
+    return revents
+
+
+def wait_ready(call, items, milliseconds, now=False):
+    """poll_now's answer once any pair is ready, the timeout passes, or now
+    is set; None when a signal ends the wait. Host descriptors wait in the
+    host's poll; eventfd and epoll ring the waiter when they change."""
+    deadline = None if milliseconds is None else time.monotonic() + milliseconds / 1000
+    watched = [(description, events) for description, events in items if description.anon]
+    while True:
+        revents = poll_now(items)
+        remaining = None if deadline is None else max(0, (deadline - time.monotonic()) * 1000)
+        if now or any(revents) or remaining == 0:
+            return revents
+        poller = select.poll()
+        for description, events in items:
+            if not description.anon and not description.closed:
+                poller.register(description.host, events | POLLERR | POLLHUP)
+        changed = lambda: any(poll_now(watched))
+        if block(call, poller, remaining, [d for d, _ in watched], changed) is None:
+            return None
+
+
 class Calls:
     """File syscalls for one call. Each method returns a result or a negative errno."""
 
@@ -514,6 +593,8 @@ class Calls:
             data = self.gather(pieces)
             if isinstance(data, int) or not data:
                 return data or 0
+            if description.anon:
+                return -ESPIPE if offset is not None else description.anon.write(self, description, data)
             if offset is None:
                 return self.transfer(description, select.POLLOUT, lambda: os.write(description.host, data))
             try:
@@ -521,17 +602,18 @@ class Calls:
             except OSError as error:
                 return -linux_errno(error)
 
-    def transfer(self, description, events, operation):
+    def transfer(self, description, events, operation, nonblocking=False):
         """Runs a read or write, waiting for the descriptor while the guest's
         description is blocking. Pipes the service creates are nonblocking on
         the host; inherited ones are polled first. A signal ends the wait."""
-        nonblocking = description.flags & O_NONBLOCK
+        nonblocking = nonblocking or description.flags & O_NONBLOCK
         while True:
             if description.special:
                 poller = select.poll()
                 poller.register(description.host, events)
                 if os.get_blocking(description.host) and not poller.poll(0):
                     if nonblocking:
+                        description.rearm()
                         return -EAGAIN
                     if block(self.call, poller, None) is None:
                         return -ERESTARTSYS
@@ -540,6 +622,7 @@ class Calls:
                 return operation()
             except BlockingIOError:
                 if nonblocking:
+                    description.rearm()
                     return -EAGAIN
                 poller = select.poll()
                 poller.register(description.host, events)
@@ -559,7 +642,13 @@ class Calls:
                 return 0
             if not memory.writable(self.root, pieces, total):
                 return -EFAULT
-            if offset is None:
+            if description.anon:
+                if offset is not None:
+                    return -ESPIPE
+                data = description.anon.read(self, description, total)
+                if isinstance(data, int):
+                    return data
+            elif offset is None:
                 data = self.transfer(description, select.POLLIN, lambda: os.read(description.host, total))
                 if isinstance(data, int):
                     return data
@@ -607,6 +696,8 @@ class Calls:
         with described(self.files, fd) as description:
             if description is None or description.flags & O_PATH:
                 return -EBADF
+            if description.anon:
+                return -ESPIPE
             if description.directory:
                 if whence != os.SEEK_SET or offset < 0:
                     return -EINVAL
@@ -705,6 +796,8 @@ class Calls:
     def description_stat(description):
         if description.virtual:
             return description.virtual.stat()
+        if description.anon:
+            return description.anon.stat()
         try:
             return os.fstat(description.host)
         except OSError as error:
@@ -1129,9 +1222,33 @@ class Calls:
         return -EINVAL
 
     def ioctl(self, fd, request, argument):
-        # No descriptor is a terminal, so stdio picks full buffering.
+        """The generic file ioctls. No descriptor is a terminal, so stdio
+        picks full buffering."""
+        request &= 0xFFFFFFFF
+        if request in (FIOCLEX, FIONCLEX):
+            with self.files.lock:
+                entry = self.files.table.get(signed(fd, 32))
+                if entry is None:
+                    return -EBADF
+                entry[1] = request == FIOCLEX
+                return 0
         with described(self.files, fd) as description:
-            return -EBADF if description is None else -ENOTTY
+            if description is None:
+                return -EBADF
+            if request == FIONBIO:
+                data = memory.read(self.root, argument, 4)
+                if data is None:
+                    return -EFAULT
+                on = struct.unpack("<i", data)[0]
+                description.flags = description.flags & ~O_NONBLOCK | (O_NONBLOCK if on else 0)
+                return 0
+            if request == FIONREAD and description.special and not description.anon:
+                try:
+                    count = struct.unpack("<i", fcntl.ioctl(description.host, termios.FIONREAD, b"\0" * 4))[0]
+                except OSError as error:
+                    return -linux_errno(error)
+                return 0 if memory.write(self.root, argument, struct.pack("<i", count)) else -EFAULT
+            return -ENOTTY
 
     def pipe2(self, address, flags):
         if flags & ~(O_CLOEXEC | O_NONBLOCK):
@@ -1202,33 +1319,26 @@ class Calls:
             if seconds < 0 or not 0 <= nanoseconds < 1_000_000_000:
                 return -EINVAL
             milliseconds = seconds * 1000 + (nanoseconds + 999_999) // 1_000_000
-        held, poller, ready = [], select.poll(), 0
+        held, items = [], []
         try:
             for entry in entries:
-                fd, events, _ = entry
-                entry[2] = 0
-                if fd < 0:
-                    continue
-                description = self.files.get(fd)
-                if description is None:
-                    entry[2] = POLLNVAL
-                    ready += 1
-                    continue
-                held.append(description)
-                poller.register(description.host, events | POLLERR | POLLHUP)
-                entry.append(description.host)
-            if not ready:
-                results = block(self.call, poller, milliseconds)
-                if results is None:
-                    return -ERESTARTNOHAND
-                for entry in entries:
-                    if len(entry) == 4 and entry[3] in results:
-                        entry[2] = results[entry[3]] & (entry[1] | POLLERR | POLLHUP | POLLNVAL)
-                        ready += bool(entry[2])
+                description = self.files.get(entry[0]) if entry[0] >= 0 else None
+                if description is not None:
+                    held.append(description)
+                    items.append((description, entry[1]))
+                entry[2] = POLLNVAL if entry[0] >= 0 and description is None else 0
+            revents = wait_ready(self.call, items, milliseconds, any(entry[2] for entry in entries))
+            if revents is None:
+                return -ERESTARTNOHAND
+            revents.reverse()
+            for entry in entries:
+                if entry[0] >= 0 and not entry[2]:
+                    entry[2] = revents.pop()
         finally:
             for description in held:
                 description.put()
-        out = b"".join(POLLFD.pack(*entry[:3]) for entry in entries)
+        out = b"".join(POLLFD.pack(*entry) for entry in entries)
+        ready = sum(bool(entry[2]) for entry in entries)
         return ready if memory.write(self.root, address, out) else -EFAULT
 
     def map_source(self, fd, offset, length, prot, shared):

@@ -13,7 +13,9 @@ import threading
 import time
 
 import linux_exec
+import linux_events
 import linux_files
+import linux_net
 import linux_proc
 
 # Linux errno values. Python's errno module has the host's, which differ
@@ -46,8 +48,10 @@ NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          214: "brk", 221: "execve", 260: "wait4", 130: "tkill", 131: "tgkill",
          133: "rt_sigsuspend", 136: "rt_sigpending", 139: "rt_sigreturn", 167: "prctl",
          163: "getrlimit", 164: "setrlimit", 165: "getrusage", 179: "sysinfo",
-         261: "prlimit64", 278: "getrandom",
+         261: "prlimit64", 278: "getrandom", 90: "capget", 114: "clock_getres",
+         19: "eventfd2", 20: "epoll_create1", 21: "epoll_ctl", 22: "epoll_pwait", 441: "epoll_pwait2",
          CHECK: "signal-check", FAULTED: "fault"})
+NAMES.update(linux_net.NAMES)
 
 # Address-space operations returned to the runner, which backs MAP with
 # zeroed host pages. Flags use ELF PF_X (1), PF_W (2), PF_R (4).
@@ -882,9 +886,12 @@ def block(call, cancel):
     cancel()
 
 
-def block_poll(call, poller, milliseconds):
+def block_poll(call, poller, milliseconds, watch=(), changed=None):
     """poller.poll for linux_files, also woken by signals: the results, or
-    None when the call should end so a signal can be acted on."""
+    None when the call should end so a signal can be acted on. Descriptions
+    in watch ring the wait when they change; it then returns, perhaps with
+    no results, so the caller can look again. changed, checked once the
+    watch is set, says whether something changed before it was."""
     with records_lock:
         thread = threads.get(call.tid)
         if thread is not None and thread.wake is None:
@@ -893,23 +900,31 @@ def block_poll(call, poller, milliseconds):
         return dict(poller.poll(milliseconds))
     wake = thread.wake
     wake.drain()
-    with records_lock:
-        if thread.call is not call or deliverable(thread):
-            return None
-    poller.register(wake.read, select.POLLIN)
-    deadline = None if milliseconds is None else time.monotonic() + milliseconds / 1000
-    while True:
-        remaining = None if deadline is None else max(0, (deadline - time.monotonic()) * 1000)
-        results = dict(poller.poll(remaining))
-        if wake.read not in results:
-            return results
-        del results[wake.read]
-        wake.drain()
+    for description in watch:
+        description.watch(wake)
+    try:
         with records_lock:
             if thread.call is not call or deliverable(thread):
                 return None
-        if results or remaining == 0:
-            return results
+        if changed and changed():
+            return {}
+        poller.register(wake.read, select.POLLIN)
+        deadline = None if milliseconds is None else time.monotonic() + milliseconds / 1000
+        while True:
+            remaining = None if deadline is None else max(0, (deadline - time.monotonic()) * 1000)
+            results = dict(poller.poll(remaining))
+            if wake.read not in results:
+                return results
+            del results[wake.read]
+            wake.drain()
+            with records_lock:
+                if thread.call is not call or deliverable(thread):
+                    return None
+            if results or remaining == 0 or watch:
+                return results
+    finally:
+        for description in watch:
+            description.unwatch(wake)
 
 
 SIGFRAME_SIZE = 128 + 4560  # siginfo, then ucontext with 4096 reserved bytes
@@ -1479,6 +1494,34 @@ def limits(call, group):
     return 0
 
 
+CAP_VERSIONS = {0x19980330: 1, 0x20071026: 2, 0x20080522: 2}  # -> 32-bit words per set
+ALL_CAPS = (1 << 41) - 1  # Through CAP_CHECKPOINT_RESTORE (40); uid 0 holds them all.
+
+
+def capget(call):
+    """Every process holds every capability, as root does on Linux."""
+    header, data = call.args[:2]
+    raw = memory.read(call.root, header, 8)
+    if raw is None:
+        return -EFAULT
+    version, pid = struct.unpack("<Ii", raw)
+    words = CAP_VERSIONS.get(version)
+    if words is None:
+        if not memory.write(call.root, header, struct.pack("<I", 0x20080522)):
+            return -EFAULT
+        return 0 if not data else -EINVAL
+    if pid < 0:
+        return -EINVAL
+    with records_lock:
+        if pid and pid not in threads:
+            return -ESRCH
+    if not data:
+        return 0
+    sets = b"".join(struct.pack("<III", (ALL_CAPS >> (32 * word)) & 0xFFFFFFFF,
+                                (ALL_CAPS >> (32 * word)) & 0xFFFFFFFF, 0) for word in range(words))
+    return 0 if memory.write(call.root, data, sets) else -EFAULT
+
+
 def getrandom(call):
     """getrandom (278): the host's random bytes, at most IO_LIMIT per call."""
     buffer, length, flags = call.args[0], call.args[1], call.args[2] & 0xFFFFFFFF
@@ -1521,6 +1564,14 @@ def sleep(call, deadline, remaining):
     return None
 
 
+# Calls that take a signal mask to apply while they wait -> its argument index.
+# The size follows it.
+WAIT_MASKS = {73: 3, 22: 4, 441: 4}
+# Calls on descriptors, by the module that implements them.
+FILE_MODULES = {number: module for module in (linux_files, linux_events, linux_net)
+                for number in module.SYSCALLS}
+
+
 def dispatch(call):
     """Returns the result, or None once the call has replied or will later."""
     number, args, root = call.number, call.args, call.root
@@ -1538,6 +1589,13 @@ def dispatch(call):
         return call.tid
     if number == 124:
         return 0  # The kernel's timer preempts; yielding early is optional.
+    if number == 114:
+        # clock_getres: every clock counts in nanoseconds.
+        if args[0] not in CLOCKS:
+            return -EINVAL
+        return 0 if not args[1] or memory.write(root, args[1], TIMESPEC.pack(0, 1)) else -EFAULT
+    if number == 90:
+        return capget(call)
     if number == 113:
         clock = CLOCKS.get(args[0])
         if clock is None:
@@ -1585,19 +1643,21 @@ def dispatch(call):
         return signal_calls(call, thread)
     if number == 167:
         return prctl(call, thread)
-    if number in linux_files.SYSCALLS:
-        if number == 73 and call.args[3]:
-            # ppoll's mask applies while it waits, as rt_sigsuspend's does.
-            if call.args[4] != 8:
+    module = FILE_MODULES.get(number)
+    if module:
+        mask_at = WAIT_MASKS.get(number)
+        if mask_at and call.args[mask_at]:
+            # A ppoll or epoll_pwait mask applies while it waits, as rt_sigsuspend's does.
+            if call.args[mask_at + 1] != 8:
                 return -EINVAL
-            data = memory.read(root, call.args[3], 8)
+            data = memory.read(root, call.args[mask_at], 8)
             if data is None:
                 return -EFAULT
             with records_lock:
                 s = thread.signals
                 s.saved_mask, s.mask = s.mask, struct.unpack("<Q", data)[0] & ~UNBLOCKABLE
-        result = linux_files.handle(call, thread.group.files)
-        if result == -EPIPE and number in (64, 66, 68, 71):
+        result = module.handle(call, thread.group.files)
+        if result == -EPIPE and (number in (64, 66, 68, 71) or number == 206 and not args[3] & linux_net.MSG_NOSIGNAL):
             with records_lock:
                 actions = send_thread(thread, SIGPIPE, siginfo(SIGPIPE, SI_USER, call.tgid, 0))
             run(actions)

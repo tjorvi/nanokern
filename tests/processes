@@ -129,6 +129,14 @@ perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bi
 printf '%s\n' 'hello from nano' 'delivery checks passed' 'back in kernel' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/delivery-out"
 
+# Event-loop calls: eventfd, epoll, socketpair, and generic ioctls.
+BUILD_DIR="$tmp" ./examples/build-linux linux-events
+mkdir "$tmp/eroot"
+NANO_ROOT="$tmp/eroot" perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
+    "$tmp/linux-events" > "$tmp/events-out" 2> "$tmp/events-trace"
+printf '%s\n' 'hello from nano' 'event checks passed' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/events-out"
+
 # BusyBox applets, when examples/build-busybox has built one (it needs Docker).
 if [ -x "$build_dir/busybox" ]; then
     mkdir "$tmp/bb"

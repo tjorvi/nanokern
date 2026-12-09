@@ -1,0 +1,343 @@
+"""eventfd and epoll, which the service implements over its own descriptions.
+
+Each is an anonymous description (anon) whose host descriptor is /dev/null.
+Their readiness is Python state, so poll and epoll ask them directly, and
+they ring waiting threads through Description.notify when it changes. An
+epoll watches host descriptors with the host's poll. Edge-triggered
+interests report a ready event once, then again only after it went away, a
+read or write on the description returned EAGAIN, or an eventfd changed.
+"""
+import itertools
+import os
+import select
+import struct
+import threading
+import time
+import types
+
+import linux_files
+from linux_files import (EBADF, EAGAIN, EEXIST, EFAULT, EINVAL, ENOENT, EPERM, ERESTARTSYS,
+                         O_CLOEXEC, O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, Description, signed)
+
+EINTR, ELOOP = 4, 40
+U64 = struct.Struct("<Q")
+EVENT = struct.Struct("<IxxxxQ")  # struct epoll_event: events, data. Not packed on arm64.
+ANON_DEV = 13  # Device 0:13, as Linux's anonymous inodes show.
+inodes = itertools.count(1)
+
+EFD_SEMAPHORE = 1
+EVENTFD_MAX = (1 << 64) - 2
+
+EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD = 1, 2, 3
+EPOLLIN, EPOLLPRI, EPOLLOUT, EPOLLRDNORM, EPOLLRDBAND = 0x1, 0x2, 0x4, 0x40, 0x80
+EPOLLWRNORM, EPOLLWRBAND, EPOLLRDHUP = 0x100, 0x200, 0x2000
+EPOLLEXCLUSIVE, EPOLLWAKEUP, EPOLLONESHOT, EPOLLET = 1 << 28, 1 << 29, 1 << 30, 1 << 31
+# Bits the host's poll shares with Linux. POLLWRNORM differs, so it travels as POLLOUT.
+POLL_BITS = EPOLLIN | EPOLLPRI | EPOLLOUT | EPOLLRDNORM | EPOLLRDBAND
+MAX_EVENTS = (1 << 31) // EVENT.size
+
+
+class Anon:
+    """The service's side of an anonymous inode."""
+    kind = "file"
+
+    def __init__(self):
+        self.ino = next(inodes)
+        self.lock = threading.Lock()
+        self.description = None
+
+    def ready(self):
+        return 0
+
+    def read(self, calls, description, count):
+        return -EINVAL
+
+    def write(self, calls, description, data):
+        return -EINVAL
+
+    def close(self):
+        pass
+
+    def stat(self):
+        now = time.time_ns()
+        return types.SimpleNamespace(
+            st_dev=ANON_DEV, st_ino=self.ino, st_mode=0o600, st_nlink=1, st_rdev=0, st_size=0,
+            st_blksize=4096, st_blocks=0, st_atime_ns=now, st_mtime_ns=now, st_ctime_ns=now)
+
+
+def install(calls, anon, nonblocking, cloexec):
+    host = os.open("/dev/null", os.O_RDONLY)
+    description = Description(host, O_RDWR | (O_NONBLOCK if nonblocking else 0), None, False, anon=anon)
+    anon.description = description
+    return calls.files.install(description, cloexec)
+
+
+def wait_for(calls, description, condition):
+    """Waits until condition() holds. False when a signal ends the wait."""
+    while not condition():
+        if linux_files.block(calls.call, select.poll(), None, [description], condition) is None:
+            return False
+    return True
+
+
+class EventFd(Anon):
+    kind = "[eventfd]"
+
+    def __init__(self, count, semaphore):
+        super().__init__()
+        self.count, self.semaphore = count, semaphore
+
+    def ready(self):
+        return (EPOLLIN if self.count else 0) | (EPOLLOUT if self.count < EVENTFD_MAX else 0)
+
+    def read(self, calls, description, count):
+        if count < 8:
+            return -EINVAL
+        while True:
+            with self.lock:
+                if self.count:
+                    value = 1 if self.semaphore else self.count
+                    self.count -= value
+                    break
+            if description.flags & O_NONBLOCK:
+                description.rearm()
+                return -EAGAIN
+            if not wait_for(calls, description, lambda: self.count):
+                return -ERESTARTSYS
+        description.rearm()
+        return U64.pack(value)
+
+    def write(self, calls, description, data):
+        if len(data) < 8:
+            return -EINVAL
+        value = U64.unpack_from(data)[0]
+        if value > EVENTFD_MAX:
+            return -EINVAL
+        while True:
+            with self.lock:
+                if self.count + value <= EVENTFD_MAX:
+                    self.count += value
+                    break
+            if description.flags & O_NONBLOCK:
+                description.rearm()
+                return -EAGAIN
+            if not wait_for(calls, description, lambda: self.count + value <= EVENTFD_MAX):
+                return -ERESTARTSYS
+        if value:
+            description.rearm()
+        return 8
+
+
+class Interest:
+    def __init__(self, events, data):
+        self.events, self.data = events, data
+        self.enabled = True  # EPOLLONESHOT clears it once the interest reports.
+        self.reported = 0    # Edge-triggered: ready bits already reported.
+        self.again = 0       # The description's EAGAIN count when reported was last reset.
+
+    def wanted(self):
+        """The events to ask poll about."""
+        events = self.events & POLL_BITS
+        if self.events & (EPOLLWRNORM | EPOLLWRBAND):
+            events |= EPOLLOUT
+        return events
+
+    def translate(self, revents):
+        """poll's answer as epoll events."""
+        if revents & EPOLLOUT and self.events & EPOLLWRNORM:
+            revents |= EPOLLWRNORM
+        if revents & POLLHUP and self.events & EPOLLRDHUP:
+            revents |= EPOLLRDHUP
+        return revents & (self.events | POLLERR | POLLHUP)
+
+
+class Epoll(Anon):
+    kind = "[eventpoll]"
+
+    def __init__(self):
+        super().__init__()
+        self.interests = {}  # (fd, Description) -> Interest
+        self.turn = 0  # Where the next report starts, so no descriptor starves.
+
+    def close(self):
+        with self.lock:
+            self.interests.clear()
+
+    def live(self):
+        """The interests whose descriptions are still open. Holds self.lock."""
+        for key in [key for key in self.interests if key[1].closed]:
+            del self.interests[key]
+        return list(self.interests.items())
+
+    def collect(self, limit, commit):
+        """Up to limit (Interest, events) reports. With commit, they count as
+        delivered: edge-triggered ones are marked and one-shot ones disabled."""
+        with self.lock:
+            entries = [(key[1], interest) for key, interest in self.live() if interest.enabled]
+            revents = linux_files.poll_now([(d, i.wanted()) for d, i in entries])
+            found = []
+            count = len(entries)
+            for n in range(count):
+                index = (self.turn + n) % count
+                description, interest = entries[index]
+                events = interest.translate(revents[index])
+                if interest.events & EPOLLET:
+                    if interest.again != description.again:
+                        interest.again, interest.reported = description.again, 0
+                    if commit:
+                        interest.reported &= events
+                    events &= ~interest.reported
+                if events and len(found) < limit:
+                    found.append((interest, events))
+            if commit:
+                for interest, events in found:
+                    if interest.events & EPOLLET:
+                        interest.reported |= events
+                    if interest.events & EPOLLONESHOT:
+                        interest.enabled = False
+                self.turn = (self.turn + len(found)) % count if count else 0
+            return found
+
+    def ready(self):
+        return EPOLLIN if self.collect(1, False) else 0
+
+    def contains(self, other, seen=None):
+        """Whether other is reachable through this epoll's interests."""
+        seen = seen if seen is not None else set()
+        if self in seen:
+            return False
+        seen.add(self)
+        with self.lock:
+            nested = [d.anon for (_, d) in self.interests if isinstance(d.anon, Epoll)]
+        return any(anon is other or anon.contains(other, seen) for anon in nested)
+
+    def ctl(self, op, fd, target, event):
+        key = (signed(fd, 32), target)
+        if op == EPOLL_CTL_ADD:
+            if target.anon is self or (isinstance(target.anon, Epoll) and target.anon.contains(self)):
+                return -ELOOP if target.anon is not self else -EINVAL
+            if not target.anon and not target.special:
+                return -EPERM  # Regular files and directories are always ready.
+        with self.lock:
+            present = key in self.interests and not target.closed
+            if op == EPOLL_CTL_ADD:
+                if present:
+                    return -EEXIST
+                self.interests[key] = Interest(*event)
+            elif not present:
+                return -ENOENT
+            elif op == EPOLL_CTL_DEL:
+                del self.interests[key]
+            else:
+                if event[0] & EPOLLEXCLUSIVE:
+                    return -EINVAL
+                interest = self.interests[key]
+                interest.events, interest.data = event
+                interest.enabled, interest.reported = True, 0
+        self.description.notify()  # A waiter may now have something to report.
+        return 0
+
+    def wait(self, calls, address, limit, milliseconds):
+        deadline = None if milliseconds is None else time.monotonic() + milliseconds / 1000
+        while True:
+            found = self.collect(limit, True)
+            remaining = None if deadline is None else max(0, (deadline - time.monotonic()) * 1000)
+            if found or remaining == 0:
+                break
+            poller, watch = select.poll(), [self.description]
+            with self.lock:
+                for (_, description), interest in self.live():
+                    watch.append(description)
+                    if not interest.enabled or description.anon:
+                        continue
+                    if interest.reported & (POLLERR | POLLHUP):
+                        continue  # Still hung up, and already reported.
+                    events = interest.wanted() & ~interest.reported
+                    if events:
+                        poller.register(description.host, events)
+            if linux_files.block(calls.call, poller, remaining, watch,
+                                 lambda: bool(self.collect(1, False))) is None:
+                return -EINTR
+        out = b"".join(EVENT.pack(events, interest.data) for interest, events in found)
+        return len(found) if linux_files.memory.write(calls.root, address, out) else -EFAULT
+
+
+def eventfd2(calls, count, flags):
+    if flags & ~(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC):
+        return -EINVAL
+    return install(calls, EventFd(count & 0xFFFFFFFF, flags & EFD_SEMAPHORE),
+                   flags & O_NONBLOCK, flags & O_CLOEXEC)
+
+
+def epoll_create1(calls, flags):
+    if flags & ~O_CLOEXEC:
+        return -EINVAL
+    return install(calls, Epoll(), False, flags & O_CLOEXEC)
+
+
+def epoll_of(description):
+    if description is None:
+        return -EBADF
+    return description.anon if isinstance(description.anon, Epoll) else -EINVAL
+
+
+def epoll_ctl(calls, epfd, op, fd, address):
+    if op not in (EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD):
+        return -EINVAL
+    event = None
+    if op != EPOLL_CTL_DEL:
+        data = linux_files.memory.read(calls.root, address, EVENT.size)
+        if data is None:
+            return -EFAULT
+        event = EVENT.unpack(data)
+    with linux_files.described(calls.files, epfd) as description, \
+            linux_files.described(calls.files, fd) as target:
+        if description is None or target is None:
+            return -EBADF
+        epoll = epoll_of(description)
+        if isinstance(epoll, int):
+            return epoll
+        return epoll.ctl(op, fd, target, event)
+
+
+def epoll_wait(calls, epfd, address, limit, milliseconds):
+    if not 0 < signed(limit, 32) <= MAX_EVENTS:
+        return -EINVAL
+    if not linux_files.memory.writable(calls.root, [(address, EVENT.size * limit)], EVENT.size * limit):
+        return -EFAULT
+    with linux_files.described(calls.files, epfd) as description:
+        epoll = epoll_of(description)
+        if isinstance(epoll, int):
+            return epoll
+        return epoll.wait(calls, address, limit, milliseconds)
+
+
+def epoll_pwait(calls, epfd, address, limit, timeout):
+    timeout = signed(timeout, 32)
+    return epoll_wait(calls, epfd, address, limit, None if timeout < 0 else timeout)
+
+
+def epoll_pwait2(calls, epfd, address, limit, timeout):
+    milliseconds = None
+    if timeout:
+        data = linux_files.memory.read(calls.root, timeout, 16)
+        if data is None:
+            return -EFAULT
+        seconds, nanoseconds = struct.unpack("<qq", data)
+        if seconds < 0 or not 0 <= nanoseconds < 1_000_000_000:
+            return -EINVAL
+        milliseconds = seconds * 1000 + nanoseconds / 1_000_000
+    return epoll_wait(calls, epfd, address, limit, milliseconds)
+
+
+# Syscall number -> (function, argument count). epoll_pwait and epoll_pwait2
+# take a signal mask in their fifth argument, which the service applies.
+SYSCALLS = {
+    19: (eventfd2, 2), 20: (epoll_create1, 1), 21: (epoll_ctl, 4),
+    22: (epoll_pwait, 4), 441: (epoll_pwait2, 4),
+}
+
+
+def handle(call, files):
+    function, count = SYSCALLS[call.number]
+    return function(linux_files.Calls(call, files), *call.args[:count])

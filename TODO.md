@@ -4,16 +4,16 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Next
 
-Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, SQLite, Perl, Python, git, GNU coreutils, and gcc (compiling and running its output) already run from an Alpine root.
+Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, SQLite, Perl, Python (including `asyncio`), git, GNU coreutils, gcc (compiling and running its output), and Node (timers, `fs`, `child_process`, worker threads, and signals) already run from an Alpine root.
 
-- **Event-loop runtimes.** Node stops at `epoll_create1` (20). It also calls `eventfd2` (19), `capget` (90), and `shmget` (194). Python's `selectors` and `asyncio` want epoll too.
-- **Networking.** `socket` (198) and the rest are missing, so curl and Python sockets fail. The service could back Unix and TCP sockets with host sockets.
+- **Networking.** Only AF_UNIX `socketpair` exists. `socket` (198), `bind`, `listen`, `accept4`, `connect`, `sendmsg`, and `recvmsg` are missing, so curl, Python sockets, and Node's `net` and `http` fail. The service could back Unix and TCP sockets with host sockets, as `host/linux_net.py` does for pairs. Node's IPC channel needs `sendmsg` with `SCM_RIGHTS`.
+- **Shared memory between processes.** `MAP_SHARED` anonymous memory is copied at fork rather than shared, and shared writable file mappings are refused (below), so Python's `multiprocessing` locks fail in `sem_open`. SysV `shmget` (194) is missing.
 - **Interactive terminals.** No pty or tty, window size, or foreground process group, so vim, an interactive shell prompt, and `less` as a pager cannot run. Needs job control (below).
 
 ## Signals
 
 - **Job control.** Stop signals (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU) are ignored and SIGCONT does nothing. Stopping needs the kernel to park a thread group, plus `WUNTRACED` and `WCONTINUED` in wait4. There is no terminal, so no foreground process group either.
-- **Signal queueing and waiting calls.** Each signal is pending at most once, so real-time signals do not queue. `rt_sigtimedwait`, `rt_sigqueueinfo`, `pselect6`, and `signalfd` are missing.
+- **Signal queueing and waiting calls.** Each signal is pending at most once, so real-time signals do not queue. `rt_sigtimedwait`, `rt_sigqueueinfo`, `pselect6`, `signalfd`, and `timerfd` are missing.
 - **Uninterruptible waits.** `sendfile` and opening a FIFO block without watching for signals. A restarted call starts its full timeout again, where Linux would use `restart_syscall` with the time left, but that only happens when no handler ran.
 - **Parent-death signal timing.** `PR_SET_PDEATHSIG` fires when the whole parent process exits. Linux fires it when the parent thread exits.
 
@@ -29,7 +29,8 @@ Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, 
 
 - **Shared writable file mappings.** `MAP_SHARED` with `PROT_WRITE` on a file returns `-ENODEV`, because file mappings are private copies read at `mmap` time. Writes through the file are not seen by an existing mapping either.
 - **Lazy file mappings.** Every file mapping is read in full when it is made, up to 256 MiB, and `MADV_DONTNEED` keeps its pages rather than rereading the file.
-- **`membarrier`** returns `-ENOSYS`; musl's loader falls back without it.
+- **`membarrier`** returns `-ENOSYS`; musl's loader falls back without it. So do `mremap`, which V8 and musl's `realloc` fall back from, and `io_uring_setup` and `pidfd_open`, which libuv and Python's asyncio fall back from.
+- **epoll edges and nesting.** Edge-triggered interests on host descriptors rearm on `EAGAIN`, not on new data, so a guest that stops reading early gets no new edge. An epoll inside another epoll or `ppoll` answers when asked, but changes inside it do not end the outer wait. `capset` is missing.
 - **Resource limits and usage.** Limits are stored but not enforced, and `getrusage` and `/proc` report zero CPU time.
 - **`/proc` gaps.** It is read-only, so writes under `/proc/sys` and to files such as `oom_score_adj` fail. There is no `smaps`, `pagemap`, `auxv`, `/proc/net`, or `/sys`. `maps` shows no file offsets or inodes, `fd` links to deleted files lack ` (deleted)`, and exited children awaiting `wait4` have no directory, so `ps` shows no zombies.
 - **No stack guard gap.** Only the trampoline page separates the stack's reservation from the mmap area below, so a frame larger than 16 KiB could skip past it into a mapping.

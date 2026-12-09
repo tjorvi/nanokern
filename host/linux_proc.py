@@ -278,6 +278,8 @@ def fd_target(description):
     """(what readlink shows, guest path to follow or None)."""
     if description.path is not None:
         return description.path, description.path
+    if description.anon:
+        return f"anon_inode:{description.anon.kind}", None
     try:
         info = os.fstat(description.host)
     except OSError:
