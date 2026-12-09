@@ -4,20 +4,23 @@ import Hypervisor
 
 // Guest-physical window backing Linux anonymous memory. One lazily committed
 // shared memory object is mapped at stage 2 once and shared with the Linux
-// service. Pages are handed out on demand
-// and returned to macOS when a mapping or process goes away.
+// service. Pages below sharedMemoryBase are handed out here on demand
+// and returned to macOS when a mapping or process goes away. The service
+// owns the pages from sharedMemoryBase up, for memory processes share.
 let hostMemoryBase: UInt64 = 0x1_0000_0000
 let hostMemorySize = 8 << 30
+let sharedMemoryBase: UInt64 = 0x2_8000_0000
 
 // Operation kinds shared by the Python reply and the kernel completion.
 // Load is the service's alone: a map whose pages start with given bytes.
 // Kill ends the thread group with a signal status in the address word.
+// Share maps the service's own pages, starting at a given physical address.
 enum MemoryOp: UInt32 {
-    case unmap = 1, map = 2, protect = 3, spawn = 4, fork = 5, exec = 6, load = 7, kill = 8
+    case unmap = 1, map = 2, protect = 3, spawn = 4, fork = 5, exec = 6, load = 7, kill = 8, share = 9
 }
 
 // One operation in a service reply. A load carries the byte offset into its
-// pages where its data starts.
+// pages where its data starts; a share, its first page's physical address.
 struct ServiceOp {
     var kind: UInt32
     var flags: UInt32
@@ -25,6 +28,7 @@ struct ServiceOp {
     var pages: UInt64
     var offset = 0
     var data = Data()
+    var physical: UInt64 = 0
 }
 
 // What the kernel applies: install points pages at host memory.
@@ -39,7 +43,7 @@ struct KernelOp {
 final class HostMemory {
     private let host: UnsafeMutableRawPointer
     let descriptor: Int32
-    private let pages = hostMemorySize / pageSize
+    private let pages = Int(sharedMemoryBase - hostMemoryBase) / pageSize
     private var nextFresh = 0              // Never-used pages are already zero.
     private var recycled: [Int] = []       // Returned pages, zeroed on reuse.
     private var owners: [UInt64: [UInt64: Int]] = [:]  // pid -> VA page -> window page
@@ -122,6 +126,11 @@ final class HostMemory {
             case .protect, .spawn, .fork, .kill:
                 // Spawn and fork carry the new thread's stack and thread pointer.
                 result.append(KernelOp(kind: op.kind, flags: op.flags, address: op.address, pages: op.pages, physical: 0))
+            case .share:
+                // The service's pages are its to count; only private pages here are dropped.
+                drop(pid, first, op.pages)
+                result.append(KernelOp(kind: MemoryOp.map.rawValue, flags: op.flags, address: op.address,
+                                       pages: op.pages, physical: op.physical))
             case .exec:
                 release(pid)
                 result.append(KernelOp(kind: op.kind, flags: 0, address: op.address, pages: op.pages, physical: 0))
@@ -158,7 +167,12 @@ final class HostMemory {
 
     // Copies the window page at physical for a forked child's page at va.
     // Returns the copy's physical address, or zero when the window is full.
+    // The child shares a page of the service's instead.
     func duplicate(_ pid: UInt64, _ va: UInt64, _ source: UInt64) -> UInt64 {
+        if source >= sharedMemoryBase, source - hostMemoryBase < UInt64(hostMemorySize) {
+            drop(pid, va / UInt64(pageSize), 1)
+            return source
+        }
         guard source >= hostMemoryBase, source - hostMemoryBase < UInt64(hostMemorySize),
               let run = allocate(1)?.first else { return 0 }
         let from = Int(source - hostMemoryBase) & ~(pageSize - 1)

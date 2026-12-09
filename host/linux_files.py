@@ -23,6 +23,7 @@ import threading
 import time
 
 import linux_proc
+import linux_shared
 
 EPERM, ENOENT, EIO, EBADF, EAGAIN, EFAULT, EBUSY, EEXIST = 1, 2, 5, 9, 11, 14, 16, 17
 ENOTDIR, EISDIR, EINVAL, EMFILE, ENOTTY, ESPIPE, ERANGE = 20, 21, 22, 24, 25, 29, 34
@@ -1364,21 +1365,25 @@ class Calls:
         return ready if memory.write(self.root, address, out) else -EFAULT
 
     def map_source(self, fd, offset, length, prot, shared):
-        """A file mapping's bytes from offset, up to length and the end of
-        the file, or a negative errno. The mapping is a copy, so a shared one
-        must not be writable."""
+        """A private file mapping's bytes from offset, up to length and the
+        end of the file, or a negative errno. For a shared mapping, the host
+        descriptor and whether it may write instead, since the mapping uses
+        the file's own pages (see linux_shared)."""
         with described(self.files, fd) as description:
             if description is None or description.flags & O_PATH:
                 return -EBADF
             access = description.flags & O_ACCMODE
             if access == O_WRONLY:
                 return -EACCES
-            if shared and prot & 2:  # PROT_WRITE
-                return -EACCES if access != O_RDWR else -ENODEV
+            if shared and prot & 2 and access != O_RDWR:  # PROT_WRITE
+                return -EACCES
             try:
                 info = os.fstat(description.host)
                 if not stat.S_ISREG(info.st_mode):
                     return -ENODEV
+                if shared:
+                    return os.dup(description.host), access == O_RDWR
+                linux_shared.flush_file(info)  # The copy sees writes through shared mappings.
                 length = max(0, min(length, info.st_size - offset))
                 if length > MAP_LIMIT:
                     return -ENOMEM

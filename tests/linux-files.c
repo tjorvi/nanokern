@@ -156,9 +156,10 @@ int main(int argc, char **argv) {
     munmap(map, 16384);
     map = mmap(0, 16384, PROT_READ, MAP_SHARED, fd, 0);
     CHECK(map != MAP_FAILED && map[1] == 'a');
-    CHECK(mprotect(map, 16384, PROT_READ | PROT_WRITE) < 0 && errno == EACCES);
+    CHECK(mprotect(map, 16384, PROT_READ | PROT_WRITE) == 0);  // The descriptor is O_RDWR.
+    map[1] = 'b';  // Shared: the file sees the byte.
+    CHECK(pread(fd, buffer, 2, 0) == 2 && !memcmp(buffer, "ab", 2));
     munmap(map, 16384);
-    CHECK(mmap(0, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENODEV);
     CHECK(mmap(0, 16384, PROT_READ, MAP_PRIVATE, fd, 100) == MAP_FAILED && errno == EINVAL);
     close(fd);
     fd = open("/mapped", O_WRONLY);

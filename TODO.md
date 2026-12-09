@@ -4,9 +4,9 @@ Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes wh
 
 ## Next
 
-Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, SQLite, Perl, Python (including `asyncio`), git, GNU coreutils, gcc (compiling and running its output), Node (timers, `fs`, `child_process`, worker threads, signals, `net`, `http`, and `fetch`), curl (including HTTPS), and Python sockets, `http.server`, and `asyncio` streams already run from an Alpine root.
+Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, and `--install`), bash, make, Lua, SQLite, Perl, Python (including `asyncio`), git, GNU coreutils, gcc (compiling and running its output), Node (timers, `fs`, `child_process`, worker threads, signals, `net`, `http`, and `fetch`), curl (including HTTPS), Python sockets, `http.server`, and `asyncio` streams, and Python's `multiprocessing` (fork, spawn, and forkserver, with locks, values, queues, pools, managers, and `shared_memory`) already run from an Alpine root.
 
-- **Shared memory between processes.** `MAP_SHARED` anonymous memory is copied at fork rather than shared, and shared writable file mappings are refused (below), so Python's `multiprocessing` locks fail in `sem_open`. SysV `shmget` (194) is missing.
+- **File locks.** `fcntl` record locks (F_SETLK, F_SETLKW, F_GETLK, and the OFD variants) return `-EINVAL`, and `flock` is missing, so SQLite on a file fails with a disk I/O error. Every guest process is one host process to macOS, so host locks would never conflict between them: the service has to keep the lock table itself.
 - **Interactive terminals.** No pty or tty, window size, or foreground process group, so vim, an interactive shell prompt, and `less` as a pager cannot run. Needs job control (below).
 
 ## Signals
@@ -18,7 +18,7 @@ Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, 
 
 ## Processes
 
-- **Copy-on-write fork.** Fork copies every page eagerly, both pool pages and host window pages. Sharing read-only image pages, at least, would cut fork cost and RAM use.
+- **Copy-on-write fork.** Fork copies every private page eagerly, both pool pages and the runner's host window pages. Sharing read-only image pages, at least, would cut fork cost and RAM use.
 - **exec from a non-leader thread.** It returns `-ENOSYS`. Linux makes the caller take over the leader's PID.
 - **exec running out of window memory.** If the host window cannot hold the new image, the call returns `-ENOMEM`, but Python has already reset the process's signal actions, areas, and close-on-exec descriptors. Either check capacity before committing or end the process, as Linux does past the point of no return.
 - **vfork** runs as fork: the parent does not wait for the child's exec or exit.
@@ -26,7 +26,7 @@ Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, 
 
 ## Files and memory
 
-- **Shared writable file mappings.** `MAP_SHARED` with `PROT_WRITE` on a file returns `-ENODEV`, because file mappings are private copies read at `mmap` time. Writes through the file are not seen by an existing mapping either.
+- **Shared file mappings and the host.** A `MAP_SHARED` file mapping meets the file only when the service writes pages back or rereads them around guest calls, so a host process changing the file is not seen, and writes past the end of the file never reach it where Linux would raise SIGBUS. `memfd_create` is missing.
 - **Lazy file mappings.** Every file mapping is read in full when it is made, up to 256 MiB, and `MADV_DONTNEED` keeps its pages rather than rereading the file.
 - **`membarrier`** returns `-ENOSYS`; musl's loader falls back without it. So do `mremap`, which V8 and musl's `realloc` fall back from, and `io_uring_setup` and `pidfd_open`, which libuv and Python's asyncio fall back from.
 - **epoll edges and nesting.** Edge-triggered interests on host descriptors rearm on `EAGAIN`, not on new data, so a guest that stops reading early gets no new edge. An epoll inside another epoll or `ppoll` answers when asked, but changes inside it do not end the outer wait. `capset` is missing.

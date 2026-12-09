@@ -145,6 +145,14 @@ NANO_ROOT="$tmp/nroot" perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano
 printf '%s\n' 'hello from nano' 'net checks passed' 'back in kernel' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/net-out"
 
+# Shared memory across fork: anonymous, file-backed, /dev/shm, and System V.
+BUILD_DIR="$tmp" ./examples/build-linux linux-shm
+mkdir -p "$tmp/sroot/dev/shm"
+NANO_ROOT="$tmp/sroot" perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
+    "$tmp/linux-shm" > "$tmp/shm-out" 2> "$tmp/shm-trace"
+printf '%s\n' 'hello from nano' 'shared memory checks passed' 'back in kernel' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/shm-out"
+
 # BusyBox applets, when examples/build-busybox has built one (it needs Docker).
 if [ -x "$build_dir/busybox" ]; then
     mkdir "$tmp/bb"

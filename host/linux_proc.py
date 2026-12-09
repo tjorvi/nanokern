@@ -169,9 +169,9 @@ class Memory:
                 self.text += end - start
             else:
                 self.data += end - start
-        for start, end, prot, backed, kind, name in areas:
+        for start, end, prot, backed, kind, name, _ in areas:
             perms = ("r" if prot & 1 else "-") + ("w" if prot & 2 else "-") + ("x" if prot & 4 else "-")
-            perms += "s" if kind == service.FILE_SHARED else "p"
+            perms += "s" if kind in (service.FILE_SHARED, service.SHARED) else "p"
             rows.append((start, end, perms, name))
             self.size += end - start
             if backed:

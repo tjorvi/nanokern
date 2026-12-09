@@ -18,6 +18,7 @@ import linux_events
 import linux_files
 import linux_net
 import linux_proc
+import linux_shared
 
 # Linux errno values. Python's errno module has the host's, which differ
 # (ENOSYS is 78 on macOS).
@@ -44,6 +45,7 @@ NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          123: "sched_getaffinity", 124: "sched_yield", 132: "sigaltstack",
          134: "rt_sigaction", 135: "rt_sigprocmask", 172: "getpid", 178: "gettid",
          160: "uname", 173: "getppid", 174: "getuid", 175: "geteuid", 176: "getgid", 177: "getegid", 158: "getgroups",
+         194: "shmget", 195: "shmctl", 196: "shmat", 197: "shmdt", 227: "msync",
          215: "munmap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise",
          129: "kill", 154: "setpgid", 155: "getpgid", 156: "getsid", 157: "setsid",
          214: "brk", 221: "execve", 260: "wait4", 130: "tkill", 131: "tgkill",
@@ -80,7 +82,12 @@ PROT_READ, PROT_WRITE, PROT_EXEC = 1, 2, 4
 MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS = 0x1, 0x2, 0x10, 0x20
 MAP_FIXED_NOREPLACE = 0x100000
 MADV_DONTNEED = 4
-ANONYMOUS, FILE_PRIVATE, FILE_SHARED = 0, 1, 2  # Kinds of mmap area.
+# Kinds of mmap area. SHARED is anonymous MAP_SHARED or System V memory.
+ANONYMOUS, FILE_PRIVATE, FILE_SHARED, SHARED = 0, 1, 2, 3
+# Maps pages of the service's part of the host window, shared between groups:
+# the operation carries their physical address after the page count.
+SHARE = 9
+MAX_SHARE_RUNS = 256  # A reply carries at most 511 operations in all.
 
 
 RAM_BASE, RAM_SIZE = 0x40000000, 32 << 20
@@ -180,6 +187,14 @@ class GuestMemory:
             va += count
         return -linux_files.ENAMETOOLONG
 
+    def locate(self, root, va):
+        """The physical address behind va, or None if the process cannot read it."""
+        page = self._page(root, va, False)
+        if page is None:
+            return None
+        buffer, offset = page
+        return offset + (RAM_BASE if buffer is self.ram else HOST_BASE)
+
     def physical(self, address, length):
         """Bytes of guest RAM at a physical address, or None outside it."""
         if not RAM_BASE <= address <= address + length <= RAM_BASE + RAM_SIZE:
@@ -218,15 +233,17 @@ def page_flags(prot):
 
 class AddressSpace:
     """Areas a process created with mmap, as sorted [start, end, prot, backed,
-    kind, name], kind being ANONYMOUS, FILE_PRIVATE, or FILE_SHARED, and name
-    what /proc's maps shows: a mapped file's guest path, [heap], or nothing.
+    kind, name, shared], kind being ANONYMOUS, FILE_PRIVATE, FILE_SHARED, or
+    SHARED, name what /proc's maps shows: a mapped file's guest path, [heap],
+    or nothing, and shared None or (object, index of the first page, whether
+    the area may become writable) for pages from linux_shared.
 
-    An unbacked area (anonymous and PROT_NONE since creation) has no pages;
-    the first mprotect that grants access maps fresh ones. A file mapping is
-    backed from the start: its pages hold a copy of the file. A MAP_SHARED
-    file mapping may never become writable, since writes would not reach the
-    file. Executable images are not listed here: they
-    live below MMAP_BASE and the kernel owns their pages.
+    An unbacked area (private, anonymous, and PROT_NONE since creation) has
+    no pages; the first mprotect that grants access maps fresh ones. A
+    private file mapping is backed from the start with a copy of the file;
+    shared areas map their object's pages from the start. Executable images
+    are not listed here: they live below MMAP_BASE and the kernel owns their
+    pages. Changing the areas needs linux_shared.LOCK.
     """
 
     def __init__(self):
@@ -236,9 +253,12 @@ class AddressSpace:
         self.stack_low = STACK_TOP - linux_exec.STACK_SIZE  # Lowest mapped stack page
 
     def copy(self):
-        """The areas of a forked child, whose pages the kernel copies."""
+        """The areas of a forked child, whose private pages the kernel copies."""
         space = AddressSpace()
         space.areas = [list(area) for area in self.areas]
+        for a, b, *_, shared in space.areas:
+            if shared:
+                shared[0].adjust((b - a) // PAGE)
         space.brk_end = self.brk_end
         space.stack_low = self.stack_low
         return space
@@ -272,22 +292,42 @@ class AddressSpace:
 
     def carve(self, start, end):
         """Removes [start, end) from the list and returns the removed pieces."""
+        def piece(area, low, high):
+            a, b, *rest, shared = area
+            if shared:
+                shared = (shared[0], shared[1] + (low - a) // PAGE, shared[2])
+            return [low, high, *rest, shared]
         kept, removed = [], []
         for area in self.areas:
-            a, b, *rest = area
+            a, b = area[:2]
             if b <= start or a >= end:
                 kept.append(area)
                 continue
             if a < start:
-                kept.append([a, start, *rest])
+                kept.append(piece(area, a, start))
             if b > end:
-                kept.append([end, b, *rest])
-            removed.append([max(a, start), min(b, end), *rest])
-        self.areas = sorted(kept)
+                kept.append(piece(area, end, b))
+            cut = piece(area, max(a, start), min(b, end))
+            if cut[6]:
+                cut[6][0].adjust(-(cut[1] - cut[0]) // PAGE)
+            removed.append(cut)
+        self.areas = sorted(kept, key=lambda area: area[0])
         return removed
 
-    def insert(self, start, end, prot, backed, kind, name=""):
-        bisect.insort(self.areas, [start, end, prot, backed, kind, name])
+    def insert(self, start, end, prot, backed, kind, name="", shared=None):
+        if shared:
+            shared[0].adjust((end - start) // PAGE)
+        bisect.insort(self.areas, [start, end, prot, backed, kind, name, shared], key=lambda area: area[0])
+
+    def release(self):
+        """Drops every area, as exec and exit do."""
+        self.carve(0, STACK_TOP)
+
+    def share(self, start, end, prot, shared):
+        """Maps the object's pages over [start, end)."""
+        found, index, _ = shared
+        for first, physical, count in found.runs(index, (end - start) // PAGE):
+            self.ops.append((SHARE, page_flags(prot), start + (first - index) * PAGE, count, physical))
 
     def emit(self, kind, start, end, prot=0):
         self.ops.append((kind, page_flags(prot), start, (end - start) // PAGE))
@@ -307,13 +347,21 @@ class AddressSpace:
             top = min(top, a)
         return top - length if top - length >= MMAP_BASE else None
 
-    def mmap(self, addr, length, prot, flags, data=None, name=""):
-        """data is a file mapping's bytes from its offset, which may be
-        shorter than the mapping; the rest reads as zero. name is the file's
-        guest path."""
+    def mmap(self, addr, length, prot, flags, data=None, name="", shared=None):
+        """data is a private file mapping's bytes from its offset, which may
+        be shorter than the mapping; the rest reads as zero. name is the
+        file's guest path. shared is (object, first index, may write) for a
+        MAP_SHARED file mapping; anonymous MAP_SHARED makes its own object."""
         if length == 0 or flags & 3 not in (MAP_SHARED, MAP_PRIVATE) or prot & ~7:
             return -EINVAL
         length = (length + PAGE - 1) & ~(PAGE - 1)
+        if data is None and shared is None and flags & 3 == MAP_SHARED:
+            shared = (linux_shared.anonymous(), 0, True)
+            name = shared[0].name
+        if shared and not shared[0].ensure(shared[1], length // PAGE):
+            return -ENOMEM
+        if shared and len(shared[0].runs(shared[1], length // PAGE)) > MAX_SHARE_RUNS:
+            return -ENOMEM  # Too scattered for one reply's operations.
         if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE):
             if addr % PAGE:
                 return -EINVAL
@@ -329,8 +377,13 @@ class AddressSpace:
             addr = self.free_range(length, addr & ~(PAGE - 1))
             if addr is None:
                 return -ENOMEM
+        if shared:
+            kind = FILE_SHARED if isinstance(shared[0], linux_shared.FileObject) else SHARED
+            self.insert(addr, addr + length, prot, True, kind, name, shared)
+            self.share(addr, addr + length, prot, shared)
+            return addr
         backed = prot != 0 or data is not None
-        kind = ANONYMOUS if data is None else FILE_SHARED if flags & 3 == MAP_SHARED else FILE_PRIVATE
+        kind = ANONYMOUS if data is None else FILE_PRIVATE
         self.insert(addr, addr + length, prot, backed, kind, name)
         if data is not None:
             self.ops.append((LOAD, page_flags(prot), addr, length // PAGE, 0, data[:length]))
@@ -350,19 +403,19 @@ class AddressSpace:
         if addr % PAGE or prot & ~7:
             return -EINVAL
         end = addr + ((length + PAGE - 1) & ~(PAGE - 1))
-        if prot & PROT_WRITE and any(a < end and b > addr and kind == FILE_SHARED
-                                     for a, b, _, _, kind, _ in self.areas):
+        if prot & PROT_WRITE and any(a < end and b > addr and shared and not shared[2]
+                                     for a, b, *_, shared in self.areas):
             return -EACCES
         pieces = self.carve(addr, end)
         covered = 0
-        for a, b, _, backed, kind, name in pieces:
+        for a, b, _, backed, kind, name, shared in pieces:
             covered += b - a
             if backed:
                 self.emit(PROTECT, a, b, prot)
             elif prot:
                 self.emit(MAP, a, b, prot)
                 backed = True
-            self.insert(a, b, prot, backed, kind, name)
+            self.insert(a, b, prot, backed, kind, name, shared)
         if covered < end - addr:
             # Image pages (or nothing) outside listed areas.
             self.emit(PROTECT, addr, end, prot)
@@ -373,16 +426,17 @@ class AddressSpace:
             return -EINVAL
         if advice == MADV_DONTNEED:
             # Private anonymous pages read back as zero afterwards. File
-            # pages keep their contents, where Linux would reread the file.
+            # pages keep their contents, where Linux would reread the file,
+            # and shared pages keep theirs, as on Linux.
             end = addr + ((length + PAGE - 1) & ~(PAGE - 1))
-            for a, b, prot, backed, kind, name in self.carve(addr, end):
+            for a, b, prot, backed, kind, name, shared in self.carve(addr, end):
                 if backed and kind == ANONYMOUS:
                     self.emit(UNMAP, a, b)
                     if prot:
                         self.emit(MAP, a, b, prot)
                     else:
                         backed = False
-                self.insert(a, b, prot, backed, kind, name)
+                self.insert(a, b, prot, backed, kind, name, shared)
         return 0
 
 
@@ -554,25 +608,32 @@ BITSET_ANY = 0xFFFFFFFF
 
 
 class Futexes:
-    """Threads blocked in FUTEX_WAIT, keyed by (thread group, address).
+    """Threads blocked in FUTEX_WAIT, keyed by (thread group, address), or
+    by (None, physical address) for a word in memory groups share.
 
     A waiter's syscall stays pending: waking it sends the reply. Every check
     and change happens under one lock, so a wake that follows the store
     which changed the futex word cannot miss a waiter that saw the old value.
-    No memory is shared between thread groups, so private and shared futexes
-    behave alike.
+    Private and shared futexes behave alike: the key follows the memory.
     """
 
     def __init__(self):
         self.lock = threading.Lock()
         self.waiters = {}  # key -> [[call, bitset]]
 
+    @staticmethod
+    def key(tgid, root, address):
+        physical = memory.locate(root, address)
+        if physical is not None and linux_shared.SERVICE_BASE <= physical < linux_shared.SERVICE_END:
+            return (None, physical)
+        return (tgid, address)
+
     def wait(self, call, address, expected, deadline, bitset):
         if address % 4:
             return -EINVAL
         if bitset == 0:
             return -EINVAL
-        key = (call.tgid, address)
+        key = self.key(call.tgid, call.root, address)
         with self.lock:
             data = memory.read(call.root, address, 4)
             if data is None:
@@ -607,15 +668,17 @@ class Futexes:
             self.waiters.pop(key, None)
         return taken
 
-    def wake(self, tgid, address, count, bitset=BITSET_ANY):
+    def wake(self, call, address, count, bitset=BITSET_ANY):
+        key = self.key(call.tgid, call.root, address)
         with self.lock:
-            taken = self._take((tgid, address), count, bitset)
+            taken = self._take(key, count, bitset)
         for call, *_ in taken:
             call.reply(0)
         return len(taken)
 
     def requeue(self, call, address, count, moved, target, expected):
-        key = (call.tgid, address)
+        key = self.key(call.tgid, call.root, address)
+        destination = self.key(call.tgid, call.root, target)
         with self.lock:
             if expected is not None:
                 data = memory.read(call.root, address, 4)
@@ -626,9 +689,9 @@ class Futexes:
             taken = self._take(key, count)
             shifted = self._take(key, moved)
             for waiter in shifted:
-                waiter[2] = (call.tgid, target)
+                waiter[2] = destination
             if shifted:
-                self.waiters.setdefault((call.tgid, target), []).extend(shifted)
+                self.waiters.setdefault(destination, []).extend(shifted)
         for waiter, *_ in taken:
             waiter.reply(0)
         return len(taken) + len(shifted)
@@ -636,8 +699,12 @@ class Futexes:
     def forget(self, tgid):
         """Drops the waiters of a thread group the kernel has torn down."""
         with self.lock:
-            for key in [key for key in self.waiters if key[0] == tgid]:
-                del self.waiters[key]
+            for key in list(self.waiters):
+                queue = [w for w in self.waiters[key] if w[0].tgid != tgid]
+                if queue:
+                    self.waiters[key] = queue
+                else:
+                    del self.waiters[key]
 
     def futex(self, call, address, op, value, timeout, target, value3):
         # The kernel takes these as 32-bit ints; the upper register bits are
@@ -660,7 +727,7 @@ class Futexes:
             bitset = BITSET_ANY if command == FUTEX_WAKE else value3
             if bitset == 0:
                 return -EINVAL
-            return self.wake(call.tgid, address, value, bitset)
+            return self.wake(call, address, value, bitset)
         if command in (FUTEX_REQUEUE, FUTEX_CMP_REQUEUE):
             # The timeout argument carries the requeue count here.
             expected = value3 if command == FUTEX_CMP_REQUEUE else None
@@ -698,7 +765,7 @@ class Group:
             self.limits = dict(DEFAULT_LIMITS)
             self.exe, self.argv, self.envp, self.images = "/", [], [], []
         else:
-            with parent.lock, records_lock:
+            with parent.lock, linux_shared.LOCK, records_lock:
                 self.space = parent.space.copy()
                 self.actions = dict(parent.actions)
             self.files = parent.files.fork()
@@ -1177,7 +1244,7 @@ def exit_thread(call, thread):
     # pthread_join learns the thread is gone.
     address = thread.clear_child_tid
     if address and memory.write(call.root, address, bytes(4)):
-        futexes.wake(call.tgid, address, 1)
+        futexes.wake(call, address, 1)
     with records_lock:
         threads.pop(call.tid, None)
     return 0
@@ -1205,7 +1272,9 @@ def execve(call, thread):
     with records_lock:
         for tid in [t for t, other in threads.items() if other.group is group and t != call.tid]:
             del threads[tid]
-    with group.lock, records_lock:
+    with group.lock, linux_shared.LOCK, records_lock:
+        group.space.release()
+        linux_shared.settle()
         group.space = AddressSpace()
         # Handlers point into the old image; ignored signals stay ignored.
         for sig in [sig for sig, action in group.actions.items() if SIGACTION.unpack(action)[0] != SIG_IGN]:
@@ -1325,6 +1394,9 @@ def exited(tgid, status):
             group.waiters.clear()
     futexes.forget(tgid)
     if group:
+        with group.lock, linux_shared.LOCK:
+            group.space.release()
+            linux_shared.settle()
         group.files.close_all()
     for call, result in replies:
         call.reply(result)
@@ -1659,7 +1731,10 @@ def dispatch(call):
             with records_lock:
                 s = thread.signals
                 s.saved_mask, s.mask = s.mask, struct.unpack("<Q", data)[0] & ~UNBLOCKABLE
+        reload = linux_shared.before(call, thread.group.files)
         result = module.handle(call, thread.group.files)
+        if reload:
+            linux_shared.after(reload)
         flags_at = SEND_FLAGS.get(number)
         if result == -EPIPE and (number in (64, 66, 68, 71) or flags_at and not args[flags_at] & linux_net.MSG_NOSIGNAL):
             with records_lock:
@@ -1698,9 +1773,9 @@ def dispatch(call):
                         holder.info.pop(sig, None)
                 return result
             return signals.sigprocmask(memory, root, *args[:4])
-    if number in (214, 215, 222, 226, 233):
+    if number in (214, 215, 222, 226, 233, 196, 197):
         group = thread.group
-        with group.lock:
+        with group.lock, linux_shared.LOCK:
             space = group.space
             space.ops = []
             if number == 222:
@@ -1711,27 +1786,106 @@ def dispatch(call):
                 result = space.mprotect(args[0], args[1], args[2])
             elif number == 214:
                 result = space.brk(args[0])
+            elif number == 196:
+                result = shmat(call, space, *args[:3])
+            elif number == 197:
+                result = shmdt(space, args[0])
             else:
                 result = space.madvise(args[0], args[1], args[2])
+            linux_shared.settle()
             call.reply(result, space.ops)
         return None
+    if number == 227:
+        return msync(thread.group, *args[:3])
+    if number == 194:
+        return linux_shared.shmget(args[0], args[1], args[2], call.tgid, int(time.time()))
+    if number == 195:
+        return linux_shared.shmctl(memory, root, args[0], args[1], args[2], int(time.time()))
     return -ENOSYS
 
 
 def map_call(call, space, files, args):
-    """mmap (222), reading a file mapping's bytes through the descriptor."""
+    """mmap (222). A private file mapping copies the file's bytes through the
+    descriptor; a shared one maps the file's object."""
     addr, length, prot, flags, fd, offset = args
     if flags & MAP_ANONYMOUS:
         return space.mmap(addr, length, prot, flags)
     if length == 0 or offset % PAGE:
         return -EINVAL
-    data = linux_files.Calls(call, files).map_source(
+    source = linux_files.Calls(call, files).map_source(
         fd, offset, (length + PAGE - 1) & ~(PAGE - 1), prot, flags & 3 == MAP_SHARED)
-    if isinstance(data, int):
-        return data
+    if isinstance(source, int):
+        return source
     with linux_files.described(files, fd) as description:
         name = description.path or "" if description else ""
-    return space.mmap(addr, length, prot, flags, data, name)
+    if flags & 3 == MAP_SHARED:
+        host, writable = source
+        try:
+            found = linux_shared.file_object(host, writable, name)
+        except OSError as error:
+            return -linux_files.linux_errno(error)
+        finally:
+            os.close(host)
+        return space.mmap(addr, length, prot, flags, name=name, shared=(found, offset // PAGE, writable))
+    return space.mmap(addr, length, prot, flags, source, name)
+
+
+MS_ASYNC, MS_INVALIDATE, MS_SYNC = 1, 2, 4
+
+
+def msync(group, addr, length, flags):
+    """Writes back the file objects behind [addr, addr + length)."""
+    if addr % PAGE or flags & ~7 or flags & MS_ASYNC and flags & MS_SYNC:
+        return -EINVAL
+    end = addr + ((length + PAGE - 1) & ~(PAGE - 1))
+    with group.lock, linux_shared.LOCK:
+        areas = [area for area in group.space.areas if area[0] < end and area[1] > addr]
+        covered = sum(min(b, end) - max(a, addr) for a, b, *_ in areas)
+        for *_, shared in areas:
+            if shared and isinstance(shared[0], linux_shared.FileObject):
+                shared[0].flush()
+    return 0 if covered == end - addr else -ENOMEM
+
+
+SHMLBA = PAGE
+
+
+def shmat(call, space, shmid, addr, flags):
+    """Attaches a System V segment like a shared mapping of all of it."""
+    segment = linux_shared.segments.get(shmid)
+    if segment is None:
+        return -EINVAL
+    if addr % SHMLBA:
+        if not flags & linux_shared.SHM_RND:
+            return -EINVAL
+        addr -= addr % SHMLBA
+    prot = PROT_READ | (0 if flags & linux_shared.SHM_RDONLY else PROT_WRITE)
+    prot |= PROT_EXEC if flags & linux_shared.SHM_EXEC else 0
+    map_flags = MAP_SHARED
+    if addr:
+        map_flags |= MAP_FIXED if flags & linux_shared.SHM_REMAP else MAP_FIXED_NOREPLACE
+    result = space.mmap(addr, segment.size, prot, map_flags, name=segment.name,
+                        shared=(segment, 0, not flags & linux_shared.SHM_RDONLY))
+    if result == -EEXIST:
+        return -EINVAL
+    if result >= 0:
+        segment.atime, segment.lpid = int(time.time()), call.tgid
+    return result
+
+
+def shmdt(space, addr):
+    """Detaches the segment attached at addr: its areas from there on."""
+    for a, b, *_, shared in space.areas:
+        if a == addr and shared and isinstance(shared[0], linux_shared.Segment) and shared[1] == 0:
+            segment = shared[0]
+            end = addr + segment.pages_count() * PAGE
+            for start, stop, *_, other in list(space.areas):
+                if addr <= start < end and other and other[0] is segment:
+                    space.carve(start, stop)
+                    space.emit(UNMAP, start, stop)
+            segment.dtime = int(time.time())
+            return 0
+    return -EINVAL
 
 
 class Call:
@@ -1770,6 +1924,8 @@ class Call:
             packet += OP.pack(*op[:4])
             if op[0] == LOAD:  # Byte offset, length, and the bytes.
                 packet += struct.pack("<QQ", op[4], len(op[5])) + op[5]
+            elif op[0] == SHARE:  # The first page's physical address.
+                packet += struct.pack("<Q", op[4])
         Call.send(packet)
 
 
@@ -1848,6 +2004,7 @@ def serve(channel):
     if len(fds) != 3:
         raise RuntimeError("expected guest RAM, host memory, and stdin descriptors")
     memory = linux_files.memory = GuestMemory(*fds[:2])
+    linux_shared.window = memory.host
     linux_proc.service = sys.modules[__name__]
     linux_files.block = block_poll
     standard.extend(linux_files.standard_descriptions(fds[2]))
@@ -1890,11 +2047,13 @@ def serve(channel):
                 exited(tid, args[0])
                 continue
             pool.submit(handle, Call(request, tid, number, args, root, tgid, reserved, base))
+        linux_shared.flush_all()
         linux_net.cleanup()
         os._exit(0)  # The VM has gone away, including any blocked callers.
 
 
 def terminated(signum, frame):
+    linux_shared.flush_all()
     linux_net.cleanup()
     os._exit(0)
 

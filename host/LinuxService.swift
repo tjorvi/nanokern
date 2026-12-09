@@ -110,7 +110,9 @@ final class LinuxService: @unchecked Sendable {
     // count (a request ID of all ones asks the kernel to check the thread
     // named by the result for signals), followed by that many (u32 kind, u32 flags, u64 VA, u64 pages).
     // A load operation is followed by a u64 byte offset into its pages, a u64
-    // length, and that many bytes.
+    // length, and that many bytes. A share operation is followed by the u64
+    // physical address of its first page, which must lie in the service's
+    // part of the host window.
     private func readReplies() {
         func word<T: FixedWidthInteger>(_ data: Data, _ offset: Int, _: T.Type) -> T {
             data.withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: T.self)) }
@@ -133,6 +135,15 @@ final class LinuxService: @unchecked Sendable {
                     op.offset = Int(offset)
                     guard let data = readExactly(Int(length)) else { return }
                     op.data = data
+                } else if op.kind == MemoryOp.share.rawValue {
+                    guard let extent = readExactly(8) else { return }
+                    let physical = word(extent, 0, UInt64.self)
+                    let end = hostMemoryBase + UInt64(hostMemorySize)
+                    guard physical >= sharedMemoryBase, physical % UInt64(pageSize) == 0, physical < end,
+                          op.pages <= (end - physical) / UInt64(pageSize) else {
+                        fail("Linux service shares pages outside its part of the host window")
+                    }
+                    op.physical = physical
                 }
                 ops.append(op)
             }
