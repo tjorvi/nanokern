@@ -9,7 +9,7 @@ for role in parent child probe spinner; do
 done
 # Bound the hang if the guest cannot interrupt the infinite spinner.
 perl -e 'alarm 60; exec @ARGV or die $!' ./boot "parent=$tmp/parent.bin" "child=$tmp/child.bin" "probe=$tmp/probe.bin" "spinner=$tmp/spinner.bin" > "$tmp/stdout"
-printf '%s\n' 'hello from nano' 'spinner running' 'process checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'spinner running' 'process checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/stdout"
 
 for role in waits sleeper; do
@@ -18,7 +18,7 @@ done
 build_dir=${BUILD_DIR:-build}
 perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/waits.bin" "$tmp/sleeper.bin" "$tmp/probe.bin" > "$tmp/waits-stdout"
-printf '%s\n' 'hello from nano' 'before sleep' 'after sleep' 'wait checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'before sleep' 'after sleep' 'wait checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/waits-stdout"
 
 for role in parent writer; do
@@ -26,7 +26,7 @@ for role in parent writer; do
 done
 perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/pipe-parent.bin" "writer=$tmp/pipe-writer.bin" "$tmp/probe.bin" > "$tmp/pipe-stdout"
-printf '%s\n' 'hello from nano' 'pipe checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'pipe checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/pipe-stdout"
 
 for role in router peer; do
@@ -34,7 +34,7 @@ for role in router peer; do
 done
 perl tests/host-messages.pl "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/router.bin" "$tmp/peer.bin" > "$tmp/router-stdout"
-printf '%s\n' 'hello from nano' 'router checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'router checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/router-stdout"
 
 BUILD_DIR="$tmp" ./examples/build-linux-hello
@@ -42,7 +42,7 @@ status=0
 perl -e 'alarm 10; exec @ARGV' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-hello" \
     > "$tmp/linux-stdout" 2> "$tmp/linux-trace" || status=$?
 test "$status" = 42
-printf '%s\n' 'hello from nano' 'hello' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'hello' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/linux-stdout"
 build_image guest/app.ld tests/linux-parent.rs -o "$tmp/linux-parent.bin"
 perl tests/linux-pending.pl "$build_dir/nano" "$build_dir/kernel.bin" \
@@ -51,14 +51,14 @@ perl tests/linux-pending.pl "$build_dir/nano" "$build_dir/kernel.bin" \
 BUILD_DIR="$tmp" ./examples/build-linux linux-checksum
 perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-checksum" \
     > "$tmp/checksum-out" 2> "$tmp/checksum-trace"
-perl -e 'print "hello from nano\n", "0123456789abcdef" x 512, "\nback in kernel\n"' > "$tmp/expected"
+perl -e 'print "0123456789abcdef" x 512, "\n"' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/checksum-out"
 
 # musl's default static layout loads well outside the native app window.
 BUILD_DIR="$tmp" ./examples/build-linux linux-snprintf
 perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-snprintf" \
     > "$tmp/snprintf-out" 2> "$tmp/snprintf-trace"
-printf '%s\n' 'hello from nano' 'snprintf 42 nano 0xff 3.142' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'snprintf 42 nano 0xff 3.142' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/snprintf-out"
 
 # The same program as a static position-independent executable, which the
@@ -75,14 +75,14 @@ status=0
 perl -e 'alarm 10; exec @ARGV' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-mmap" \
     > "$tmp/mmap-out" 2> "$tmp/mmap-trace" || status=$?
 test "$status" = 139
-printf '%s\n' 'hello from nano' 'mmap checks passed' 'touching unmapped page' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'mmap checks passed' 'touching unmapped page' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/mmap-out"
 
 # Signal setup calls, with the service reading and writing guest memory.
 BUILD_DIR="$tmp" ./examples/build-linux linux-signals
 perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-signals" \
     > "$tmp/signals-out" 2> "$tmp/signals-trace"
-printf '%s\n' 'hello from nano' 'signal checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'signal checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/signals-out"
 
 # musl pthreads: clone, futex waits and wakes, joins through the cleared
@@ -90,7 +90,7 @@ diff -u "$tmp/expected" "$tmp/signals-out"
 BUILD_DIR="$tmp" ./examples/build-linux linux-threads
 perl -e 'alarm 20; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-threads" \
     > "$tmp/threads-out" 2> "$tmp/threads-trace"
-printf '%s\n' 'hello from nano' 'threads 4 counter 80000' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'threads 4 counter 80000' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/threads-out"
 
 # File syscalls in a NANO_ROOT tree, with arguments and piped stdin. The
@@ -103,7 +103,7 @@ ln -s /hello.txt "$tmp/root/abs"
 echo 'piped in' | NANO_ROOT="$tmp/root" perl -e 'alarm 20; exec @ARGV or die $!' \
     "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-files" -- one two \
     > "$tmp/files-out" 2> "$tmp/files-trace"
-printf '%s\n' 'hello from nano' 'argc 3: linux-files one two' 'stdin: piped in' 'file checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'argc 3: linux-files one two' 'stdin: piped in' 'file checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/files-out"
 test "$(ls "$tmp/root")" = "$(printf '%s\n' abs hello.txt up)"
 
@@ -118,7 +118,7 @@ touch "$tmp/proot/notexec"
 NANO_ROOT="$tmp/proot" perl -e 'alarm 30; exec @ARGV or die $!' \
     "$build_dir/nano" "$build_dir/kernel.bin" "procs=$tmp/proot/bin/procs" \
     < /dev/null > "$tmp/procs-out" 2> "$tmp/procs-trace"
-printf '%s\n' 'hello from nano' 'process checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'process checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/procs-out"
 
 # Signal delivery: handlers, faults, EINTR and restarts, and signals that
@@ -126,7 +126,7 @@ diff -u "$tmp/expected" "$tmp/procs-out"
 BUILD_DIR="$tmp" ./examples/build-linux linux-delivery
 perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-delivery" \
     > "$tmp/delivery-out" 2> "$tmp/delivery-trace"
-printf '%s\n' 'hello from nano' 'delivery checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'delivery checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/delivery-out"
 
 # Event-loop calls: eventfd, epoll, socketpair, and generic ioctls.
@@ -134,7 +134,7 @@ BUILD_DIR="$tmp" ./examples/build-linux linux-events
 mkdir "$tmp/eroot"
 NANO_ROOT="$tmp/eroot" perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/linux-events" > "$tmp/events-out" 2> "$tmp/events-trace"
-printf '%s\n' 'hello from nano' 'event checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'event checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/events-out"
 
 # Sockets over loopback and Unix paths in the root, and SCM_RIGHTS.
@@ -142,7 +142,7 @@ BUILD_DIR="$tmp" ./examples/build-linux linux-net
 mkdir "$tmp/nroot"
 NANO_ROOT="$tmp/nroot" perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/linux-net" > "$tmp/net-out" 2> "$tmp/net-trace"
-printf '%s\n' 'hello from nano' 'net checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'net checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/net-out"
 
 # Shared memory across fork: anonymous, file-backed, /dev/shm, and System V.
@@ -150,7 +150,7 @@ BUILD_DIR="$tmp" ./examples/build-linux linux-shm
 mkdir -p "$tmp/sroot/dev/shm"
 NANO_ROOT="$tmp/sroot" perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/linux-shm" > "$tmp/shm-out" 2> "$tmp/shm-trace"
-printf '%s\n' 'hello from nano' 'shared memory checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'shared memory checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/shm-out"
 
 # File locks: record locks, OFD locks, and flock between processes.
@@ -158,7 +158,7 @@ BUILD_DIR="$tmp" ./examples/build-linux linux-locks
 mkdir "$tmp/lroot"
 NANO_ROOT="$tmp/lroot" perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/linux-locks" > "$tmp/locks-out" 2> "$tmp/locks-trace"
-printf '%s\n' 'hello from nano' 'lock checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'lock checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/locks-out"
 
 # Guest-created Unix98 PTYs: /dev/ptmx, /dev/pts, /dev/tty, line discipline,
@@ -167,7 +167,7 @@ BUILD_DIR="$tmp" ./examples/build-linux linux-pty
 mkdir -p "$tmp/ptyroot/dev"
 NANO_ROOT="$tmp/ptyroot" perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/linux-pty" > "$tmp/pty-out" 2> "$tmp/pty-trace"
-printf '%s\n' 'hello from nano' 'pty checks passed' 'back in kernel' > "$tmp/expected"
+printf '%s\n' 'pty checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/pty-out"
 
 # BusyBox applets, when examples/build-busybox has built one (it needs Docker).
@@ -179,7 +179,7 @@ if [ -x "$build_dir/busybox" ]; then
         shift
         NANO_ROOT="$tmp/bb" perl -e 'alarm 20; exec @ARGV or die $!' \
             "$build_dir/nano" "$build_dir/kernel.bin" "$name=$build_dir/busybox" -- "$@" \
-            < /dev/null 2>> "$tmp/busybox-trace" | sed '1d;$d'
+            < /dev/null 2>> "$tmp/busybox-trace"
     }
     {
         busybox echo hello world
@@ -230,13 +230,13 @@ if [ -d "$build_dir/alpine" ]; then
     NANO_ROOT="$tmp/alpine" perl -e 'alarm 20; exec @ARGV or die $!' \
         "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/alpine/bin/dynamic" \
         < /dev/null > "$tmp/dynamic-out" 2> "$tmp/dynamic-trace"
-    printf '%s\n' 'hello from nano' 'dynamic checks passed' 'back in kernel' > "$tmp/expected"
+    printf '%s\n' 'dynamic checks passed' > "$tmp/expected"
     diff -u "$tmp/expected" "$tmp/dynamic-out"
     # Alpine's own BusyBox, forking and execing more dynamic programs.
     NANO_ROOT="$tmp/alpine" perl -e 'alarm 30; exec @ARGV or die $!' \
         "$build_dir/nano" "$build_dir/kernel.bin" "sh=$tmp/alpine/bin/busybox" -- -c \
         'echo hi | tr a-z A-Z; sort -r /hello.txt | head -1; ls /bin | wc -l; sleep 0.1 & wait $!; echo "job $?"' \
-        < /dev/null 2> "$tmp/alpine-trace" | sed '1d;$d' > "$tmp/alpine-out"
+        < /dev/null 2> "$tmp/alpine-trace" > "$tmp/alpine-out"
     printf '%s\n' HI world 9 'job 0' > "$tmp/expected"
     diff -u "$tmp/expected" "$tmp/alpine-out"
 fi

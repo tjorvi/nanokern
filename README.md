@@ -13,10 +13,8 @@ Kernel sources live in `kernel/`, the macOS VM runner in `host/`, and the native
 The default parent creates a pipe with `user::pipe()`, then calls `user::spawn_child_with_writer(b"child", writer)`. The child receives the write handle as the first argument to `user_main`, sleeps for 20 ms, writes a greeting, and exits with 42. The parent reads and prints the greeting, sees EOF, closes its end, and collects the child's status.
 
 ```text
-hello from nano
 hello from child
 child exited with 42
-back in kernel
 ```
 
 Use `user::spawn(b"worker")` when the caller should continue immediately. A 10 ms virtual timer lets runnable processes take turns on the single vCPU, even inside a loop with no system calls. The initial process controls the VM lifetime.

@@ -592,7 +592,6 @@ impl Scheduler {
 
     fn retire(&mut self, exiting_base: usize, status: usize) {
         if unsafe { (*process(exiting_base)).id } == 1 {
-            log(b"back in kernel\n");
             // A death by signal (FAULT plus its number) exits as 128 plus it.
             stop_guest(match status { FAULT => 1, s if s > FAULT => (128 + s - FAULT) as u8, s => s as u8 });
         }
@@ -761,7 +760,6 @@ fn handle(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
 #[unsafe(no_mangle)]
 extern "C" fn kernel() -> ! {
     memory::enable(catalog_end().next_multiple_of(PAGE));
-    log(b"hello from nano\n");
     let image = find_image(|_| true).unwrap();
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     assert!(scheduler.create(image, 0, 0).is_some());

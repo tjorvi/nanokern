@@ -90,7 +90,9 @@ final class LinuxService: @unchecked Sendable {
         lock.lock()
         stopping = true
         lock.unlock()
-        _ = shutdown(channel.fileDescriptor, SHUT_RDWR)
+        sends.sync {
+            _ = shutdown(self.channel.fileDescriptor, SHUT_RDWR)
+        }
         if worker.isRunning { worker.terminate() }
         worker.waitUntilExit()
     }
@@ -105,7 +107,12 @@ final class LinuxService: @unchecked Sendable {
         let request = Data(bytes: page, count: Self.requestSize)
         sends.async {
             do { try self.channel.write(contentsOf: request) }
-            catch { fail("sending Linux syscall: \(error)") }
+            catch {
+                self.lock.lock()
+                let expected = self.stopping
+                self.lock.unlock()
+                if !expected { fail("sending Linux syscall: \(error)") }
+            }
         }
     }
 
@@ -253,7 +260,12 @@ final class LinuxService: @unchecked Sendable {
         }
         sends.async {
             do { try self.channel.write(contentsOf: notice) }
-            catch { fail("sending Linux process exit: \(error)") }
+            catch {
+                self.lock.lock()
+                let expected = self.stopping
+                self.lock.unlock()
+                if !expected { fail("sending Linux process exit: \(error)") }
+            }
         }
     }
 }

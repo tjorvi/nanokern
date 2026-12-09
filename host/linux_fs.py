@@ -1516,7 +1516,6 @@ class MountTable:
 
         if not parts:
             entries.setdefault("proc", (linux_proc.lookup(["proc"]).ino(), 4))
-            entries.setdefault("dev", (3, 4))
         elif parts == ["dev"]:
             entries.setdefault("ptmx", (0xD002, 2))
             entries.setdefault("pts", (0xD001, 4))

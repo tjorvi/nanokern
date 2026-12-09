@@ -74,7 +74,7 @@ def exercise(shell, path):
     shell.send("q")
     shell.prompt()
     shell.send("exit 17\r")
-    shell.expect(b"back in kernel")
+    shell.expect(b"exit\r\n")
 
 
 root = Path(os.environ.get("BUILD_DIR", "build")) / "interactive"

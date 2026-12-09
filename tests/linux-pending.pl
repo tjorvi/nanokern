@@ -29,7 +29,6 @@ if ($child == 0) {
 close $trace;
 close $output;
 close $runner;
-die "boot" unless <$console> eq "hello from nano\n";
 die "linux write" unless <$console> eq "hello\n";
 send($host, pack("Q<a*", 1, "running"), 0) or die $!;
 die "blocked scheduler" unless <$console> eq "parent ran during syscall\n";
@@ -42,6 +41,6 @@ my $write = <$logs>;
 my $exit = <$logs>;
 die "write trace: $write" unless $write =~ /pid=2 tid=2 req=2 write\[64\].* -> 6/;
 die "exit trace: $exit" unless $exit =~ /pid=2 tid=2 req=3 exit\[93\]\(42,/;
-die "guest shutdown" unless <$console> eq "back in kernel\n";
+die "guest shutdown" if defined <$console>;
 waitpid($child, 0);
 die "guest failed: $?" if $?;
