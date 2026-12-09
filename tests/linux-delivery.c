@@ -344,8 +344,24 @@ static int other_processes(void) {
     return 0;
 }
 
+// A handler installed without SA_RESTORER, as Go installs its own, returns
+// through the kernel's trampoline below the stack.
+static volatile sig_atomic_t bare_hits;
+static void on_bare(int sig) { bare_hits += sig == SIGUSR2; }
+
+static int bare_handler_returns(void) {
+    struct { void (*handler)(int); unsigned long flags; void *restorer; unsigned long mask; } act = {on_bare, 0, 0, 0};
+    if (syscall(SYS_rt_sigaction, SIGUSR2, &act, 0, 8) != 0) return 0;
+    bare_hits = 0;
+    syscall(SYS_tkill, gettid(), SIGUSR2);
+    syscall(SYS_tkill, gettid(), SIGUSR2);
+    signal(SIGUSR2, SIG_DFL);
+    return bare_hits == 2;
+}
+
 int main(void) {
     int status = basics();
+    if (!status && !bare_handler_returns()) status = 60;
     if (!status) status = faults();
     if (!status) status = interruptions();
     if (!status) status = other_processes();

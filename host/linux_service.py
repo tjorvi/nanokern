@@ -41,7 +41,7 @@ NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          215: "munmap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise",
          129: "kill", 154: "setpgid", 155: "getpgid", 156: "getsid", 157: "setsid",
          214: "brk", 221: "execve", 260: "wait4", 130: "tkill", 131: "tgkill",
-         133: "rt_sigsuspend", 136: "rt_sigpending", 139: "rt_sigreturn",
+         133: "rt_sigsuspend", 136: "rt_sigpending", 139: "rt_sigreturn", 167: "prctl",
          CHECK: "signal-check", FAULTED: "fault"})
 
 # Address-space operations returned to the runner, which backs MAP with
@@ -57,12 +57,13 @@ KILL = 8
 
 PAGE = 16384
 STACK_TOP = 1 << 47
-STACK = (STACK_TOP - 128 * 1024, STACK_TOP)
+TRAMPOLINE = linux_exec.TRAMPOLINE  # One page below the stack.
+AREA_TOP = TRAMPOLINE  # mmap areas and the program break stay below it.
 MMAP_BASE = 1 << 36  # Executables load below; mmap without MAP_FIXED stays above.
 BRK_BASE = MMAP_BASE  # The program break grows up from here.
 # Virtual ranges a process cannot map (see SPEC.md).
 RESERVED = [(0x10000000, 0x12000000), (0x40000000, 0x42000000),
-            (0x1_0000_0000, 0x3_0000_0000), STACK]
+            (0x1_0000_0000, 0x3_0000_0000), (TRAMPOLINE, STACK_TOP)]
 
 PROT_READ, PROT_WRITE, PROT_EXEC = 1, 2, 4
 MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS = 0x1, 0x2, 0x10, 0x20
@@ -224,7 +225,7 @@ class AddressSpace:
         old = (self.brk_end + PAGE - 1) & ~(PAGE - 1)
         new = (addr + PAGE - 1) & ~(PAGE - 1)
         if new > old:
-            if new > STACK[0] or any(a < new and b > old for a, b, *_ in self.areas):
+            if new > AREA_TOP or any(a < new and b > old for a, b, *_ in self.areas):
                 return self.brk_end
             self.insert(old, new, PROT_READ | PROT_WRITE, True)
             self.emit(MAP, old, new, PROT_READ | PROT_WRITE)
@@ -260,11 +261,11 @@ class AddressSpace:
         """Highest gap in [MMAP_BASE, stack) that fits, preferring the hint."""
         def fits(start):
             end = start + length
-            return (MMAP_BASE <= start and end <= STACK[0]
+            return (MMAP_BASE <= start and end <= AREA_TOP
                     and all(b <= start or a >= end for a, b, *_ in self.areas))
         if hint and fits(hint):
             return hint
-        top = STACK[0]  # Areas are sorted and disjoint; walk gaps downwards.
+        top = AREA_TOP  # Areas are sorted and disjoint; walk gaps downwards.
         for a, b, *_ in reversed(self.areas):
             if b <= top and top - b >= length:
                 break
@@ -303,7 +304,7 @@ class AddressSpace:
             return -EINVAL
         end = addr + ((length + PAGE - 1) & ~(PAGE - 1))
         self.carve(addr, end)
-        self.emit(UNMAP, addr, min(end, STACK[0]))
+        self.emit(UNMAP, addr, min(end, AREA_TOP))
         return 0
 
     def mprotect(self, addr, length, prot):
@@ -662,6 +663,10 @@ class Group:
         self.status = None  # wait status once the process has exited
         self.pending = 0    # process-directed signals, and their siginfo
         self.info = {}
+        # Like Linux's init, PID 1 ignores signals it has no handler for,
+        # until a fault forces one on it.
+        self.unkillable = tgid == 1
+        self.dumpable = 1
 
 
 class Wake:
@@ -694,10 +699,13 @@ class Thread:
     """call is the thread's pending call, if any. cancel, while set, ends a
     wait that replies later (a sleep, futex, wait4, or rt_sigsuspend)."""
 
-    def __init__(self, tid, group, mask=0):
+    def __init__(self, tid, group, mask=0, name=b""):
         self.tid, self.group = tid, group
         self.signals = Signals(group.actions, mask)
         self.clear_child_tid = 0
+        self.name = name  # prctl's PR_SET_NAME; exec sets the program's name.
+        self.pdeathsig = 0
+        self.no_new_privs = False
         self.call = None
         self.cancel = None
         self.wake = None
@@ -728,10 +736,12 @@ def thread_for(call):
 
 def ignored(group, sig):
     """Whether sig would be thrown away on arrival. Holds records_lock."""
-    if sig == SIGKILL:
-        return False
     action = group.actions.get(sig)
     handler = SIGACTION.unpack(action)[0] if action else SIG_DFL
+    if handler == SIG_DFL and group.unkillable:
+        return True
+    if sig == SIGKILL:
+        return False
     return handler == SIG_IGN or handler == SIG_DFL and sig in DEFAULT_IGNORE
 
 
@@ -897,7 +907,7 @@ def deliver(call, thread, result, sig, info, saved_mask):
     if not memory.write(call.root, base, info + bytes(uc) + record):
         return result, [(KILL, 0, SIGSEGV, 0)]  # No room for the frame.
     regs[0], regs[1], regs[2] = sig, base, base + 128
-    regs[29], regs[30] = base + SIGFRAME_SIZE, restorer if flags & SA_RESTORER else 0
+    regs[29], regs[30] = base + SIGFRAME_SIZE, restorer if flags & SA_RESTORER else TRAMPOLINE
     memory.set_frame(call.base, regs + [base, handler, pstate, frame[34]])
     s.mask = (s.mask | action_mask | (0 if flags & SA_NODEFER else bit(sig))) & ~UNBLOCKABLE
     if flags & SA_RESETHAND:
@@ -980,6 +990,8 @@ def fault(call, thread):
         if s.mask & bit(sig) or s.handler(sig) == SIG_IGN:
             s.actions.pop(sig, None)
             s.mask &= ~bit(sig)
+        if s.handler(sig) == SIG_DFL:
+            thread.group.unkillable = False  # Even PID 1 dies of an unhandled fault.
         s.pending |= bit(sig)
         s.info[sig] = siginfo(sig, code, address, form="<Q")
     return linux_files.signed(frame[0])
@@ -1049,8 +1061,10 @@ def fork(call, thread, flags, stack, tls):
         return -EAGAIN
     parent = thread.group
     child = Group(pid, parent)
-    leader = Thread(pid, child, thread.signals.mask)
+    leader = Thread(pid, child, thread.signals.mask, thread.name)
     leader.signals.altstack = thread.signals.altstack
+    leader.no_new_privs = thread.no_new_privs
+    child.dumpable = parent.dumpable
     with records_lock:
         groups[pid] = child
         threads[pid] = leader
@@ -1079,7 +1093,8 @@ def clone(call, thread):
         return -EFAULT
     if flags & CLONE_CHILD_SETTID and not memory.write(call.root, child_tid, packed):
         return -EFAULT
-    child = Thread(tid, thread.group, thread.signals.mask)
+    child = Thread(tid, thread.group, thread.signals.mask, thread.name)
+    child.no_new_privs = thread.no_new_privs
     if flags & CLONE_CHILD_CLEARTID:
         child.clear_child_tid = child_tid
     with records_lock:
@@ -1130,6 +1145,8 @@ def execve(call, thread):
         thread.signals.altstack = STACK_T.pack(0, SS_DISABLE, 0, 0)
         thread.signals.saved_mask = None
         thread.clear_child_tid = 0
+        thread.name = os.fsencode(path).rsplit(b"/", 1)[-1][:15]
+        group.dumpable = 1
         call.reply(0, ops)
     return None
 
@@ -1234,10 +1251,7 @@ def exited(tgid, status):
                     if result is not None:
                         parent.waiters.remove(waiter)
                         replies.append((waiter.call, result))
-            # Orphans are nobody's to wait for; their zombies go now.
-            for child in group.children.values():
-                child.parent = 0
-            group.children.clear()
+            actions += orphan(group)
             group.waiters.clear()
     futexes.forget(tgid)
     if group:
@@ -1245,6 +1259,82 @@ def exited(tgid, status):
     for call, result in replies:
         call.reply(result)
     run(actions)
+
+
+def orphan(group):
+    """Hands an exiting group's children to PID 1, as Linux does, after
+    sending each its parent-death signal. PID 1 is told of children that have
+    already exited. Holds records_lock; returns the follow-up actions."""
+    actions = []
+    init = groups.get(1)
+    if init is group:
+        init = None
+    action = init and init.actions.get(SIGCHLD)
+    handler, flags = SIGACTION.unpack(action)[:2] if action else (SIG_DFL, 0)
+    reaps = handler == SIG_IGN or flags & SA_NOCLDWAIT
+    for pid, child in group.children.items():
+        for thread in members(child):
+            if thread.pdeathsig:
+                actions += send_thread(thread, thread.pdeathsig,
+                                       siginfo(thread.pdeathsig, SI_USER, group.tgid, 0))
+        child.parent = init.tgid if init else 0
+        if init is None or child.status is not None and reaps:
+            continue
+        init.children[pid] = child
+        if child.status is not None:
+            killed = child.status & 0x7F != 0
+            code = child.status & 0x7F if killed else child.status >> 8
+            actions += send_group(init, SIGCHLD, siginfo(
+                SIGCHLD, CLD_KILLED if killed else CLD_EXITED, pid, 0, code, form="<iIi"))
+    group.children.clear()
+    if init:
+        for waiter in list(init.waiters):
+            result = reap(init, waiter)
+            if result is not None:
+                init.waiters.remove(waiter)
+                actions.append(lambda waiter=waiter, result=result: waiter.call.reply(result))
+    return actions
+
+
+PR_SET_PDEATHSIG, PR_GET_PDEATHSIG, PR_GET_DUMPABLE, PR_SET_DUMPABLE = 1, 2, 3, 4
+PR_SET_NAME, PR_GET_NAME, PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS = 15, 16, 38, 39
+
+
+def prctl(call, thread):
+    """The thread name, parent-death signal, dumpable flag, and
+    no_new_privs. Other options return -EINVAL, as for an unknown option."""
+    option, arg = call.args[0] & 0xFFFFFFFF, call.args[1]
+    root = call.root
+    if option == PR_SET_NAME:
+        data = memory.read(root, arg, 16, partial=True)
+        if not data and memory.read(root, arg, 1) is None:
+            return -EFAULT
+        thread.name = data.split(b"\0", 1)[0][:15]
+        return 0
+    if option == PR_GET_NAME:
+        return 0 if memory.write(root, arg, thread.name.ljust(16, b"\0")) else -EFAULT
+    if option == PR_SET_PDEATHSIG:
+        if arg > 64:
+            return -EINVAL
+        thread.pdeathsig = arg
+        return 0
+    if option == PR_GET_PDEATHSIG:
+        return 0 if memory.write(root, arg, struct.pack("<i", thread.pdeathsig)) else -EFAULT
+    if option == PR_GET_DUMPABLE:
+        return thread.group.dumpable
+    if option == PR_SET_DUMPABLE:
+        if arg > 1:
+            return -EINVAL
+        thread.group.dumpable = arg
+        return 0
+    if option == PR_SET_NO_NEW_PRIVS:
+        if arg != 1 or any(call.args[2:5]):
+            return -EINVAL
+        thread.no_new_privs = True
+        return 0
+    if option == PR_GET_NO_NEW_PRIVS:
+        return -EINVAL if any(call.args[1:5]) else int(thread.no_new_privs)
+    return -EINVAL
 
 
 def processes(call, group):
@@ -1345,6 +1435,8 @@ def dispatch(call):
         return suspend(call, thread)
     if number in (129, 130, 131, 136):
         return signal_calls(call, thread)
+    if number == 167:
+        return prctl(call, thread)
     if number in linux_files.SYSCALLS:
         if number == 73 and call.args[3]:
             # ppoll's mask applies while it waits, as rt_sigsuspend's does.

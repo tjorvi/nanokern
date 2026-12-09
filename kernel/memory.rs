@@ -78,8 +78,11 @@ pub fn enable(first_free: usize) {
     unsafe {
         asm!("dsb sy", "msr mair_el1, {mair}", "msr tcr_el1, {tcr}",
              "msr ttbr0_el1, {root}", "isb", "tlbi vmalle1", "dsb sy", "isb",
-             "mrs {tmp}, sctlr_el1", "orr {tmp}, {tmp}, #1",
+             "mrs {tmp}, sctlr_el1", "orr {tmp}, {tmp}, {sctlr}",
              "msr sctlr_el1, {tmp}", "isb",
+             // The MMU on, and as on Linux, EL0 may run cache maintenance
+             // (UCI), read CTR_EL0 (UCT), and zero with DC ZVA (DZE).
+             sctlr = in(reg) (1usize | (1 << 26) | (1 << 15) | (1 << 14)),
              mair = in(reg) 0xffusize, // normal WB at index 0, device nGnRnE at 1
              // T0SZ=17 (47-bit VA), TG0=16 KiB, inner shareable write-back walks,
              // no TTBR1 walks, and 36-bit physical addresses.

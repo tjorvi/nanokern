@@ -54,7 +54,7 @@ for (argument, extra) in specs {
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
     let app = loadApp(try Data(contentsOf: url, options: .mappedIfSafe))
     guard app.entry != 0 || extra.isEmpty else { fail("arguments are only for Linux apps: " + argument) }
-    let start = app.entry == 0 ? Data() : linuxStartBlock([label] + extra)
+    let start = app.entry == 0 ? Data() : linuxStartBlock([label] + extra, app)
     if app.entry != 0 { hasLinuxApp = true }
     func put<T: FixedWidthInteger>(_ value: T) {
         withUnsafeBytes(of: value.littleEndian) { ram.advanced(by: cursor).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }

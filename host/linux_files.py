@@ -66,6 +66,12 @@ STAT = struct.Struct("<QQIIIIQQqiiqqQqQqQII")
 POLLFD = struct.Struct("<ihh")  # fd, events, revents
 POLLERR, POLLHUP, POLLNVAL = 0x8, 0x10, 0x20
 DIRENT = struct.Struct("<QqHB")  # d_ino, d_off, d_reclen, d_type; name follows
+# struct statx up to stx_mnt_id; the rest of its 256 bytes are zero.
+STATX = struct.Struct("<IIQIIIHxxQQQQ" + "qIxxxx" * 4 + "IIIIQ")
+STATX_SIZE = 256
+STATX_BASIC_STATS, STATX_BTIME = 0x7FF, 0x800
+AT_STATX_SYNC_TYPE = 0x6000
+S_IFMT, S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG = 0o170000, 0o010000, 0o020000, 0o060000, 0o100000
 
 memory = None  # GuestMemory, set by the service
 root = None    # Real path of the host directory, or None
@@ -539,20 +545,18 @@ class Calls:
                 pass  # Removed since the listing.
         return entries
 
-    def newfstatat(self, dirfd, address, buffer, flags):
-        if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT):
-            return -EINVAL
+    def stat_at(self, dirfd, address, flags):
+        """os.stat_result for a *at path with stat flags, or a negative errno."""
         found = self.resolve(dirfd, address, not flags & AT_SYMLINK_NOFOLLOW, flags & AT_EMPTY_PATH)
         if isinstance(found, int):
             return found
         try:
             if found == "":
-                if signed(dirfd, 32) == AT_FDCWD:
-                    found = walk("/", self.files.cwd, True)
-                    if isinstance(found, int):
-                        return found
-                else:
-                    return self.fstat(dirfd, buffer)
+                if signed(dirfd, 32) != AT_FDCWD:
+                    return self.stat_fd(dirfd)
+                found = walk("/", self.files.cwd, True)
+                if isinstance(found, int):
+                    return found
             parts, must_dir = found
             with at(parts) as (parent, name):
                 info = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -560,17 +564,52 @@ class Calls:
             return -linux_errno(error)
         if must_dir and not stat.S_ISDIR(info.st_mode):
             return -ENOTDIR
-        return 0 if memory.write(self.root, buffer, pack_stat(info)) else -EFAULT
+        return info
 
-    def fstat(self, fd, buffer):
+    def stat_fd(self, fd):
         with described(self.files, fd) as description:
             if description is None:
                 return -EBADF
             try:
-                info = os.fstat(description.host)
+                return os.fstat(description.host)
             except OSError as error:
                 return -linux_errno(error)
+
+    def newfstatat(self, dirfd, address, buffer, flags):
+        if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT):
+            return -EINVAL
+        info = self.stat_at(dirfd, address, flags)
+        if isinstance(info, int):
+            return info
         return 0 if memory.write(self.root, buffer, pack_stat(info)) else -EFAULT
+
+    def fstat(self, fd, buffer):
+        info = self.stat_fd(fd)
+        if isinstance(info, int):
+            return info
+        return 0 if memory.write(self.root, buffer, pack_stat(info)) else -EFAULT
+
+    def statx(self, dirfd, address, flags, mask, buffer):
+        flags &= 0xFFFFFFFF
+        if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE) \
+                or flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE or mask & 0x80000000:
+            return -EINVAL
+        info = self.stat_at(dirfd, address, flags)
+        if isinstance(info, int):
+            return info
+
+        def time(ns):
+            return divmod(ns, 1_000_000_000)
+        birth = getattr(info, "st_birthtime_ns", None)
+        if birth is None and hasattr(info, "st_birthtime"):
+            birth = int(info.st_birthtime * 1_000_000_000)
+        out = STATX.pack(STATX_BASIC_STATS | (STATX_BTIME if birth is not None else 0),
+                         info.st_blksize or 4096, 0, info.st_nlink, 0, 0, info.st_mode, info.st_ino,
+                         info.st_size, info.st_blocks, 0, *time(info.st_atime_ns), *time(birth or 0),
+                         *time(info.st_ctime_ns), *time(info.st_mtime_ns),
+                         os.major(info.st_rdev), os.minor(info.st_rdev),
+                         os.major(info.st_dev), os.minor(info.st_dev), 0)
+        return 0 if memory.write(self.root, buffer, out.ljust(STATX_SIZE, b"\0")) else -EFAULT
 
     def faccessat2(self, dirfd, address, mode, flags=0):
         if mode & ~7 or flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH):
@@ -644,6 +683,77 @@ class Calls:
         try:
             with at(found[0]) as (parent, name):
                 os.mkdir(name, mode & 0o7777 & ~self.files.umask, dir_fd=parent)
+        except OSError as error:
+            return -linux_errno(error)
+        return 0
+
+    def symlinkat(self, target, newdirfd, address):
+        """The target is stored as given and read in the guest's namespace
+        when followed, so an absolute target names a path under the root."""
+        text = memory.string(self.root, target, PATH_MAX)
+        if text is None:
+            return -EFAULT
+        if isinstance(text, int):
+            return text
+        if not text:
+            return -ENOENT
+        found = self.resolve(newdirfd, address, False)
+        if isinstance(found, int):
+            return found
+        if not found[0]:
+            return -EEXIST
+        try:
+            with at(found[0]) as (parent, name):
+                os.symlink(os.fsdecode(text), name, dir_fd=parent)
+        except OSError as error:
+            return -linux_errno(error)
+        return 0
+
+    def linkat(self, olddirfd, old, newdirfd, new, flags):
+        if flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH):
+            return -EINVAL
+        if flags & AT_EMPTY_PATH:
+            return -ENOENT  # Linking a descriptor is not supported.
+        source = self.resolve(olddirfd, old, flags & AT_SYMLINK_FOLLOW)
+        if isinstance(source, int):
+            return source
+        target = self.resolve(newdirfd, new, False)
+        if isinstance(target, int):
+            return target
+        if not source[0]:
+            return -EPERM
+        if not target[0]:
+            return -EEXIST
+        try:
+            with at(source[0]) as (source_dir, source_name), at(target[0]) as (target_dir, target_name):
+                if stat.S_ISDIR(os.stat(source_name, dir_fd=source_dir, follow_symlinks=False).st_mode):
+                    return -EPERM
+                os.link(source_name, target_name, src_dir_fd=source_dir, dst_dir_fd=target_dir,
+                        follow_symlinks=False)
+        except OSError as error:
+            return -linux_errno(error)
+        return 0
+
+    def mknodat(self, dirfd, address, mode, dev):
+        """Regular files and FIFOs. Devices need the host's privileges."""
+        kind = mode & S_IFMT
+        if kind in (S_IFCHR, S_IFBLK):
+            return -EPERM
+        if kind not in (0, S_IFREG, S_IFIFO):
+            return -EINVAL
+        found = self.resolve(dirfd, address, False)
+        if isinstance(found, int):
+            return found
+        if not found[0] or found[1]:
+            return -EEXIST if not found[0] else -ENOENT
+        permissions = mode & 0o7777 & ~self.files.umask
+        try:
+            with at(found[0]) as (parent, name):
+                if kind == S_IFIFO:
+                    os.mkfifo(name, permissions, dir_fd=parent)
+                else:
+                    os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                     permissions, dir_fd=parent))
         except OSError as error:
             return -linux_errno(error)
         return 0
@@ -873,13 +983,14 @@ class Calls:
 # Syscall number -> (name, Calls method, argument count).
 SYSCALLS = {
     17: ("getcwd", 2), 23: ("dup", 1), 24: ("dup3", 3), 25: ("fcntl", 3), 29: ("ioctl", 3),
-    34: ("mkdirat", 3), 35: ("unlinkat", 3), 38: ("renameat", 4), 46: ("ftruncate", 2),
+    33: ("mknodat", 4), 34: ("mkdirat", 3), 35: ("unlinkat", 3), 36: ("symlinkat", 3),
+    37: ("linkat", 5), 38: ("renameat", 4), 46: ("ftruncate", 2),
     48: ("faccessat", 3), 49: ("chdir", 1), 50: ("fchdir", 1), 56: ("openat", 4),
     57: ("close", 1), 59: ("pipe2", 2), 61: ("getdents64", 3), 62: ("lseek", 3), 63: ("read", 3),
     64: ("write", 3), 65: ("readv", 3), 66: ("writev", 3), 67: ("pread64", 4),
     68: ("pwrite64", 4), 71: ("sendfile", 4), 73: ("ppoll", 5), 78: ("readlinkat", 4), 79: ("newfstatat", 4), 80: ("fstat", 2),
     82: ("fsync", 1), 83: ("fdatasync", 1), 166: ("umask", 1), 276: ("renameat2", 5),
-    439: ("faccessat2", 4),
+    291: ("statx", 5), 439: ("faccessat2", 4),
 }
 
 

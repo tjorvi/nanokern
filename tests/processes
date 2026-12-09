@@ -157,7 +157,7 @@ if [ -x "$build_dir/busybox" ]; then
         # Background jobs, which read /dev/null, traps, and kill.
         mkdir "$tmp/bb/dev"
         : > "$tmp/bb/dev/null"
-        ln -s busybox "$tmp/bb/bin/sleep"
+        busybox ln -s busybox /bin/sleep  # A link made in the guest.
         busybox sh -c 'sleep 0.2 & (exit 7) & wait $!; echo "job $?"; wait
             trap "echo trapped" USR1; kill -USR1 $$; sleep 5 & kill $!; wait $!; echo "killed $?"'
     } > "$tmp/busybox-out"

@@ -1,5 +1,6 @@
 // File syscalls against the NANO_ROOT tree tests/processes prepares:
 // /hello.txt, /up -> ../.. (must stay inside the root), /abs -> /hello.txt.
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -39,9 +40,9 @@ int main(int argc, char **argv) {
     CHECK(open("/missing", O_RDONLY) < 0 && errno == ENOENT);
     CHECK(open("/hello.txt/x", O_RDONLY) < 0 && errno == ENOTDIR);
     CHECK(open("/abs", O_RDONLY | O_NOFOLLOW) < 0 && errno == ELOOP);
-    char link[64];
-    ssize_t length = readlink("/abs", link, sizeof link);
-    CHECK(length == 10 && !memcmp(link, "/hello.txt", 10));
+    char target[64];
+    ssize_t length = readlink("/abs", target, sizeof target);
+    CHECK(length == 10 && !memcmp(target, "/hello.txt", 10));
 
     // Writing, seeking, and stat.
     CHECK(mkdir("/work", 0755) == 0);
@@ -100,6 +101,36 @@ int main(int argc, char **argv) {
     CHECK(chdir("..") == 0);
     CHECK(rmdir("/work") == 0);
     CHECK(stat("/work", &st) < 0 && errno == ENOENT);
+
+    // Symlinks, hard links, FIFOs, and statx. Targets resolve in the guest.
+    CHECK(symlink("/hello.txt", "/sym") == 0);
+    CHECK(symlink("/hello.txt", "/sym") < 0 && errno == EEXIST);
+    CHECK(slurp("/sym", buffer, sizeof buffer) == 6);
+    CHECK(symlink("up/up/hello.txt", "/rel") == 0);
+    CHECK(slurp("/rel", buffer, sizeof buffer) == 6);
+    CHECK(link("/hello.txt", "/hard") == 0);
+    CHECK(stat("/hard", &st) == 0 && st.st_nlink == 2);
+    CHECK(link("/sym", "/hardsym") == 0);  // The link itself, not its target.
+    CHECK(lstat("/hardsym", &st) == 0 && S_ISLNK(st.st_mode));
+    CHECK(linkat(AT_FDCWD, "/sym", AT_FDCWD, "/hardfollow", AT_SYMLINK_FOLLOW) == 0);
+    CHECK(lstat("/hardfollow", &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 3);
+    CHECK(link("/", "/rootlink") < 0 && errno == EPERM);
+    CHECK(mknod("/fifo", S_IFIFO | 0600, 0) == 0);
+    CHECK(stat("/fifo", &st) == 0 && S_ISFIFO(st.st_mode));
+    CHECK(mknod("/plain", S_IFREG | 0600, 0) == 0);
+    CHECK(stat("/plain", &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0);
+    CHECK(mknod("/dev0", S_IFCHR | 0600, 0) < 0 && errno == EPERM);
+    struct statx sx;
+    CHECK(statx(AT_FDCWD, "/sym", 0, STATX_BASIC_STATS, &sx) == 0);
+    CHECK((sx.stx_mask & STATX_BASIC_STATS) == STATX_BASIC_STATS && S_ISREG(sx.stx_mode));
+    CHECK(sx.stx_size == 6 && sx.stx_nlink == 3 && sx.stx_mtime.tv_sec > 1000000000);
+    CHECK(statx(AT_FDCWD, "/sym", AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, &sx) == 0 && S_ISLNK(sx.stx_mode));
+    CHECK(statx(AT_FDCWD, "/missing", 0, STATX_BASIC_STATS, &sx) < 0 && errno == ENOENT);
+    fd = open("/hello.txt", O_RDONLY);
+    CHECK(statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &sx) == 0 && sx.stx_size == 6);
+    close(fd);
+    const char *made[] = {"/sym", "/rel", "/hard", "/hardsym", "/hardfollow", "/fifo", "/plain"};
+    for (size_t i = 0; i < sizeof made / sizeof *made; i++) CHECK(unlink(made[i]) == 0);
 
     // A pipe within the process.
     int ends[2];

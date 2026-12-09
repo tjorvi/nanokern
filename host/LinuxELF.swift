@@ -5,6 +5,10 @@ let nativeBase: UInt64 = 0x4000_8000
 let nativeCapacity = 32 * 1024
 let linuxStackTop: UInt64 = 1 << 47
 let linuxStackSize: UInt64 = 128 * 1024
+// The signal return trampoline below the stack: mov x8, #139; svc #0.
+// It matches TRAMPOLINE in host/linux_exec.py.
+let linuxTrampoline = linuxStackTop - linuxStackSize - UInt64(16 * 1024)
+let linuxTrampolineCode = Data([0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4])
 
 // One page-aligned run of the catalog record. Flags use the ELF PF_X (1),
 // PF_W (2), and PF_R (4) bits. Bytes past `bytes.count` start zeroed.
@@ -15,10 +19,13 @@ struct Region {
     var bytes: Data
 }
 
-// A zero entry identifies the native flat-image ABI.
+// A zero entry identifies the native flat-image ABI. phdr is where the
+// program headers load, or 0 when no segment holds them.
 struct App {
     var entry: UInt64
     var regions: [Region]
+    var phdr: UInt64 = 0
+    var phnum = 0
     var pages: Int { regions.reduce(0) { $0 + $1.pages } }
 }
 
@@ -58,16 +65,21 @@ func loadApp(_ file: Data) -> App {
     // bytes and permissions.
     var pages: [UInt64: (flags: UInt32, bytes: Data)] = [:]
     var executableEntry = false
+    var phdr: UInt64 = 0
     for i in 0..<count {
         let p = Int(table) + i * 56
         let kind = word(p, UInt32.self)
         if kind == 2 || kind == 3 { fail("dynamic Linux ELF is unsupported") }
+        if kind == 6 { phdr = word(p + 16, UInt64.self) } // PT_PHDR
         if kind != 1 { continue }
         let flags = word(p + 4, UInt32.self) & 7
         let offset = word(p + 8, UInt64.self)
         let va = word(p + 16, UInt64.self)
         let size = word(p + 32, UInt64.self)
         let memory = word(p + 40, UInt64.self)
+        if phdr == 0, offset <= table, table + UInt64(count * 56) <= offset &+ size {
+            phdr = va + table - offset
+        }
         guard size <= memory, offset <= UInt64(file.count), size <= UInt64(file.count) - offset,
               va < linuxStackTop, memory <= linuxStackTop - va else {
             fail("ELF load segment outside file or address space")
@@ -115,17 +127,20 @@ func loadApp(_ file: Data) -> App {
             regions[regions.count - 1].bytes = Data()
         }
     }
-    return App(entry: entry, regions: regions)
+    regions.append(Region(address: linuxTrampoline, pages: 1, flags: 5, bytes: linuxTrampolineCode))
+    return App(entry: entry, regions: regions, phdr: phdr, phnum: count)
 }
 
 // The initial stack contents for a Linux process: argc, argv, an empty envp,
 // the auxiliary vector, then the strings and AT_RANDOM bytes they point to.
 // The kernel copies the block so it ends at linuxStackTop and sets SP to its
-// first byte, so the pointers are absolute.
-func linuxStartBlock(_ arguments: [String]) -> Data {
-    let atNull: UInt64 = 0, atPagesz: UInt64 = 6, atRandom: UInt64 = 25
+// first byte, so the pointers are absolute. AT_EXECFN points at argv[0].
+// The vector matches start_block in host/linux_exec.py.
+let linuxHwcap: UInt64 = 0xB3F7FB
+
+func linuxStartBlock(_ arguments: [String], _ app: App) -> Data {
     let strings = arguments.map { Data($0.utf8) + [0] }
-    let words = 1 + arguments.count + 1 + 1 + 6
+    let words = 1 + arguments.count + 1 + 1 + 2 * 16
     let stringBytes = strings.reduce(16) { $0 + $1.count }
     let size = (words * 8 + stringBytes + 15) & ~15
     guard size <= pageSize else { fail("Linux arguments exceed one page") }
@@ -136,13 +151,19 @@ func linuxStartBlock(_ arguments: [String]) -> Data {
     var block = Data()
     func put(_ word: UInt64) { withUnsafeBytes(of: word.littleEndian) { block.append(contentsOf: $0) } }
     put(UInt64(arguments.count))
+    let execfn = cursor
     for string in strings {
         put(cursor)
         cursor += UInt64(string.count)
     }
     put(0) // argv terminator
     put(0) // empty envp
-    for word in [atPagesz, UInt64(pageSize), atRandom, random, atNull, 0] { put(word) }
+    let auxv: [(UInt64, UInt64)] = [
+        (3, app.phdr), (4, 56), (5, UInt64(app.phnum)), (6, UInt64(pageSize)), (9, app.entry),
+        (11, 0), (12, 0), (13, 0), (14, 0), (16, linuxHwcap), (26, 0), (17, 100), (23, 0),
+        (25, random), (31, execfn), (0, 0),
+    ]
+    for (key, value) in auxv { put(key); put(value) }
     var entropy = [UInt8](repeating: 0, count: 16)
     arc4random_buf(&entropy, entropy.count)
     block.append(contentsOf: entropy)

@@ -24,9 +24,21 @@ EXEC, LOAD = 6, 7
 PF_X, PF_W, PF_R = 1, 2, 4
 START_LIMIT = 64 * 1024  # Arguments, environment, and their pointers.
 FILE_LIMIT = 256 << 20
+# The signal return trampoline, mov x8, #139 (rt_sigreturn); svc #0, on the
+# page below the stack. Linux keeps it in the vDSO; a handler installed
+# without SA_RESTORER returns through it. host/LinuxELF.swift maps the same.
+TRAMPOLINE = STACK_TOP - STACK_SIZE - PAGE
+TRAMPOLINE_CODE = bytes.fromhex("681180d2010000d4")
 SCRIPT_DEPTH = 4
 SHEBANG_LIMIT = 256
-AT_NULL, AT_PAGESZ, AT_RANDOM = 0, 6, 25
+AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_ENTRY = 0, 3, 4, 5, 6, 9
+AT_UID, AT_EUID, AT_GID, AT_EGID, AT_HWCAP, AT_CLKTCK = 11, 12, 13, 14, 16, 17
+AT_SECURE, AT_RANDOM, AT_HWCAP2, AT_EXECFN = 23, 25, 26, 31
+# Features every Apple silicon guest has, which the delivery test exercises:
+# FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, FPHP, ASIMDHP,
+# ASIMDRDM, JSCVT, FCMA, LRCPC, DCPOP, SHA3, ASIMDDP, SHA512, ASIMDFHM.
+# host/LinuxELF.swift passes the same value.
+HWCAP = 0xB3F7FB
 
 ELF_HEADER = struct.Struct("<HHIQQQIHHHHHH")  # from e_type at offset 16
 PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
@@ -97,8 +109,10 @@ def read_program(cwd, path):
 
 
 def load_elf(data):
-    """(entry, [(va, pages, flags, bytes)]) for a static executable, or a
-    negative errno. Segments sharing a page merge bytes and permissions."""
+    """(entry, phdr, phnum, [(va, pages, flags, bytes)]) for a static
+    executable, or a negative errno. phdr is the program headers' address in
+    the image, or 0 when no segment loads them. Segments sharing a page merge
+    bytes and permissions."""
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4:7] != b"\x02\x01\x01":
         return -ENOEXEC
     (kind, machine, version, entry, table, _, _, _, entsize, count, *_) = ELF_HEADER.unpack_from(data, 16)
@@ -110,12 +124,17 @@ def load_elf(data):
         return -ENOEXEC
     pages = {}  # page number -> [flags, bytearray]
     executable_entry = False
+    phdr = 0
     for i in range(count):
         p_type, flags, offset, va, _, size, memsz, _ = PROGRAM_HEADER.unpack_from(data, table + i * entsize)
         if p_type in (2, 3):
             return -ELIBBAD  # PT_DYNAMIC or PT_INTERP.
+        if p_type == 6:
+            phdr = va  # PT_PHDR
         if p_type != 1:
             continue
+        if not phdr and offset <= table and table + count * entsize <= offset + size:
+            phdr = va + table - offset
         flags &= 7
         if size > memsz or offset + size > len(data) or va + memsz > STACK_TOP:
             return -ENOEXEC
@@ -145,14 +164,15 @@ def load_elf(data):
             last[1] += 1
         else:
             regions.append([page * PAGE, 1, flags, bytearray(contents)])
-    return entry, [(va, count, flags, bytes(contents.rstrip(b"\0"))) for va, count, flags, contents in regions]
+    return entry, phdr, count, [(va, pages, flags, bytes(contents.rstrip(b"\0")))
+                                for va, pages, flags, contents in regions]
 
 
-def start_block(argv, envp):
+def start_block(argv, envp, execfn, entry, phdr, phnum):
     """(stack pointer, block) for the top of the stack: argc, argv, envp, the
     auxiliary vector, then the random bytes and strings they point to."""
-    words = 1 + len(argv) + 1 + len(envp) + 1 + 6
-    text = [s + b"\0" for s in argv + envp]
+    words = 1 + len(argv) + 1 + len(envp) + 1 + 2 * 16
+    text = [s + b"\0" for s in argv + envp + [execfn]]
     size = (words * 8 + 16 + sum(map(len, text)) + 15) & ~15
     if size > START_LIMIT:
         return -E2BIG
@@ -164,8 +184,12 @@ def start_block(argv, envp):
     for s in text:
         pointers.append(cursor)
         cursor += len(s)
-    head = [len(argv), *pointers[:len(argv)], 0, *pointers[len(argv):], 0,
-            AT_PAGESZ, PAGE, AT_RANDOM, random, AT_NULL, 0]
+    auxv = [AT_PHDR, phdr, AT_PHENT, PROGRAM_HEADER.size, AT_PHNUM, phnum, AT_PAGESZ, PAGE,
+            AT_ENTRY, entry, AT_UID, 0, AT_EUID, 0, AT_GID, 0, AT_EGID, 0, AT_HWCAP, HWCAP,
+            AT_HWCAP2, 0, AT_CLKTCK, 100, AT_SECURE, 0, AT_RANDOM, random,
+            AT_EXECFN, pointers[-1], AT_NULL, 0]
+    head = [len(argv), *pointers[:len(argv)], 0, *pointers[len(argv):-1], 0, *auxv]
+    assert len(head) == words
     block = struct.pack(f"<{len(head)}Q", *head) + os.urandom(16) + b"".join(text)
     return base, block.ljust(size, b"\0")
 
@@ -188,12 +212,13 @@ def prepare(cwd, path, argv, envp, depth=0):
     image = load_elf(data)
     if isinstance(image, int):
         return image
-    entry, regions = image
-    start = start_block(argv, envp)
+    entry, phdr, phnum, regions = image
+    start = start_block(argv, envp, path, entry, phdr, phnum)
     if isinstance(start, int):
         return start
     sp, block = start
     ops = [(EXEC, 0, entry, sp)]
     ops += [(LOAD, flags, va, count, 0, contents) for va, count, flags, contents in regions]
+    ops.append((LOAD, PF_R | PF_X, TRAMPOLINE, 1, 0, TRAMPOLINE_CODE))
     ops.append((LOAD, PF_R | PF_W, STACK_TOP - STACK_SIZE, STACK_SIZE // PAGE, STACK_SIZE - len(block), block))
     return ops
