@@ -282,13 +282,15 @@ def after(objects):
 
 # System V shared memory.
 IPC_PRIVATE, IPC_CREAT, IPC_EXCL = 0, 0o1000, 0o2000
-IPC_RMID, IPC_SET, IPC_STAT, IPC_64 = 0, 1, 2, 0x100
-SHM_LOCK, SHM_UNLOCK = 11, 12
+IPC_RMID, IPC_SET, IPC_STAT, IPC_INFO, IPC_64 = 0, 1, 2, 3, 0x100
+SHM_LOCK, SHM_UNLOCK, SHM_STAT, SHM_INFO, SHM_STAT_ANY = 11, 12, 13, 14, 15
 SHM_RDONLY, SHM_RND, SHM_REMAP, SHM_EXEC = 0o10000, 0o20000, 0o40000, 0o100000
 SHM_DEST = 0o1000  # In shm_perm.mode: removed, alive until the last detach.
 # struct shmid64_ds: ipc64_perm (key, uid, gid, cuid, cgid, mode, seq), then
 # segsz, atime, dtime, ctime, cpid, lpid, nattch.
 SHMID_DS = struct.Struct("<i5IH6x16xQ3q2iQ16x")
+SHMINFO = struct.Struct("<9Q")
+SHM_INFO_STRUCT = struct.Struct("<i4x5Q")
 
 
 class Segment(Object):
@@ -341,14 +343,32 @@ def shmget(key, size, flags, pid, now):
 def shmctl(memory, root, shmid, command, buffer, now):
     command &= ~IPC_64
     with LOCK:
+        if command == IPC_INFO:
+            if not buffer:
+                return -errno.EFAULT
+            span = SERVICE_END - SERVICE_BASE
+            data = SHMINFO.pack(span, 1, 4096, 4096, span // PAGE, 0, 0, 0, 0)
+            if not memory.write(root, buffer, data):
+                return -errno.EFAULT
+            return max(segments, default=0)
+        if command == SHM_INFO:
+            if not buffer:
+                return -errno.EFAULT
+            total_pages = sum(seg.pages_count() for seg in segments.values())
+            data = SHM_INFO_STRUCT.pack(len(segments), total_pages, total_pages, 0, 0, 0)
+            if not memory.write(root, buffer, data):
+                return -errno.EFAULT
+            return max(segments, default=0)
         segment = segments.get(shmid)
         if segment is None:
             return -errno.EINVAL
-        if command == IPC_STAT:
+        if command in (IPC_STAT, SHM_STAT, SHM_STAT_ANY):
             data = SHMID_DS.pack(segment.key, segment.uid, segment.gid, 0, 0, segment.mode, 0,
                                  segment.size, segment.atime, segment.dtime, segment.ctime,
                                  segment.cpid, segment.lpid, segment.attached())
-            return 0 if memory.write(root, buffer, data) else -errno.EFAULT
+            if not memory.write(root, buffer, data):
+                return -errno.EFAULT
+            return shmid if command in (SHM_STAT, SHM_STAT_ANY) else 0
         if command == IPC_SET:
             data = memory.read(root, buffer, SHMID_DS.size)
             if data is None:

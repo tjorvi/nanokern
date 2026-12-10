@@ -284,6 +284,24 @@ def released(description):
     finish(granted)
 
 
+def format_proc_locks():
+    """Formats the active lock table for /proc/locks."""
+    kind_names = {POSIX: "POSIX ", OFD: "OFDLCK", FLOCK: "FLOCK "}
+    lines = []
+    idx = 1
+    with lock:
+        for (dev, ino), held_list in sorted(table.items()):
+            major, minor = (dev >> 8) & 0xFF, dev & 0xFF
+            for held in held_list:
+                kname = kind_names.get(held.kind, "POSIX ")
+                tname = "WRITE" if held.type == F_WRLCK else "READ "
+                pid = -1 if held.kind == OFD else held.pid
+                end_str = "EOF" if held.end >= END else str(held.end - 1)
+                lines.append(f"{idx}: {kname} ADVISORY  {tname} {pid} {major:02x}:{minor:02x}:{ino} {held.start} {end_str}\n")
+                idx += 1
+    return "".join(lines)
+
+
 def forget(tgid):
     """Drops the waiters of a process that has gone."""
     with lock:

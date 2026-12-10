@@ -448,12 +448,19 @@ def wait_ready(call, items, milliseconds, now=False):
         remaining = None if deadline is None else max(0, (deadline - time.monotonic()) * 1000)
         if now or any(revents) or remaining == 0:
             return revents
-        poller = select.poll()
+        poller, host_events, watch_list = select.poll(), {}, []
         for description, events in items:
-            if not description.anon and not description.closed and description.host >= 0:
-                poller.register(description.host, events | POLLERR | POLLHUP)
+            if description.anon:
+                if hasattr(description.anon, "collect_watches"):
+                    description.anon.collect_watches(host_events, watch_list)
+                else:
+                    watch_list.append(description)
+            elif not description.closed and description.host >= 0:
+                host_events[description.host] = host_events.get(description.host, 0) | events | POLLERR | POLLHUP
+        for host_fd, events in host_events.items():
+            poller.register(host_fd, events)
         changed = lambda: any(poll_now(watched))
-        if block(call, poller, remaining, [d for d, _ in watched], changed) is None:
+        if block(call, poller, remaining, watch_list, changed) is None:
             return None
 
 

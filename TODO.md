@@ -20,18 +20,17 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 
 ## Processes
 
-- **exec running out of window memory.** If the host window cannot hold the new image, the call returns `-ENOMEM`, but Python has already reset the process's signal actions, areas, and close-on-exec descriptors. Either check capacity before committing or end the process, as Linux does past the point of no return.
 - **Real rusage.** `wait4`, `waitid`, and `getrusage` zero rusage.
 
 ## Files and memory
 
 - **Shared file mappings and the host.** A `MAP_SHARED` file mapping meets the file only when the service writes pages back or rereads them around guest calls, so a host process changing the file is not seen, and writes past the end of the file never reach it where Linux would raise SIGBUS.
-- **System V semaphores and message queues.** `semget`, `semop`, `msgget`, and the other System V IPC calls are missing, as are POSIX message queues (`mq_open`). `shmctl` supports only IPC_STAT, IPC_SET, IPC_RMID, SHM_LOCK, and SHM_UNLOCK, so `ipcs` cannot list segments.
+- **System V semaphores and message queues.** `semget`, `semop`, `msgget`, and the other System V IPC calls are missing, as are POSIX message queues (`mq_open`).
 - **Lazy file mappings.** Every file mapping is read in full when it is made, up to 256 MiB, and `MADV_DONTNEED` keeps its pages rather than rereading the file.
-- **`io_uring_setup` and `pidfd_open`** return `-ENOSYS`; libuv and Python's asyncio fall back without them.
-- **epoll edges and nesting.** Edge-triggered interests on host descriptors rearm on `EAGAIN`, not on new data, so a guest that stops reading early gets no new edge. An epoll inside another epoll or `ppoll` answers when asked, but changes inside it do not end the outer wait.
+- **`io_uring_setup`** returns `-ENOSYS`; libuv and Python's asyncio fall back without it.
+- **epoll edges.** Edge-triggered interests on host descriptors rearm on `EAGAIN`, not on new data, so a guest that stops reading early gets no new edge.
 - **Resource limits and usage.** Limits are stored but not enforced, and `getrusage` and `/proc` report zero CPU time.
-- **`/proc` gaps.** Most of `/proc` is read-only (only `/proc/<pid>/oom_score_adj` is writable), so writes under `/proc/sys` fail. There is no `pagemap`, `locks`, `/proc/net`, or `/sys`, and `maps` shows no file offsets or inodes.
+- **`/proc` gaps.** Most of `/proc` is read-only (only `/proc/<pid>/oom_score_adj` is writable), so writes under `/proc/sys` fail. There is no `pagemap`, `/proc/net`, or `/sys`.
 
 ## Networking
 

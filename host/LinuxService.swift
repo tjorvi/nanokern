@@ -213,6 +213,10 @@ final class LinuxService: @unchecked Sendable {
         var ops: [KernelOp] = []
         if let reply, !reply.ops.isEmpty {
             if let translated = memory.translate(reply.pid, reply.ops) { ops = translated }
+            else if reply.ops.contains(where: { $0.kind == 6 }) {
+                // EXEC ran out of window memory past the point of no return: kill with SIGKILL, as Linux does.
+                ops = [KernelOp(kind: 8, flags: 0, address: 9, pages: 0, physical: 0)]
+            }
             else { result = -12 } // ENOMEM: the host memory window is full.
         }
         guard 24 + ops.count * 32 <= pageSize else { fail("too many memory operations in one reply") }

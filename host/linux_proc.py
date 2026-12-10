@@ -17,6 +17,7 @@ import uuid
 import zlib
 
 import linux_files
+import linux_locks
 
 service = None  # The linux_service module, set when it starts serving.
 caller = threading.local()  # .call: the call this worker thread is handling.
@@ -167,36 +168,50 @@ class Memory:
         with group.lock:
             space = group.space
             areas = [tuple(area) for area in space.areas]
+            file_offsets = dict(space.file_offsets)
             stack_low = space.stack_low
         page = service.PAGE
         rows = []
         self.size = self.rss = self.text = self.data = self.anon = 0
+
+        def dev_ino_for(path, shared=None):
+            if shared and hasattr(shared[0], "key") and isinstance(shared[0].key, tuple):
+                return shared[0].key
+            if path and path.startswith("/") and not path.endswith(" (deleted)") and linux_files.fs is not None:
+                st = linux_files.fs.lstat([p for p in path.split("/") if p])
+                if st is not None:
+                    return st.st_dev, st.st_ino
+            return 0, 0
+
         for start, end, flags, path in group.images:
             perms = ("r" if flags & 4 else "-") + ("w" if flags & 2 else "-") + ("x" if flags & 1 else "-") + "p"
             size = end - start
-            rows.append((start, end, perms, path, size, False))
+            dev, ino = dev_ino_for(path)
+            rows.append((start, end, perms, path, size, False, 0, dev, ino))
             self.size += size
             self.rss += size
             if flags & 1:
                 self.text += size
             else:
                 self.data += size
-        for start, end, prot, backed, kind, name, _ in areas:
+        for start, end, prot, backed, kind, name, shared in areas:
             perms = ("r" if prot & 1 else "-") + ("w" if prot & 2 else "-") + ("x" if prot & 4 else "-")
             perms += "s" if kind in (service.FILE_SHARED, service.SHARED) else "p"
             size = end - start
             rss = size if backed else 0
             is_anon = kind == service.ANONYMOUS
-            rows.append((start, end, perms, name, rss, is_anon))
+            offset = shared[1] * page if shared else file_offsets.get(start, 0)
+            dev, ino = dev_ino_for(name, shared) if not is_anon else (0, 0)
+            rows.append((start, end, perms, name, rss, is_anon, offset, dev, ino))
             self.size += size
             if backed:
                 self.rss += size
                 if is_anon:
                     self.anon += size
                     self.data += size
-        rows.append((service.TRAMPOLINE, service.TRAMPOLINE + page, "r-xp", "[vdso]", page, False))
+        rows.append((service.TRAMPOLINE, service.TRAMPOLINE + page, "r-xp", "[vdso]", page, False, 0, 0, 0))
         self.stack = service.STACK_TOP - stack_low
-        rows.append((stack_low, service.STACK_TOP, "rw-p", "[stack]", self.stack, True))
+        rows.append((stack_low, service.STACK_TOP, "rw-p", "[stack]", self.stack, True, 0, 0, 0))
         self.size += page + self.stack
         self.rss += page + self.stack
         self.anon += self.stack
@@ -204,8 +219,9 @@ class Memory:
 
     def maps(self):
         lines = []
-        for start, end, perms, name, _, _ in self.rows:
-            head = f"{start:08x}-{end:08x} {perms} 00000000 00:00 0"
+        for start, end, perms, name, _, _, offset, dev, ino in self.rows:
+            major, minor = (dev >> 8) & 0xFF, dev & 0xFF
+            head = f"{start:08x}-{end:08x} {perms} {offset:08x} {major:02x}:{minor:02x} {ino}"
             lines.append(f"{head:<72} {name}".rstrip() if name else head)
         return "".join(line + "\n" for line in lines)
 
@@ -222,8 +238,9 @@ class Memory:
                     root = thread.call.root
                     break
         out = []
-        for start, end, perms, name, rss, is_anon in self.rows:
-            head = f"{start:08x}-{end:08x} {perms} 00000000 00:00 0"
+        for start, end, perms, name, rss, is_anon, offset, dev, ino in self.rows:
+            major, minor = (dev >> 8) & 0xFF, dev & 0xFF
+            head = f"{start:08x}-{end:08x} {perms} {offset:08x} {major:02x}:{minor:02x} {ino}"
             out.append((f"{head:<72} {name}".rstrip() if name else head) + "\n")
             size_kb = (end - start) // 1024
             rss_kb = rss // 1024
@@ -566,6 +583,7 @@ def top():
         "self": link(str(me)), "thread-self": link(f"{me}/task/{thread}"),
         "meminfo": text(meminfo), "uptime": text(lambda: f"{uptime_seconds():.2f} 0.00\n"),
         "loadavg": text(loadavg), "stat": text(system_stat), "cpuinfo": text(cpuinfo),
+        "locks": text(linux_locks.format_proc_locks),
         "version": text(lambda: f"Linux version {RELEASE} (nano@{HOSTNAME}) {VERSION}\n"),
         "filesystems": text(lambda: "\text4\nnodev\tproc\nnodev\ttmpfs\n"), "mounts": link("self/mounts"),
         "sys": directory({

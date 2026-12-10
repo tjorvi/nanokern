@@ -5,6 +5,7 @@
 #include <linux/capability.h>
 #include <linux/membarrier.h>
 #include <linux/memfd.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -12,8 +13,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
+#include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/shm.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -434,6 +438,148 @@ static void test_proc_auxv_and_oom(void) {
     close(ofd);
 }
 
+static void test_pidfd(void) {
+    int pfd[2];
+    CHECK(pipe(pfd) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(pfd[0]);
+        /* Wait to be killed by pidfd_send_signal(SIGUSR2). */
+        for (;;) {
+            struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    close(pfd[1]);
+    int pidfd = syscall(SYS_pidfd_open, pid, 0);
+    CHECK(pidfd >= 0);
+
+    /* Duplicate child's write-end fd via pidfd_getfd and verify it works. */
+    int dupfd = syscall(SYS_pidfd_getfd, pidfd, pfd[1], 0);
+    CHECK(dupfd >= 0);
+    CHECK(write(dupfd, "Z", 1) == 1);
+    char ch = 0;
+    CHECK(read(pfd[0], &ch, 1) == 1 && ch == 'Z');
+    close(dupfd);
+    close(pfd[0]);
+
+    /* Poll pidfd before exit -> not ready. */
+    struct pollfd pf = { .fd = pidfd, .events = POLLIN };
+    CHECK(poll(&pf, 1, 0) == 0);
+
+    /* Kill child via pidfd_send_signal, then poll pidfd -> ready! */
+    CHECK(syscall(SYS_pidfd_send_signal, pidfd, SIGKILL, NULL, 0) == 0);
+    CHECK(poll(&pf, 1, 2000) == 1 && (pf.revents & POLLIN));
+
+    /* Reap child via waitid(P_PIDFD, ...). */
+    siginfo_t si = {0};
+    CHECK(waitid(P_PIDFD, pidfd, &si, WEXITED) == 0);
+    CHECK(si.si_pid == pid && si.si_code == CLD_KILLED && si.si_status == SIGKILL);
+    close(pidfd);
+}
+
+static void *delayed_pipe_writer(void *arg) {
+    int wfd = *(int *)arg;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 30000000 }; /* 30ms */
+    nanosleep(&ts, NULL);
+    CHECK(write(wfd, "!", 1) == 1);
+    return NULL;
+}
+
+static void test_nested_epoll(void) {
+    int pfd[2];
+    CHECK(pipe(pfd) == 0);
+    int inner = epoll_create1(EPOLL_CLOEXEC);
+    int outer = epoll_create1(EPOLL_CLOEXEC);
+    CHECK(inner >= 0 && outer >= 0);
+
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = pfd[0] };
+    CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, pfd[0], &ev) == 0);
+    struct epoll_event ev2 = { .events = EPOLLIN, .data.fd = inner };
+    CHECK(epoll_ctl(outer, EPOLL_CTL_ADD, inner, &ev2) == 0);
+
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, delayed_pipe_writer, &pfd[1]) == 0);
+
+    struct epoll_event out;
+    int n = epoll_wait(outer, &out, 1, 2000);
+    CHECK(n == 1 && out.data.fd == inner && (out.events & EPOLLIN));
+
+    CHECK(pthread_join(th, NULL) == 0);
+    char b = 0;
+    CHECK(read(pfd[0], &b, 1) == 1 && b == '!');
+
+    /* Also test poll() waiting on an epoll fd. */
+    CHECK(pthread_create(&th, NULL, delayed_pipe_writer, &pfd[1]) == 0);
+    struct pollfd pf = { .fd = inner, .events = POLLIN };
+    CHECK(poll(&pf, 1, 2000) == 1 && (pf.revents & POLLIN));
+    CHECK(pthread_join(th, NULL) == 0);
+    CHECK(read(pfd[0], &b, 1) == 1 && b == '!');
+
+    close(outer);
+    close(inner);
+    close(pfd[0]);
+    close(pfd[1]);
+}
+
+static void test_shmctl_info_and_proc_locks_maps(void) {
+    int shmid = shmget(IPC_PRIVATE, 16384, IPC_CREAT | 0600);
+    CHECK(shmid >= 0);
+
+    struct shminfo sinfo;
+    memset(&sinfo, 0, sizeof(sinfo));
+    int maxid = shmctl(0, IPC_INFO, (struct shmid_ds *)&sinfo);
+    CHECK(maxid >= shmid && sinfo.shmmax > 0);
+
+    struct shm_info info;
+    memset(&info, 0, sizeof(info));
+    CHECK(shmctl(0, SHM_INFO, (struct shmid_ds *)&info) >= shmid);
+    CHECK(info.used_ids >= 1 && info.shm_tot >= 1);
+
+    struct shmid_ds ds;
+    memset(&ds, 0, sizeof(ds));
+    CHECK(shmctl(shmid, SHM_STAT, &ds) == shmid);
+    CHECK(ds.shm_segsz == 16384);
+    CHECK(shmctl(shmid, IPC_RMID, NULL) == 0);
+
+    /* /proc/locks */
+    int lfd = open("/tmp/lockfile", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    CHECK(lfd >= 0);
+    CHECK(flock(lfd, LOCK_EX) == 0);
+    int plfd = open("/proc/locks", O_RDONLY);
+    CHECK(plfd >= 0);
+    char lbuf[512] = {0};
+    ssize_t ln = read(plfd, lbuf, sizeof(lbuf) - 1);
+    close(plfd);
+    CHECK(ln > 0 && strstr(lbuf, "FLOCK") != NULL && strstr(lbuf, "WRITE") != NULL);
+    close(lfd);
+    unlink("/tmp/lockfile");
+
+    /* /proc/self/maps file offset and inode */
+    int mfd = open("/tmp/mapfile", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    CHECK(mfd >= 0);
+    CHECK(ftruncate(mfd, 32768) == 0);
+    struct stat mst;
+    CHECK(fstat(mfd, &mst) == 0);
+    void *mp = mmap(NULL, 16384, PROT_READ, MAP_PRIVATE, mfd, 16384);
+    CHECK(mp != MAP_FAILED);
+    int pmfd = open("/proc/self/maps", O_RDONLY);
+    CHECK(pmfd >= 0);
+    char mbuf[4096] = {0};
+    ssize_t mn = read(pmfd, mbuf, sizeof(mbuf) - 1);
+    close(pmfd);
+    CHECK(mn > 0);
+    char needle[128];
+    snprintf(needle, sizeof(needle), "00004000 ");
+    CHECK(strstr(mbuf, needle) != NULL);
+    snprintf(needle, sizeof(needle), " %llu ", (unsigned long long)mst.st_ino);
+    CHECK(strstr(mbuf, needle) != NULL);
+    munmap(mp, 16384);
+    close(mfd);
+    unlink("/tmp/mapfile");
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--exec-child") == 0) {
         CHECK(getpid() == (pid_t)syscall(SYS_gettid));
@@ -451,6 +597,9 @@ int main(int argc, char **argv) {
     test_pdeathsig_parent_thread();
     test_exec_from_non_leader("/proc/self/exe");
     test_proc_auxv_and_oom();
+    test_pidfd();
+    test_nested_epoll();
+    test_shmctl_info_and_proc_locks_maps();
     puts("syscall checks passed");
     return 0;
 }

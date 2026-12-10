@@ -64,7 +64,8 @@ NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          163: "getrlimit", 164: "setrlimit", 165: "getrusage", 179: "sysinfo",
          261: "prlimit64", 278: "getrandom", 90: "capget", 91: "capset", 114: "clock_getres", 283: "membarrier",
          19: "eventfd2", 20: "epoll_create1", 21: "epoll_ctl", 22: "epoll_pwait", 74: "signalfd4",
-         85: "timerfd_create", 86: "timerfd_settime", 87: "timerfd_gettime", 441: "epoll_pwait2",
+         85: "timerfd_create", 86: "timerfd_settime", 87: "timerfd_gettime",
+         424: "pidfd_send_signal", 434: "pidfd_open", 438: "pidfd_getfd", 441: "epoll_pwait2",
          CHECK: "signal-check", FAULTED: "fault"})
 NAMES.update(linux_net.NAMES)
 
@@ -296,6 +297,7 @@ class AddressSpace:
 
     def __init__(self):
         self.areas = []
+        self.file_offsets = {}  # area start -> file byte offset for /proc/<pid>/maps
         self.ops = []
         self.brk_end = BRK_BASE
         self.stack_low = STACK_TOP - linux_exec.STACK_SIZE  # Lowest mapped stack page
@@ -304,6 +306,7 @@ class AddressSpace:
         """The areas of a forked child, whose private pages the kernel copies."""
         space = AddressSpace()
         space.areas = [list(area) for area in self.areas]
+        space.file_offsets = dict(self.file_offsets)
         for a, b, *_, shared in space.areas:
             if shared:
                 shared[0].adjust((b - a) // PAGE)
@@ -355,6 +358,10 @@ class AddressSpace:
                 kept.append(piece(area, a, start))
             if b > end:
                 kept.append(piece(area, end, b))
+                if a in self.file_offsets:
+                    self.file_offsets[end] = self.file_offsets[a] + (end - a)
+            if a >= start:
+                self.file_offsets.pop(a, None)
             cut = piece(area, max(a, start), min(b, end))
             if cut[6]:
                 cut[6][0].adjust(-(cut[1] - cut[0]) // PAGE)
@@ -362,9 +369,11 @@ class AddressSpace:
         self.areas = sorted(kept, key=lambda area: area[0])
         return removed
 
-    def insert(self, start, end, prot, backed, kind, name="", shared=None):
+    def insert(self, start, end, prot, backed, kind, name="", shared=None, file_offset=0):
         if shared:
             shared[0].adjust((end - start) // PAGE)
+        if file_offset or kind in (FILE_PRIVATE, FILE_SHARED):
+            self.file_offsets[start] = file_offset
         bisect.insort(self.areas, [start, end, prot, backed, kind, name, shared], key=lambda area: area[0])
 
     def release(self):
@@ -395,7 +404,7 @@ class AddressSpace:
             top = min(top, a)
         return top - length if top - length >= MMAP_BASE else None
 
-    def mmap(self, addr, length, prot, flags, data=None, name="", shared=None):
+    def mmap(self, addr, length, prot, flags, data=None, name="", shared=None, file_offset=0):
         """data is a private file mapping's bytes from its offset, which may
         be shorter than the mapping; the rest reads as zero. name is the
         file's guest path. shared is (object, first index, may write) for a
@@ -427,12 +436,12 @@ class AddressSpace:
                 return -ENOMEM
         if shared:
             kind = FILE_SHARED if isinstance(shared[0], linux_shared.FileObject) else SHARED
-            self.insert(addr, addr + length, prot, True, kind, name, shared)
+            self.insert(addr, addr + length, prot, True, kind, name, shared, file_offset=file_offset)
             self.share(addr, addr + length, prot, shared)
             return addr
         backed = prot != 0 or data is not None
         kind = ANONYMOUS if data is None else FILE_PRIVATE
-        self.insert(addr, addr + length, prot, backed, kind, name)
+        self.insert(addr, addr + length, prot, backed, kind, name, file_offset=file_offset)
         if data is not None:
             self.ops.append((LOAD, page_flags(prot), addr, length // PAGE, 0, data[:length]))
         elif backed:
@@ -1728,7 +1737,7 @@ def execve(call, thread):
 WNOHANG, WUNTRACED, WEXITED, WCONTINUED, WNOWAIT = 1, 2, 4, 8, 0x01000000
 WAIT_OPTIONS = WNOHANG | WUNTRACED | WCONTINUED | 0x20000000 | 0x40000000 | 0x80000000
 WAITID_OPTIONS = WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | 0x20000000 | 0x40000000 | 0x80000000
-P_ALL, P_PID, P_PGID = 0, 1, 2
+P_ALL, P_PID, P_PGID, P_PIDFD = 0, 1, 2, 3
 RUSAGE_SIZE = 144
 
 
@@ -1842,6 +1851,7 @@ def waitid(call, group):
     infop, options, rusage = call.args[2], call.args[3] & 0xFFFFFFFF, call.args[4]
     if options & ~WAITID_OPTIONS or not (options & (WEXITED | WUNTRACED | WCONTINUED)):
         return -EINVAL
+    pidfd_nonblock = False
     if which == P_ALL:
         pid = -1
     elif which == P_PID:
@@ -1852,6 +1862,14 @@ def waitid(call, group):
         if ident < 0:
             return -EINVAL
         pid = 0 if ident == 0 else -ident
+    elif which == P_PIDFD:
+        with linux_files.described(group.files, ident) as desc:
+            if desc is None:
+                return -EBADF
+            if not isinstance(desc.anon, linux_events.PidFd):
+                return -EINVAL
+            pid = desc.anon.pid
+            pidfd_nonblock = bool(desc.flags & linux_files.O_NONBLOCK)
     else:
         return -EINVAL
     waiter = Waiter(call, pid, infop, rusage, is_waitid=True, options=options)
@@ -1862,6 +1880,8 @@ def waitid(call, group):
                 if infop and not memory.write(call.root, infop, bytes(128)):
                     return -EFAULT
                 return 0
+            if pidfd_nonblock:
+                return -EAGAIN
             group.waiters.append(waiter)
     if result is None:
         def cancel():
@@ -1908,6 +1928,7 @@ def exited(tgid, status):
                         replies.append((waiter.call, result))
             actions += orphan(group)
             actions += release_vfork(group)
+            actions += linux_events.pidfd_exited(tgid)
             group.waiters.clear()
     futexes.forget(tgid)
     linux_locks.forget(tgid)
@@ -2738,8 +2759,8 @@ def map_call(call, space, files, args):
                 return -linux_files.linux_errno(error)
             finally:
                 os.close(host)
-        return space.mmap(addr, length, prot, flags, name=name, shared=(found, offset // PAGE, writable))
-    return space.mmap(addr, length, prot, flags, source, name)
+        return space.mmap(addr, length, prot, flags, name=name, shared=(found, offset // PAGE, writable), file_offset=offset)
+    return space.mmap(addr, length, prot, flags, source, name, file_offset=offset)
 
 
 MS_ASYNC, MS_INVALIDATE, MS_SYNC = 1, 2, 4

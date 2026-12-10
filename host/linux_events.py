@@ -27,6 +27,8 @@ inodes = itertools.count(1)
 service = None
 signalfds_lock = threading.Lock()
 signalfds = set()
+pidfds_lock = threading.Lock()
+pidfds = set()
 SIGNALFD_UNBLOCKABLE = (1 << 8) | (1 << 18)  # SIGKILL, SIGSTOP
 
 
@@ -41,6 +43,12 @@ def signal_actions(sig):
     bit = 1 << (sig - 1)
     with signalfds_lock:
         targets = [s.description for s in signalfds if s.mask & bit and s.description is not None]
+    return [d.rearm for d in targets]
+
+
+def pidfd_exited(tgid):
+    with pidfds_lock:
+        targets = [p.description for p in pidfds if p.pid == tgid and p.description is not None]
     return [d.rearm for d in targets]
 
 EFD_SEMAPHORE = 1
@@ -258,6 +266,33 @@ class Epoll(Anon):
         self.description.notify()  # A waiter may now have something to report.
         return 0
 
+    def collect_watches(self, host_events, watch, seen=None):
+        """Recursively collects watched descriptions and host fd event masks so
+        nested epolls and outer ppoll/pselect waits wake on inner changes."""
+        if seen is None:
+            seen = set()
+        if self in seen or len(seen) >= 8:
+            return
+        seen.add(self)
+        if self.description is not None:
+            watch.append(self.description)
+        with self.lock:
+            items = list(self.live())
+        for (_, description), interest in items:
+            watch.append(description)
+            if not interest.enabled:
+                continue
+            if isinstance(description.anon, Epoll):
+                description.anon.collect_watches(host_events, watch, seen)
+                continue
+            if description.anon:
+                continue
+            if interest.reported & (POLLERR | POLLHUP):
+                continue  # Still hung up, and already reported.
+            events = interest.wanted() & ~interest.reported
+            if events and description.host >= 0:
+                host_events[description.host] = host_events.get(description.host, 0) | events
+
     def wait(self, calls, address, limit, milliseconds):
         deadline = None if milliseconds is None else time.monotonic() + milliseconds / 1000
         while True:
@@ -265,17 +300,10 @@ class Epoll(Anon):
             remaining = None if deadline is None else max(0, (deadline - time.monotonic()) * 1000)
             if found or remaining == 0:
                 break
-            poller, watch = select.poll(), [self.description]
-            with self.lock:
-                for (_, description), interest in self.live():
-                    watch.append(description)
-                    if not interest.enabled or description.anon:
-                        continue
-                    if interest.reported & (POLLERR | POLLHUP):
-                        continue  # Still hung up, and already reported.
-                    events = interest.wanted() & ~interest.reported
-                    if events:
-                        poller.register(description.host, events)
+            poller, watch, host_events = select.poll(), [], {}
+            self.collect_watches(host_events, watch)
+            for host_fd, events in host_events.items():
+                poller.register(host_fd, events)
             if linux_files.block(calls.call, poller, remaining, watch,
                                  lambda: bool(self.collect(1, False))) is None:
                 return -EINTR
@@ -591,12 +619,107 @@ def epoll_pwait2(calls, epfd, address, limit, timeout):
     return epoll_wait(calls, epfd, address, limit, milliseconds)
 
 
+class PidFd(Anon):
+    kind = "[pidfd]"
+
+    def __init__(self, pid, group):
+        super().__init__()
+        self.pid = pid
+        self.group = group
+        with pidfds_lock:
+            pidfds.add(self)
+
+    def close(self):
+        with pidfds_lock:
+            pidfds.discard(self)
+
+    def ready(self):
+        if service is None:
+            return 0
+        with service.records_lock:
+            exited = self.group.status is not None or self.group.tgid not in service.groups
+        return EPOLLIN if exited else 0
+
+
+def pidfd_open(calls, pid, flags):
+    pid, flags = signed(pid, 32), flags & 0xFFFFFFFF
+    if pid <= 0 or flags & ~O_NONBLOCK:
+        return -EINVAL
+    with service.records_lock:
+        group = service.groups.get(pid)
+        if group is None:
+            for parent in service.groups.values():
+                child = parent.children.get(pid)
+                if child is not None and child.status is not None:
+                    group = child
+                    break
+        if group is None:
+            return -3  # ESRCH
+    # Linux pidfd_open always sets O_CLOEXEC on the returned descriptor.
+    return install(calls, PidFd(pid, group), flags & O_NONBLOCK, True)
+
+
+def pidfd_send_signal(calls, pidfd, sig, info_addr, flags):
+    sig, flags = signed(sig, 32), flags & 0xFFFFFFFF
+    if flags != 0 or not 0 <= sig <= 64:
+        return -EINVAL
+    with linux_files.described(calls.files, pidfd) as description:
+        if description is None:
+            return -EBADF
+        if not isinstance(description.anon, PidFd):
+            return -EINVAL
+        target_group = description.anon.group
+        target_pid = description.anon.pid
+    if info_addr:
+        raw = linux_files.memory.read(calls.root, info_addr, 128)
+        if raw is None:
+            return -EFAULT
+        si_code = struct.unpack_from("<i", raw, 8)[0]
+        if (si_code >= 0 or si_code == service.SI_TKILL) and target_pid != calls.call.tgid:
+            return -EPERM
+        info = struct.pack("<i", sig) + raw[4:]
+    else:
+        info = service.siginfo(sig, service.SI_USER, calls.call.tgid, 0)
+    actions = []
+    with service.records_lock:
+        sender = service.groups.get(calls.call.tgid)
+        if target_group.status is not None or service.groups.get(target_pid) is not target_group:
+            return -3  # ESRCH
+        if sender is not None and not service.may_signal(sender, target_group, sig):
+            return -EPERM
+        if sig:
+            actions = service.send_group(target_group, sig, info)
+    service.run(actions)
+    return 0
+
+
+def pidfd_getfd(calls, pidfd, targetfd, flags):
+    targetfd, flags = signed(targetfd, 32), flags & 0xFFFFFFFF
+    if flags != 0:
+        return -EINVAL
+    with linux_files.described(calls.files, pidfd) as description:
+        if description is None:
+            return -EBADF
+        if not isinstance(description.anon, PidFd):
+            return -EINVAL
+        target_group = description.anon.group
+        target_pid = description.anon.pid
+    with service.records_lock:
+        if target_group.status is not None or service.groups.get(target_pid) is not target_group:
+            return -3  # ESRCH
+    target_desc = target_group.files.get(targetfd)
+    if target_desc is None:
+        return -EBADF
+    return calls.files.install(target_desc, True)
+
+
 # Syscall number -> (function, argument count). epoll_pwait and epoll_pwait2
 # take a signal mask in their fifth argument, which the service applies.
 SYSCALLS = {
     19: (eventfd2, 2), 20: (epoll_create1, 1), 21: (epoll_ctl, 4),
     22: (epoll_pwait, 4), 74: (signalfd4, 4), 85: (timerfd_create, 2),
-    86: (timerfd_settime, 4), 87: (timerfd_gettime, 2), 441: (epoll_pwait2, 4),
+    86: (timerfd_settime, 4), 87: (timerfd_gettime, 2), 424: (pidfd_send_signal, 4),
+    434: (pidfd_open, 2), 438: (pidfd_getfd, 3), 441: (epoll_pwait2, 4),
 }
 
 
