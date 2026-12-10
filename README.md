@@ -54,7 +54,7 @@ After `./boot`, start Docker on arm64 and run:
 ./examples/nix 'nix run nixpkgs#hello'
 ```
 
-The first command saves the `nixos/nix` image and mounts a case-sensitive APFS volume at `build/images/nix-cs`, since store paths hold names that differ only in case. The store's changes go to an overlay there and persist between runs. `nix-build`, `nix build`, and `nix run` work as root with build users, fetch from cache.nixos.org, and build with the nixpkgs stdenv. The launcher turns off Nix's sandbox and syscall filter, which need namespaces and seccomp ([Known gaps](TODO.md#nix)). After a reboot, run `./examples/build-nix` again to remount the volume.
+The first command saves the `nixos/nix` image and mounts a case-sensitive APFS volume at `build/images/nix-cs`, since store paths hold names that differ only in case. The store's changes go to an overlay there and persist between runs. Builds run in a tmpfs at `/nix/var/nix/builds` (`NIX_BUILD_SIZE`, default `1G`) that disappears on exit. `nix-build`, `nix build`, and `nix run` work as root with build users, fetch from cache.nixos.org, and build with the nixpkgs stdenv. The launcher turns off Nix's sandbox and syscall filter, which need namespaces and seccomp ([Known gaps](TODO.md#nix)). After a reboot, run `./examples/build-nix` again to remount the volume.
 
 ## First Linux executable
 
