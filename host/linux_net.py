@@ -1212,9 +1212,15 @@ def recvmsg(calls, fd, header, flags):
     out_flags = linux_message_flags(message_flags) & ~MSG_CTRUNC
     if datagram_truncated(net, real, data):
         out_flags |= MSG_TRUNC
-    control_bytes = b""
+    control_chunks = []
+    if net.domain == AF_UNIX and net.kept.get((SOL_SOCKET, 16), 0):
+        cred = net.peercred or caller_cred(calls)
+        cmsg = CMSGHDR.pack(CMSGHDR.size + UCRED.size, SOL_SOCKET, SCM_CREDENTIALS) + UCRED.pack(*cred)
+        control_chunks.append(cmsg)
     if received:
-        room = (control_length - CMSGHDR.size) // 4 if control and control_length >= CMSGHDR.size else 0
+        used_so_far = sum((len(c) + 7) & ~7 for c in control_chunks)
+        avail = max(0, control_length - used_so_far) if control else 0
+        room = (avail - CMSGHDR.size) // 4 if avail >= CMSGHDR.size else 0
         kept, dropped = received[:max(room, 0)], received[max(room, 0):]
         for description in dropped:
             description.put()
@@ -1228,8 +1234,21 @@ def recvmsg(calls, fd, header, flags):
                 continue
             fds.append(installed)
         if fds:
-            control_bytes = CMSGHDR.pack(CMSGHDR.size + 4 * len(fds), SOL_SOCKET, SCM_RIGHTS) + \
-                struct.pack(f"<{len(fds)}i", *fds)
+            control_chunks.append(
+                CMSGHDR.pack(CMSGHDR.size + 4 * len(fds), SOL_SOCKET, SCM_RIGHTS) +
+                struct.pack(f"<{len(fds)}i", *fds))
+    control_bytes = b""
+    if control_chunks:
+        out = bytearray()
+        for i, chunk in enumerate(control_chunks):
+            if i:
+                while len(out) % 8:
+                    out.append(0)
+            if not control or len(out) + len(chunk) > control_length:
+                out_flags |= MSG_CTRUNC
+                break
+            out.extend(chunk)
+        control_bytes = bytes(out)
     if scatter(calls, pieces, data):
         return -EFAULT
     peer = peer_address(net, family, source) if name else None
@@ -1489,6 +1508,71 @@ def recvmmsg(calls, fd, msgvec, vlen, flags, timeout_addr):
         rnsec = int((rem - rsec) * 1_000_000_000)
         linux_files.memory.write(calls.root, timeout_addr, struct.pack("<qq", rsec, rnsec))
     return received
+
+
+SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFADDR = 0x8912, 0x8913, 0x8915
+SIOCGIFNETMASK, SIOCGIFMTU, SIOCGIFINDEX = 0x891B, 0x8921, 0x8933
+IFF_BROADCAST, IFF_MULTICAST = 0x2, 0x1000
+IFREQ_SIZE = 40
+
+
+def _all_interfaces():
+    """Returns [(index, name_bytes, flags, mtu, [(ip4_bytes, prefix)])] including lo."""
+    result = [(1, b"lo", IFF_UP | IFF_LOOPBACK | IFF_RUNNING, 65536, [(socket.inet_aton("127.0.0.1"), 8)])]
+    for index, name, addrs in host_interfaces():
+        v4 = [(addr, prefix) for fam, addr, prefix in addrs if fam == AF_INET]
+        result.append((index, name, IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST, 1500, v4))
+    return result
+
+
+def socket_ioctl(calls, description, request, argument):
+    if request == SIOCGIFCONF:
+        raw = linux_files.memory.read(calls.root, argument, 16)
+        if raw is None:
+            return -EFAULT
+        ifc_len, ifc_buf = struct.unpack("<i4xQ", raw)
+        records = []
+        for _, name, _, _, v4 in _all_interfaces():
+            for ip4, _ in v4:
+                rec = bytearray(IFREQ_SIZE)
+                rec[:min(15, len(name))] = name[:15]
+                struct.pack_into("<HH4s", rec, 16, AF_INET, 0, ip4)
+                records.append(bytes(rec))
+        total = len(records) * IFREQ_SIZE
+        if not ifc_buf:
+            return 0 if linux_files.memory.write(calls.root, argument, struct.pack("<i", total)) else -EFAULT
+        count = min(len(records), max(0, ifc_len) // IFREQ_SIZE)
+        payload = b"".join(records[:count])
+        if payload and not linux_files.memory.write(calls.root, ifc_buf, payload):
+            return -EFAULT
+        return 0 if linux_files.memory.write(calls.root, argument, struct.pack("<i", len(payload))) else -EFAULT
+    if request in (SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFMTU, SIOCGIFINDEX):
+        raw = linux_files.memory.read(calls.root, argument, IFREQ_SIZE)
+        if raw is None:
+            return -EFAULT
+        name = raw[:16].split(b"\0", 1)[0]
+        match = next((iface for iface in _all_interfaces() if iface[1] == name), None)
+        if match is None:
+            return -linux_files.ENODEV
+        index, _, flags, mtu, v4 = match
+        if request == SIOCGIFFLAGS:
+            out = struct.pack("<H", flags)
+        elif request == SIOCGIFMTU:
+            out = struct.pack("<i", mtu)
+        elif request == SIOCGIFINDEX:
+            out = struct.pack("<i", index)
+        elif request == SIOCGIFADDR:
+            if not v4:
+                return -99  # EADDRNOTAVAIL
+            out = struct.pack("<HH4s8x", AF_INET, 0, v4[0][0])
+        else:  # SIOCGIFNETMASK
+            if not v4:
+                return -99
+            prefix = v4[0][1]
+            mask = ((0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF) if prefix else 0
+            out = struct.pack("<HH4s8x", AF_INET, 0, struct.pack("!I", mask))
+        return 0 if linux_files.memory.write(calls.root, argument + 16, out) else -EFAULT
+    return -linux_files.ENOTTY
 
 
 # Syscall number -> (function, argument count).

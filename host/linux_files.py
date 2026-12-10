@@ -102,6 +102,7 @@ S_IFMT, S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG = 0o170000, 0o010000, 0o020000, 0o060
 memory = None  # GuestMemory, set by the service
 fs = None      # linux_fs.MountTable, or None
 creds = None   # callable(call) -> (fsuid, fsgid), set by the service
+net_ioctl = None  # callable(calls, description, request, argument), set by the service
 # The service's interruptible poll: block(call, poller, milliseconds) returns
 # poll results, or None once a signal should end the call.
 block = None
@@ -1535,6 +1536,8 @@ class Calls:
                 return 0 if memory.write(self.root, argument, struct.pack("<i", count)) else -EFAULT
             if description.anon and hasattr(description.anon, "ioctl"):
                 return description.anon.ioctl(self.call, request, argument)
+            if description.net is not None and net_ioctl is not None:
+                return net_ioctl(self, description, request, argument)
             return -ENOTTY
 
     def pipe2(self, address, flags):

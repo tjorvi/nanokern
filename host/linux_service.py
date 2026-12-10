@@ -21,6 +21,7 @@ import linux_locks
 import linux_net
 import linux_proc
 import linux_shared
+import linux_sysv
 import linux_tty
 
 # Linux errno values. Python's errno module has the host's, which differ
@@ -55,6 +56,8 @@ NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          143: "setregid", 144: "setgid", 145: "setreuid", 146: "setuid", 147: "setresuid",
          148: "getresuid", 149: "setresgid", 150: "getresgid", 151: "setfsuid", 152: "setfsgid",
          158: "getgroups", 159: "setgroups",
+         186: "msgget", 187: "msgctl", 188: "msgrcv", 189: "msgsnd",
+         190: "semget", 191: "semctl", 192: "semtimedop", 193: "semop",
          194: "shmget", 195: "shmctl", 196: "shmat", 197: "shmdt", 227: "msync",
          215: "munmap", 216: "mremap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise",
          129: "kill", 154: "setpgid", 155: "getpgid", 156: "getsid", 157: "setsid",
@@ -1932,6 +1935,7 @@ def exited(tgid, status):
             group.waiters.clear()
     futexes.forget(tgid)
     linux_locks.forget(tgid)
+    linux_sysv.forget(tgid)
     if group:
         with group.lock, linux_shared.LOCK:
             group.space.release()
@@ -2727,6 +2731,22 @@ def dispatch(call):
         return None
     if number == 227:
         return msync(thread.group, *args[:3])
+    if number == 186:
+        return linux_sysv.msgget(call, args[0], args[1])
+    if number == 187:
+        return linux_sysv.msgctl(call, args[0], args[1], args[2])
+    if number == 188:
+        return linux_sysv.msgrcv(call, args[0], args[1], args[2], args[3], args[4])
+    if number == 189:
+        return linux_sysv.msgsnd(call, args[0], args[1], args[2], args[3])
+    if number == 190:
+        return linux_sysv.semget(call, args[0], args[1], args[2])
+    if number == 191:
+        return linux_sysv.semctl(call, args[0], args[1], args[2], args[3])
+    if number == 192:
+        return linux_sysv.semtimedop(call, args[0], args[1], args[2], args[3])
+    if number == 193:
+        return linux_sysv.semtimedop(call, args[0], args[1], args[2], 0)
     if number == 194:
         return linux_shared.shmget(args[0], args[1], args[2], call.tgid, int(time.time()))
     if number == 195:
@@ -2989,9 +3009,11 @@ def serve(channel):
     linux_proc.service = sys.modules[__name__]
     linux_tty.init(sys.modules[__name__])
     linux_events.init(sys.modules[__name__])
+    linux_sysv.init(sys.modules[__name__])
     linux_files.tty = linux_tty
     linux_files.block = block_poll
     linux_files.creds = current_creds
+    linux_files.net_ioctl = linux_net.socket_ioctl
     linux_locks.block = block
     standard.extend(linux_files.standard_descriptions(fds[2]))
     timers = Timers()

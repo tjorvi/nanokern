@@ -25,7 +25,7 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 ## Files and memory
 
 - **Shared file mappings and the host.** A `MAP_SHARED` file mapping meets the file only when the service writes pages back or rereads them around guest calls, so a host process changing the file is not seen, and writes past the end of the file never reach it where Linux would raise SIGBUS.
-- **System V semaphores and message queues.** `semget`, `semop`, `msgget`, and the other System V IPC calls are missing, as are POSIX message queues (`mq_open`).
+- **POSIX message queues.** `mq_open` and the other POSIX message queue calls are missing.
 - **Lazy file mappings.** Every file mapping is read in full when it is made, up to 256 MiB, and `MADV_DONTNEED` keeps its pages rather than rereading the file.
 - **`io_uring_setup`** returns `-ENOSYS`; libuv and Python's asyncio fall back without it.
 - **epoll edges.** Edge-triggered interests on host descriptors rearm on `EAGAIN`, not on new data, so a guest that stops reading early gets no new edge.
@@ -35,7 +35,7 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 ## Networking
 
 - **Netlink is a snapshot.** `AF_NETLINK` (`NETLINK_ROUTE`) answers `RTM_GETLINK` and `RTM_GETADDR` dumps with fixed link types and MTUs, has no routes (`RTM_GETROUTE`), and never sends multicast change notifications.
-- **Missing socket calls and options.** There is no SCM_CREDENTIALS, IP_PKTINFO control message, multicast membership, or IP raw/ICMP socket. Socket ioctls such as `SIOCGIFCONF` return `-ENOTTY`, and `/proc/net` does not exist.
+- **Missing socket calls and options.** There is no IP_PKTINFO control message, multicast membership, or IP raw/ICMP socket, and `/proc/net` does not exist.
 - **Unix socket paths bind by absolute host path.** macOS's `bindat` and `connectat` are not reachable from Python, so a resolved path is used whole: it must fit in 103 bytes, and a symlink swapped into it between resolution and bind is followed. Binding through a parent descriptor, as other path calls do, would close that gap.
 - **Blocking connect** ends with `-EINTR` on any signal, where Linux restarts it under SA_RESTART.
 

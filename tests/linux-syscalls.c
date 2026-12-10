@@ -1,10 +1,12 @@
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/membarrier.h>
 #include <linux/memfd.h>
+#include <net/if.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -14,9 +16,12 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
+#include <sys/msg.h>
 #include <sys/prctl.h>
+#include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -580,6 +585,109 @@ static void test_shmctl_info_and_proc_locks_maps(void) {
     unlink("/tmp/mapfile");
 }
 
+static void test_sysv_sem_and_msg(void) {
+    /* System V semaphore: SETVAL, SEM_UNDO across fork, semtimedop timeout. */
+    int semid = semget(IPC_PRIVATE, 2, IPC_CREAT | 0600);
+    CHECK(semid >= 0);
+    CHECK(semctl(semid, 0, SETVAL, 1) == 0);
+    CHECK(semctl(semid, 1, SETVAL, 0) == 0);
+    CHECK(semctl(semid, 0, GETVAL) == 1);
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        /* Acquire sem 0 with SEM_UNDO, signal sem 1, then sleep 30ms and exit so SEM_UNDO releases sem 0. */
+        struct sembuf ops[2] = {
+            { .sem_num = 0, .sem_op = -1, .sem_flg = SEM_UNDO },
+            { .sem_num = 1, .sem_op = 1, .sem_flg = 0 },
+        };
+        CHECK(semop(semid, ops, 2) == 0);
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 30000000 };
+        nanosleep(&ts, NULL);
+        _exit(0);
+    }
+    /* Wait for child to acquire sem 0 (signaled via sem 1). */
+    struct sembuf wait_child = { .sem_num = 1, .sem_op = -1, .sem_flg = 0 };
+    CHECK(semop(semid, &wait_child, 1) == 0);
+    /* Re-acquire sem 0: blocks until child exits and SEM_UNDO restores sem 0! */
+    struct sembuf acquire = { .sem_num = 0, .sem_op = -1, .sem_flg = 0 };
+    struct timespec to = { .tv_sec = 2, .tv_nsec = 0 };
+    CHECK(semtimedop(semid, &acquire, 1, &to) == 0);
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(semctl(semid, 0, IPC_RMID) == 0);
+
+    /* System V message queue: msgsnd, msgrcv by type, IPC_STAT, IPC_RMID. */
+    int msqid = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+    CHECK(msqid >= 0);
+    struct { long mtype; char text[16]; } m1 = { 2, "second" }, m2 = { 1, "first" }, rx = {0};
+    CHECK(msgsnd(msqid, &m1, 6, 0) == 0);
+    CHECK(msgsnd(msqid, &m2, 5, 0) == 0);
+
+    struct msqid_ds mds;
+    memset(&mds, 0, sizeof(mds));
+    CHECK(msgctl(msqid, IPC_STAT, &mds) == 0 && mds.msg_qnum == 2);
+
+    /* Receive type 1 first (out of FIFO order), then type 2. */
+    CHECK(msgrcv(msqid, &rx, sizeof(rx.text), 1, 0) == 5);
+    CHECK(rx.mtype == 1 && memcmp(rx.text, "first", 5) == 0);
+    CHECK(msgrcv(msqid, &rx, sizeof(rx.text), 0, 0) == 6);
+    CHECK(rx.mtype == 2 && memcmp(rx.text, "second", 6) == 0);
+    CHECK(msgrcv(msqid, &rx, sizeof(rx.text), 0, IPC_NOWAIT) == -1 && errno == ENOMSG);
+    CHECK(msgctl(msqid, IPC_RMID, NULL) == 0);
+}
+
+static void test_scm_credentials_and_siocgif(void) {
+    /* SCM_CREDENTIALS over AF_UNIX with SO_PASSCRED. */
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+    int on = 1;
+    CHECK(setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
+
+    char msg_out[4] = "hey";
+    struct iovec siov = { .iov_base = msg_out, .iov_len = 3 };
+    struct msghdr smsg = {0};
+    smsg.msg_iov = &siov;
+    smsg.msg_iovlen = 1;
+    CHECK(sendmsg(sv[0], &smsg, 0) == 3);
+
+    char msg_in[8] = {0};
+    char cbuf[CMSG_SPACE(sizeof(struct ucred))];
+    memset(cbuf, 0, sizeof(cbuf));
+    struct iovec riov = { .iov_base = msg_in, .iov_len = sizeof(msg_in) };
+    struct msghdr rmsg = {0};
+    rmsg.msg_iov = &riov;
+    rmsg.msg_iovlen = 1;
+    rmsg.msg_control = cbuf;
+    rmsg.msg_controllen = sizeof(cbuf);
+    CHECK(recvmsg(sv[1], &rmsg, 0) == 3 && memcmp(msg_in, "hey", 3) == 0);
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&rmsg);
+    CHECK(cm != NULL && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS);
+    struct ucred uc;
+    memcpy(&uc, CMSG_DATA(cm), sizeof(uc));
+    CHECK(uc.pid == getpid() && uc.uid == geteuid() && uc.gid == getegid());
+    close(sv[0]);
+    close(sv[1]);
+
+    /* SIOCGIF* socket ioctls on loopback interface lo. */
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(s >= 0);
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strcpy(ifr.ifr_name, "lo");
+    CHECK(ioctl(s, SIOCGIFINDEX, &ifr) == 0 && ifr.ifr_ifindex == 1);
+    CHECK(ioctl(s, SIOCGIFMTU, &ifr) == 0 && ifr.ifr_mtu == 65536);
+    CHECK(ioctl(s, SIOCGIFFLAGS, &ifr) == 0 && (ifr.ifr_flags & IFF_LOOPBACK));
+    CHECK(ioctl(s, SIOCGIFADDR, &ifr) == 0);
+    struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+    CHECK(sin->sin_family == AF_INET && sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+
+    struct ifreq list[16];
+    struct ifconf ifc = { .ifc_len = sizeof(list), .ifc_buf = (char *)list };
+    CHECK(ioctl(s, SIOCGIFCONF, &ifc) == 0 && ifc.ifc_len >= (int)sizeof(struct ifreq));
+    close(s);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--exec-child") == 0) {
         CHECK(getpid() == (pid_t)syscall(SYS_gettid));
@@ -600,6 +708,8 @@ int main(int argc, char **argv) {
     test_pidfd();
     test_nested_epoll();
     test_shmctl_info_and_proc_locks_maps();
+    test_sysv_sem_and_msg();
+    test_scm_credentials_and_siocgif();
     puts("syscall checks passed");
     return 0;
 }
