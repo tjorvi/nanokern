@@ -21,7 +21,7 @@ import linux_files
 service = None  # The linux_service module, set when it starts serving.
 caller = threading.local()  # .call: the call this worker thread is handling.
 
-DIR, FILE, LINK = stat.S_IFDIR | 0o555, stat.S_IFREG | 0o444, stat.S_IFLNK | 0o777
+DIR, FILE, WRITABLE_FILE, LINK = stat.S_IFDIR | 0o555, stat.S_IFREG | 0o444, stat.S_IFREG | 0o644, stat.S_IFLNK | 0o777
 PROC_DEV = 22  # Device 0:22, as an anonymous superblock.
 HZ = 100
 BOOT_WALL = time.time()
@@ -51,14 +51,15 @@ class Node:
     factory), or a link (target as readlink shows it, path to follow or None,
     and description for a descriptor's link, which reopens it)."""
 
-    def __init__(self, parts, mode, children=None, content=None, target=None, path=None, description=None):
+    def __init__(self, parts, mode, children=None, content=None, target=None, path=None, description=None, writer=None):
         self.parts, self.mode = parts, mode
         self.children, self.content = children, content
         self.target, self.path, self.description = target, path, description
+        self.writer = writer
 
     @property
     def kind(self):
-        return {DIR: "dir", FILE: "file", LINK: "link"}[self.mode]
+        return {DIR: "dir", FILE: "file", WRITABLE_FILE: "file", LINK: "link"}[self.mode]
 
     def ino(self, parts=None):
         return zlib.crc32("/".join(parts or self.parts).encode()) | 1 << 32
@@ -73,7 +74,7 @@ class Node:
 
     def listing(self):
         """(inode, d_type, name) for ".", "..", and each child."""
-        kinds = {DIR: 4, FILE: 8, LINK: 10}
+        kinds = {DIR: 4, FILE: 8, WRITABLE_FILE: 8, LINK: 10}
         entries = [(self.ino(), 4, b"."), (self.ino(self.parts[:-1] or ["proc"]), 4, b"..")]
         for name in self.children():
             node = child(self, name)
@@ -407,11 +408,80 @@ def strings(items):
     return lambda parts: Node(parts, FILE, content=lambda: b"".join(item + b"\0" for item in items))
 
 
+class ProcWritableFile:
+    """Open handle for writable /proc files such as /proc/<pid>/oom_score_adj."""
+    is_dir = False
+
+    def __init__(self, node):
+        self.node = node
+        self.position = 0
+        self._lock = threading.Lock()
+
+    def read(self, count, offset=None):
+        data = self.node.content()
+        with self._lock:
+            pos = self.position if offset is None else offset
+            chunk = data[pos:pos + count]
+            if offset is None:
+                self.position = pos + len(chunk)
+        return chunk
+
+    def write(self, data, offset=None, append=False):
+        return self.node.writer(data)
+
+    def lseek(self, offset, whence):
+        with self._lock:
+            if whence == 0:
+                target = offset
+            elif whence == 1:
+                target = self.position + offset
+            elif whence == 2:
+                target = len(self.node.content()) + offset
+            else:
+                return -22
+            if target < 0:
+                return -22
+            self.position = target
+            return target
+
+    def stat(self):
+        return self.node.stat()
+
+    def truncate(self, length):
+        return 0
+
+    def dup_handle(self):
+        return ProcWritableFile(self.node)
+
+    def close(self):
+        pass
+
+
+def oom_score_adj_node(group):
+    def write_oom(data):
+        try:
+            val = int(data.decode("ascii").strip())
+        except (UnicodeDecodeError, ValueError):
+            return -22
+        if not -1000 <= val <= 1000:
+            return -22
+        group.oom_score_adj = val
+        return len(data)
+    return lambda parts: Node(
+        parts, WRITABLE_FILE,
+        content=lambda: f"{group.oom_score_adj}\n".encode(),
+        writer=write_oom,
+    )
+
+
 def thread_files(group, tid):
     """A process's or thread's own directory."""
     def children():
         return {
             "cmdline": strings(group.argv), "environ": strings(group.envp),
+            "auxv": lambda parts: Node(parts, FILE, content=lambda: group.auxv),
+            "oom_score": text(lambda: "0\n"),
+            "oom_score_adj": oom_score_adj_node(group),
             "comm": text(lambda: comm(group, tid) + "\n"), "stat": text(lambda: stat_line(group, tid)),
             "statm": text(lambda: statm(group)), "status": text(lambda: status(group, tid)),
             "limits": text(lambda: limits(group)), "maps": text(lambda: Memory(group).maps()),

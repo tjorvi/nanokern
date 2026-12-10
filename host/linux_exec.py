@@ -149,8 +149,8 @@ class Program:
     guest path, its arguments and environment, and its images' regions as
     (start, end, PF flags, guest path)."""
 
-    def __init__(self, ops, exe, argv, envp, images):
-        self.ops, self.exe, self.argv, self.envp, self.images = ops, exe, argv, envp, images
+    def __init__(self, ops, exe, argv, envp, images, auxv=b""):
+        self.ops, self.exe, self.argv, self.envp, self.images, self.auxv = ops, exe, argv, envp, images, auxv
 
 
 class Image:
@@ -250,7 +250,8 @@ def start_block(argv, envp, execfn, image, interpreter_base):
     head = [len(argv), *pointers[:len(argv)], 0, *pointers[len(argv):-1], 0, *auxv]
     assert len(head) == words
     block = struct.pack(f"<{len(head)}Q", *head) + os.urandom(16) + b"".join(text)
-    return base, block.ljust(size, b"\0")
+    auxv_bytes = struct.pack(f"<{len(auxv)}Q", *auxv)
+    return base, block.ljust(size, b"\0"), auxv_bytes
 
 
 def prepare(cwd, path, argv, envp, depth=0):
@@ -321,9 +322,9 @@ def image_ops(cwd, data, path, argv, envp, exe, depth=0):
     start = start_block(argv, envp, path, image, interpreter_base)
     if isinstance(start, int):
         return start
-    sp, block = start
+    sp, block, auxv_bytes = start
     ops = [(EXEC, 0, entry, sp)]
     ops += [(LOAD, flags, va, count, 0, contents) for va, count, flags, contents in regions]
     ops.append((LOAD, PF_R | PF_X, TRAMPOLINE, 1, 0, TRAMPOLINE_CODE))
     ops.append((LOAD, PF_R | PF_W, STACK_TOP - STACK_SIZE, STACK_SIZE // PAGE, STACK_SIZE - len(block), block))
-    return Program(ops, exe, argv, envp, images)
+    return Program(ops, exe, argv, envp, images, auxv_bytes)

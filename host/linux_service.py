@@ -62,7 +62,7 @@ NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          133: "rt_sigsuspend", 136: "rt_sigpending", 137: "rt_sigtimedwait", 138: "rt_sigqueueinfo", 139: "rt_sigreturn",
          240: "rt_tgsigqueueinfo", 167: "prctl",
          163: "getrlimit", 164: "setrlimit", 165: "getrusage", 179: "sysinfo",
-         261: "prlimit64", 278: "getrandom", 90: "capget", 114: "clock_getres",
+         261: "prlimit64", 278: "getrandom", 90: "capget", 91: "capset", 114: "clock_getres", 283: "membarrier",
          19: "eventfd2", 20: "epoll_create1", 21: "epoll_ctl", 22: "epoll_pwait", 74: "signalfd4",
          85: "timerfd_create", 86: "timerfd_settime", 87: "timerfd_gettime", 441: "epoll_pwait2",
          CHECK: "signal-check", FAULTED: "fault"})
@@ -82,12 +82,13 @@ KILL = 8
 PAGE = 16384
 STACK_TOP = 1 << 47
 TRAMPOLINE = linux_exec.TRAMPOLINE  # One page below the stack's reservation.
-AREA_TOP = TRAMPOLINE  # mmap areas and the program break stay below it.
+STACK_GUARD_GAP = 1 << 20  # 1 MiB unmapped guard gap below the stack/trampoline.
+AREA_TOP = TRAMPOLINE - STACK_GUARD_GAP  # mmap areas and the program break stay below it.
 MMAP_BASE = 1 << 36  # Executables load below; mmap without MAP_FIXED stays above.
 BRK_BASE = MMAP_BASE  # The program break grows up from here.
 # Virtual ranges a process cannot map (see SPEC.md).
 RESERVED = [(0x10000000, 0x12000000), (0x40000000, 0x42000000),
-            (0x1_0000_0000, 0x3_0000_0000), (TRAMPOLINE, STACK_TOP)]
+            (0x1_0000_0000, 0x3_0000_0000), (AREA_TOP, STACK_TOP)]
 STACK_BOTTOM = STACK_TOP - linux_exec.STACK_LIMIT
 
 PROT_READ, PROT_WRITE, PROT_EXEC = 1, 2, 4
@@ -895,9 +896,10 @@ class Group:
     fields (parent, children, waiters, status) change under records_lock.
     """
 
-    def __init__(self, tgid, parent=None):
+    def __init__(self, tgid, parent=None, parent_tid=0):
         self.lock = threading.Lock()
         self.tgid = tgid
+        self.parent_tid = parent_tid if parent_tid else (parent.tgid if parent else 0)
         if parent is None:
             self.space = AddressSpace()
             self.actions = {}
@@ -905,11 +907,12 @@ class Group:
             self.parent, self.pgid, self.sid = 0, tgid, tgid
             self.ctty = linux_tty.console
             self.limits = dict(DEFAULT_LIMITS)
-            self.exe, self.argv, self.envp, self.images = "/", [], [], []
+            self.exe, self.argv, self.envp, self.images, self.auxv = "/", [], [], [], b""
             self.ruid = self.euid = self.suid = self.fsuid = 0
             self.rgid = self.egid = self.sgid = self.fsgid = 0
             self.groups = []
             self.nice = 0
+            self.oom_score_adj = 0
         else:
             with parent.lock, linux_shared.LOCK, records_lock:
                 self.space = parent.space.copy()
@@ -918,11 +921,13 @@ class Group:
             self.parent, self.pgid, self.sid = parent.tgid, parent.pgid, parent.sid
             self.ctty = parent.ctty
             self.limits = dict(parent.limits)
-            self.exe, self.argv, self.envp, self.images = parent.exe, parent.argv, parent.envp, parent.images
+            self.exe, self.argv, self.envp, self.images, self.auxv = (
+                parent.exe, parent.argv, parent.envp, parent.images, parent.auxv)
             self.ruid, self.euid, self.suid, self.fsuid = parent.ruid, parent.euid, parent.suid, parent.fsuid
             self.rgid, self.egid, self.sgid, self.fsgid = parent.rgid, parent.egid, parent.sgid, parent.fsgid
             self.groups = list(parent.groups)
             self.nice = parent.nice
+            self.oom_score_adj = parent.oom_score_adj
         self.start = time.monotonic_ns()
         self.children = {}  # pid -> Group, kept after exit until reaped
         self.waiters = []   # pending wait4 calls
@@ -977,6 +982,7 @@ class Thread:
         self.name = name  # prctl's PR_SET_NAME; exec sets the program's name.
         self.pdeathsig = 0
         self.no_new_privs = False
+        self.caps = (ALL_CAPS, ALL_CAPS, 0)  # (effective, permitted, inheritable)
         self.call = None
         self.cancel = None
         self.vfork_child = None   # Child tgid we are waiting on for CLONE_VFORK.
@@ -1594,10 +1600,11 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
     if flags & CLONE_PARENT_SETTID and not memory.write(call.root, parent_tid, struct.pack("<i", pid)):
         return -EFAULT
     parent = thread.group
-    child = Group(pid, parent)
+    child = Group(pid, parent, parent_tid=thread.tid)
     leader = Thread(pid, child, thread.signals.mask, thread.name)
     leader.signals.altstack = thread.signals.altstack
     leader.no_new_privs = thread.no_new_privs
+    leader.caps = thread.caps
     if flags & CLONE_CHILD_CLEARTID:
         leader.clear_child_tid = child_tid
     child.dumpable = parent.dumpable
@@ -1637,6 +1644,7 @@ def clone(call, thread):
         return -EFAULT
     child = Thread(tid, thread.group, thread.signals.mask, thread.name)
     child.no_new_privs = thread.no_new_privs
+    child.caps = thread.caps
     if flags & CLONE_CHILD_CLEARTID:
         child.clear_child_tid = child_tid
     with records_lock:
@@ -1651,15 +1659,24 @@ def exit_thread(call, thread):
     address = thread.clear_child_tid
     if address and memory.write(call.root, address, bytes(4)):
         futexes.wake(call, address, 1)
+    actions = []
     with records_lock:
+        group = thread.group
+        for child in group.children.values():
+            if child.parent_tid == call.tid:
+                child.parent_tid = 0
+                for member in members(child):
+                    if member.pdeathsig:
+                        actions += send_thread(member, member.pdeathsig,
+                                               siginfo(member.pdeathsig, SI_USER, group.tgid, 0))
         threads.pop(call.tid, None)
+    run(actions)
     return 0
 
 
 def execve(call, thread):
-    """Replaces the caller's program. Only a group's leader may exec."""
-    if call.tid != call.tgid:
-        return -ENOSYS
+    """Replaces the caller's program. If a non-leader thread calls execve,
+    it takes over the thread group leader's PID, as on Linux."""
     group = thread.group
     path = linux_files.Calls(call, group.files).path(call.args[0])
     if isinstance(path, int):
@@ -1674,10 +1691,19 @@ def execve(call, thread):
     if isinstance(program, int):
         return program
     # Past this point the old program is gone, as on Linux. The kernel ends
-    # the group's other threads.
+    # the group's other threads, and the caller takes over the leader's PID.
     with records_lock:
         for tid in [t for t, other in threads.items() if other.group is group and t != call.tid]:
-            del threads[tid]
+            other = threads.pop(tid)
+            other.dead = True
+            if other.wake:
+                other.wake.ring()
+        if call.tid != group.tgid:
+            threads.pop(call.tid, None)
+            thread.tid = group.tgid
+            threads[group.tgid] = thread
+        if thread.call is call:
+            thread.call = thread.cancel = None
     with group.lock, linux_shared.LOCK, records_lock:
         group.space.release()
         linux_shared.settle()
@@ -1909,10 +1935,12 @@ def orphan(group):
     handler, flags = SIGACTION.unpack(action)[:2] if action else (SIG_DFL, 0)
     reaps = handler == SIG_IGN or flags & SA_NOCLDWAIT
     for pid, child in group.children.items():
-        for thread in members(child):
-            if thread.pdeathsig:
-                actions += send_thread(thread, thread.pdeathsig,
-                                       siginfo(thread.pdeathsig, SI_USER, group.tgid, 0))
+        if child.parent_tid:
+            child.parent_tid = 0
+            for thread in members(child):
+                if thread.pdeathsig:
+                    actions += send_thread(thread, thread.pdeathsig,
+                                           siginfo(thread.pdeathsig, SI_USER, group.tgid, 0))
         child.parent = init.tgid if init else 0
         if init is None or child.status is not None and reaps:
             continue
@@ -2064,10 +2092,10 @@ def limits(call, group):
 
 CAP_VERSIONS = {0x19980330: 1, 0x20071026: 2, 0x20080522: 2}  # -> 32-bit words per set
 ALL_CAPS = (1 << 41) - 1  # Through CAP_CHECKPOINT_RESTORE (40); uid 0 holds them all.
+MEMBARRIER_SUPPORTED = 0x1FF  # Global, private expedited, sync-core, and rseq commands.
 
 
 def capget(call):
-    """Every process holds every capability, as root does on Linux."""
     header, data = call.args[:2]
     raw = memory.read(call.root, header, 8)
     if raw is None:
@@ -2081,13 +2109,69 @@ def capget(call):
     if pid < 0:
         return -EINVAL
     with records_lock:
-        if pid and pid not in threads:
+        target = threads.get(pid if pid else call.tid)
+        if target is None:
             return -ESRCH
+        eff, perm, inh = target.caps
     if not data:
         return 0
-    sets = b"".join(struct.pack("<III", (ALL_CAPS >> (32 * word)) & 0xFFFFFFFF,
-                                (ALL_CAPS >> (32 * word)) & 0xFFFFFFFF, 0) for word in range(words))
+    sets = b"".join(struct.pack("<III",
+                                (eff >> (32 * word)) & 0xFFFFFFFF,
+                                (perm >> (32 * word)) & 0xFFFFFFFF,
+                                (inh >> (32 * word)) & 0xFFFFFFFF) for word in range(words))
     return 0 if memory.write(call.root, data, sets) else -EFAULT
+
+
+def capset(call):
+    header, data = call.args[:2]
+    raw = memory.read(call.root, header, 8)
+    if raw is None:
+        return -EFAULT
+    version, pid = struct.unpack("<Ii", raw)
+    words = CAP_VERSIONS.get(version)
+    if words is None:
+        if not memory.write(call.root, header, struct.pack("<I", 0x20080522)):
+            return -EFAULT
+        return -EINVAL
+    if pid not in (0, call.tid):
+        return -EPERM
+    if not data:
+        return -EFAULT
+    raw_data = memory.read(call.root, data, 12 * words)
+    if raw_data is None:
+        return -EFAULT
+    eff = perm = inh = 0
+    for word in range(words):
+        e, p, i = struct.unpack_from("<III", raw_data, 12 * word)
+        eff |= e << (32 * word)
+        perm |= p << (32 * word)
+        inh |= i << (32 * word)
+    eff &= ALL_CAPS
+    perm &= ALL_CAPS
+    inh &= ALL_CAPS
+    if eff & ~perm:
+        return -EPERM
+    with records_lock:
+        target = threads.get(call.tid)
+        if target is None:
+            return -ESRCH
+        _, cur_perm, _ = target.caps
+        if (perm & ~cur_perm) and target.group.euid != 0:
+            return -EPERM
+        target.caps = (eff, perm, inh)
+    return 0
+
+
+def membarrier(call):
+    cmd = linux_files.signed(call.args[0], 32)
+    flags = call.args[1] & 0xFFFFFFFF
+    if cmd == 0:
+        return -EINVAL if flags else MEMBARRIER_SUPPORTED
+    if cmd <= 0 or (cmd & (cmd - 1)) or not (cmd & MEMBARRIER_SUPPORTED):
+        return -EINVAL
+    if flags & ~1:
+        return -EINVAL
+    return 0
 
 
 def getrandom(call):
@@ -2458,6 +2542,10 @@ def dispatch(call):
         return 0 if not args[1] or memory.write(root, args[1], TIMESPEC.pack(0, 1)) else -EFAULT
     if number == 90:
         return capget(call)
+    if number == 91:
+        return capset(call)
+    if number == 283:
+        return membarrier(call)
     if number == 169:  # gettimeofday(tv, tz)
         if args[0]:
             sec, nsec = divmod(CLOCKS[0](), 1_000_000_000)
@@ -2825,7 +2913,8 @@ def load_catalog(channel, stdin_fd):
 
 def record(group, program):
     """Keeps what /proc reports about a group's new program."""
-    group.exe, group.argv, group.envp, group.images = program.exe, program.argv, program.envp, program.images
+    group.exe, group.argv, group.envp, group.images, group.auxv = (
+        program.exe, program.argv, program.envp, program.images, program.auxv)
 
 
 def start(call):

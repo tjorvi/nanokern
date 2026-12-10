@@ -17,11 +17,9 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 ## Signals
 
 - **Uninterruptible waits.** `sendfile` and opening a FIFO block without watching for signals. A restarted call starts its full timeout again, where Linux would use `restart_syscall` with the time left, but that only happens when no handler ran.
-- **Parent-death signal timing.** `PR_SET_PDEATHSIG` fires when the whole parent process exits. Linux fires it when the parent thread exits.
 
 ## Processes
 
-- **exec from a non-leader thread.** It returns `-ENOSYS`. Linux makes the caller take over the leader's PID.
 - **exec running out of window memory.** If the host window cannot hold the new image, the call returns `-ENOMEM`, but Python has already reset the process's signal actions, areas, and close-on-exec descriptors. Either check capacity before committing or end the process, as Linux does past the point of no return.
 - **Real rusage.** `wait4`, `waitid`, and `getrusage` zero rusage.
 
@@ -30,12 +28,10 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 - **Shared file mappings and the host.** A `MAP_SHARED` file mapping meets the file only when the service writes pages back or rereads them around guest calls, so a host process changing the file is not seen, and writes past the end of the file never reach it where Linux would raise SIGBUS.
 - **System V semaphores and message queues.** `semget`, `semop`, `msgget`, and the other System V IPC calls are missing, as are POSIX message queues (`mq_open`). `shmctl` supports only IPC_STAT, IPC_SET, IPC_RMID, SHM_LOCK, and SHM_UNLOCK, so `ipcs` cannot list segments.
 - **Lazy file mappings.** Every file mapping is read in full when it is made, up to 256 MiB, and `MADV_DONTNEED` keeps its pages rather than rereading the file.
-- **`membarrier`, `io_uring_setup`, and `pidfd_open`** return `-ENOSYS`; musl, libuv, and Python's asyncio fall back without them.
-- **epoll edges and nesting.** Edge-triggered interests on host descriptors rearm on `EAGAIN`, not on new data, so a guest that stops reading early gets no new edge. An epoll inside another epoll or `ppoll` answers when asked, but changes inside it do not end the outer wait. `capset` is missing.
+- **`io_uring_setup` and `pidfd_open`** return `-ENOSYS`; libuv and Python's asyncio fall back without them.
+- **epoll edges and nesting.** Edge-triggered interests on host descriptors rearm on `EAGAIN`, not on new data, so a guest that stops reading early gets no new edge. An epoll inside another epoll or `ppoll` answers when asked, but changes inside it do not end the outer wait.
 - **Resource limits and usage.** Limits are stored but not enforced, and `getrusage` and `/proc` report zero CPU time.
-- **`/proc` gaps.** It is read-only, so writes under `/proc/sys` and to files such as `oom_score_adj` fail. There is no `pagemap`, `auxv`, `locks`, `/proc/net`, or `/sys`. `maps` shows no file offsets or inodes.
-- **No stack guard gap.** Only the trampoline page separates the stack's reservation from the mmap area below, so a frame larger than 16 KiB could skip past it into a mapping.
-- **Pass-through holes in overlays and guest mounts.** Support punching "holes" in an overlay or guest mount so reads and writes under a given subpath bypass that layer/mount and go straight to the underlying filesystem.
+- **`/proc` gaps.** Most of `/proc` is read-only (only `/proc/<pid>/oom_score_adj` is writable), so writes under `/proc/sys` fail. There is no `pagemap`, `locks`, `/proc/net`, or `/sys`, and `maps` shows no file offsets or inodes.
 
 ## Networking
 

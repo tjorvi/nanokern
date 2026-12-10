@@ -572,11 +572,25 @@ impl Scheduler {
     fn exec(&mut self, caller: usize, entry: usize, stack: usize) -> Option<()> {
         let group = unsafe { (*process(caller)).group };
         for member in self.members(group) {
-            if member != caller { self.drop_thread(member); }
+            if member != caller {
+                unsafe {
+                    let m = &mut *process(member);
+                    if m.id == group {
+                        let c = &mut *process(caller);
+                        c.owner = m.owner;
+                        c.waiter = m.waiter;
+                        m.owner = 0;
+                        m.waiter = 0;
+                        m.id = 0;
+                    }
+                }
+                self.drop_thread(member);
+            }
         }
         let fresh = memory::new_space()?;
         unsafe {
             let p = &mut *process(caller);
+            p.id = group;
             let old = core::mem::replace(&mut p.root, fresh);
             // Leave the old tables before freeing them if they are active.
             if self.current == 0 || (*process(self.current)).root == old || self.current == caller {

@@ -498,10 +498,62 @@ def test_diskfs():
             table3.close()
 
 
+def test_passthrough_holes():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = os.path.join(tmp, "base")
+        upper = os.path.join(tmp, "upper")
+        override = os.path.join(tmp, "override")
+        os.makedirs(os.path.join(base, "var", "data"))
+        os.makedirs(os.path.join(base, "app", "shared"))
+        os.makedirs(upper)
+        os.makedirs(override)
+        with open(os.path.join(base, "keep.txt"), "wb") as f:
+            f.write(b"base-keep")
+        with open(os.path.join(base, "var", "data", "item.txt"), "wb") as f:
+            f.write(b"base-data")
+        with open(os.path.join(base, "app", "shared", "s.txt"), "wb") as f:
+            f.write(b"base-shared")
+        with open(os.path.join(override, "o.txt"), "wb") as f:
+            f.write(b"override-file")
+
+        table = linux_fs.MountTable()
+        try:
+            table.apply_spec({"op": "mount", "source": base, "target": "/", "ro": False})
+            table.apply_spec({"op": "overlay", "source": upper, "target": "/", "ro": False})
+            table.apply_spec({"op": "hole", "source": "", "target": "/var/data", "ro": False})
+            table.apply_spec({"op": "mount", "source": override, "target": "/app", "ro": False})
+            table.apply_spec({"op": "hole", "source": "", "target": "/app/shared", "ro": False})
+
+            # Write outside hole goes to upper, not base.
+            fd, _ = table.open(["keep.txt"], linux_fs.O_WRONLY | linux_fs.O_TRUNC, 0o644, False)
+            os.write(fd, b"upper-keep")
+            os.close(fd)
+            assert open(os.path.join(base, "keep.txt"), "rb").read() == b"base-keep"
+            assert open(os.path.join(upper, "keep.txt"), "rb").read() == b"upper-keep"
+
+            # Write inside overlay hole bypasses upper and goes straight to base!
+            fd, _ = table.open(["var", "data", "item.txt"], linux_fs.O_WRONLY | linux_fs.O_TRUNC, 0o644, False)
+            os.write(fd, b"direct-to-base")
+            os.close(fd)
+            assert open(os.path.join(base, "var", "data", "item.txt"), "rb").read() == b"direct-to-base"
+            assert not os.path.exists(os.path.join(upper, "var", "data", "item.txt"))
+
+            # Mount override is active at /app, while /app/shared punches through to underlying overlay/base!
+            fd, _ = table.open(["app", "o.txt"], linux_fs.O_RDONLY, 0, False)
+            assert os.read(fd, 32) == b"override-file"
+            os.close(fd)
+            fd, _ = table.open(["app", "shared", "s.txt"], linux_fs.O_RDONLY, 0, False)
+            assert os.read(fd, 32) == b"base-shared"
+            os.close(fd)
+        finally:
+            table.close()
+
+
 if __name__ == "__main__":
     test_oci_layers_and_overlay()
     test_stacked_overlays_submounts_and_image_overlay()
     test_classic_docker_layout_and_tar()
     test_tmpfs()
     test_diskfs()
+    test_passthrough_holes()
     print("overlay unit tests passed")

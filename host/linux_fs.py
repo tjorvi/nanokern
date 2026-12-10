@@ -1507,6 +1507,7 @@ class MountTable:
 
     def __init__(self):
         self.mounts = {}  # tuple[str, ...] -> FS
+        self._under = {}  # tuple[str, ...] -> underlying FS directly beneath this mountpoint
         self._owned = []
 
     def close(self):
@@ -1517,6 +1518,7 @@ class MountTable:
                 pass
         self._owned.clear()
         self.mounts.clear()
+        self._under.clear()
 
     def _register(self, fs):
         self._owned.append(fs)
@@ -1525,11 +1527,16 @@ class MountTable:
     def mount(self, target, fs):
         """Replaces the directory branch at `target` with `fs`."""
         mp = normalize_target(target) if isinstance(target, str) else tuple(target)
+        _, prev_fs, prev_rel = self.resolve(list(mp))
+        under = None if prev_fs is None else (prev_fs if not prev_rel else SubtreeFS(prev_fs, prev_rel))
         # Drop any existing mounts at or beneath `mp` since this mount replaces the branch.
         for existing in list(self.mounts):
             if existing[:len(mp)] == mp:
                 del self.mounts[existing]
+                self._under.pop(existing, None)
         self.mounts[mp] = self._register(fs)
+        if under is not None:
+            self._under[mp] = under
 
     def overlay(self, target, upper_dir, read_only=False):
         """Stacks an OverlayFS on top of whatever is currently mounted at `target`."""
@@ -1539,6 +1546,7 @@ class MountTable:
             raise ValueError(f"cannot overlay {'/' + '/'.join(mp)}: no filesystem mounted beneath it")
         lower = base_fs if not rel else SubtreeFS(base_fs, rel)
         self.mounts[mp] = self._register(OverlayFS(lower, upper_dir, read_only=read_only))
+        self._under[mp] = lower
 
     def overlay_image(self, target, image_path):
         """Stacks a read-only ImageOverlayFS on top of whatever is currently mounted at `target`."""
@@ -1548,6 +1556,29 @@ class MountTable:
             raise ValueError(f"cannot overlay image at {'/' + '/'.join(mp)}: no filesystem mounted beneath it")
         lower = base_fs if not rel else SubtreeFS(base_fs, rel)
         self.mounts[mp] = self._register(ImageOverlayFS(lower, image_path))
+        self._under[mp] = lower
+
+    def hole(self, target):
+        """Punches a pass-through hole at `target` through its enclosing mount or
+        overlay, routing reads and writes under `target` straight to the
+        underlying filesystem."""
+        mp = normalize_target(target) if isinstance(target, str) else tuple(target)
+        enc_mp, enc_fs, rel = self.resolve(list(mp))
+        if enc_fs is None:
+            raise ValueError(f"cannot punch hole at {'/' + '/'.join(mp)}: no filesystem mounted there")
+        under = self._under.get(enc_mp)
+        if under is None:
+            raise ValueError(
+                f"cannot punch hole at {'/' + '/'.join(mp)}: no underlying filesystem beneath {'/' + '/'.join(enc_mp)}"
+            )
+        target_fs = under if not rel else SubtreeFS(under, rel)
+        self.mounts[mp] = target_fs
+        if isinstance(under, (OverlayFS, ImageOverlayFS)):
+            self._under[mp] = under.lower if not rel else SubtreeFS(under.lower, rel)
+        elif enc_mp in self._under and isinstance(under, SubtreeFS):
+            self._under.pop(mp, None)
+        else:
+            self._under.pop(mp, None)
 
     def apply_spec(self, spec):
         op = spec["op"]
@@ -1566,6 +1597,8 @@ class MountTable:
             self.mount(target, TmpFS(max_bytes=linux_tmpfs.parse_size(source), read_only=ro))
         elif op == "disk":
             self.mount(target, DiskFS(source, read_only=ro))
+        elif op == "hole":
+            self.hole(target)
         else:
             raise ValueError(f"unknown mount operation: {op}")
 

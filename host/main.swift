@@ -12,7 +12,7 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --disk dir:path[:ro|rw]]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --disk dir:path[:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
 var interactive = false
@@ -91,6 +91,10 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
         mounts.append(parseTmpfs(takeValue(flag, inline)))
     case "--disk":
         mounts.append(parseMount("disk", takeValue(flag, inline), alwaysReadOnly: false))
+    case "--hole":
+        let target = takeValue(flag, inline)
+        guard target.hasPrefix("/") else { fail("--hole target must be an absolute guest path: " + target) }
+        mounts.append(MountSpec(op: "hole", source: "", target: target, readOnly: false))
     default:
         fail("unknown option: " + flag)
     }

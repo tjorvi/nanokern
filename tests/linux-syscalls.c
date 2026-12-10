@@ -1,7 +1,11 @@
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/capability.h>
+#include <linux/membarrier.h>
 #include <linux/memfd.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -9,6 +13,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -291,7 +296,149 @@ static void test_linkat_empty_and_deleted_fd(void) {
     close(fd);
 }
 
-int main(void) {
+static void test_capset_and_membarrier(void) {
+    struct __user_cap_header_struct hdr = { .version = _LINUX_CAPABILITY_VERSION_3, .pid = 0 };
+    struct __user_cap_data_struct data[2];
+    memset(data, 0, sizeof(data));
+    CHECK(syscall(SYS_capget, &hdr, data) == 0);
+    CHECK(data[0].effective != 0 && data[0].permitted != 0);
+
+    /* Drop bit 0 from effective caps, verify capget reflects it. */
+    data[0].effective &= ~1u;
+    CHECK(syscall(SYS_capset, &hdr, data) == 0);
+    struct __user_cap_data_struct check[2];
+    memset(check, 0, sizeof(check));
+    CHECK(syscall(SYS_capget, &hdr, check) == 0);
+    CHECK((check[0].effective & 1u) == 0);
+
+    /* Effective bit not in permitted must fail with EPERM. */
+    data[0].permitted &= ~2u;
+    data[0].effective |= 2u;
+    CHECK(syscall(SYS_capset, &hdr, data) == -1 && errno == EPERM);
+
+    /* membarrier query and commands. */
+    int mask = syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0, 0);
+    CHECK(mask > 0);
+    CHECK((mask & MEMBARRIER_CMD_PRIVATE_EXPEDITED) != 0);
+    CHECK(syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0);
+    CHECK(syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0);
+    CHECK(syscall(SYS_membarrier, 0x123456, 0, 0) == -1 && errno == EINVAL);
+}
+
+static void test_stack_guard_gap(void) {
+    /* Trampoline is at (1<<47) - (8<<20) - 16384; 1 MiB below it must be reserved. */
+    uintptr_t tramp = (1ULL << 47) - (8ULL << 20) - 16384ULL;
+    void *bad = mmap((void *)(tramp - 65536ULL), 16384, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    CHECK(bad == MAP_FAILED && errno == ENOMEM);
+}
+
+static volatile sig_atomic_t pdeath_got = 0;
+static void pdeath_handler(int sig) { (void)sig; pdeath_got = 1; }
+
+struct pdeath_ctx {
+    int pipe_ready[2];
+    pid_t child;
+};
+
+static void *pdeath_spawner(void *arg) {
+    struct pdeath_ctx *ctx = arg;
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(ctx->pipe_ready[0]);
+        struct sigaction sa = {0};
+        sa.sa_handler = pdeath_handler;
+        CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+        CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) == 0);
+        char c = 'R';
+        CHECK(write(ctx->pipe_ready[1], &c, 1) == 1);
+        close(ctx->pipe_ready[1]);
+        for (int i = 0; i < 100 && !pdeath_got; i++) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000000 };
+            nanosleep(&ts, NULL);
+        }
+        _exit(pdeath_got ? 44 : 99);
+    }
+    ctx->child = pid;
+    char c = 0;
+    CHECK(read(ctx->pipe_ready[0], &c, 1) == 1 && c == 'R');
+    /* Now this parent thread exits while the main thread stays alive! */
+    return NULL;
+}
+
+static void test_pdeathsig_parent_thread(void) {
+    struct pdeath_ctx ctx = { .child = -1 };
+    CHECK(pipe(ctx.pipe_ready) == 0);
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, pdeath_spawner, &ctx) == 0);
+    CHECK(pthread_join(th, NULL) == 0);
+    close(ctx.pipe_ready[0]);
+    close(ctx.pipe_ready[1]);
+
+    int st = 0;
+    CHECK(waitpid(ctx.child, &st, 0) == ctx.child);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 44);
+}
+
+static void *exec_from_thread_fn(void *arg) {
+    const char *self = arg;
+    char *argv[] = { (char *)self, "--exec-child", NULL };
+    char *envp[] = { NULL };
+    execve(self, argv, envp);
+    _exit(98);
+}
+
+static void test_exec_from_non_leader(const char *self) {
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, exec_from_thread_fn, (void *)self) == 0);
+        /* Leader sleeps; non-leader calls execve and takes over leader's PID. */
+        struct timespec ts = { .tv_sec = 5, .tv_nsec = 0 };
+        nanosleep(&ts, NULL);
+        _exit(97);
+    }
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 55);
+}
+
+static void test_proc_auxv_and_oom(void) {
+    int fd = open("/proc/self/auxv", O_RDONLY);
+    CHECK(fd >= 0);
+    uint64_t aux[64];
+    ssize_t n = read(fd, aux, sizeof(aux));
+    close(fd);
+    CHECK(n > 0 && (n % 16) == 0);
+    int saw_pagesz = 0;
+    for (ssize_t i = 0; i < n / 8; i += 2) {
+        if (aux[i] == AT_PAGESZ && aux[i + 1] == 16384) saw_pagesz = 1;
+        if (aux[i] == AT_NULL) break;
+    }
+    CHECK(saw_pagesz);
+
+    /* /proc/self/oom_score_adj read/write */
+    int ofd = open("/proc/self/oom_score_adj", O_RDWR);
+    CHECK(ofd >= 0);
+    char buf[32] = {0};
+    ssize_t r = read(ofd, buf, sizeof(buf) - 1);
+    CHECK(r > 0 && strcmp(buf, "0\n") == 0);
+    CHECK(write(ofd, "-500\n", 5) == 5);
+    CHECK(lseek(ofd, 0, SEEK_SET) == 0);
+    memset(buf, 0, sizeof(buf));
+    r = read(ofd, buf, sizeof(buf) - 1);
+    CHECK(r > 0 && strcmp(buf, "-500\n") == 0);
+    CHECK(write(ofd, "9999\n", 5) == -1 && errno == EINVAL);
+    close(ofd);
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--exec-child") == 0) {
+        CHECK(getpid() == (pid_t)syscall(SYS_gettid));
+        _exit(55);
+    }
     test_timerfd();
     test_rt_sigqueue();
     test_memfd();
@@ -299,6 +446,11 @@ int main(void) {
     test_vfork();
     test_recvmmsg();
     test_linkat_empty_and_deleted_fd();
+    test_capset_and_membarrier();
+    test_stack_guard_gap();
+    test_pdeathsig_parent_thread();
+    test_exec_from_non_leader("/proc/self/exe");
+    test_proc_auxv_and_oom();
     puts("syscall checks passed");
     return 0;
 }

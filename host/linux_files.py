@@ -555,10 +555,14 @@ class Calls:
             else:
                 if flags & O_DIRECTORY or must_dir:
                     return -ENOTDIR
-                if writing:
-                    return -EACCES
-                content = node.content() if node.kind == "file" else b""
-                description = Description(snapshot(content), status, guest_path(parts), False, virtual=node)
+                if node.writer is not None:
+                    description = Description(-1, status, guest_path(parts), False,
+                                              virtual=node, image_file=linux_proc.ProcWritableFile(node))
+                else:
+                    if writing:
+                        return -EACCES
+                    content = node.content() if node.kind == "file" else b""
+                    description = Description(snapshot(content), status, guest_path(parts), False, virtual=node)
         except OSError as error:
             return -linux_errno(error)
         return self.files.install(description, cloexec)
