@@ -20,6 +20,7 @@ import linux_fs
 import linux_locks
 import linux_net
 import linux_proc
+import linux_seccomp
 import linux_shared
 import linux_sysv
 import linux_tty
@@ -66,7 +67,7 @@ NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          133: "rt_sigsuspend", 136: "rt_sigpending", 137: "rt_sigtimedwait", 138: "rt_sigqueueinfo", 139: "rt_sigreturn",
          240: "rt_tgsigqueueinfo", 167: "prctl",
          163: "getrlimit", 164: "setrlimit", 165: "getrusage", 179: "sysinfo",
-         261: "prlimit64", 278: "getrandom", 90: "capget", 91: "capset", 114: "clock_getres", 283: "membarrier",
+         261: "prlimit64", 277: "seccomp", 278: "getrandom", 90: "capget", 91: "capset", 114: "clock_getres", 283: "membarrier",
          19: "eventfd2", 20: "epoll_create1", 21: "epoll_ctl", 22: "epoll_pwait", 74: "signalfd4",
          85: "timerfd_create", 86: "timerfd_settime", 87: "timerfd_gettime",
          424: "pidfd_send_signal", 434: "pidfd_open", 438: "pidfd_getfd", 441: "epoll_pwait2",
@@ -995,6 +996,8 @@ class Thread:
         self.name = name  # prctl's PR_SET_NAME; exec sets the program's name.
         self.pdeathsig = 0
         self.no_new_privs = False
+        self.seccomp_mode = linux_seccomp.SECCOMP_MODE_DISABLED
+        self.seccomp_filters = []
         self.caps = (ALL_CAPS, ALL_CAPS, 0)  # (effective, permitted, inheritable)
         self.call = None
         self.cancel = None
@@ -1617,6 +1620,8 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
     leader = Thread(pid, child, thread.signals.mask, thread.name)
     leader.signals.altstack = thread.signals.altstack
     leader.no_new_privs = thread.no_new_privs
+    leader.seccomp_mode = thread.seccomp_mode
+    leader.seccomp_filters = list(thread.seccomp_filters)
     leader.caps = thread.caps
     if flags & CLONE_CHILD_CLEARTID:
         leader.clear_child_tid = child_tid
@@ -1657,6 +1662,8 @@ def clone(call, thread):
         return -EFAULT
     child = Thread(tid, thread.group, thread.signals.mask, thread.name)
     child.no_new_privs = thread.no_new_privs
+    child.seccomp_mode = thread.seccomp_mode
+    child.seccomp_filters = list(thread.seccomp_filters)
     child.caps = thread.caps
     if flags & CLONE_CHILD_CLEARTID:
         child.clear_child_tid = child_tid
@@ -1987,14 +1994,104 @@ def orphan(group):
 
 
 PR_SET_PDEATHSIG, PR_GET_PDEATHSIG, PR_GET_DUMPABLE, PR_SET_DUMPABLE = 1, 2, 3, 4
-PR_SET_NAME, PR_GET_NAME, PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS = 15, 16, 38, 39
+PR_SET_NAME, PR_GET_NAME, PR_GET_SECCOMP, PR_SET_SECCOMP = 15, 16, 21, 22
+PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS = 38, 39
+
+
+def seccomp_op(call, thread, op, flags, args_addr):
+    op &= 0xFFFFFFFF
+    flags &= 0xFFFFFFFF
+    if op == linux_seccomp.SECCOMP_SET_MODE_STRICT:
+        if flags != 0 or args_addr != 0:
+            return -EINVAL
+        with records_lock:
+            if thread.seccomp_mode != linux_seccomp.SECCOMP_MODE_DISABLED:
+                return -EINVAL
+            thread.seccomp_mode = linux_seccomp.SECCOMP_MODE_STRICT
+        return 0
+    if op == linux_seccomp.SECCOMP_SET_MODE_FILTER:
+        if flags & ~linux_seccomp.SECCOMP_KNOWN_FLAGS:
+            return -EINVAL
+        if not thread.no_new_privs and thread.group.euid != 0:
+            return -EACCES
+        if not args_addr:
+            return -EFAULT
+        raw_prog = memory.read(call.root, args_addr, linux_seccomp.SOCK_FPROG.size)
+        if raw_prog is None:
+            return -EFAULT
+        count, filter_ptr = linux_seccomp.SOCK_FPROG.unpack(raw_prog)
+        if not 1 <= count <= linux_seccomp.BPF_MAXINSNS:
+            return -EINVAL
+        raw_insns = memory.read(call.root, filter_ptr, count * linux_seccomp.SOCK_FILTER.size)
+        if raw_insns is None:
+            return -EFAULT
+        insns = tuple(linux_seccomp.SOCK_FILTER.unpack_from(raw_insns, i * linux_seccomp.SOCK_FILTER.size)
+                      for i in range(count))
+        if not linux_seccomp.validate(insns):
+            return -EINVAL
+        with records_lock:
+            if thread.seccomp_mode == linux_seccomp.SECCOMP_MODE_STRICT:
+                return -EINVAL
+            thread.seccomp_mode = linux_seccomp.SECCOMP_MODE_FILTER
+            thread.seccomp_filters.append(insns)
+            if flags & linux_seccomp.SECCOMP_FILTER_FLAG_TSYNC:
+                for sibling in members(thread.group):
+                    if sibling is not thread:
+                        sibling.seccomp_mode = linux_seccomp.SECCOMP_MODE_FILTER
+                        sibling.seccomp_filters = list(thread.seccomp_filters)
+        return 0
+    if op == linux_seccomp.SECCOMP_GET_ACTION_AVAIL:
+        if flags != 0:
+            return -EINVAL
+        raw = memory.read(call.root, args_addr, 4)
+        if raw is None:
+            return -EFAULT
+        act, = struct.unpack("<I", raw)
+        return 0 if act in linux_seccomp.SUPPORTED_ACTIONS else -linux_files.EOPNOTSUPP
+    return -EINVAL
+
+
+def seccomp_check(call):
+    """Evaluates seccomp filters before a real syscall. Returns (blocked, result)."""
+    with records_lock:
+        thread = threads.get(call.tid)
+        if thread is None or thread.seccomp_mode == linux_seccomp.SECCOMP_MODE_DISABLED:
+            return False, 0
+        mode = thread.seccomp_mode
+        filters = tuple(thread.seccomp_filters)
+    pc = memory.frame(call.base)[32]
+    action = linux_seccomp.evaluate(mode, filters, call.number, pc, call.args)
+    act = action & linux_seccomp.SECCOMP_RET_ACTION_FULL
+    if act in (linux_seccomp.SECCOMP_RET_ALLOW, linux_seccomp.SECCOMP_RET_LOG):
+        return False, 0
+    if act == linux_seccomp.SECCOMP_RET_ERRNO:
+        code = action & linux_seccomp.SECCOMP_RET_DATA
+        return True, -code if code else 0
+    if act == linux_seccomp.SECCOMP_RET_TRAP:
+        with records_lock:
+            thread = threads.get(call.tid)
+            if thread is not None:
+                info = siginfo(SIGSYS, 1, pc, call.number, linux_seccomp.AUDIT_ARCH_AARCH64, form="<QiI")
+                enqueue_sig(thread.signals, SIGSYS, info)
+        return True, -ENOSYS
+    # SECCOMP_RET_KILL_THREAD / SECCOMP_RET_KILL_PROCESS / unknown -> SIGSYS kill.
+    call.reply(0, [(KILL, 0, SIGSYS, 0)])
+    return True, None
 
 
 def prctl(call, thread):
-    """The thread name, parent-death signal, dumpable flag, and
+    """The thread name, parent-death signal, dumpable flag, seccomp, and
     no_new_privs. Other options return -EINVAL, as for an unknown option."""
     option, arg = call.args[0] & 0xFFFFFFFF, call.args[1]
     root = call.root
+    if option == PR_GET_SECCOMP:
+        return thread.seccomp_mode
+    if option == PR_SET_SECCOMP:
+        if arg == linux_seccomp.SECCOMP_MODE_STRICT:
+            return seccomp_op(call, thread, linux_seccomp.SECCOMP_SET_MODE_STRICT, 0, 0)
+        if arg == linux_seccomp.SECCOMP_MODE_FILTER:
+            return seccomp_op(call, thread, linux_seccomp.SECCOMP_SET_MODE_FILTER, 0, call.args[2])
+        return -EINVAL
     if option == PR_SET_NAME:
         data = memory.read(root, arg, 16, partial=True)
         if not data and memory.read(root, arg, 1) is None:
@@ -2519,6 +2616,10 @@ def credentials(call):
 def dispatch(call):
     """Returns the result, or None once the call has replied or will later."""
     number, args, root = call.number, call.args, call.root
+    if number < CHECK:
+        blocked, sec_result = seccomp_check(call)
+        if blocked:
+            return sec_result
     if number == 172:
         return call.tgid
     if number == 140:  # setpriority(which, who, prio)
@@ -2644,6 +2745,8 @@ def dispatch(call):
         return signal_calls(call, thread)
     if number == 167:
         return prctl(call, thread)
+    if number == 277:
+        return seccomp_op(call, thread, args[0], args[1], args[2])
     module = FILE_MODULES.get(number)
     if module:
         mask_at = WAIT_MASKS.get(number)

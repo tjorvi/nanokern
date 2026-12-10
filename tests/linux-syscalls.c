@@ -3,11 +3,14 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/audit.h>
 #include <linux/capability.h>
+#include <linux/filter.h>
 #include <linux/membarrier.h>
 #include <linux/memfd.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <linux/seccomp.h>
 #include <mqueue.h>
 #include <net/if.h>
 #include <poll.h>
@@ -749,6 +752,75 @@ static void test_proc_net_rtm_route_and_mqueue(void) {
     CHECK(mq_unlink("/nano_mq") == 0);
 }
 
+static volatile int seccomp_trap_nr = 0;
+static void seccomp_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
+    (void)sig;
+    (void)uctx;
+    seccomp_trap_nr = info->si_syscall;
+}
+
+static void test_seccomp(void) {
+    /* SECCOMP_GET_ACTION_AVAIL */
+    uint32_t act = SECCOMP_RET_ERRNO;
+    CHECK(syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &act) == 0);
+    CHECK(prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == SECCOMP_MODE_DISABLED);
+
+    /* Fork child to test ERRNO + TRAP filters without restricting parent. */
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+        struct sigaction sa = {0};
+        sa.sa_sigaction = seccomp_sigsys_handler;
+        sa.sa_flags = SA_SIGINFO;
+        CHECK(sigaction(SIGSYS, &sa, NULL) == 0);
+
+        /* Filter: verify arch == AUDIT_ARCH_AARCH64, return EPERM on getuid,
+         * TRAP on getgid, ALLOW everything else. */
+        struct sock_filter filter[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)__builtin_offsetof(struct seccomp_data, arch)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)__builtin_offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getuid, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getgid, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog prog = { .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])), .filter = filter };
+        CHECK(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) == 0);
+        CHECK(prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == SECCOMP_MODE_FILTER);
+
+        /* getuid should fail with EPERM */
+        CHECK(syscall(SYS_getuid) == -1 && errno == EPERM);
+        /* getgid should trigger SIGSYS handler with si_syscall == SYS_getgid */
+        syscall(SYS_getgid);
+        CHECK(seccomp_trap_nr == SYS_getgid);
+        _exit(66);
+    }
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 66);
+
+    /* Fork child to test SECCOMP_RET_KILL_PROCESS via prctl(PR_SET_SECCOMP). */
+    pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+        struct sock_filter kill_filter[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)__builtin_offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getuid, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog prog = { .len = 4, .filter = kill_filter };
+        CHECK(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) == 0);
+        syscall(SYS_getuid);
+        _exit(0);
+    }
+    CHECK(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--exec-child") == 0) {
         CHECK(getpid() == (pid_t)syscall(SYS_gettid));
@@ -772,6 +844,7 @@ int main(int argc, char **argv) {
     test_sysv_sem_and_msg();
     test_scm_credentials_and_siocgif();
     test_proc_net_rtm_route_and_mqueue();
+    test_seccomp();
     puts("syscall checks passed");
     return 0;
 }

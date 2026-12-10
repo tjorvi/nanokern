@@ -8,9 +8,8 @@ Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, 
 
 ## Nix
 
-The `nixos/nix` image runs `nix-build` as root with build users and fetches from the binary cache. Its sandbox and syscall filter need what is missing here, so set `sandbox = false` and `filter-syscalls = false`.
+The `nixos/nix` image runs `nix-build` as root with build users and fetches from the binary cache. Its sandbox needs namespaces, so set `sandbox = false`.
 
-- **seccomp.** `seccomp` and `prctl(PR_SET_SECCOMP)` are missing, so there is no BPF filter to run guest calls through.
 - **Namespaces.** `unshare`, `setns`, `pivot_root`, `mount`, and `clone`'s `CLONE_NEW*` flags are missing, which Nix's sandbox, and anything like systemd, needs.
 - **Case-insensitive host volumes.** An overlay on APFS's default case-insensitive volume cannot hold store paths that differ only in case; put the upper directory on a case-sensitive volume.
 
