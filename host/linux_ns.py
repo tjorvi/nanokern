@@ -99,12 +99,17 @@ def remove_stale_abstract_directories():
     for entry in entries:
         parts = entry.split("-")
         if entry.startswith("nano-abstract-") and len(parts) >= 4 and parts[2].isdigit():
-            try:
-                os.kill(int(parts[2]), 0)
-            except ProcessLookupError:
-                shutil.rmtree(os.path.join("/tmp", entry), True)
-            except OSError:
-                pass
+            pid = int(parts[2])
+        elif entry.startswith("nk-") and len(parts) >= 3 and parts[1].isdigit():
+            pid = int(parts[1])
+        else:
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            shutil.rmtree(os.path.join("/tmp", entry), True)
+        except OSError:
+            pass
 
 
 class NetNamespace:
@@ -124,16 +129,19 @@ class NetNamespace:
         with _net_registry_lock:
             _net_namespaces.append(self)
 
-    def abstract_path(self, name):
+    def ensure_abstract_dir(self):
         with self.abstract_lock:
             if self.abstract_directory is None:
                 remove_stale_abstract_directories()
-                # In /tmp, as $TMPDIR is too long for a Unix socket path.
+                # Short prefix in /tmp so both abstract sockets and symlinked
+                # long Unix socket paths fit within macOS's 103-byte sun_path.
                 self.abstract_directory = tempfile.mkdtemp(
-                    prefix=f"nano-abstract-{os.getpid()}-", dir="/tmp"
+                    prefix=f"nk-{os.getpid()}-", dir="/tmp"
                 )
-            directory = self.abstract_directory
-        return os.path.join(directory, hashlib.sha256(name).hexdigest()[:24])
+            return self.abstract_directory
+
+    def abstract_path(self, name):
+        return os.path.join(self.ensure_abstract_dir(), hashlib.sha256(name).hexdigest()[:24])
 
     def lookup_abstract(self, host_path):
         with self.abstract_lock:

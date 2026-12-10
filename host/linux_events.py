@@ -10,6 +10,7 @@ read or write on the description returned EAGAIN, or an eventfd changed.
 import itertools
 import os
 import select
+import stat
 import struct
 import threading
 import time
@@ -302,9 +303,19 @@ class Epoll(Anon):
                 break
             poller, watch, host_events = select.poll(), [], {}
             self.collect_watches(host_events, watch)
+            has_fifo = False
             for host_fd, events in host_events.items():
                 poller.register(host_fd, events)
-            if linux_files.block(calls.call, poller, remaining, watch,
+            for desc in watch:
+                if desc.path is not None and desc.host >= 0 and (desc.flags & 3) != 1:
+                    try:
+                        if stat.S_ISFIFO(os.fstat(desc.host).st_mode):
+                            has_fifo = True
+                            break
+                    except OSError:
+                        pass
+            slice_ms = remaining if not has_fifo else (10 if remaining is None else min(remaining, 10))
+            if linux_files.block(calls.call, poller, slice_ms, watch,
                                  lambda: bool(self.collect(1, False))) is None:
                 return -EINTR
         out = b"".join(EVENT.pack(events, interest.data) for interest, events in found)

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/ipc.h>
 #include <sys/mount.h>
@@ -730,6 +731,116 @@ static void test_overlay_mount(void) {
     CHECK(umount2("/tmp/ovltest", 0) == 0);
 }
 
+static void test_containerd_primitives(void) {
+    /* 1. 0600 host-backed directory remains traversable for guest root while
+     * reporting 0600, and long Unix socket paths (> macOS 103-byte limit) bind
+     * and connect cleanly. */
+    const char *sdir = "/hosttmp/ctd_s";
+    const char *sockpath = "/hosttmp/ctd_s/20c8ac441baab23916408cb53a8b59613228ac3af8f6241e7b296893070bebfa";
+    unlink(sockpath);
+    rmdir(sdir);
+    CHECK(mkdir(sdir, 0600) == 0);
+    struct stat st;
+    CHECK(stat(sdir, &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600);
+
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(srv >= 0);
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    strcpy(sun.sun_path, sockpath);
+    CHECK(bind(srv, (struct sockaddr *)&sun, sizeof(sun)) == 0);
+    CHECK(listen(srv, 4) == 0);
+    int cli = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(cli >= 0);
+    CHECK(connect(cli, (struct sockaddr *)&sun, sizeof(sun)) == 0);
+    int acc = accept(srv, NULL, NULL);
+    CHECK(acc >= 0);
+    CHECK(write(cli, "ok", 2) == 2);
+    char sbuf[4] = {0};
+    CHECK(read(acc, sbuf, 2) == 2 && memcmp(sbuf, "ok", 2) == 0);
+    close(acc);
+    close(cli);
+    close(srv);
+    CHECK(unlink(sockpath) == 0);
+    CHECK(rmdir(sdir) == 0);
+
+    /* 2. Cgroup v2 controller files in child cgroups (runc/containerd). */
+    CHECK(mkdir("/tmp/ctd_cg", 0755) == 0);
+    CHECK(mount("cgroup2", "/tmp/ctd_cg", "cgroup2", 0, NULL) == 0);
+    CHECK(mkdir("/tmp/ctd_cg/ctdtest", 0755) == 0);
+    write_text("/tmp/ctd_cg/ctdtest/cpu.weight", "100\n");
+    write_text("/tmp/ctd_cg/ctdtest/pids.max", "max\n");
+    expect_text("/tmp/ctd_cg/ctdtest/cpu.weight", "100\n");
+    CHECK(rmdir("/tmp/ctd_cg/ctdtest") == 0);
+    CHECK(umount2("/tmp/ctd_cg", 0) == 0);
+    CHECK(rmdir("/tmp/ctd_cg") == 0);
+
+    /* 3. O_PATH on a named FIFO must not open a host read end, must reopen
+     * via /proc/self/fd, and EPOLLET|EPOLLIN|EPOLLOUT must wake on FIFO EOF. */
+    const char *fifo = "/hosttmp/ctd_fifo";
+    unlink(fifo);
+    CHECK(mkfifo(fifo, 0600) == 0);
+    int pfd = open(fifo, O_PATH | O_CLOEXEC);
+    CHECK(pfd >= 0);
+    errno = 0;
+    CHECK(open(fifo, O_WRONLY | O_NONBLOCK) == -1 && errno == ENXIO);
+
+    int rfd = open(fifo, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    CHECK(rfd >= 0);
+    char fdpath[64];
+    snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", pfd);
+    int wfd = open(fdpath, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    CHECK(wfd >= 0);
+    close(pfd);
+
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    CHECK(ep >= 0);
+    struct epoll_event ev;
+    ev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+    ev.data.fd = rfd;
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, rfd, &ev) == 0);
+    CHECK(write(wfd, "0", 1) == 1);
+    char b = 0;
+    CHECK(read(rfd, &b, 1) == 1 && b == '0');
+    errno = 0;
+    CHECK(read(rfd, &b, 1) == -1 && errno == EAGAIN);
+    /* Drain any initial EPOLLOUT so only the writer-close EOF wakes epoll_wait. */
+    struct epoll_event out;
+    (void)epoll_wait(ep, &out, 1, 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        close(rfd);
+        close(ep);
+        usleep(30000);
+        close(wfd);
+        _exit(0);
+    }
+    close(wfd);
+    int n = epoll_wait(ep, &out, 1, 2000);
+    CHECK(n == 1 && (out.events & (EPOLLHUP | EPOLLIN)));
+    CHECK(read(rfd, &b, 1) == 0);
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(ep);
+    close(rfd);
+    CHECK(unlink(fifo) == 0);
+
+    /* 4. Reopening an O_PATH fd on /proc/self/stat via /proc/thread-self/fd. */
+    int spath = open("/proc/self/stat", O_PATH | O_CLOEXEC);
+    CHECK(spath >= 0);
+    snprintf(fdpath, sizeof(fdpath), "/proc/thread-self/fd/%d", spath);
+    int sread = open(fdpath, O_RDONLY | O_CLOEXEC);
+    CHECK(sread >= 0);
+    char statbuf[128];
+    ssize_t sn = read(sread, statbuf, sizeof(statbuf) - 1);
+    CHECK(sn > 0);
+    close(sread);
+    close(spath);
+}
+
 int main(void) {
     test_uts_and_setns();
     test_ipc_ns();
@@ -741,6 +852,7 @@ int main(void) {
     test_pid_ns();
     test_oci_runtime_primitives();
     test_overlay_mount();
+    test_containerd_primitives();
     puts("namespace checks passed");
     return 0;
 }

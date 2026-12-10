@@ -410,6 +410,8 @@ def limits(group):
 def fd_target(description, mount_gen=None):
     """(what readlink shows, guest path to follow or None)."""
     if description.path is not None:
+        if description.virtual is not None:
+            return description.path, description.path
         if description.path.endswith(" (deleted)"):
             return description.path, None
         deleted = False

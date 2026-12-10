@@ -464,7 +464,7 @@ def poll_now(items):
         # whereas select() reports it readable. Check idle named FIFOs.
         fifo_check = []
         for host, indexes in wanted.items():
-            if host < 1024 and all(revents[i] == 0 for i in indexes):
+            if host < 1024 and all(not (revents[i] & (select.POLLIN | POLLHUP)) for i in indexes):
                 desc = items[indexes[0]][0]
                 if desc.path is not None and (desc.flags & O_ACCMODE) != O_WRONLY:
                     try:
@@ -495,6 +495,7 @@ def wait_ready(call, items, milliseconds, now=False):
         if now or any(revents) or remaining == 0:
             return revents
         poller, host_events, watch_list = select.poll(), {}, []
+        has_fifo = False
         for description, events in items:
             if description.anon:
                 if hasattr(description.anon, "collect_watches"):
@@ -503,10 +504,17 @@ def wait_ready(call, items, milliseconds, now=False):
                     watch_list.append(description)
             elif not description.closed and description.host >= 0:
                 host_events[description.host] = host_events.get(description.host, 0) | events | POLLERR | POLLHUP
+                if not has_fifo and description.path is not None and (description.flags & O_ACCMODE) != O_WRONLY:
+                    try:
+                        if stat.S_ISFIFO(os.fstat(description.host).st_mode):
+                            has_fifo = True
+                    except OSError:
+                        pass
         for host_fd, events in host_events.items():
             poller.register(host_fd, events)
         changed = lambda: any(poll_now(watched))
-        if block(call, poller, remaining, watch_list, changed) is None:
+        slice_ms = remaining if not has_fifo else (10 if remaining is None else min(remaining, 10))
+        if block(call, poller, slice_ms, watch_list, changed) is None:
             return None
 
 
@@ -646,11 +654,26 @@ class Calls:
                     if source.anon is not None:
                         description = Description(-1, status, source.path, source.directory,
                                                   virtual=source.virtual, anon=source.anon)
+                    elif isinstance(source.image_file, linux_fs.HostPathHandle):
+                        if flags & O_PATH:
+                            description = Description(-1, status, source.path, source.directory,
+                                                      virtual=source.virtual,
+                                                      image_file=source.image_file.dup_handle())
+                        else:
+                            reopened = source.image_file.reopen(flags)
+                            if reopened < 0:
+                                return reopened
+                            description = Description(reopened, status, source.path, source.directory,
+                                                      virtual=source.virtual)
                     elif source.image_file is not None:
                         description = Description(-1, status, source.path, source.directory,
                                                   virtual=source.virtual, image_file=source.image_file.dup_handle())
                     else:
-                        if (source.flags & O_PATH) and not (flags & O_PATH) and source.host >= 0:
+                        if source.virtual is not None and source.virtual.kind == "file":
+                            content = source.virtual.content()
+                            description = Description(snapshot(content), status, source.path, False,
+                                                      virtual=source.virtual)
+                        elif (source.flags & O_PATH) and not (flags & O_PATH) and source.host >= 0:
                             host_path = fcntl.fcntl(source.host, 50, b"\0" * 1024).split(b"\0", 1)[0]
                             reopened = os.open(host_path, linux_fs._host_open_flags(flags))
                             description = Description(reopened, status, source.path, source.directory,
@@ -1027,8 +1050,7 @@ class Calls:
             st = os.fstat(description.host)
         except OSError as error:
             return -linux_errno(error)
-        owner = linux_fs.get_owner_fd(description.host)
-        return linux_fs.with_owner(st, *owner) if owner is not None else st
+        return linux_fs.apply_host_stat(st, fd=description.host)
 
     def stat_fd(self, fd):
         with described(self.files, fd) as description:
@@ -1705,7 +1727,10 @@ class Calls:
                     return -EOPNOTSUPP
                 return self.fs.chmod(parts, mode & 0o7777)
             try:
-                os.fchmod(description.host, mode & 0o7777)
+                is_dir = stat.S_ISDIR(os.fstat(description.host).st_mode)
+                os.fchmod(description.host, linux_fs.host_dir_mode(mode) if is_dir else (mode & 0o7777))
+                if is_dir:
+                    linux_fs.set_dir_mode_fd(description.host, mode & 0o7777)
             except OSError as error:
                 return -linux_errno(error)
         return 0

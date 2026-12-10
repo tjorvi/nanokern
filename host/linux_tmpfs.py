@@ -909,7 +909,7 @@ class Cgroup2FS(TmpFS):
     """Minimal synthetic cgroup v2 filesystem for container runtimes."""
 
     CONTROL_FILES = {
-        "cgroup.controllers": b"",
+        "cgroup.controllers": b"cpu io memory pids\n",
         "cgroup.subtree_control": b"",
         "cgroup.procs": b"",
         "cgroup.threads": b"",
@@ -920,6 +920,24 @@ class Cgroup2FS(TmpFS):
         "cgroup.kill": b"",
         "cgroup.max.depth": b"max\n",
         "cgroup.max.descendants": b"max\n",
+        "cpu.weight": b"100\n",
+        "cpu.weight.nice": b"0\n",
+        "cpu.max": b"max 100000\n",
+        "cpu.stat": b"usage_usec 0\nuser_usec 0\nsystem_usec 0\n",
+        "memory.current": b"0\n",
+        "memory.min": b"0\n",
+        "memory.low": b"0\n",
+        "memory.high": b"max\n",
+        "memory.max": b"max\n",
+        "memory.swap.current": b"0\n",
+        "memory.swap.max": b"max\n",
+        "memory.events": b"low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
+        "memory.stat": b"anon 0\nfile 0\n",
+        "pids.current": b"0\n",
+        "pids.max": b"max\n",
+        "io.weight": b"default 100\n",
+        "io.max": b"",
+        "io.stat": b"",
     }
 
     def __init__(self, read_only=False):

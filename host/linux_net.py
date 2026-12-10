@@ -6,6 +6,7 @@ nonblocking, as pipes are, so a wait can be interrupted (see
 linux_files.Calls.transfer)."""
 import array
 import collections
+import contextlib
 import ctypes
 import hashlib
 import os
@@ -528,6 +529,26 @@ def read_address(calls, address, length):
     return -EFAULT if raw is None else raw
 
 
+@contextlib.contextmanager
+def short_unix_path(netns, path):
+    """Yields a host path fitting macOS's sun_path limit. When a real host
+    socket path exceeds HOST_UNIX_PATH_MAX, temporarily symlinks its parent
+    directory inside netns's short /tmp directory."""
+    if not isinstance(path, str) or len(os.fsencode(path)) <= HOST_UNIX_PATH_MAX:
+        yield path
+        return
+    parent, base = os.path.split(path)
+    link = os.path.join(netns.ensure_abstract_dir(), secrets.token_hex(3))
+    os.symlink(parent, link)
+    try:
+        yield os.path.join(link, base)
+    finally:
+        try:
+            os.unlink(link)
+        except OSError:
+            pass
+
+
 def unix_target(calls, net, raw, binding):
     """(host path, abstract name or None) for a Linux sockaddr_un, or a negative errno."""
     path = raw[2:UNIX_PATH_MAX + 2]
@@ -547,7 +568,9 @@ def unix_target(calls, net, raw, binding):
     if isinstance(host, int):
         return host
     if len(os.fsencode(host)) > HOST_UNIX_PATH_MAX:
-        return -ENAMETOOLONG
+        short_len = len(os.fsencode(net.netns.ensure_abstract_dir())) + 8 + len(os.fsencode(os.path.basename(host)))
+        if short_len > HOST_UNIX_PATH_MAX:
+            return -ENAMETOOLONG
     return host, None
 
 
@@ -769,7 +792,8 @@ def bind(calls, fd, address, length):
         try:
             if abstract is not None:
                 return bind_abstract(description, net, abstract, where)
-            on_socket(description.host, lambda s: s.bind(where))
+            with short_unix_path(net.netns, where) as target_path:
+                on_socket(description.host, lambda s: s.bind(target_path))
         except OSError as error:
             return failed(error)
         if net.domain == AF_UNIX:
@@ -886,7 +910,8 @@ def connect(calls, fd, address, length):
                     queue.append(cred)
                     queued = True
         try:
-            on_socket(description.host, lambda s: s.connect(where))
+            with short_unix_path(netns, where) as target_path:
+                on_socket(description.host, lambda s: s.connect(target_path))
         except BlockingIOError:
             if net.domain == AF_UNIX:
                 with netns.unix_peers_lock:
@@ -990,8 +1015,9 @@ def send(calls, fd, pieces, flags, address=0, address_length=0, rights=()):
         host_flags = host_send_flags(flags)
 
         def operation():
-            return on_socket(description.host, lambda s: s.sendmsg([data], ancillary, host_flags, where)
-                             if where is not None or ancillary else s.send(data, host_flags))
+            with short_unix_path(net.netns, where) as target_path:
+                return on_socket(description.host, lambda s: s.sendmsg([data], ancillary, host_flags, target_path)
+                                 if target_path is not None or ancillary else s.send(data, host_flags))
         try:
             result = calls.transfer(description, select.POLLOUT, operation, flags & MSG_DONTWAIT)
         finally:

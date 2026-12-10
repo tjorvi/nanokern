@@ -76,6 +76,8 @@ def _host_open_flags(flags):
 
 OWNER_XATTR = b"user.nano.owner"
 OWNER_PACK = struct.Struct("<II")
+MODE_XATTR = b"user.nano.mode"
+MODE_PACK = struct.Struct("<I")
 XATTR_NOFOLLOW = 0x0001
 NO_OWNER = 0xFFFFFFFF
 _libc = ctypes.CDLL(None, use_errno=True)
@@ -83,26 +85,85 @@ _libc.getxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ct
 _libc.getxattr.restype = ctypes.c_ssize_t
 _libc.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
 _libc.setxattr.restype = ctypes.c_int
+_libc.removexattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+_libc.removexattr.restype = ctypes.c_int
 _libc.fgetxattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
 _libc.fgetxattr.restype = ctypes.c_ssize_t
 _libc.fsetxattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
 _libc.fsetxattr.restype = ctypes.c_int
+_libc.fremovexattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+_libc.fremovexattr.restype = ctypes.c_int
 
 
 class StatWithOwner:
-    __slots__ = ("_st", "guest_uid", "guest_gid")
+    __slots__ = ("_st", "guest_uid", "guest_gid", "_mode")
 
-    def __init__(self, st, uid, gid):
+    def __init__(self, st, uid, gid, mode=None):
         self._st = st
         self.guest_uid = uid
         self.guest_gid = gid
+        self._mode = mode
+
+    @property
+    def st_mode(self):
+        if self._mode is not None:
+            return (self._st.st_mode & ~0o7777) | self._mode
+        return self._st.st_mode
 
     def __getattr__(self, name):
         return getattr(self._st, name)
 
 
-def with_owner(st, uid, gid):
-    return StatWithOwner(st, uid, gid)
+def with_owner(st, uid, gid, mode=None):
+    return StatWithOwner(st, uid, gid, mode=mode)
+
+
+def get_mode_path(path):
+    buf = ctypes.create_string_buffer(4)
+    n = _libc.getxattr(os.fsencode(path), MODE_XATTR, buf, 4, 0, XATTR_NOFOLLOW)
+    return MODE_PACK.unpack(buf.raw)[0] if n == 4 else None
+
+
+def get_mode_fd(fd):
+    buf = ctypes.create_string_buffer(4)
+    n = _libc.fgetxattr(fd, MODE_XATTR, buf, 4, 0, 0)
+    return MODE_PACK.unpack(buf.raw)[0] if n == 4 else None
+
+
+def host_dir_mode(mode):
+    """Host macOS directories must remain owner-rwx (0700) so the non-root
+    service can traverse and bind sockets inside guest-root 0600 dirs."""
+    return (mode & 0o7777) | 0o700
+
+
+def set_dir_mode_path(path, mode):
+    raw = os.fsencode(path)
+    mode = mode & 0o7777
+    if (mode & 0o700) != 0o700:
+        data = MODE_PACK.pack(mode)
+        _libc.setxattr(raw, MODE_XATTR, data, 4, 0, XATTR_NOFOLLOW)
+    else:
+        _libc.removexattr(raw, MODE_XATTR, XATTR_NOFOLLOW)
+
+
+def set_dir_mode_fd(fd, mode):
+    mode = mode & 0o7777
+    if (mode & 0o700) != 0o700:
+        data = MODE_PACK.pack(mode)
+        _libc.fsetxattr(fd, MODE_XATTR, data, 4, 0, 0)
+    else:
+        _libc.fremovexattr(fd, MODE_XATTR, 0)
+
+
+def apply_host_stat(st, path=None, fd=None):
+    owner = get_owner_path(path) if path is not None else get_owner_fd(fd)
+    mode = None
+    if stat.S_ISDIR(st.st_mode):
+        mode = get_mode_path(path) if path is not None else get_mode_fd(fd)
+    if owner is None and mode is None:
+        return st
+    uid, gid = owner if owner is not None else (0, 0)
+    return StatWithOwner(st, uid, gid, mode=mode)
 
 
 def get_owner_path(path):
@@ -259,6 +320,28 @@ class DirHandle:
         return DirHandle(self.table, self.parts, self.backed_fs, self.backed_rel, self.generation)
 
 
+class HostPathHandle:
+    """O_PATH handle to a host-backed FIFO without opening a real host read end."""
+
+    def __init__(self, host_path):
+        self.host_path = host_path
+
+    def stat(self):
+        try:
+            return apply_host_stat(os.lstat(self.host_path), path=self.host_path)
+        except OSError as error:
+            return -linux_errno(error)
+
+    def dup_handle(self):
+        return HostPathHandle(self.host_path)
+
+    def reopen(self, flags):
+        try:
+            return os.open(self.host_path, _host_open_flags(flags))
+        except OSError as error:
+            return -linux_errno(error)
+
+
 class FS:
     """Base interface for composable guest filesystems."""
 
@@ -364,8 +447,7 @@ class HostFS(FS):
             st = os.lstat(path)
         except OSError:
             return None
-        owner = get_owner_path(path)
-        return with_owner(st, *owner) if owner is not None else st
+        return apply_host_stat(st, path=path)
 
     def readlink(self, parts):
         if not parts:
@@ -407,6 +489,8 @@ class HostFS(FS):
                 return -ENOTDIR
             if st is not None and stat.S_ISLNK(st.st_mode) and (flags & O_PATH):
                 return (None, False)
+            if st is not None and stat.S_ISFIFO(st.st_mode) and (flags & O_PATH):
+                return (HostPathHandle(self._path(parts)), False)
             if st is None and (must_dir or (flags & O_DIRECTORY)):
                 return -EISDIR if (flags & O_CREAT) and not (flags & O_PATH) else -ENOENT
             if flags & O_PATH:
@@ -529,7 +613,9 @@ class HostFS(FS):
         try:
             parent = self._open_parent(parts[:-1])
             try:
-                os.mkdir(parts[-1], mode, dir_fd=parent)
+                os.mkdir(parts[-1], host_dir_mode(mode), dir_fd=parent)
+                if (mode & 0o700) != 0o700:
+                    set_dir_mode_path(self._path(parts), mode)
                 return 0
             finally:
                 os.close(parent)
@@ -639,11 +725,16 @@ class HostFS(FS):
             return -EROFS
         try:
             if not parts:
-                os.chmod(self.root, mode)
+                os.chmod(self.root, host_dir_mode(mode))
+                set_dir_mode_path(self.root, mode)
                 return 0
+            path = self._path(parts)
+            is_dir = stat.S_ISDIR(os.lstat(path).st_mode)
             parent = self._open_parent(parts[:-1])
             try:
-                os.chmod(parts[-1], mode, dir_fd=parent)
+                os.chmod(parts[-1], host_dir_mode(mode) if is_dir else mode, dir_fd=parent)
+                if is_dir:
+                    set_dir_mode_path(path, mode)
                 return 0
             finally:
                 os.close(parent)
@@ -970,8 +1061,7 @@ class OverlayFS(FS):
         upath = self.upper_path(parts)
         try:
             st = os.lstat(upath)
-            owner = get_owner_path(upath)
-            return "upper", (with_owner(st, *owner) if owner is not None else st)
+            return "upper", apply_host_stat(st, path=upath)
         except OSError:
             pass
         if self._is_hidden(parts):
@@ -1158,12 +1248,15 @@ class OverlayFS(FS):
         if must_dir or (flags & O_DIRECTORY):
             return -ENOTDIR
         if source == "upper":
+            upath = self.upper_path(parts)
+            if stat.S_ISFIFO(info.st_mode) and (flags & O_PATH):
+                return (HostPathHandle(upath), False)
             try:
                 if flags & O_PATH:
                     host_flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
                 else:
                     host_flags = _host_open_flags(flags)
-                fd = os.open(self.upper_path(parts), host_flags, mode)
+                fd = os.open(upath, host_flags, mode)
                 return (fd, False)
             except OSError as error:
                 return -linux_errno(error)
@@ -1270,7 +1363,9 @@ class OverlayFS(FS):
             had_whiteout = os.path.lexists(self._whiteout_path(parts[:-1], parts[-1]))
             self._clear_whiteout(parts)
             upath = self.upper_path(parts)
-            os.mkdir(upath, mode)
+            os.mkdir(upath, host_dir_mode(mode))
+            if (mode & 0o700) != 0o700:
+                set_dir_mode_path(upath, mode)
             if had_whiteout and self.lower.lstat(parts) is not None:
                 fd = os.open(self._opaque_path(parts), os.O_CREAT | os.O_WRONLY, 0o644)
                 os.close(fd)
@@ -1456,7 +1551,10 @@ class OverlayFS(FS):
         if isinstance(upath, int):
             return upath
         try:
-            os.chmod(upath, mode)
+            is_dir = stat.S_ISDIR(os.lstat(upath).st_mode)
+            os.chmod(upath, host_dir_mode(mode) if is_dir else mode)
+            if is_dir:
+                set_dir_mode_path(upath, mode)
             return 0
         except OSError as error:
             return -linux_errno(error)
@@ -2365,7 +2463,12 @@ class MountTable:
         _, base_fs, rel = self.resolve(list(src_mp))
         if base_fs is None:
             return -ENOENT
-        src_fs = base_fs if not rel else SubtreeFS(base_fs, rel)
+        if self._fallback_resolv_conf(list(src_mp), base_fs, rel, base_fs.lstat(rel)):
+            real = os.path.realpath(HOST_RESOLV_CONF)
+            parent, base = os.path.split(real)
+            src_fs = SubtreeFS(HostFS(parent, read_only=True), [base])
+        else:
+            src_fs = base_fs if not rel else SubtreeFS(base_fs, rel)
         if read_only and not isinstance(src_fs, ReadOnlyFS):
             src_fs = ReadOnlyFS(src_fs)
         # Snapshot submounts before modifying self.mounts (in case target == source).
