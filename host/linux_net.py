@@ -37,8 +37,8 @@ HOST_TYPES = {SOCK_STREAM: socket.SOCK_STREAM, SOCK_DGRAM: socket.SOCK_DGRAM, SO
 SOCK_NONBLOCK, SOCK_CLOEXEC = O_NONBLOCK, O_CLOEXEC
 IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IPPROTO_IPV6 = 0, 6, 17, 41
 NETLINK_ROUTE = 0
-NLMSG_ERROR, NLMSG_DONE, NLM_F_MULTI = 2, 3, 2
-RTM_NEWLINK, RTM_GETLINK, RTM_NEWADDR, RTM_GETADDR = 16, 18, 20, 22
+NLMSG_ERROR, NLMSG_DONE, NLM_F_MULTI, NLM_F_DUMP = 2, 3, 2, 0x300
+RTM_NEWLINK, RTM_GETLINK, RTM_SETLINK, RTM_NEWADDR, RTM_GETADDR = 16, 18, 19, 20, 22
 RTM_NEWROUTE, RTM_GETROUTE = 24, 26
 RTA_DST, RTA_OIF, RTA_PREFSRC = 1, 4, 7
 RT_TABLE_MAIN, RTPROT_KERNEL, RTN_UNICAST = 254, 2, 1
@@ -265,24 +265,53 @@ class Netlink:
         pad = (4 - length % 4) % 4
         return NLMSGHDR.pack(length, kind, flags, seq, pid) + body + bytes(pad)
 
+    @staticmethod
+    def _parse_nlas(buf, offset):
+        attrs = {}
+        while offset + 4 <= len(buf):
+            nla_len, nla_type = struct.unpack_from("<HH", buf, offset)
+            if nla_len < 4 or offset + nla_len > len(buf):
+                break
+            attrs[nla_type & 0x3FFF] = buf[offset + 4:offset + nla_len]
+            offset += (nla_len + 3) & ~3
+        return attrs
+
     def handle_request(self, data, default_pid, description):
         if len(data) < NLMSGHDR.size:
             return -EINVAL
-        _, kind, _, seq, pid = NLMSGHDR.unpack_from(data, 0)
+        _, kind, req_flags, seq, pid = NLMSGHDR.unpack_from(data, 0)
         reply_pid = self.pid or pid or default_pid
         replies = []
         extra_ifaces = () if (self.netns and self.netns.loopback_only) else host_interfaces()
         if kind == RTM_GETLINK:
-            body = IFINFOMSG.pack(AF_UNSPEC, ARPHRD_LOOPBACK, 1, IFF_UP | IFF_LOOPBACK | IFF_RUNNING, 0)
-            body += self._nla(IFLA_IFNAME, b"lo\0")
-            body += self._nla(IFLA_MTU, struct.pack("<I", 65536))
-            replies.append(self._msg(RTM_NEWLINK, NLM_F_MULTI, seq, reply_pid, body))
+            links = [(1, b"lo", ARPHRD_LOOPBACK, IFF_UP | IFF_LOOPBACK | IFF_RUNNING, 65536)]
             for index, name, _ in extra_ifaces:
-                flags = IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST
-                body = IFINFOMSG.pack(AF_UNSPEC, ARPHRD_ETHER, index, flags, 0)
-                body += self._nla(IFLA_IFNAME, name + b"\0") + self._nla(IFLA_MTU, struct.pack("<I", 1500))
-                replies.append(self._msg(RTM_NEWLINK, NLM_F_MULTI, seq, reply_pid, body))
-            replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
+                links.append((index, name, ARPHRD_ETHER, IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST, 1500))
+            is_dump = bool(req_flags & NLM_F_DUMP)
+            if not is_dump:
+                req_idx = 0
+                req_name = None
+                if len(data) >= NLMSGHDR.size + IFINFOMSG.size:
+                    _, _, req_idx, _, _ = IFINFOMSG.unpack_from(data, NLMSGHDR.size)
+                    attrs = self._parse_nlas(data, NLMSGHDR.size + IFINFOMSG.size)
+                    if IFLA_IFNAME in attrs:
+                        req_name = attrs[IFLA_IFNAME].rstrip(b"\0")
+                matched = [lk for lk in links
+                           if (req_idx and lk[0] == req_idx) or (req_name is not None and lk[1] == req_name)]
+                if not matched:
+                    err_body = struct.pack("<i", -19) + data[:NLMSGHDR.size]  # -ENODEV
+                    replies.append(self._msg(NLMSG_ERROR, 0, seq, reply_pid, err_body))
+                else:
+                    index, name, arphrd, lflags, mtu = matched[0]
+                    body = IFINFOMSG.pack(AF_UNSPEC, arphrd, index, lflags, 0)
+                    body += self._nla(IFLA_IFNAME, name + b"\0") + self._nla(IFLA_MTU, struct.pack("<I", mtu))
+                    replies.append(self._msg(RTM_NEWLINK, 0, seq, reply_pid, body))
+            else:
+                for index, name, arphrd, lflags, mtu in links:
+                    body = IFINFOMSG.pack(AF_UNSPEC, arphrd, index, lflags, 0)
+                    body += self._nla(IFLA_IFNAME, name + b"\0") + self._nla(IFLA_MTU, struct.pack("<I", mtu))
+                    replies.append(self._msg(RTM_NEWLINK, NLM_F_MULTI, seq, reply_pid, body))
+                replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
         elif kind == RTM_GETADDR:
             family = data[NLMSGHDR.size] if len(data) > NLMSGHDR.size else AF_UNSPEC
             if family in (AF_UNSPEC, AF_INET):
@@ -341,7 +370,7 @@ class Netlink:
                         body += self._nla(RTA_DST, address) + self._nla(RTA_OIF, struct.pack("<I", index))
                         replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
             replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
-        elif kind in (RTM_NEWLINK, RTM_NEWADDR):
+        elif kind in (RTM_NEWLINK, RTM_SETLINK, RTM_NEWADDR):
             # Bringing up / configuring loopback in a new network namespace
             # succeeds as a no-op since lo is already up with 127.0.0.1 and ::1.
             replies.append(self._msg(NLMSG_ERROR, 0, seq, reply_pid,

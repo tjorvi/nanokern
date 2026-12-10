@@ -2313,6 +2313,41 @@ class StorageRegistry:
                 pass
 
 
+class NsFileFS(FS):
+    """Single-file filesystem representing a bind-mounted /proc/<pid>/ns/<kind>."""
+    NSFS_MAGIC = 0x6E736673
+
+    def __init__(self, ns_handle):
+        self.kind = ns_handle.kind
+        self.ns = ns_handle.ns
+        self.read_only = True
+
+    def lstat(self, parts):
+        if parts:
+            return None
+        return linux_ns.NsHandle(self.kind, self.ns).stat()
+
+    def open(self, parts, flags, mode, must_dir):
+        if parts:
+            return -ENOENT
+        if must_dir or (flags & O_DIRECTORY):
+            return -ENOTDIR
+        return (linux_ns.NsHandle(self.kind, self.ns), False)
+
+    def access(self, parts, mode, must_dir):
+        if parts:
+            return -ENOENT
+        if must_dir:
+            return -ENOTDIR
+        return -EROFS if (mode & os.W_OK) else 0
+
+    def statfs(self, parts):
+        return type("NsStatVFS", (), {
+            "f_type": self.NSFS_MAGIC, "f_frsize": 4096,
+            "f_blocks": 0, "f_bfree": 0, "f_bavail": 0, "f_files": 0, "f_ffree": 0,
+        })()
+
+
 class MountTable:
     """Routes guest paths to mounted FS instances via longest-prefix matching.
 
@@ -2327,6 +2362,7 @@ class MountTable:
         self._owns_registry = (registry is None) if owns_registry is None else owns_registry
         self.mounts = {}  # tuple[str, ...] -> FS
         self._under = {}  # tuple[str, ...] -> underlying FS directly beneath this mountpoint
+        self.proc_mounts = {("proc",)}
         self.old_root = None
         self._stacked_old_root = False
         self._detached_old_root = False
@@ -2337,11 +2373,18 @@ class MountTable:
         copy = MountTable(registry=self.registry, owns_registry=False)
         copy.mounts = dict(self.mounts)
         copy._under = dict(self._under)
+        copy.proc_mounts = set(self.proc_mounts)
         copy.old_root = self.old_root
         copy._stacked_old_root = self._stacked_old_root
         copy._detached_old_root = self._detached_old_root
         copy.generation = self.generation
         return copy
+
+    def has_proc(self):
+        return ("proc",) in self.proc_mounts
+
+    def mount_proc(self, target_parts):
+        self.proc_mounts.add(tuple(target_parts))
 
     def close(self):
         self.mounts.clear()
@@ -2423,11 +2466,18 @@ class MountTable:
         if self.old_root == mp:
             self.old_root = None
         children = [other for other in self.mounts if len(other) > len(mp) and other[:len(mp)] == mp]
+        proc_matches = [pm for pm in self.proc_mounts if len(pm) >= len(mp) and pm[:len(mp)] == mp]
         if mp not in self.mounts:
-            if detach and children:
+            if mp in self.proc_mounts:
+                for pm in proc_matches:
+                    self.proc_mounts.discard(pm)
+                return 0
+            if detach and (children or proc_matches):
                 for child in children:
                     self.mounts.pop(child, None)
                     self._under.pop(child, None)
+                for pm in proc_matches:
+                    self.proc_mounts.discard(pm)
                 return 0
             return -EINVAL if self.lstat(list(mp)) is not None else -ENOENT
         if children and not detach:
@@ -2437,6 +2487,8 @@ class MountTable:
         for child in children:
             self.mounts.pop(child, None)
             self._under.pop(child, None)
+        for pm in proc_matches:
+            self.proc_mounts.discard(pm)
         return 0
 
     def remount(self, target, read_only):
@@ -2502,6 +2554,14 @@ class MountTable:
                 self.mounts.pop(mp)
                 self._under.pop(mp, None)
         self.mounts.update(moved)
+        moved_proc = set()
+        for pm in list(self.proc_mounts):
+            if pm[:len(src_mp)] == src_mp:
+                self.proc_mounts.discard(pm)
+                moved_proc.add(tgt_mp + pm[len(src_mp):])
+            elif pm[:len(tgt_mp)] == tgt_mp:
+                self.proc_mounts.discard(pm)
+        self.proc_mounts.update(moved_proc)
         return 0
 
     def pivot_root(self, new_root_parts, put_old_parts):
@@ -2530,6 +2590,8 @@ class MountTable:
                         new_under[dst] = old_under[mp]
             self.mounts = new_mounts
             self._under = new_under
+            self.proc_mounts = {pm[len(new_mp):] for pm in self.proc_mounts
+                                if len(pm) >= len(new_mp) and pm[:len(new_mp)] == new_mp}
             self.old_root = None
             self._stacked_old_root = True
             self._detached_old_root = False
@@ -2545,6 +2607,10 @@ class MountTable:
                 new_under[dst] = old_under[mp]
         self.mounts = new_mounts
         self._under = new_under
+        self.proc_mounts = {
+            pm[len(new_mp):] if len(pm) >= len(new_mp) and pm[:len(new_mp)] == new_mp else put_old_rel + pm
+            for pm in self.proc_mounts
+        }
         self.old_root = put_old_rel
         self._stacked_old_root = False
         self.generation += 1
@@ -2677,7 +2743,7 @@ class MountTable:
             if name not in entries:
                 entries[name] = (self._synthetic_dir_stat(list(parts) + [name]).st_ino, 4)
 
-        if not parts:
+        if not parts and self.has_proc():
             entries.setdefault("proc", (linux_proc.lookup(["proc"]).ino(), 4))
         elif parts == ["dev"]:
             entries.setdefault("ptmx", (0xD002, 2))

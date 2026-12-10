@@ -1018,6 +1018,7 @@ class Thread:
     def __init__(self, tid, group, mask=0, name=b""):
         self.tid, self.group = tid, group
         self.ns = group.ns
+        self.files = group.files
         self.signals = Signals(group.actions, mask)
         self.clear_child_tid = 0
         self.name = name  # prctl's PR_SET_NAME; exec sets the program's name.
@@ -1803,15 +1804,22 @@ def unshare_call(thread, flags):
     if flags & ~allowed:
         return -EINVAL
     ns_flags = flags & CLONE_NS_SUPPORTED
+    group = thread.group
+    if (flags & (CLONE_FS | CLONE_NEWNS)) and not ns_flags:
+        with records_lock:
+            if len(members(group)) > 1 and thread.files is group.files:
+                thread.files = thread.files.detach_fs()
+        return 0
     if not ns_flags:
         return 0
     new_user = bool(ns_flags & CLONE_NEWUSER)
     if (ns_flags & ~CLONE_NEWUSER) and not new_user and not has_sys_admin(thread):
         return -EPERM
-    group = thread.group
     with records_lock:
         if new_user and len(members(group)) > 1:
             return -EINVAL
+        if (flags & (CLONE_FS | CLONE_NEWNS)) and len(members(group)) > 1 and thread.files is group.files:
+            thread.files = thread.files.detach_fs()
         new_ns = thread.ns.clone(
             new_mnt=bool(ns_flags & CLONE_NEWNS),
             new_net=bool(ns_flags & CLONE_NEWNET),
@@ -1960,7 +1968,8 @@ def execve(call, thread):
     """Replaces the caller's program. If a non-leader thread calls execve,
     it takes over the thread group leader's PID, as on Linux."""
     group = thread.group
-    path = linux_files.Calls(call, group.files, ns=thread.ns).path(call.args[0])
+    files = thread.files
+    path = linux_files.Calls(call, files, ns=thread.ns).path(call.args[0])
     if isinstance(path, int):
         return path
     argv = linux_exec.strings(memory, call.root, call.args[1])
@@ -1969,8 +1978,8 @@ def execve(call, thread):
     envp = linux_exec.strings(memory, call.root, call.args[2])
     if isinstance(envp, int):
         return envp
-    program = linux_exec.prepare(group.files.cwd, os.fsencode(path), argv, envp,
-                                 mounts=thread.ns.mnt, chroot=group.files.chroot)
+    program = linux_exec.prepare(files.cwd, os.fsencode(path), argv, envp,
+                                 mounts=thread.ns.mnt, chroot=files.chroot)
     if isinstance(program, int):
         return program
     return _finish_execve(call, thread, os.fsencode(path), program)
@@ -1984,7 +1993,8 @@ def execveat(call, thread):
     AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW = 0x1000, 0x100
     if flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW):
         return -EINVAL
-    calls = linux_files.Calls(call, group.files, ns=thread.ns)
+    files = thread.files
+    calls = linux_files.Calls(call, files, ns=thread.ns)
     path = calls.path(call.args[1])
     if isinstance(path, int):
         return path
@@ -1996,13 +2006,13 @@ def execveat(call, thread):
         return envp
     exe_desc = None
     if path == "" and (flags & AT_EMPTY_PATH):
-        with linux_files.described(group.files, dirfd) as description:
+        with linux_files.described(files, dirfd) as description:
             if description is None:
                 return -EBADF
             name = os.fsencode(description.path or f"/dev/fd/{dirfd}")
             program = linux_exec.prepare_description(
-                group.files.cwd, description, name, argv, envp,
-                mounts=thread.ns.mnt, chroot=group.files.chroot,
+                files.cwd, description, name, argv, envp,
+                mounts=thread.ns.mnt, chroot=files.chroot,
             )
             if not isinstance(program, int):
                 exe_desc = description.get()
@@ -2010,9 +2020,9 @@ def execveat(call, thread):
         if path == "":
             return -ENOENT
         if path.startswith("/") or dirfd == linux_files.AT_FDCWD:
-            base_cwd = group.files.cwd
+            base_cwd = files.cwd
         else:
-            with linux_files.described(group.files, dirfd) as description:
+            with linux_files.described(files, dirfd) as description:
                 if description is None:
                     return -EBADF
                 if not description.directory:
@@ -2021,7 +2031,7 @@ def execveat(call, thread):
         name = os.fsencode(path)
         program = linux_exec.prepare(
             base_cwd, name, argv, envp,
-            mounts=thread.ns.mnt, chroot=group.files.chroot,
+            mounts=thread.ns.mnt, chroot=files.chroot,
             follow=not (flags & AT_SYMLINK_NOFOLLOW),
         )
     if isinstance(program, int):
@@ -3344,7 +3354,7 @@ def dispatch(call):
                 s = thread.signals
                 s.saved_mask, s.mask = s.mask, struct.unpack("<Q", data)[0] & ~UNBLOCKABLE
         reload = linux_shared.before(call, thread.group.files)
-        result = module.handle(call, thread.group.files, ns=thread.ns)
+        result = module.handle(call, thread.files, ns=thread.ns)
         if reload:
             linux_shared.after(reload)
         flags_at = SEND_FLAGS.get(number)
@@ -3438,19 +3448,19 @@ def dispatch(call):
     if number == 39:  # umount2(target, flags)
         if not has_sys_admin(thread):
             return -EPERM
-        return linux_files.Calls(call, thread.group.files, ns=thread.ns).umount2(args[0], args[1])
+        return linux_files.Calls(call, thread.files, ns=thread.ns).umount2(args[0], args[1])
     if number == 40:  # mount(source, target, fstype, flags, data)
         if not has_sys_admin(thread):
             return -EPERM
-        return linux_files.Calls(call, thread.group.files, ns=thread.ns).mount(*args[:5])
+        return linux_files.Calls(call, thread.files, ns=thread.ns).mount(*args[:5])
     if number == 41:  # pivot_root(new_root, put_old)
         if not has_sys_admin(thread):
             return -EPERM
-        return linux_files.Calls(call, thread.group.files, ns=thread.ns).pivot_root(args[0], args[1])
+        return linux_files.Calls(call, thread.files, ns=thread.ns).pivot_root(args[0], args[1])
     if number == 51:  # chroot(path)
         if not has_sys_admin(thread):
             return -EPERM
-        return linux_files.Calls(call, thread.group.files, ns=thread.ns).chroot(args[0])
+        return linux_files.Calls(call, thread.files, ns=thread.ns).chroot(args[0])
     if number == 97:  # unshare(flags)
         return unshare_call(thread, args[0])
     if number == 268:  # setns(fd, nstype)

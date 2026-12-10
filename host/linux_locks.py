@@ -209,7 +209,7 @@ def fcntl(calls, description, command, argument):
         end = start + length if length else END
     if start < 0:
         return -EINVAL
-    owner, kind = (description, OFD) if ofd else (calls.files, POSIX)
+    owner, kind = (description, OFD) if ofd else (getattr(calls.files, "_owner", calls.files), POSIX)
     if command in (F_GETLK, F_OFD_GETLK):
         if type_ == F_UNLCK:
             return -EINVAL
@@ -260,6 +260,7 @@ def flock(calls, description, operation):
 
 def closed(files, description):
     """A process closed a descriptor: its POSIX locks on the file go."""
+    files = getattr(files, "_owner", files)
     if id(files) not in owners:
         return
     try:

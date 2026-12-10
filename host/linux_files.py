@@ -24,6 +24,7 @@ import time
 
 import linux_fs
 import linux_locks
+import linux_ns
 import linux_proc
 import linux_shared
 import linux_tmpfs
@@ -215,9 +216,21 @@ class Files:
     def __init__(self, standard):
         self.lock = threading.Lock()
         self.table = {fd: [description.get(), False] for fd, description in enumerate(standard)}
+        self._owner = self
         self.cwd = "/"
         self.chroot = ()
         self.umask = 0o022
+
+    def detach_fs(self):
+        """Returns a view sharing lock and fd table with independent cwd/chroot/umask."""
+        view = Files.__new__(Files)
+        view.lock = self.lock
+        view.table = self.table
+        view._owner = self._owner
+        view.cwd = self.cwd
+        view.chroot = self.chroot
+        view.umask = self.umask
+        return view
 
     def chroot_path(self):
         return "/" + "/".join(self.chroot)
@@ -338,7 +351,7 @@ def walk(base, path, follow, mounts=None, chroot=()):
             return -ENAMETOOLONG
         last = all(p in ("", ".") for p in pending)
         candidate = parts + [name]
-        if linux_proc.inside(candidate):
+        if linux_proc.inside(candidate, table):
             node = linux_proc.lookup(candidate) if not last or follow or must_dir else None
             if node is not None and node.kind == "link":
                 if node.path is None:
@@ -604,7 +617,7 @@ class Calls:
         parts, must_dir = found
         if tty and tty.handles(parts, self.fs):
             return tty.open_path(self, parts, flags, must_dir)
-        if linux_proc.inside(parts):
+        if linux_proc.inside(parts, self.fs):
             return self.open_proc(parts, flags, must_dir)
         status, cloexec = flags & STATUS_FLAGS, bool(flags & O_CLOEXEC)
         dev = device(parts, self.fs)
@@ -625,6 +638,8 @@ class Calls:
                                       image_file=linux_fs.DirHandle(self.fs, parts))
         elif isinstance(handle, int):
             description = Description(handle, status, guest_path(parts), False)
+        elif isinstance(handle, linux_ns.NsHandle):
+            description = Description(-1, status, guest_path(parts), False, anon=handle)
         else:
             description = Description(-1, status, guest_path(parts), False, image_file=handle)
         description.mount_readonly = self.fs.is_readonly(parts)
@@ -1016,7 +1031,7 @@ class Calls:
             parts, must_dir = found
             if tty and tty.handles(parts, self.fs):
                 return tty.stat_path(parts, must_dir, self.fs)
-            if linux_proc.inside(parts):
+            if linux_proc.inside(parts, self.fs):
                 node = self.proc_node(parts, must_dir, follow)
                 if isinstance(node, Description):
                     return self.description_stat(node)
@@ -1130,7 +1145,7 @@ class Calls:
                 return info
             permitted = 5 if stat.S_ISDIR(info.st_mode) else 6
             return -EACCES if mode & ~permitted else 0
-        if linux_proc.inside(parts):
+        if linux_proc.inside(parts, self.fs):
             node = self.proc_node(parts, must_dir, not flags & AT_SYMLINK_NOFOLLOW)
             if isinstance(node, int):
                 return node
@@ -1162,7 +1177,7 @@ class Calls:
                     target = os.fsencode(description.virtual.target)
                 elif description.path:
                     parts = [p for p in description.path.split("/") if p]
-                    if linux_proc.inside(parts):
+                    if linux_proc.inside(parts, self.fs):
                         node = linux_proc.lookup(parts)
                         if node is None or node.kind != "link":
                             return -EINVAL
@@ -1179,7 +1194,7 @@ class Calls:
         found = self.resolve(dirfd, address, False)
         if isinstance(found, int):
             return found
-        if linux_proc.inside(found[0]):
+        if linux_proc.inside(found[0], self.fs):
             node = linux_proc.lookup(found[0])
             if node is None:
                 return -ENOENT
@@ -1214,7 +1229,7 @@ class Calls:
         found = self.resolve(AT_FDCWD, address, True)
         if isinstance(found, int):
             return found
-        if linux_proc.inside(found[0]):
+        if linux_proc.inside(found[0], self.fs):
             node = self.proc_node(found[0], True, True)
             if isinstance(node, Description):
                 return -ENOTDIR
@@ -1241,7 +1256,7 @@ class Calls:
         return 0
 
     def _check_dir(self, parts):
-        if linux_proc.inside(parts):
+        if linux_proc.inside(parts, self.fs):
             node = self.proc_node(parts, True, True)
             if isinstance(node, Description):
                 return -ENOTDIR
@@ -1291,6 +1306,14 @@ class Calls:
             if isinstance(src_found, int):
                 return src_found
             src_parts, _ = src_found
+            if linux_proc.inside(src_parts, self.fs):
+                node = linux_proc.lookup(src_parts)
+                if node is None or getattr(node, "ns_handle", None) is None:
+                    return -ENOENT
+                if self.fs.lstat(target_parts) is None:
+                    return -ENOENT
+                self.fs.mount(target_parts, linux_fs.NsFileFS(node.ns_handle))
+                return 0
             if device(src_parts, self.fs) or (tty is not None and tty.handles(src_parts, self.fs)):
                 if self.fs.lstat(target_parts) is None:
                     return -ENOENT
@@ -1318,6 +1341,7 @@ class Calls:
         if isinstance(fstype, int):
             return fstype
         if fstype == "proc":
+            self.fs.mount_proc(target_parts)
             return 0
         if fstype == "sysfs":
             sysfs = linux_tmpfs.TmpFS(max_bytes=16 << 20, read_only=False, magic=linux_tmpfs.SYSFS_MAGIC)
@@ -1454,6 +1478,8 @@ class Calls:
         work_sub = self._resolve_dir_fs(work_path)
         if isinstance(work_sub, int):
             return work_sub
+        if not work_sub.read_only:
+            work_sub.mkdir(["work"], 0o000)
         upper_sub = self._resolve_dir_fs(upper_path)
         if isinstance(upper_sub, int):
             return upper_sub
@@ -1472,7 +1498,7 @@ class Calls:
         if isinstance(found, int):
             return found
         parts, _ = found
-        if parts == ["proc"] or parts == ["dev", "pts"]:
+        if parts == ["dev", "pts"]:
             return 0
         return self.fs.umount(parts, detach=bool(flags & MNT_DETACH))
 
@@ -1509,7 +1535,7 @@ class Calls:
             return found
         if not found[0]:
             return -EEXIST
-        if linux_proc.inside(found[0]) and len(found[0]) > 1:
+        if linux_proc.inside(found[0], self.fs) and len(found[0]) > 1:
             return -EEXIST if linux_proc.lookup(found[0]) is not None else -EACCES
         if device(found[0]):
             return -EPERM
@@ -1533,7 +1559,7 @@ class Calls:
             return found
         if not found[0]:
             return -EEXIST
-        if linux_proc.inside(found[0]) and len(found[0]) > 1:
+        if linux_proc.inside(found[0], self.fs) and len(found[0]) > 1:
             return -EEXIST if linux_proc.lookup(found[0]) is not None else -EACCES
         if device(found[0]):
             return -EPERM
@@ -1571,7 +1597,7 @@ class Calls:
             return -EPERM
         if not target[0]:
             return -EEXIST
-        if linux_proc.inside(source[0]) or linux_proc.inside(target[0]):
+        if linux_proc.inside(source[0], self.fs) or linux_proc.inside(target[0], self.fs):
             return -EACCES
         if device(source[0]) or device(target[0]):
             return -EPERM
@@ -1593,7 +1619,7 @@ class Calls:
         if not found[0] or found[1]:
             return -EEXIST if not found[0] else -ENOENT
         permissions = mode & 0o7777 & ~self.files.umask
-        if linux_proc.inside(found[0]):
+        if linux_proc.inside(found[0], self.fs):
             return -EEXIST if linux_proc.lookup(found[0]) is not None else -EACCES
         if device(found[0]):
             return -EPERM
@@ -1619,7 +1645,7 @@ class Calls:
             return -EBUSY
         if must_dir and not flags & AT_REMOVEDIR:
             return -EISDIR
-        if linux_proc.inside(parts):
+        if linux_proc.inside(parts, self.fs):
             return -EACCES
         if device(parts):
             return -EPERM
@@ -1640,7 +1666,7 @@ class Calls:
             return target
         if not source[0] or not target[0]:
             return -EBUSY
-        if linux_proc.inside(source[0]) or linux_proc.inside(target[0]):
+        if linux_proc.inside(source[0], self.fs) or linux_proc.inside(target[0], self.fs):
             return -EACCES
         if device(source[0]) or device(target[0]):
             return -EPERM
@@ -1749,7 +1775,7 @@ class Calls:
         if tty and tty.handles(found[0]):
             info = tty.stat_path(found[0], found[1])
             return info if isinstance(info, int) else 0
-        if linux_proc.inside(found[0]):
+        if linux_proc.inside(found[0], self.fs):
             return -EACCES
         if device(found[0]):
             return -EPERM
@@ -1789,7 +1815,7 @@ class Calls:
         if tty and tty.handles(found[0]):
             info = tty.stat_path(found[0], found[1])
             return info if isinstance(info, int) else 0
-        if linux_proc.inside(found[0]):
+        if linux_proc.inside(found[0], self.fs):
             return -EACCES
         if device(found[0]):
             return 0
@@ -1834,7 +1860,7 @@ class Calls:
             found = self.resolve(dirfd, address, not flags & AT_SYMLINK_NOFOLLOW)
             if isinstance(found, int):
                 return found
-            if linux_proc.inside(found[0]):
+            if linux_proc.inside(found[0], self.fs):
                 return -EACCES
             if device(found[0]):
                 return -EPERM
@@ -2224,7 +2250,7 @@ class Calls:
             if isinstance(info, int):
                 return info
             return self.put_statfs(buffer, "devpts" if parts[:2] == ["dev", "pts"] else None)
-        if linux_proc.inside(parts):
+        if linux_proc.inside(parts, self.fs):
             node = self.proc_node(parts, must_dir, True)
             if isinstance(node, int):
                 return node

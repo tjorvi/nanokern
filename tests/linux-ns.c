@@ -841,6 +841,126 @@ static void test_containerd_primitives(void) {
     close(spath);
 }
 
+static void test_dockerd_primitives(void) {
+    /* 1. /proc/self/oom_score_adj accepts NUL-terminated write (runc nsexec). */
+    int oomfd = open("/proc/self/oom_score_adj", O_RDWR | O_CLOEXEC);
+    CHECK(oomfd >= 0);
+    CHECK(write(oomfd, "0\0", 2) == 2);
+    close(oomfd);
+
+    /* 2. /proc/stat softirq line has 11 fields (BuildKit telemetry parser). */
+    char statbuf[2048];
+    read_file("/proc/stat", statbuf, sizeof(statbuf));
+    char *si = strstr(statbuf, "softirq ");
+    CHECK(si != NULL);
+    unsigned long s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10;
+    CHECK(sscanf(si, "softirq %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu",
+                 &s0, &s1, &s2, &s3, &s4, &s5, &s6, &s7, &s8, &s9, &s10) == 11);
+
+    /* 3. overlay mount creates workdir/work subdirectory (dockerd overlay2). */
+    CHECK(mkdir("/tmp/dk_ovl", 0755) == 0);
+    CHECK(mkdir("/tmp/dk_ovl/low", 0755) == 0);
+    CHECK(mkdir("/tmp/dk_ovl/up", 0755) == 0);
+    CHECK(mkdir("/tmp/dk_ovl/work", 0755) == 0);
+    CHECK(mkdir("/tmp/dk_ovl/merged", 0755) == 0);
+    CHECK(mount("overlay", "/tmp/dk_ovl/merged", "overlay", 0,
+                "lowerdir=/tmp/dk_ovl/low,upperdir=/tmp/dk_ovl/up,workdir=/tmp/dk_ovl/work") == 0);
+    struct stat wst;
+    CHECK(lstat("/tmp/dk_ovl/work/work", &wst) == 0 && S_ISDIR(wst.st_mode));
+    CHECK(lchown("/tmp/dk_ovl/work/work", 0, 0) == 0);
+    CHECK(umount2("/tmp/dk_ovl/merged", 0) == 0);
+
+    /* 4. Bind-mounting /proc/self/task/<tid>/ns/net and setns() on the bind target. */
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        CHECK(unshare(CLONE_NEWNS | CLONE_NEWNET) == 0);
+        int f = open("/tmp/dk_netns", O_CREAT | O_RDWR, 0644);
+        CHECK(f >= 0);
+        close(f);
+        char nspath[64];
+        snprintf(nspath, sizeof(nspath), "/proc/self/task/%ld/ns/net", (long)syscall(SYS_gettid));
+        CHECK(mount(nspath, "/tmp/dk_netns", "", MS_BIND, "") == 0);
+        struct statfs sfs;
+        CHECK(statfs("/tmp/dk_netns", &sfs) == 0 && (unsigned long)sfs.f_type == 0x6e736673UL);
+        int nsfd = open("/tmp/dk_netns", O_RDONLY | O_CLOEXEC);
+        CHECK(nsfd >= 0);
+        CHECK(setns(nsfd, CLONE_NEWNET) == 0);
+        close(nsfd);
+        CHECK(umount2("/tmp/dk_netns", 0) == 0);
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* 5. After pivot_root without mounting proc, /proc is a normal directory (dockerd untar). */
+    pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        CHECK(unshare(CLONE_NEWNS | CLONE_FS) == 0);
+        CHECK(mkdir("/tmp/dk_root", 0755) == 0);
+        CHECK(mount("/tmp/dk_root", "/tmp/dk_root", "", MS_BIND, "") == 0);
+        CHECK(chdir("/tmp/dk_root") == 0);
+        CHECK(syscall(SYS_pivot_root, ".", ".") == 0);
+        CHECK(umount2(".", MNT_DETACH) == 0);
+        CHECK(mkdir("/proc", 0755) == 0);
+        CHECK(lchown("/proc", 0, 0) == 0);
+        _exit(0);
+    }
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* 6. Netlink RTM_GETLINK without NLM_F_DUMP returns a single link by name or -ENODEV. */
+    int nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0);
+    CHECK(nl >= 0);
+    struct {
+        unsigned int nlmsg_len;
+        unsigned short nlmsg_type;
+        unsigned short nlmsg_flags;
+        unsigned int nlmsg_seq;
+        unsigned int nlmsg_pid;
+        unsigned char ifi_family;
+        unsigned char pad;
+        unsigned short ifi_type;
+        int ifi_index;
+        unsigned int ifi_flags;
+        unsigned int ifi_change;
+        unsigned short rta_len;
+        unsigned short rta_type;
+        char name[4];
+    } req;
+    memset(&req, 0, sizeof(req));
+    req.nlmsg_len = sizeof(req);
+    req.nlmsg_type = 18; /* RTM_GETLINK */
+    req.nlmsg_flags = 1; /* NLM_F_REQUEST (no NLM_F_DUMP) */
+    req.nlmsg_seq = 1;
+    req.rta_len = 7;     /* 4 + "lo\0" */
+    req.rta_type = 3;    /* IFLA_IFNAME */
+    memcpy(req.name, "lo\0", 3);
+    CHECK(send(nl, &req, sizeof(req), 0) == (ssize_t)sizeof(req));
+    unsigned char resp[1024];
+    ssize_t rn = recv(nl, resp, sizeof(resp), 0);
+    CHECK(rn >= 16);
+    unsigned int rlen;
+    unsigned short rtype, rflags;
+    memcpy(&rlen, resp, 4);
+    memcpy(&rtype, resp + 4, 2);
+    memcpy(&rflags, resp + 6, 2);
+    CHECK(rtype == 16 /* RTM_NEWLINK */ && !(rflags & 2 /* NLM_F_MULTI */));
+    CHECK((ssize_t)rlen == rn);
+
+    /* Query nonexistent link -> NLMSG_ERROR with -ENODEV. */
+    req.nlmsg_seq = 2;
+    memcpy(req.name, "zz\0", 3);
+    CHECK(send(nl, &req, sizeof(req), 0) == (ssize_t)sizeof(req));
+    rn = recv(nl, resp, sizeof(resp), 0);
+    CHECK(rn >= 20);
+    memcpy(&rtype, resp + 4, 2);
+    int nlerr = 0;
+    memcpy(&nlerr, resp + 16, 4);
+    CHECK(rtype == 2 /* NLMSG_ERROR */ && nlerr == -ENODEV);
+    close(nl);
+}
+
 int main(void) {
     test_uts_and_setns();
     test_ipc_ns();
@@ -853,6 +973,7 @@ int main(void) {
     test_oci_runtime_primitives();
     test_overlay_mount();
     test_containerd_primitives();
+    test_dockerd_primitives();
     puts("namespace checks passed");
     return 0;
 }

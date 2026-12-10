@@ -535,7 +535,7 @@ class ProcWritableFile:
 def oom_score_adj_node(group):
     def write_oom(data):
         try:
-            val = int(data.decode("ascii").strip())
+            val = int(data.split(b"\0", 1)[0].decode("ascii").strip())
         except (UnicodeDecodeError, ValueError):
             return -22
         if not -1000 <= val <= 1000:
@@ -595,9 +595,15 @@ def setgroups_node(group):
     )
 
 
-def ns_link(group, kind):
+def ns_link(group, kind, tid=None):
     def make(parts):
-        ns_obj = getattr(group.ns, kind, None) if group.ns is not None else None
+        ns_proxy = group.ns
+        if tid is not None:
+            with service.records_lock:
+                thread = service.threads.get(tid)
+                if thread is not None and thread.ns is not None:
+                    ns_proxy = thread.ns
+        ns_obj = getattr(ns_proxy, kind, None) if ns_proxy is not None else None
         if ns_obj is None:
             return None
         handle = linux_ns.NsHandle(kind, ns_obj)
@@ -610,6 +616,8 @@ def _mount_type_and_source(mp, fs_obj):
     cls_name = raw_fs.__class__.__name__
     if cls_name == "VfsOverlayFS":
         return "overlay", "overlay"
+    if cls_name == "NsFileFS":
+        return "nsfs", "nsfs"
     if isinstance(raw_fs, linux_tmpfs.Cgroup2FS):
         return "cgroup2", "cgroup2"
     if isinstance(raw_fs, linux_tmpfs.TmpFS):
@@ -677,7 +685,7 @@ def thread_files(group, tid):
             "exe": (lambda parts: Node(parts, LINK, target=group.exe, path=None, description=group.exe_desc)) if group.exe_desc is not None else link(group.exe),
             "cwd": link(group.files.cwd), "root": link(group.files.chroot_path()),
             "ns": lambda parts: Node(parts, DIR, children=lambda: {
-                kind: ns_link(group, kind)
+                kind: ns_link(group, kind, tid)
                 for kind in ("mnt", "uts", "ipc", "net", "user", "pid", "pid_for_children", "cgroup")}),
             "fd": lambda parts: Node(parts, DIR, children=lambda: {
                 str(fd): fd_link(group, fd) for fd in sorted(descriptors(group))}),
@@ -733,7 +741,7 @@ def system_stat():
     with service.records_lock:
         last = max(service.threads, default=0)
     return (f"cpu  {cpu}\ncpu0 {cpu}\nintr 0\nctxt 0\nbtime {int(BOOT_WALL)}\n"
-            f"processes {last}\nprocs_running 1\nprocs_blocked 0\nsoftirq 0\n")
+            f"processes {last}\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n")
 
 
 def cpuinfo():
@@ -935,8 +943,12 @@ class Children(dict):
         return found if found is not None else self.extra(name) or default
 
 
-def inside(parts):
-    return bool(parts) and parts[0] == "proc"
+def inside(parts, mounts=None):
+    if not parts or parts[0] != "proc":
+        return False
+    if mounts is not None and hasattr(mounts, "has_proc"):
+        return mounts.has_proc()
+    return True
 
 
 # struct statfs for /proc: PROC_SUPER_MAGIC, ST_VALID | ST_NOSUID | ST_NODEV | ST_NOEXEC.
