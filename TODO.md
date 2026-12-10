@@ -31,7 +31,7 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 
 ## Networking
 
-- **Netlink is a snapshot.** `AF_NETLINK` (`NETLINK_ROUTE`) answers `RTM_GETLINK`, `RTM_GETADDR`, and `RTM_GETROUTE` dumps with fixed link types and MTUs, and never sends multicast change notifications.
+- **Netlink lacks multicast notifications.** `AF_NETLINK` (`NETLINK_ROUTE`) handles link/address/route creation, modification, deletion, and queries (`veth`, `bridge`, `dummy`, `IFLA_NET_NS_FD`/`PID`), but does not broadcast multicast change notifications to subscribed listeners.
 - **Missing socket calls and options.** There is no IP_PKTINFO control message, multicast membership, or IP raw/ICMP socket.
 - **Unix socket paths bind by absolute host path.** macOS's `bindat` and `connectat` are not reachable from Python, so a resolved path is used whole: it must fit in 103 bytes, and a symlink swapped into it between resolution and bind is followed. Binding through a parent descriptor, as other path calls do, would close that gap.
 - **Blocking connect** ends with `-EINTR` on any signal, where Linux restarts it under SA_RESTART.

@@ -904,6 +904,12 @@ class TmpFS:
             inodes = self._inode_count
         return TmpStatVFS(self.max_pages, free, max_inodes, max(0, max_inodes - inodes), magic=self.magic)
 
+    def unix_path(self, parts, binding=False):
+        return -EOPNOTSUPP if binding else -ENOENT
+
+    def host_root(self):
+        return None
+
 
 class Cgroup2FS(TmpFS):
     """Minimal synthetic cgroup v2 filesystem for container runtimes."""

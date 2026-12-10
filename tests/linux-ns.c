@@ -961,6 +961,366 @@ static void test_dockerd_primitives(void) {
     close(nl);
 }
 
+/* Helper to append a netlink attribute (NLA) into buf at *off. */
+static void nl_put_attr(unsigned char *buf, size_t *off, unsigned short type, const void *data, size_t len) {
+    unsigned short nla_len = (unsigned short)(4 + len);
+    memcpy(buf + *off, &nla_len, 2);
+    memcpy(buf + *off + 2, &type, 2);
+    if (len) memcpy(buf + *off + 4, data, len);
+    *off += (nla_len + 3) & ~3UL;
+}
+
+static int nl_send_ack(int nl, unsigned char *buf, size_t len) {
+    unsigned int total = (unsigned int)len;
+    memcpy(buf, &total, 4);
+    if (send(nl, buf, len, 0) != (ssize_t)len) return -1;
+    unsigned char resp[256];
+    ssize_t rn = recv(nl, resp, sizeof(resp), 0);
+    if (rn < 20) return -1;
+    unsigned short rtype = 0;
+    int err = 0;
+    memcpy(&rtype, resp + 4, 2);
+    memcpy(&err, resp + 16, 4);
+    return (rtype == 2) ? err : -1;
+}
+
+static int nl_ifindex(int nl, const char *name) {
+    unsigned char buf[128];
+    memset(buf, 0, sizeof(buf));
+    unsigned short type = 18 /* RTM_GETLINK */, flags = 1 /* NLM_F_REQUEST */;
+    memcpy(buf + 4, &type, 2);
+    memcpy(buf + 6, &flags, 2);
+    size_t off = 16 + 16; /* nlmsghdr + ifinfomsg */
+    nl_put_attr(buf, &off, 3 /* IFLA_IFNAME */, name, strlen(name) + 1);
+    unsigned int total = (unsigned int)off;
+    memcpy(buf, &total, 4);
+    CHECK(send(nl, buf, off, 0) == (ssize_t)off);
+    unsigned char resp[512];
+    ssize_t rn = recv(nl, resp, sizeof(resp), 0);
+    CHECK(rn >= 32);
+    unsigned short rtype = 0;
+    memcpy(&rtype, resp + 4, 2);
+    if (rtype != 16 /* RTM_NEWLINK */) return -1;
+    int idx = 0;
+    memcpy(&idx, resp + 20, 4);
+    return idx;
+}
+
+static void nl_create_bridge(int nl, const char *name) {
+    unsigned char buf[256];
+    memset(buf, 0, sizeof(buf));
+    unsigned short type = 16 /* RTM_NEWLINK */, flags = 0x0605 /* REQUEST|ACK|EXCL|CREATE */;
+    memcpy(buf + 4, &type, 2);
+    memcpy(buf + 6, &flags, 2);
+    unsigned int ifi_flags = IFF_UP;
+    memcpy(buf + 24, &ifi_flags, 4);
+    size_t off = 32;
+    nl_put_attr(buf, &off, 3 /* IFLA_IFNAME */, name, strlen(name) + 1);
+    unsigned char linfo[32];
+    size_t loff = 0;
+    nl_put_attr(linfo, &loff, 1 /* IFLA_INFO_KIND */, "bridge", 7);
+    nl_put_attr(buf, &off, 18 | 0x8000 /* IFLA_LINKINFO */, linfo, loff);
+    CHECK(nl_send_ack(nl, buf, off) == 0);
+}
+
+static void nl_create_veth(int nl, const char *name, const char *peer_name, int peer_ns_pid) {
+    unsigned char buf[512];
+    memset(buf, 0, sizeof(buf));
+    unsigned short type = 16 /* RTM_NEWLINK */, flags = 0x0605 /* REQUEST|ACK|EXCL|CREATE */;
+    memcpy(buf + 4, &type, 2);
+    memcpy(buf + 6, &flags, 2);
+    size_t off = 32;
+    nl_put_attr(buf, &off, 3 /* IFLA_IFNAME */, name, strlen(name) + 1);
+
+    /* VETH_INFO_PEER = ifinfomsg (16B) + IFLA_IFNAME (+ optional IFLA_NET_NS_PID) */
+    unsigned char pbuf[128];
+    memset(pbuf, 0, sizeof(pbuf));
+    size_t poff = 16;
+    nl_put_attr(pbuf, &poff, 3 /* IFLA_IFNAME */, peer_name, strlen(peer_name) + 1);
+    if (peer_ns_pid > 0) {
+        nl_put_attr(pbuf, &poff, 19 /* IFLA_NET_NS_PID */, &peer_ns_pid, 4);
+    }
+    unsigned char idata[160];
+    size_t ioff = 0;
+    nl_put_attr(idata, &ioff, 1 | 0x8000 /* VETH_INFO_PEER */, pbuf, poff);
+
+    unsigned char linfo[200];
+    size_t loff = 0;
+    nl_put_attr(linfo, &loff, 1 /* IFLA_INFO_KIND */, "veth", 5);
+    nl_put_attr(linfo, &loff, 2 | 0x8000 /* IFLA_INFO_DATA */, idata, ioff);
+    nl_put_attr(buf, &off, 18 | 0x8000 /* IFLA_LINKINFO */, linfo, loff);
+    CHECK(nl_send_ack(nl, buf, off) == 0);
+}
+
+static void nl_set_link(int nl, int idx, const char *new_name, int up, int master_idx) {
+    unsigned char buf[256];
+    memset(buf, 0, sizeof(buf));
+    unsigned short type = 16 /* RTM_NEWLINK */, flags = 0x0005 /* REQUEST|ACK */;
+    memcpy(buf + 4, &type, 2);
+    memcpy(buf + 6, &flags, 2);
+    memcpy(buf + 20, &idx, 4);
+    if (up) {
+        unsigned int f = IFF_UP, ch = IFF_UP;
+        memcpy(buf + 24, &f, 4);
+        memcpy(buf + 28, &ch, 4);
+    }
+    size_t off = 32;
+    if (new_name) nl_put_attr(buf, &off, 3 /* IFLA_IFNAME */, new_name, strlen(new_name) + 1);
+    if (master_idx > 0) nl_put_attr(buf, &off, 10 /* IFLA_MASTER */, &master_idx, 4);
+    CHECK(nl_send_ack(nl, buf, off) == 0);
+}
+
+static void nl_add_addr4(int nl, int idx, const char *ip, unsigned char prefix) {
+    unsigned char buf[128];
+    memset(buf, 0, sizeof(buf));
+    unsigned short type = 20 /* RTM_NEWADDR */, flags = 0x0605;
+    memcpy(buf + 4, &type, 2);
+    memcpy(buf + 6, &flags, 2);
+    buf[16] = AF_INET;
+    buf[17] = prefix;
+    memcpy(buf + 20, &idx, 4);
+    size_t off = 24;
+    struct in_addr a;
+    CHECK(inet_pton(AF_INET, ip, &a) == 1);
+    nl_put_attr(buf, &off, 2 /* IFA_LOCAL */, &a, 4);
+    nl_put_attr(buf, &off, 1 /* IFA_ADDRESS */, &a, 4);
+    CHECK(nl_send_ack(nl, buf, off) == 0);
+}
+
+static void nl_add_default_gw4(int nl, int oif, const char *gw) {
+    unsigned char buf[128];
+    memset(buf, 0, sizeof(buf));
+    unsigned short type = 24 /* RTM_NEWROUTE */, flags = 0x0605;
+    memcpy(buf + 4, &type, 2);
+    memcpy(buf + 6, &flags, 2);
+    buf[16] = AF_INET;
+    buf[20] = 254; /* RT_TABLE_MAIN */
+    buf[21] = 3;   /* RTPROT_BOOT */
+    buf[22] = 0;   /* RT_SCOPE_UNIVERSE */
+    buf[23] = 1;   /* RTN_UNICAST */
+    size_t off = 28;
+    struct in_addr g;
+    CHECK(inet_pton(AF_INET, gw, &g) == 1);
+    nl_put_attr(buf, &off, 5 /* RTA_GATEWAY */, &g, 4);
+    nl_put_attr(buf, &off, 4 /* RTA_OIF */, &oif, 4);
+    CHECK(nl_send_ack(nl, buf, off) == 0);
+}
+
+static void nl_del_link(int nl, int idx) {
+    unsigned char buf[64];
+    memset(buf, 0, sizeof(buf));
+    unsigned short type = 17 /* RTM_DELLINK */, flags = 0x0005;
+    memcpy(buf + 4, &type, 2);
+    memcpy(buf + 6, &flags, 2);
+    memcpy(buf + 20, &idx, 4);
+    CHECK(nl_send_ack(nl, buf, 32) == 0);
+}
+
+static void test_virtual_networking(void) {
+    /* 1. Writable /proc/sys/net/ipv4/ip_forward. */
+    int sfd = open("/proc/sys/net/ipv4/ip_forward", O_RDWR);
+    CHECK(sfd >= 0);
+    CHECK(write(sfd, "1\n", 2) == 2);
+    close(sfd);
+
+    /* 2. Create bridge br0 = 10.99.0.1/24 in root netns. */
+    int nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0);
+    CHECK(nl >= 0);
+    nl_create_bridge(nl, "br0");
+    int br_idx = nl_ifindex(nl, "br0");
+    CHECK(br_idx > 1);
+    nl_add_addr4(nl, br_idx, "10.99.0.1", 24);
+
+    /* Pipes for synchronizing parent, container A, and container B. */
+    int a_ready[2], a_go[2], a_listening[2];
+    int b_ready[2], b_go[2];
+    CHECK(pipe(a_ready) == 0 && pipe(a_go) == 0 && pipe(a_listening) == 0);
+    CHECK(pipe(b_ready) == 0 && pipe(b_go) == 0);
+
+    /* Container A: 10.99.0.2/24, TCP server on 0.0.0.0:18080, UDP server on 10.99.0.2:19090. */
+    pid_t pid_a = fork();
+    CHECK(pid_a >= 0);
+    if (pid_a == 0) {
+        close(nl);
+        CHECK(unshare(CLONE_NEWNET) == 0);
+        char c = 'R';
+        CHECK(write(a_ready[1], &c, 1) == 1);
+        CHECK(read(a_go[0], &c, 1) == 1);
+
+        int cnl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0);
+        CHECK(cnl >= 0);
+        int eidx = nl_ifindex(cnl, "eth0");
+        CHECK(eidx > 1);
+        nl_set_link(cnl, eidx, NULL, 1, 0);
+        nl_add_addr4(cnl, eidx, "10.99.0.2", 24);
+        nl_add_default_gw4(cnl, eidx, "10.99.0.1");
+        close(cnl);
+
+        int tfd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(tfd >= 0);
+        struct sockaddr_in sa = {0};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(18080);
+        sa.sin_addr.s_addr = INADDR_ANY;
+        CHECK(bind(tfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+        CHECK(listen(tfd, 8) == 0);
+
+        int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+        CHECK(ufd >= 0);
+        struct sockaddr_in ua = {0};
+        ua.sin_family = AF_INET;
+        ua.sin_port = htons(19090);
+        CHECK(inet_pton(AF_INET, "10.99.0.2", &ua.sin_addr) == 1);
+        CHECK(bind(ufd, (struct sockaddr *)&ua, sizeof(ua)) == 0);
+
+        CHECK(write(a_listening[1], "L", 1) == 1);
+
+        /* Accept 2 TCP connections (one from B = 10.99.0.3, one from root = 10.99.0.1). */
+        for (int i = 0; i < 2; i++) {
+            struct sockaddr_in peer = {0};
+            socklen_t plen = sizeof(peer);
+            int cfd = accept(tfd, (struct sockaddr *)&peer, &plen);
+            CHECK(cfd >= 0);
+            char ipbuf[32];
+            CHECK(inet_ntop(AF_INET, &peer.sin_addr, ipbuf, sizeof(ipbuf)) != NULL);
+            CHECK(strcmp(ipbuf, "10.99.0.3") == 0 || strcmp(ipbuf, "10.99.0.1") == 0);
+            char msg[32] = {0};
+            ssize_t n = read(cfd, msg, sizeof(msg) - 1);
+            CHECK(n > 0);
+            CHECK(write(cfd, msg, (size_t)n) == n);
+            close(cfd);
+        }
+
+        /* Receive 1 UDP datagram from B (10.99.0.3) and echo it back. */
+        char ubuf[32] = {0};
+        struct sockaddr_in upeer = {0};
+        socklen_t uplen = sizeof(upeer);
+        ssize_t un = recvfrom(ufd, ubuf, sizeof(ubuf) - 1, 0, (struct sockaddr *)&upeer, &uplen);
+        CHECK(un == 4 && memcmp(ubuf, "ping", 4) == 0);
+        char uip[32];
+        CHECK(inet_ntop(AF_INET, &upeer.sin_addr, uip, sizeof(uip)) != NULL);
+        CHECK(strcmp(uip, "10.99.0.3") == 0);
+        CHECK(sendto(ufd, "pong", 4, 0, (struct sockaddr *)&upeer, uplen) == 4);
+
+        close(tfd);
+        close(ufd);
+        _exit(0);
+    }
+
+    /* Container B: 10.99.0.3/24, also binds 0.0.0.0:18080 (isolated port space!),
+     * then connects via TCP and UDP to Container A (10.99.0.2). */
+    pid_t pid_b = fork();
+    CHECK(pid_b >= 0);
+    if (pid_b == 0) {
+        close(nl);
+        CHECK(unshare(CLONE_NEWNET) == 0);
+        char c = 'R';
+        CHECK(write(b_ready[1], &c, 1) == 1);
+        CHECK(read(b_go[0], &c, 1) == 1);
+
+        int cnl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0);
+        CHECK(cnl >= 0);
+        int eidx = nl_ifindex(cnl, "eth0");
+        CHECK(eidx > 1);
+        nl_set_link(cnl, eidx, NULL, 1, 0);
+        nl_add_addr4(cnl, eidx, "10.99.0.3", 24);
+        nl_add_default_gw4(cnl, eidx, "10.99.0.1");
+        close(cnl);
+
+        /* Verify isolated port space: B can bind 0.0.0.0:18080 while A already holds it! */
+        int own = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(own >= 0);
+        struct sockaddr_in sa = {0};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(18080);
+        sa.sin_addr.s_addr = INADDR_ANY;
+        CHECK(bind(own, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+        CHECK(listen(own, 4) == 0);
+
+        /* TCP connect to A (10.99.0.2:18080). */
+        int cfd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(cfd >= 0);
+        struct sockaddr_in dst = {0};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(18080);
+        CHECK(inet_pton(AF_INET, "10.99.0.2", &dst.sin_addr) == 1);
+        CHECK(connect(cfd, (struct sockaddr *)&dst, sizeof(dst)) == 0);
+        struct sockaddr_in got_peer = {0};
+        socklen_t gplen = sizeof(got_peer);
+        CHECK(getpeername(cfd, (struct sockaddr *)&got_peer, &gplen) == 0);
+        CHECK(got_peer.sin_addr.s_addr == dst.sin_addr.s_addr && got_peer.sin_port == dst.sin_port);
+        CHECK(write(cfd, "fromB", 5) == 5);
+        char reply[16] = {0};
+        CHECK(read(cfd, reply, 5) == 5 && memcmp(reply, "fromB", 5) == 0);
+        close(cfd);
+
+        /* UDP round-trip to A (10.99.0.2:19090). */
+        int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+        CHECK(ufd >= 0);
+        struct sockaddr_in udst = {0};
+        udst.sin_family = AF_INET;
+        udst.sin_port = htons(19090);
+        CHECK(inet_pton(AF_INET, "10.99.0.2", &udst.sin_addr) == 1);
+        CHECK(sendto(ufd, "ping", 4, 0, (struct sockaddr *)&udst, sizeof(udst)) == 4);
+        char urep[16] = {0};
+        struct sockaddr_in ufrom = {0};
+        socklen_t uflen = sizeof(ufrom);
+        CHECK(recvfrom(ufd, urep, sizeof(urep), 0, (struct sockaddr *)&ufrom, &uflen) == 4);
+        CHECK(memcmp(urep, "pong", 4) == 0);
+        CHECK(ufrom.sin_addr.s_addr == udst.sin_addr.s_addr && ufrom.sin_port == udst.sin_port);
+        close(ufd);
+        close(own);
+        _exit(0);
+    }
+
+    /* Parent: wait for A and B to unshare netns, then create & bridge veth pairs. */
+    char c;
+    CHECK(read(a_ready[0], &c, 1) == 1);
+    CHECK(read(b_ready[0], &c, 1) == 1);
+
+    nl_create_veth(nl, "vethA", "eth0", pid_a);
+    int va_idx = nl_ifindex(nl, "vethA");
+    CHECK(va_idx > 1);
+    nl_set_link(nl, va_idx, NULL, 1, br_idx);
+
+    nl_create_veth(nl, "vethB", "eth0", pid_b);
+    int vb_idx = nl_ifindex(nl, "vethB");
+    CHECK(vb_idx > 1);
+    nl_set_link(nl, vb_idx, NULL, 1, br_idx);
+
+    /* Release A first so it starts listening, then release B and also connect from root. */
+    CHECK(write(a_go[1], "G", 1) == 1);
+    CHECK(read(a_listening[0], &c, 1) == 1);
+    CHECK(write(b_go[1], "G", 1) == 1);
+
+    /* Root netns (host / docker-proxy) connects to Container A (10.99.0.2:18080). */
+    int hfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(hfd >= 0);
+    struct sockaddr_in hdst = {0};
+    hdst.sin_family = AF_INET;
+    hdst.sin_port = htons(18080);
+    CHECK(inet_pton(AF_INET, "10.99.0.2", &hdst.sin_addr) == 1);
+    CHECK(connect(hfd, (struct sockaddr *)&hdst, sizeof(hdst)) == 0);
+    CHECK(write(hfd, "fromH", 5) == 5);
+    char hrep[16] = {0};
+    CHECK(read(hfd, hrep, 5) == 5 && memcmp(hrep, "fromH", 5) == 0);
+    close(hfd);
+
+    int status = 0;
+    CHECK(waitpid(pid_a, &status, 0) == pid_a && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(waitpid(pid_b, &status, 0) == pid_b && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* Cleanup virtual links via RTM_DELLINK. */
+    nl_del_link(nl, va_idx);
+    nl_del_link(nl, vb_idx);
+    nl_del_link(nl, br_idx);
+    CHECK(nl_ifindex(nl, "br0") == -1);
+    close(nl);
+    close(a_ready[0]); close(a_ready[1]); close(a_go[0]); close(a_go[1]);
+    close(a_listening[0]); close(a_listening[1]);
+    close(b_ready[0]); close(b_ready[1]); close(b_go[0]); close(b_go[1]);
+}
+
 int main(void) {
     test_uts_and_setns();
     test_ipc_ns();
@@ -974,6 +1334,7 @@ int main(void) {
     test_overlay_mount();
     test_containerd_primitives();
     test_dockerd_primitives();
+    test_virtual_networking();
     puts("namespace checks passed");
     return 0;
 }

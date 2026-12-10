@@ -2096,6 +2096,62 @@ class Calls:
                 return -EFAULT
             return written
 
+    def splice(self, fd_in, off_in_addr, fd_out, off_out_addr, length, flags):
+        """Copies up to length bytes between two descriptors (at least one a pipe
+        on Linux; here any readable/writable pair works). Honors SPLICE_F_NONBLOCK."""
+        SPLICE_F_NONBLOCK = 2
+        count = min(length, IO_LIMIT)
+        if count == 0:
+            return 0
+        nonblock = bool(flags & SPLICE_F_NONBLOCK)
+        with described(self.files, fd_in) as source, described(self.files, fd_out) as target:
+            denied = self.readable(source) or self.writable(target)
+            if denied:
+                return denied
+            if source.anon or target.anon or source.image_file is not None or target.image_file is not None:
+                return -EINVAL
+            in_off = None
+            if off_in_addr:
+                raw = memory.read(self.root, off_in_addr, 8)
+                if raw is None:
+                    return -EFAULT
+                in_off = struct.unpack("<q", raw)[0]
+                if in_off < 0:
+                    return -EINVAL
+            out_off = None
+            if off_out_addr:
+                raw = memory.read(self.root, off_out_addr, 8)
+                if raw is None:
+                    return -EFAULT
+                out_off = struct.unpack("<q", raw)[0]
+                if out_off < 0:
+                    return -EINVAL
+            if in_off is not None:
+                try:
+                    data = os.pread(source.host, count, in_off)
+                except OSError as error:
+                    return -linux_errno(error)
+            else:
+                data = self.transfer(source, select.POLLIN, lambda: os.read(source.host, count), nonblock)
+                if isinstance(data, int):
+                    return data
+            if not data:
+                return 0
+            if out_off is not None:
+                try:
+                    written = os.pwrite(target.host, data, out_off)
+                except OSError as error:
+                    return -linux_errno(error)
+            else:
+                written = self.transfer(target, select.POLLOUT, lambda: os.write(target.host, data), nonblock)
+                if isinstance(written, int) and written < 0:
+                    return written
+            if in_off is not None and not memory.write(self.root, off_in_addr, struct.pack("<q", in_off + written)):
+                return -EFAULT
+            if out_off is not None and not memory.write(self.root, off_out_addr, struct.pack("<q", out_off + written)):
+                return -EFAULT
+            return written
+
     def poll_timeout(self, timeout):
         milliseconds = None
         if timeout:
@@ -2311,7 +2367,7 @@ SYSCALLS = {
     48: ("faccessat", 3), 49: ("chdir", 1), 50: ("fchdir", 1), 56: ("openat", 4),
     57: ("close", 1), 59: ("pipe2", 2), 61: ("getdents64", 3), 62: ("lseek", 3), 63: ("read", 3),
     64: ("write", 3), 65: ("readv", 3), 66: ("writev", 3), 67: ("pread64", 4),
-    68: ("pwrite64", 4), 69: ("preadv", 5), 70: ("pwritev", 5), 71: ("sendfile", 4), 72: ("pselect6", 6), 73: ("ppoll", 5), 78: ("readlinkat", 4), 79: ("newfstatat", 4), 80: ("fstat", 2),
+    68: ("pwrite64", 4), 69: ("preadv", 5), 70: ("pwritev", 5), 71: ("sendfile", 4), 72: ("pselect6", 6), 73: ("ppoll", 5), 76: ("splice", 6), 78: ("readlinkat", 4), 79: ("newfstatat", 4), 80: ("fstat", 2),
     52: ("fchmod", 2), 53: ("fchmodat", 3), 54: ("fchownat", 5), 55: ("fchown", 3),
     82: ("fsync", 1), 83: ("fdatasync", 1), 88: ("utimensat", 4), 223: ("fadvise64", 4), 166: ("umask", 1), 276: ("renameat2", 5),
     5: ("setxattr", 5), 6: ("setxattr", 5), 7: ("setxattr", 5), 8: ("getxattr", 4), 9: ("getxattr", 4),

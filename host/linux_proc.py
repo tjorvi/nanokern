@@ -21,6 +21,7 @@ import linux_files
 import linux_locks
 import linux_ns
 import linux_tmpfs
+import linux_vnet
 
 service = None  # The linux_service module, set when it starts serving.
 caller = threading.local()  # .call: the call this worker thread is handling.
@@ -766,8 +767,8 @@ def net_dev():
         "Inter-|   Receive                                                |  Transmit\n",
         " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
     ]
-    for _, name, _, _, _ in service.linux_net._all_interfaces(loopback_only=bool(netns and netns.loopback_only)):
-        ifname = name.decode("ascii", errors="replace")
+    for item in service.linux_net._all_interfaces(loopback_only=bool(netns and netns.loopback_only), netns=netns):
+        ifname = item[1].decode("ascii", errors="replace")
         lines.append(f"{ifname:>6}:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n")
     return "".join(lines)
 
@@ -775,14 +776,28 @@ def net_dev():
 def net_route():
     netns = _caller_netns()
     lines = ["Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"]
-    for _, name, _, mtu, v4 in service.linux_net._all_interfaces(loopback_only=bool(netns and netns.loopback_only)):
-        ifname = name.decode("ascii", errors="replace")
-        for ip4, prefix in v4:
-            ip_int = struct.unpack("!I", ip4)[0]
-            mask_int = ((0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF) if prefix else 0
-            dst_le = struct.unpack("<I", struct.pack("!I", ip_int & mask_int))[0]
+    ifaces = service.linux_net._all_interfaces(loopback_only=bool(netns and netns.loopback_only), netns=netns)
+    by_idx = {item[0]: (item[1].decode("ascii", errors="replace"), item[3]) for item in ifaces}
+    if netns is not None:
+        for r in linux_vnet.list_routes(netns, family=linux_vnet.AF_INET):
+            ifname, mtu = by_idx.get(r.oif, ("lo", 1500))
+            mask_int = ((0xFFFFFFFF << (32 - r.dst_len)) & 0xFFFFFFFF) if r.dst_len else 0
+            dst_le = struct.unpack("<I", r.dst[:4])[0]
+            gw_le = struct.unpack("<I", r.gateway[:4])[0] if r.gateway else 0
             mask_le = struct.unpack("<I", struct.pack("!I", mask_int))[0]
-            lines.append(f"{ifname}\t{dst_le:08X}\t00000000\t0001\t0\t0\t0\t{mask_le:08X}\t{mtu}\t0\t0\n")
+            flags = 0x0003 if r.gateway else 0x0001  # RTF_UP | (RTF_GATEWAY)
+            lines.append(f"{ifname}\t{dst_le:08X}\t{gw_le:08X}\t{flags:04X}\t0\t0\t{r.priority}\t{mask_le:08X}\t{mtu}\t0\t0\n")
+    if netns is None or linux_vnet.is_root_netns(netns):
+        for index, name, addrs in service.linux_net.host_interfaces():
+            ifname = name.decode("ascii", errors="replace")
+            for fam, ip4, prefix in addrs:
+                if fam != linux_vnet.AF_INET:
+                    continue
+                ip_int = struct.unpack("!I", ip4)[0]
+                mask_int = ((0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF) if prefix else 0
+                dst_le = struct.unpack("<I", struct.pack("!I", ip_int & mask_int))[0]
+                mask_le = struct.unpack("<I", struct.pack("!I", mask_int))[0]
+                lines.append(f"{ifname}\t{dst_le:08X}\t00000000\t0001\t0\t0\t0\t{mask_le:08X}\t1500\t0\t0\n")
     return "".join(lines)
 
 
@@ -870,6 +885,76 @@ def net_dir():
     })
 
 
+def _sysctl_file(key, default="0"):
+    def make(parts):
+        def read_val():
+            netns = _caller_netns()
+            val = linux_vnet.get_sysctl(netns, key) if netns is not None else None
+            return ((default if val is None else val) + "\n").encode()
+
+        def write_val(data):
+            netns = _caller_netns()
+            if netns is not None:
+                try:
+                    text_val = data.decode("ascii").strip()
+                except UnicodeDecodeError:
+                    return -22  # EINVAL
+                linux_vnet.set_sysctl(netns, key, text_val)
+            return len(data)
+        return Node(parts, WRITABLE_FILE, content=read_val, writer=write_val)
+    return make
+
+
+def _sysctl_iface_dir(prefix, ifname):
+    def make(parts):
+        fixed = {
+            "forwarding": _sysctl_file(f"{prefix}/{ifname}/forwarding", "1"),
+            "disable_ipv6": _sysctl_file(f"{prefix}/{ifname}/disable_ipv6", "0"),
+            "route_localnet": _sysctl_file(f"{prefix}/{ifname}/route_localnet", "0"),
+            "rp_filter": _sysctl_file(f"{prefix}/{ifname}/rp_filter", "0"),
+            "accept_ra": _sysctl_file(f"{prefix}/{ifname}/accept_ra", "0"),
+            "autoconf": _sysctl_file(f"{prefix}/{ifname}/autoconf", "0"),
+        }
+        return Node(parts, DIR, children=lambda: Children(fixed, lambda name: _sysctl_file(f"{prefix}/{ifname}/{name}", "0")))
+    return make
+
+
+def _sysctl_conf_dir(prefix):
+    def make(parts):
+        def get_children():
+            netns = _caller_netns()
+            names = ["all", "default", "lo"]
+            if netns is not None:
+                for lk in linux_vnet.list_links(netns):
+                    if lk.name not in names:
+                        names.append(lk.name)
+            listed = {n: _sysctl_iface_dir(prefix, n) for n in names}
+            return Children(listed, lambda n: _sysctl_iface_dir(prefix, n))
+        return Node(parts, DIR, children=get_children)
+    return make
+
+
+def _sys_net_dir():
+    return directory({
+        "core": directory({
+            "somaxconn": _sysctl_file("core/somaxconn", "4096"),
+        }),
+        "ipv4": directory({
+            "ip_forward": _sysctl_file("ipv4/ip_forward", "1"),
+            "ip_unprivileged_port_start": _sysctl_file("ipv4/ip_unprivileged_port_start", "1024"),
+            "ping_group_range": _sysctl_file("ipv4/ping_group_range", "0\t2147483647"),
+            "conf": _sysctl_conf_dir("ipv4/conf"),
+        }),
+        "ipv6": directory({
+            "conf": _sysctl_conf_dir("ipv6/conf"),
+        }),
+        "bridge": directory({
+            "bridge-nf-call-iptables": _sysctl_file("bridge/bridge-nf-call-iptables", "1"),
+            "bridge-nf-call-ip6tables": _sysctl_file("bridge/bridge-nf-call-ip6tables", "1"),
+        }),
+    })
+
+
 def _uts_field(field, default):
     call = getattr(caller, "call", None)
     if call is not None and service is not None:
@@ -918,7 +1003,7 @@ def top():
                                      "uuid": text(lambda: str(uuid.uuid4()) + "\n")}),
             }),
             "user": directory({"max_user_namespaces": text(lambda: "65536\n")}),
-            "net": directory({"core": directory({"somaxconn": text(lambda: "4096\n")})}),
+            "net": _sys_net_dir(),
             "vm": directory({"overcommit_memory": text(lambda: "1\n")}),
         }),
     })

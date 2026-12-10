@@ -23,6 +23,7 @@ import time
 import linux_files
 import linux_ns
 import linux_proc
+import linux_vnet
 from linux_files import (EBADF, EFAULT, EINVAL, EAGAIN, EACCES, ENAMETOOLONG, O_CLOEXEC, O_NONBLOCK, O_RDWR,
                          Description, described)
 
@@ -37,13 +38,20 @@ HOST_TYPES = {SOCK_STREAM: socket.SOCK_STREAM, SOCK_DGRAM: socket.SOCK_DGRAM, SO
 SOCK_NONBLOCK, SOCK_CLOEXEC = O_NONBLOCK, O_CLOEXEC
 IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IPPROTO_IPV6 = 0, 6, 17, 41
 NETLINK_ROUTE = 0
-NLMSG_ERROR, NLMSG_DONE, NLM_F_MULTI, NLM_F_DUMP = 2, 3, 2, 0x300
-RTM_NEWLINK, RTM_GETLINK, RTM_SETLINK, RTM_NEWADDR, RTM_GETADDR = 16, 18, 19, 20, 22
-RTM_NEWROUTE, RTM_GETROUTE = 24, 26
-RTA_DST, RTA_OIF, RTA_PREFSRC = 1, 4, 7
-RT_TABLE_MAIN, RTPROT_KERNEL, RTN_UNICAST = 254, 2, 1
-IFLA_IFNAME, IFLA_MTU = 3, 4
-IFA_ADDRESS, IFA_LOCAL, IFA_LABEL = 1, 2, 3
+NLMSG_ERROR, NLMSG_DONE, NLM_F_MULTI, NLM_F_ACK, NLM_F_DUMP = 2, 3, 2, 4, 0x300
+NLM_F_REPLACE, NLM_F_EXCL, NLM_F_CREATE = 0x100, 0x200, 0x400
+RTM_NEWLINK, RTM_DELLINK, RTM_GETLINK, RTM_SETLINK = 16, 17, 18, 19
+RTM_NEWADDR, RTM_DELADDR, RTM_GETADDR = 20, 21, 22
+RTM_NEWROUTE, RTM_DELROUTE, RTM_GETROUTE = 24, 25, 26
+RTM_NEWNEIGH, RTM_DELNEIGH, RTM_GETNEIGH = 28, 29, 30
+RTM_NEWRULE, RTM_DELRULE, RTM_GETRULE = 32, 33, 34
+RTA_DST, RTA_SRC, RTA_IIF, RTA_OIF, RTA_GATEWAY, RTA_PRIORITY, RTA_PREFSRC, RTA_TABLE = 1, 2, 3, 4, 5, 6, 7, 15
+RT_TABLE_MAIN, RTPROT_KERNEL, RTPROT_BOOT, RTN_UNICAST = 254, 2, 3, 1
+IFLA_ADDRESS, IFLA_BROADCAST, IFLA_IFNAME, IFLA_MTU, IFLA_LINK = 1, 2, 3, 4, 5
+IFLA_MASTER, IFLA_TXQLEN, IFLA_OPERSTATE, IFLA_LINKINFO = 10, 13, 16, 18
+IFLA_NET_NS_PID, IFLA_NET_NS_FD = 19, 28
+IFLA_INFO_KIND, IFLA_INFO_DATA, VETH_INFO_PEER = 1, 2, 1
+IFA_ADDRESS, IFA_LOCAL, IFA_LABEL, IFA_BROADCAST, IFA_FLAGS = 1, 2, 3, 4, 8
 IFF_UP, IFF_LOOPBACK, IFF_RUNNING, ARPHRD_LOOPBACK = 1, 8, 0x40, 772
 IFF_BROADCAST, IFF_MULTICAST, ARPHRD_ETHER = 2, 0x1000, 1
 RT_SCOPE_UNIVERSE, RT_SCOPE_LINK, RT_SCOPE_HOST = 0, 253, 254
@@ -207,12 +215,21 @@ class Socket:
         self.timeouts = {select.POLLIN: None, select.POLLOUT: None}  # Seconds, from SO_RCVTIMEO and SO_SNDTIMEO.
         self.kept = {}
         self.listening = False  # The host cannot say, for SO_ACCEPTCONN.
+        self.virt_local = None  # (ip_str, port) when bound/auto-bound on virtual network.
+        self.virt_peer = None   # (ip_str, port) when connected/accepted on virtual network.
+        self.backing_port = None
+        self.v6only = False
+        self.reuseaddr = False
+        self.reuseport = False
 
     def timeout(self, events):
         return self.timeouts[select.POLLIN if events & select.POLLIN else select.POLLOUT]
 
     def close(self):
         netns = self.netns
+        if self.domain in (AF_INET, AF_INET6):
+            linux_vnet.unregister_socket(netns, self.protocol, id(self), self.backing_port)
+            self.backing_port = None
         if self.bound_host and netns is not None:
             with netns.unix_peers_lock:
                 netns.unix_listeners.pop(self.bound_host, None)
@@ -276,17 +293,71 @@ class Netlink:
             offset += (nla_len + 3) & ~3
         return attrs
 
-    def handle_request(self, data, default_pid, description):
+    def _link_msg(self, link, msg_flags, seq, reply_pid):
+        body = IFINFOMSG.pack(AF_UNSPEC, link.arphrd, link.index, link.effective_flags(), 0)
+        body += self._nla(IFLA_IFNAME, link.name.encode("ascii") + b"\0")
+        body += self._nla(IFLA_MTU, struct.pack("<I", link.mtu))
+        body += self._nla(IFLA_TXQLEN, struct.pack("<I", link.txqlen))
+        body += self._nla(IFLA_OPERSTATE, struct.pack("<B", link.operstate()))
+        body += self._nla(IFLA_ADDRESS, link.mac)
+        bcast = b"\x00" * 6 if link.kind == "loopback" else b"\xff" * 6
+        body += self._nla(IFLA_BROADCAST, bcast)
+        if link.master is not None:
+            body += self._nla(IFLA_MASTER, struct.pack("<I", link.master.index))
+        if link.peer is not None:
+            body += self._nla(IFLA_LINK, struct.pack("<I", link.peer.index))
+        if link.kind in ("bridge", "veth", "dummy"):
+            linfo = self._nla(IFLA_INFO_KIND, link.kind.encode("ascii") + b"\0")
+            body += self._nla(IFLA_LINKINFO | 0x8000, linfo)
+        return self._msg(RTM_NEWLINK, msg_flags, seq, reply_pid, body)
+
+    def _host_link_msg(self, index, name, msg_flags, seq, reply_pid):
+        lflags = IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST
+        body = IFINFOMSG.pack(AF_UNSPEC, ARPHRD_ETHER, index, lflags, 0)
+        body += self._nla(IFLA_IFNAME, name + b"\0")
+        body += self._nla(IFLA_MTU, struct.pack("<I", 1500))
+        body += self._nla(IFLA_OPERSTATE, struct.pack("<B", linux_vnet.IF_OPER_UP))
+        return self._msg(RTM_NEWLINK, msg_flags, seq, reply_pid, body)
+
+    def _resolve_target_netns(self, attrs, calls):
+        if IFLA_NET_NS_FD in attrs and len(attrs[IFLA_NET_NS_FD]) >= 4:
+            if calls is None:
+                return -EBADF
+            ns_fd = struct.unpack_from("<i", attrs[IFLA_NET_NS_FD], 0)[0]
+            desc = calls.files.get(ns_fd)
+            if desc is None:
+                return -EBADF
+            try:
+                if isinstance(desc.anon, linux_ns.NsHandle) and desc.anon.kind == "net":
+                    return desc.anon.ns
+                return -EINVAL
+            finally:
+                desc.put()
+        if IFLA_NET_NS_PID in attrs and len(attrs[IFLA_NET_NS_PID]) >= 4:
+            pid = struct.unpack_from("<i", attrs[IFLA_NET_NS_PID], 0)[0]
+            found = linux_proc.process(pid)
+            if found is None:
+                return -3  # ESRCH
+            group, _ = found
+            return group.ns.net
+        return None
+
+    def _ack(self, err, seq, reply_pid, req_header):
+        return self._msg(NLMSG_ERROR, 0, seq, reply_pid, struct.pack("<i", err) + req_header)
+
+    def handle_request(self, data, default_pid, description, calls=None):
         if len(data) < NLMSGHDR.size:
             return -EINVAL
         _, kind, req_flags, seq, pid = NLMSGHDR.unpack_from(data, 0)
         reply_pid = self.pid or pid or default_pid
+        req_hdr = data[:NLMSGHDR.size]
         replies = []
-        extra_ifaces = () if (self.netns and self.netns.loopback_only) else host_interfaces()
+        netns = self.netns
+        is_root = linux_vnet.is_root_netns(netns)
+        extra_ifaces = host_interfaces() if is_root else ()
+
         if kind == RTM_GETLINK:
-            links = [(1, b"lo", ARPHRD_LOOPBACK, IFF_UP | IFF_LOOPBACK | IFF_RUNNING, 65536)]
-            for index, name, _ in extra_ifaces:
-                links.append((index, name, ARPHRD_ETHER, IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST, 1500))
+            vlinks = linux_vnet.list_links(netns) if netns is not None else []
             is_dump = bool(req_flags & NLM_F_DUMP)
             if not is_dump:
                 req_idx = 0
@@ -295,89 +366,256 @@ class Netlink:
                     _, _, req_idx, _, _ = IFINFOMSG.unpack_from(data, NLMSGHDR.size)
                     attrs = self._parse_nlas(data, NLMSGHDR.size + IFINFOMSG.size)
                     if IFLA_IFNAME in attrs:
-                        req_name = attrs[IFLA_IFNAME].rstrip(b"\0")
-                matched = [lk for lk in links
-                           if (req_idx and lk[0] == req_idx) or (req_name is not None and lk[1] == req_name)]
-                if not matched:
-                    err_body = struct.pack("<i", -19) + data[:NLMSGHDR.size]  # -ENODEV
-                    replies.append(self._msg(NLMSG_ERROR, 0, seq, reply_pid, err_body))
+                        req_name = attrs[IFLA_IFNAME].rstrip(b"\0").decode("ascii", errors="replace")
+                matched_v = next((lk for lk in vlinks
+                                  if (req_idx and lk.index == req_idx) or (req_name is not None and lk.name == req_name)), None)
+                if matched_v is not None:
+                    replies.append(self._link_msg(matched_v, 0, seq, reply_pid))
                 else:
-                    index, name, arphrd, lflags, mtu = matched[0]
-                    body = IFINFOMSG.pack(AF_UNSPEC, arphrd, index, lflags, 0)
-                    body += self._nla(IFLA_IFNAME, name + b"\0") + self._nla(IFLA_MTU, struct.pack("<I", mtu))
-                    replies.append(self._msg(RTM_NEWLINK, 0, seq, reply_pid, body))
+                    matched_h = next((h for h in extra_ifaces
+                                      if (req_idx and h[0] == req_idx) or (req_name is not None and h[1].decode("ascii", errors="replace") == req_name)), None)
+                    if matched_h is not None:
+                        replies.append(self._host_link_msg(matched_h[0], matched_h[1], 0, seq, reply_pid))
+                    else:
+                        replies.append(self._ack(-linux_vnet.ENODEV, seq, reply_pid, req_hdr))
             else:
-                for index, name, arphrd, lflags, mtu in links:
-                    body = IFINFOMSG.pack(AF_UNSPEC, arphrd, index, lflags, 0)
-                    body += self._nla(IFLA_IFNAME, name + b"\0") + self._nla(IFLA_MTU, struct.pack("<I", mtu))
-                    replies.append(self._msg(RTM_NEWLINK, NLM_F_MULTI, seq, reply_pid, body))
+                for lk in vlinks:
+                    replies.append(self._link_msg(lk, NLM_F_MULTI, seq, reply_pid))
+                for index, name, _ in extra_ifaces:
+                    replies.append(self._host_link_msg(index, name, NLM_F_MULTI, seq, reply_pid))
                 replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
+
+        elif kind in (RTM_NEWLINK, RTM_SETLINK):
+            if len(data) < NLMSGHDR.size + IFINFOMSG.size or netns is None:
+                replies.append(self._ack(-EINVAL, seq, reply_pid, req_hdr))
+            else:
+                _, _, ifi_index, ifi_flags, ifi_change = IFINFOMSG.unpack_from(data, NLMSGHDR.size)
+                attrs = self._parse_nlas(data, NLMSGHDR.size + IFINFOMSG.size)
+                ifname = attrs[IFLA_IFNAME].rstrip(b"\0").decode("ascii", errors="replace") if IFLA_IFNAME in attrs else None
+                mtu = struct.unpack_from("<I", attrs[IFLA_MTU], 0)[0] if IFLA_MTU in attrs and len(attrs[IFLA_MTU]) >= 4 else None
+                mac = attrs[IFLA_ADDRESS][:6] if IFLA_ADDRESS in attrs and len(attrs[IFLA_ADDRESS]) >= 6 else None
+                master = struct.unpack_from("<I", attrs[IFLA_MASTER], 0)[0] if IFLA_MASTER in attrs and len(attrs[IFLA_MASTER]) >= 4 else None
+                target_ns = self._resolve_target_netns(attrs, calls)
+                if isinstance(target_ns, int):
+                    replies.append(self._ack(target_ns, seq, reply_pid, req_hdr))
+                elif kind == RTM_NEWLINK and (req_flags & NLM_F_CREATE):
+                    linfo = self._parse_nlas(attrs[IFLA_LINKINFO], 0) if IFLA_LINKINFO in attrs else {}
+                    lkind = linfo.get(IFLA_INFO_KIND, b"").rstrip(b"\0").decode("ascii", errors="replace")
+                    if lkind == "bridge":
+                        res = linux_vnet.create_bridge(netns, name=ifname, mac=mac, mtu=mtu or 1500, flags=ifi_flags)
+                        err = res if isinstance(res, int) else 0
+                    elif lkind == "dummy":
+                        res = linux_vnet.create_dummy(netns, name=ifname, mac=mac, mtu=mtu or 1500, flags=ifi_flags)
+                        err = res if isinstance(res, int) else 0
+                    elif lkind == "veth":
+                        peer_name = None
+                        peer_mac = None
+                        peer_flags = 0
+                        peer_ns = None
+                        res = None
+                        if IFLA_INFO_DATA in linfo:
+                            idata = self._parse_nlas(linfo[IFLA_INFO_DATA], 0)
+                            if VETH_INFO_PEER in idata and len(idata[VETH_INFO_PEER]) >= IFINFOMSG.size:
+                                pbuf = idata[VETH_INFO_PEER]
+                                _, _, _, peer_flags, _ = IFINFOMSG.unpack_from(pbuf, 0)
+                                pattrs = self._parse_nlas(pbuf, IFINFOMSG.size)
+                                if IFLA_IFNAME in pattrs:
+                                    peer_name = pattrs[IFLA_IFNAME].rstrip(b"\0").decode("ascii", errors="replace")
+                                if IFLA_ADDRESS in pattrs and len(pattrs[IFLA_ADDRESS]) >= 6:
+                                    peer_mac = pattrs[IFLA_ADDRESS][:6]
+                                pns = self._resolve_target_netns(pattrs, calls)
+                                if isinstance(pns, int):
+                                    err = pns
+                                    res = pns
+                                else:
+                                    peer_ns = pns
+                        if not isinstance(res, int):
+                            res = linux_vnet.create_veth(
+                                netns, name=ifname, peer_name=peer_name, peer_netns=peer_ns,
+                                mac=mac, peer_mac=peer_mac, mtu=mtu or 1500,
+                                flags=ifi_flags, peer_flags=peer_flags,
+                            )
+                            err = res if isinstance(res, int) else 0
+                            if err == 0 and master is not None:
+                                linux_vnet.set_link(netns, index=res[0].index, master_idx=master)
+                    else:
+                        err = -EOPNOTSUPP
+                    replies.append(self._ack(err, seq, reply_pid, req_hdr))
+                else:
+                    # Modify existing link (up/down, rename, master, netns move, mtu, mac).
+                    new_name = ifname if ifi_index else None
+                    err = linux_vnet.set_link(
+                        netns, index=ifi_index, name=None if ifi_index else ifname,
+                        new_name=new_name, flags=ifi_flags, change=ifi_change,
+                        mtu=mtu, mac=mac, master_idx=master, target_netns=target_ns,
+                    )
+                    # Allow no-op success on host interfaces in root netns.
+                    if err == -linux_vnet.ENODEV and is_root and any(h[0] == ifi_index or (ifname and h[1].decode("ascii", errors="replace") == ifname) for h in extra_ifaces):
+                        err = 0
+                    replies.append(self._ack(err, seq, reply_pid, req_hdr))
+
+        elif kind == RTM_DELLINK:
+            if len(data) < NLMSGHDR.size + IFINFOMSG.size or netns is None:
+                replies.append(self._ack(-EINVAL, seq, reply_pid, req_hdr))
+            else:
+                _, _, ifi_index, _, _ = IFINFOMSG.unpack_from(data, NLMSGHDR.size)
+                attrs = self._parse_nlas(data, NLMSGHDR.size + IFINFOMSG.size)
+                ifname = attrs[IFLA_IFNAME].rstrip(b"\0").decode("ascii", errors="replace") if IFLA_IFNAME in attrs else None
+                err = linux_vnet.delete_link(netns, index=ifi_index, name=ifname)
+                replies.append(self._ack(err, seq, reply_pid, req_hdr))
+
         elif kind == RTM_GETADDR:
             family = data[NLMSGHDR.size] if len(data) > NLMSGHDR.size else AF_UNSPEC
-            if family in (AF_UNSPEC, AF_INET):
-                v4 = socket.inet_pton(socket.AF_INET, "127.0.0.1")
-                body = IFADDRMSG.pack(AF_INET, 8, 0x80, 254, 1)  # IFA_F_PERMANENT, RT_SCOPE_HOST
-                body += self._nla(IFA_ADDRESS, v4) + self._nla(IFA_LOCAL, v4) + self._nla(IFA_LABEL, b"lo\0")
-                replies.append(self._msg(RTM_NEWADDR, NLM_F_MULTI, seq, reply_pid, body))
-            if family in (AF_UNSPEC, AF_INET6):
-                v6 = socket.inet_pton(socket.AF_INET6, "::1")
-                body = IFADDRMSG.pack(AF_INET6, 128, 0x80, 254, 1)
-                body += self._nla(IFA_ADDRESS, v6)
-                replies.append(self._msg(RTM_NEWADDR, NLM_F_MULTI, seq, reply_pid, body))
-            for index, name, addresses in extra_ifaces:
-                for kind, address, prefix in addresses:
-                    if family not in (AF_UNSPEC, kind):
+            filter_idx = 0
+            if len(data) >= NLMSGHDR.size + IFADDRMSG.size:
+                _, _, _, _, filter_idx = IFADDRMSG.unpack_from(data, NLMSGHDR.size)
+            vlinks = linux_vnet.list_links(netns) if netns is not None else []
+            for lk in vlinks:
+                if filter_idx and lk.index != filter_idx:
+                    continue
+                for a in lk.addrs:
+                    if family not in (AF_UNSPEC, a.family):
                         continue
-                    link_local = kind == AF_INET6 and address[0] == 0xFE and address[1] & 0xC0 == 0x80
+                    body = IFADDRMSG.pack(a.family, a.prefix, a.flags & 0xFF, a.scope, lk.index)
+                    body += self._nla(IFA_ADDRESS, a.address)
+                    if a.family == AF_INET:
+                        body += self._nla(IFA_LOCAL, a.address)
+                        body += self._nla(IFA_LABEL, (a.label or lk.name).encode("ascii") + b"\0")
+                    replies.append(self._msg(RTM_NEWADDR, NLM_F_MULTI, seq, reply_pid, body))
+            for index, name, addresses in extra_ifaces:
+                if filter_idx and index != filter_idx:
+                    continue
+                for afam, address, prefix in addresses:
+                    if family not in (AF_UNSPEC, afam):
+                        continue
+                    link_local = afam == AF_INET6 and address[0] == 0xFE and address[1] & 0xC0 == 0x80
                     scope = RT_SCOPE_LINK if link_local else RT_SCOPE_UNIVERSE
-                    body = IFADDRMSG.pack(kind, prefix, 0, scope, index) + self._nla(IFA_ADDRESS, address)
-                    if kind == AF_INET:
+                    body = IFADDRMSG.pack(afam, prefix, 0, scope, index) + self._nla(IFA_ADDRESS, address)
+                    if afam == AF_INET:
                         body += self._nla(IFA_LOCAL, address) + self._nla(IFA_LABEL, name + b"\0")
                     replies.append(self._msg(RTM_NEWADDR, NLM_F_MULTI, seq, reply_pid, body))
             replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
+
+        elif kind in (RTM_NEWADDR, RTM_DELADDR):
+            if len(data) < NLMSGHDR.size + IFADDRMSG.size or netns is None:
+                replies.append(self._ack(-EINVAL, seq, reply_pid, req_hdr))
+            else:
+                afam, prefix, aflags, ascope, aindex = IFADDRMSG.unpack_from(data, NLMSGHDR.size)
+                attrs = self._parse_nlas(data, NLMSGHDR.size + IFADDRMSG.size)
+                raw_addr = attrs.get(IFA_LOCAL) or attrs.get(IFA_ADDRESS)
+                label = attrs[IFA_LABEL].rstrip(b"\0").decode("ascii", errors="replace") if IFA_LABEL in attrs else ""
+                expected_len = 4 if afam == AF_INET else (16 if afam == AF_INET6 else 0)
+                if not raw_addr or len(raw_addr) < expected_len:
+                    err = -EINVAL
+                else:
+                    addr_bytes = raw_addr[:expected_len]
+                    if kind == RTM_NEWADDR:
+                        err = linux_vnet.add_addr(netns, aindex, afam, addr_bytes, prefix, label=label, scope=ascope, flags=aflags)
+                        if err == -linux_vnet.EEXIST and (req_flags & NLM_F_REPLACE or not (req_flags & NLM_F_EXCL)):
+                            err = 0
+                    else:
+                        err = linux_vnet.del_addr(netns, aindex, afam, addr_bytes, prefix)
+                replies.append(self._ack(err, seq, reply_pid, req_hdr))
+
         elif kind == RTM_GETROUTE:
             family = data[NLMSGHDR.size] if len(data) > NLMSGHDR.size else AF_UNSPEC
-            if family in (AF_UNSPEC, AF_INET):
-                lo_net = socket.inet_pton(socket.AF_INET, "127.0.0.0")
-                lo_src = socket.inet_pton(socket.AF_INET, "127.0.0.1")
-                body = RTMSG.pack(AF_INET, 8, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_HOST, RTN_UNICAST, 0)
-                body += self._nla(RTA_DST, lo_net) + self._nla(RTA_PREFSRC, lo_src) + self._nla(RTA_OIF, struct.pack("<I", 1))
-                replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
-            if family in (AF_UNSPEC, AF_INET6):
-                v6 = socket.inet_pton(socket.AF_INET6, "::1")
-                body = RTMSG.pack(AF_INET6, 128, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_HOST, RTN_UNICAST, 0)
-                body += self._nla(RTA_DST, v6) + self._nla(RTA_OIF, struct.pack("<I", 1))
-                replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
-            default_emitted = False
-            for index, _, addresses in extra_ifaces:
-                for addr_fam, address, prefix in addresses:
-                    if family not in (AF_UNSPEC, addr_fam):
-                        continue
-                    if addr_fam == AF_INET:
-                        ip_int = struct.unpack("!I", address)[0]
-                        mask = ((0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF) if prefix else 0
-                        dst = struct.pack("!I", ip_int & mask)
-                        body = RTMSG.pack(AF_INET, prefix, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_LINK, RTN_UNICAST, 0)
-                        body += self._nla(RTA_DST, dst) + self._nla(RTA_PREFSRC, address) + self._nla(RTA_OIF, struct.pack("<I", index))
-                        replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
-                        if not default_emitted:
-                            default_emitted = True
-                            dbody = RTMSG.pack(AF_INET, 0, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_UNIVERSE, RTN_UNICAST, 0)
-                            dbody += self._nla(RTA_OIF, struct.pack("<I", index)) + self._nla(RTA_PREFSRC, address)
-                            replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, dbody))
-                    elif addr_fam == AF_INET6:
-                        body = RTMSG.pack(AF_INET6, prefix, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_LINK, RTN_UNICAST, 0)
-                        body += self._nla(RTA_DST, address) + self._nla(RTA_OIF, struct.pack("<I", index))
-                        replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
+            is_dump = bool(req_flags & NLM_F_DUMP)
+            if not is_dump and len(data) >= NLMSGHDR.size + RTMSG.size and netns is not None:
+                # Single route lookup (e.g. `ip route get` / Go netlink RouteGet).
+                rtm_fam = data[NLMSGHDR.size]
+                attrs = self._parse_nlas(data, NLMSGHDR.size + RTMSG.size)
+                dst = attrs.get(RTA_DST)
+                if dst and rtm_fam in (AF_INET, AF_INET6):
+                    route, out_link = linux_vnet._find_best_route(netns, rtm_fam, dst)
+                    if route is not None and out_link is not None:
+                        body = RTMSG.pack(rtm_fam, 32 if rtm_fam == AF_INET else 128, 0, 0,
+                                          route.table, route.protocol, route.scope, route.kind, 0)
+                        body += self._nla(RTA_DST, dst) + self._nla(RTA_OIF, struct.pack("<I", out_link.index))
+                        if route.gateway is not None:
+                            body += self._nla(RTA_GATEWAY, route.gateway)
+                        if route.prefsrc is not None:
+                            body += self._nla(RTA_PREFSRC, route.prefsrc)
+                        replies.append(self._msg(RTM_NEWROUTE, 0, seq, reply_pid, body))
+                    elif is_root and extra_ifaces:
+                        idx0 = extra_ifaces[0][0]
+                        body = RTMSG.pack(rtm_fam, 32 if rtm_fam == AF_INET else 128, 0, 0,
+                                          RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_UNIVERSE, RTN_UNICAST, 0)
+                        body += self._nla(RTA_DST, dst) + self._nla(RTA_OIF, struct.pack("<I", idx0))
+                        replies.append(self._msg(RTM_NEWROUTE, 0, seq, reply_pid, body))
+                    else:
+                        replies.append(self._ack(-ENETUNREACH, seq, reply_pid, req_hdr))
+                else:
+                    replies.append(self._ack(-EINVAL, seq, reply_pid, req_hdr))
+            else:
+                vroutes = linux_vnet.list_routes(netns, family=family) if netns is not None else []
+                for r in vroutes:
+                    body = RTMSG.pack(r.family, r.dst_len, 0, 0, r.table, r.protocol, r.scope, r.kind, 0)
+                    if r.dst_len > 0:
+                        body += self._nla(RTA_DST, r.dst)
+                    if r.gateway is not None:
+                        body += self._nla(RTA_GATEWAY, r.gateway)
+                    if r.prefsrc is not None:
+                        body += self._nla(RTA_PREFSRC, r.prefsrc)
+                    if r.oif:
+                        body += self._nla(RTA_OIF, struct.pack("<I", r.oif))
+                    if r.priority:
+                        body += self._nla(RTA_PRIORITY, struct.pack("<I", r.priority))
+                    replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
+                default_emitted = False
+                for index, _, addresses in extra_ifaces:
+                    for addr_fam, address, prefix in addresses:
+                        if family not in (AF_UNSPEC, addr_fam):
+                            continue
+                        if addr_fam == AF_INET:
+                            ip_int = struct.unpack("!I", address)[0]
+                            mask = ((0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF) if prefix else 0
+                            dst = struct.pack("!I", ip_int & mask)
+                            body = RTMSG.pack(AF_INET, prefix, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_LINK, RTN_UNICAST, 0)
+                            body += self._nla(RTA_DST, dst) + self._nla(RTA_PREFSRC, address) + self._nla(RTA_OIF, struct.pack("<I", index))
+                            replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
+                            if not default_emitted:
+                                default_emitted = True
+                                dbody = RTMSG.pack(AF_INET, 0, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_UNIVERSE, RTN_UNICAST, 0)
+                                dbody += self._nla(RTA_OIF, struct.pack("<I", index)) + self._nla(RTA_PREFSRC, address)
+                                replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, dbody))
+                        elif addr_fam == AF_INET6:
+                            body = RTMSG.pack(AF_INET6, prefix, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_LINK, RTN_UNICAST, 0)
+                            body += self._nla(RTA_DST, address) + self._nla(RTA_OIF, struct.pack("<I", index))
+                            replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
+                replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
+
+        elif kind in (RTM_NEWROUTE, RTM_DELROUTE):
+            if len(data) < NLMSGHDR.size + RTMSG.size or netns is None:
+                replies.append(self._ack(-EINVAL, seq, reply_pid, req_hdr))
+            else:
+                rtm_fam, dst_len, _, _, table, proto, scope, _, _ = RTMSG.unpack_from(data, NLMSGHDR.size)
+                attrs = self._parse_nlas(data, NLMSGHDR.size + RTMSG.size)
+                if RTA_TABLE in attrs and len(attrs[RTA_TABLE]) >= 4:
+                    table = struct.unpack_from("<I", attrs[RTA_TABLE], 0)[0]
+                if not table:
+                    table = RT_TABLE_MAIN
+                dst = attrs.get(RTA_DST)
+                gw = attrs.get(RTA_GATEWAY)
+                oif = struct.unpack_from("<I", attrs[RTA_OIF], 0)[0] if RTA_OIF in attrs and len(attrs[RTA_OIF]) >= 4 else 0
+                prefsrc = attrs.get(RTA_PREFSRC)
+                prio = struct.unpack_from("<I", attrs[RTA_PRIORITY], 0)[0] if RTA_PRIORITY in attrs and len(attrs[RTA_PRIORITY]) >= 4 else 0
+                if rtm_fam not in (AF_INET, AF_INET6):
+                    err = -EAFNOSUPPORT
+                elif kind == RTM_NEWROUTE:
+                    err = linux_vnet.add_route(netns, rtm_fam, dst, dst_len, gateway=gw, oif=oif,
+                                               prefsrc=prefsrc, table=table, protocol=proto or RTPROT_BOOT,
+                                               scope=scope, priority=prio)
+                else:
+                    err = linux_vnet.del_route(netns, rtm_fam, dst, dst_len, gateway=gw, oif=oif, table=table)
+                replies.append(self._ack(err, seq, reply_pid, req_hdr))
+
+        elif kind in (RTM_GETNEIGH, RTM_GETRULE):
             replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
-        elif kind in (RTM_NEWLINK, RTM_SETLINK, RTM_NEWADDR):
-            # Bringing up / configuring loopback in a new network namespace
-            # succeeds as a no-op since lo is already up with 127.0.0.1 and ::1.
-            replies.append(self._msg(NLMSG_ERROR, 0, seq, reply_pid,
-                                     struct.pack("<i", 0) + data[:NLMSGHDR.size]))
+        elif kind in (RTM_NEWNEIGH, RTM_DELNEIGH, RTM_NEWRULE, RTM_DELRULE):
+            replies.append(self._ack(0, seq, reply_pid, req_hdr))
         else:
-            replies.append(self._msg(NLMSG_ERROR, 0, seq, reply_pid,
-                                     struct.pack("<i", -EOPNOTSUPP) + data[:NLMSGHDR.size]))
+            replies.append(self._ack(-EOPNOTSUPP, seq, reply_pid, req_hdr))
+
         with self.lock:
             self.queue.append(b"".join(replies))
         description.notify()
@@ -391,7 +629,7 @@ class Netlink:
         return packet[:total], len(packet)
 
     def write(self, calls, description, data):
-        return self.handle_request(data, calls.call.tgid, description)
+        return self.handle_request(data, calls.call.tgid, description, calls=calls)
 
     def read(self, calls, description, total):
         result = self.recv(description, total, 0)
@@ -603,42 +841,88 @@ def unix_target(calls, net, raw, binding):
     return host, None
 
 
+def _parse_inet_raw(net, raw):
+    """Parses Linux sockaddr_in / sockaddr_in6 into (ip_str, port, flow, scope) or negative errno."""
+    family = struct.unpack_from("<H", raw)[0]
+    if family != net.domain:
+        return -EAFNOSUPPORT
+    if family == AF_INET:
+        if len(raw) < 16:
+            return -EINVAL
+        port, = struct.unpack_from(">H", raw, 2)
+        return socket.inet_ntop(socket.AF_INET, raw[4:8]), port, 0, 0
+    if family == AF_INET6:
+        if len(raw) < 24:
+            return -EINVAL
+        port, flow = struct.unpack_from(">HI", raw, 2)
+        scope = struct.unpack_from("<I", raw, 24)[0] if len(raw) >= 28 else 0
+        return socket.inet_ntop(socket.AF_INET6, raw[8:24]), port, flow, scope
+    return -EAFNOSUPPORT
+
+
+def _virt_linux_address(domain, virt_pair):
+    """Converts (ip_str, port) to a Linux sockaddr for domain (AF_INET or AF_INET6)."""
+    ip_str, port = virt_pair
+    if domain == AF_INET:
+        if ip_str.startswith("::ffff:"):
+            ip_str = ip_str[7:]
+        return linux_address(socket.AF_INET, (ip_str, port))
+    if ":" not in ip_str:
+        ip_str = "::ffff:" + ip_str
+    return linux_address(socket.AF_INET6, (ip_str, port, 0, 0))
+
+
+def _ensure_virtual_source_bound(description, net, src_virt_ip):
+    """Binds an unbound host socket to ephemeral loopback and registers it in
+    linux_vnet so accept()/recvfrom() reports the container's virtual IP and
+    UDP replies route back."""
+    if net.backing_port is not None:
+        return
+    if net.domain == AF_INET:
+        bind_addr = ("127.0.0.1", 0)
+    else:
+        bind_addr = ("::", 0, 0, 0) if not net.v6only else ("::1", 0, 0, 0)
+    try:
+        on_socket(description.host, lambda s: s.bind(bind_addr))
+        local = on_socket(description.host, lambda s: s.getsockname())
+    except OSError:
+        return
+    backing_ip, backing_port = local[0], local[1]
+    net.backing_port = backing_port
+    src_ip = src_virt_ip or ("127.0.0.1" if net.domain == AF_INET else "::1")
+    if net.kind == SOCK_DGRAM and net.netns is not None:
+        with linux_vnet.VNET_LOCK:
+            st = linux_vnet.ensure_state(net.netns)
+            vport = st.alloc_ephemeral_port(net.protocol, net.domain, src_ip) or backing_port
+            linux_vnet.commit_bind(
+                net.netns, net.protocol, net.domain, src_ip, vport,
+                backing_ip, backing_port, v6only=net.v6only,
+                reuseaddr=net.reuseaddr, reuseport=net.reuseport,
+                is_virtual_backing=True, sock_id=id(net),
+            )
+        net.virt_local = (src_ip, vport)
+    else:
+        linux_vnet.register_ephemeral_peer(net.protocol, backing_port, src_ip, backing_port)
+        net.virt_local = (src_ip, backing_port)
+
+
 def host_address(calls, net, raw, binding=False):
     """The host address for a Linux one, as Python's socket module takes it,
     or a negative errno. A Unix address also gives its abstract name."""
     family = struct.unpack_from("<H", raw)[0]
     if family != net.domain:
         return -EAFNOSUPPORT if net.domain != AF_UNIX else -EINVAL
-    loopback_only = bool(net.netns and net.netns.loopback_only)
     if family == AF_INET:
         if len(raw) < 16:
             return -EINVAL
         port, = struct.unpack_from(">H", raw, 2)
-        ip4 = raw[4:8]
-        if loopback_only:
-            if ip4 == b"\0\0\0\0":
-                if not binding:
-                    return -ENETUNREACH
-                return ("127.0.0.1", port), None
-            if ip4[0] != 127:
-                return -EADDRNOTAVAIL if binding else -ENETUNREACH
-        return (socket.inet_ntop(socket.AF_INET, ip4), port), None
+        return (socket.inet_ntop(socket.AF_INET, raw[4:8]), port), None
     if family == AF_INET6:
         if len(raw) < 24:
             return -EINVAL
         port, flow = struct.unpack_from(">HI", raw, 2)
         scope = struct.unpack_from("<I", raw, 24)[0] if len(raw) >= 28 else 0
-        ip6 = raw[8:24]
-        if loopback_only:
-            is_unspec = ip6 == b"\0" * 16
-            is_lo = ip6 == b"\0" * 15 + b"\1" or (ip6[:12] == b"\0" * 10 + b"\xff\xff" and ip6[12] == 127)
-            if is_unspec:
-                if not binding:
-                    return -ENETUNREACH
-                return ("::1", port, flow, scope), None
-            if not is_lo:
-                return -EADDRNOTAVAIL if binding else -ENETUNREACH
-        return (socket.inet_ntop(socket.AF_INET6, ip6), port, flow, scope), None
+        return (socket.inet_ntop(socket.AF_INET6, raw[8:24]), port, flow, scope), None
     return unix_target(calls, net, raw, binding)
 
 
@@ -727,6 +1011,12 @@ def socket_call(calls, domain, kind, protocol):
         return -EPROTONOSUPPORT
     try:
         host = socket.socket(HOST_FAMILIES[domain], HOST_TYPES[kind], 0)
+        if domain == AF_INET6:
+            # Linux defaults IPV6_V6ONLY to 0 (dual-stack), whereas macOS defaults to 1.
+            try:
+                host.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:
+                pass
     except OSError as error:
         return failed(error)
     standard = 0 if domain == AF_UNIX else IPPROTO_TCP if kind == SOCK_STREAM else IPPROTO_UDP
@@ -812,6 +1102,39 @@ def bind(calls, fd, address, length):
             return 0
         if net.domain == AF_UNIX and len(raw) == 2:
             return autobind(description, net)
+        if net.domain in (AF_INET, AF_INET6):
+            parsed = _parse_inet_raw(net, raw)
+            if isinstance(parsed, int):
+                return parsed
+            ip_str, port, flow, scope = parsed
+            prep = linux_vnet.prepare_bind(
+                net.netns, net.protocol, net.domain, ip_str, port,
+                v6only=net.v6only, reuseaddr=net.reuseaddr, reuseport=net.reuseport,
+                sock_id=id(net),
+            )
+            if isinstance(prep, int):
+                return prep
+            host_addr, virt_ip, virt_port, is_virt = prep
+            if not is_virt and net.domain == AF_INET6:
+                host_addr = (host_addr[0], host_addr[1], flow, scope)
+            try:
+                on_socket(description.host, lambda s: s.bind(host_addr))
+                actual = on_socket(description.host, lambda s: s.getsockname())
+            except OSError as error:
+                return failed(error)
+            backing_ip, backing_port = actual[0], actual[1]
+            if not is_virt and virt_port == 0:
+                virt_port = backing_port
+            linux_vnet.commit_bind(
+                net.netns, net.protocol, net.domain, virt_ip, virt_port,
+                backing_ip, backing_port, v6only=net.v6only,
+                reuseaddr=net.reuseaddr, reuseport=net.reuseport,
+                is_virtual_backing=is_virt, sock_id=id(net),
+            )
+            net.backing_port = backing_port
+            if is_virt:
+                net.virt_local = (virt_ip, virt_port)
+            return 0
         target = host_address(calls, net, raw, binding=True)
         if isinstance(target, int):
             return target
@@ -899,17 +1222,29 @@ def accept4(calls, fd, address, length_address, flags=0):
         netns = net.netns
         child = Socket(net.domain, net.kind, net.protocol, netns=netns)
         child.name = net.name
+        peer_out = None
         if net.domain == AF_UNIX:
             with netns.unix_peers_lock:
                 queue = netns.unix_pending.get(net.bound_host)
                 child.peercred = queue.popleft() if queue else (0, 0, 0)
+        elif net.domain in (AF_INET, AF_INET6):
+            peer_ip = peer[0].split("%", 1)[0]
+            if net.virt_local is not None:
+                child.virt_local = net.virt_local
+            if peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                vpeer = linux_vnet.lookup_peer_addr(net.protocol, peer[1])
+                if vpeer is not None:
+                    child.virt_peer = vpeer
+                    peer_out = _virt_linux_address(net.domain, vpeer)
         family = HOST_FAMILIES[net.domain]
         fd = new_socket(calls, socket.socket(family, HOST_TYPES[net.kind], 0, host), child, flags)
         if fd < 0:
             return fd
-    if address and length_address and put_address(calls, address, length_address, linux_address(family, peer, netns=netns, fs=calls.fs)):
-        calls.files.close(fd)
-        return -EFAULT
+    if address and length_address:
+        addr_bytes = peer_out if peer_out is not None else linux_address(family, peer, netns=netns, fs=calls.fs)
+        if put_address(calls, address, length_address, addr_bytes):
+            calls.files.close(fd)
+            return -EFAULT
     return fd
 
 
@@ -925,12 +1260,35 @@ def connect(calls, fd, address, length):
         net, denied = checked(description)
         if denied:
             return denied
-        target = host_address(calls, net, raw)
-        if isinstance(target, int):
-            return target
-        where, abstract = target
-        queued = False
         netns = net.netns
+        if net.domain in (AF_INET, AF_INET6):
+            parsed = _parse_inet_raw(net, raw)
+            if isinstance(parsed, int):
+                return parsed
+            dst_ip, dst_port, flow, scope = parsed
+            routed = linux_vnet.resolve_connect(netns, net.protocol, net.domain, dst_ip, dst_port)
+            if isinstance(routed, int):
+                return routed
+            mode, target_addr, vdst_ip, vdst_port, src_virt_ip = routed
+            if mode == "drop":
+                net.virt_peer = (vdst_ip, vdst_port)
+                return 0
+            if mode == "virtual":
+                _ensure_virtual_source_bound(description, net, src_virt_ip)
+            elif mode == "direct" and net.domain == AF_INET6:
+                target_addr = (target_addr[0], target_addr[1], flow, scope)
+            elif mode == "nat" and net.domain == AF_INET6:
+                target_addr = (target_addr[0], target_addr[1], flow, scope)
+            where, abstract = target_addr, None
+            if mode in ("virtual", "nat"):
+                net.virt_peer = (vdst_ip, vdst_port)
+        else:
+            target = host_address(calls, net, raw)
+            if isinstance(target, int):
+                return target
+            where, abstract = target
+            mode, src_virt_ip = "direct", None
+        queued = False
         if net.domain == AF_UNIX:
             cred = caller_cred(calls)
             with netns.unix_peers_lock:
@@ -969,6 +1327,12 @@ def connect(calls, fd, address, length):
             net.peer = raw[2:UNIX_PATH_MAX + 2]
             if net.peer[:1] != b"\0":
                 net.peer = net.peer.split(b"\0", 1)[0]
+        elif mode == "nat" and net.virt_local is None and src_virt_ip:
+            try:
+                local = on_socket(description.host, lambda s: s.getsockname())
+                net.virt_local = (src_virt_ip, local[1])
+            except OSError:
+                pass
         description.notify()
         return 0
 
@@ -1016,24 +1380,45 @@ def send(calls, fd, pieces, flags, address=0, address_length=0, rights=()):
             data = calls.gather(pieces)
             if isinstance(data, int):
                 return data
-            return description.anon.handle_request(data, calls.call.tgid, description)
+            return description.anon.handle_request(data, calls.call.tgid, description, calls=calls)
         if isinstance(description.anon, SeqPacket):
             data = calls.gather(pieces)
             if isinstance(data, int):
                 return data
             return description.anon.send(calls, description, data, flags, rights)
         where = None
+        drop_udp = False
         if address:
             raw = read_address(calls, address, address_length)
             if isinstance(raw, int):
                 return raw
-            target = host_address(calls, net, raw)
-            if isinstance(target, int):
-                return target
-            where = target[0]
+            if net.domain in (AF_INET, AF_INET6):
+                parsed = _parse_inet_raw(net, raw)
+                if isinstance(parsed, int):
+                    return parsed
+                dst_ip, dst_port, flow, scope = parsed
+                routed = linux_vnet.resolve_connect(net.netns, net.protocol, net.domain, dst_ip, dst_port)
+                if isinstance(routed, int):
+                    return routed
+                mode, target_addr, _, _, src_virt_ip = routed
+                if mode == "drop":
+                    drop_udp = True
+                else:
+                    if mode == "virtual":
+                        _ensure_virtual_source_bound(description, net, src_virt_ip)
+                    elif net.domain == AF_INET6:
+                        target_addr = (target_addr[0], target_addr[1], flow, scope)
+                    where = target_addr
+            else:
+                target = host_address(calls, net, raw)
+                if isinstance(target, int):
+                    return target
+                where = target[0]
         data = calls.gather(pieces)
         if isinstance(data, int):
             return data
+        if drop_udp:
+            return len(data)
         if not data and not rights and net.kind == SOCK_STREAM:
             return 0
         try:
@@ -1137,7 +1522,15 @@ def peer_address(net, family, address):
         return None
     if net.domain == AF_UNIX and not address:
         return unix_address(net.peer or b"")
-    return None if address is None else linux_address(family, address, netns=net.netns)
+    if address is None:
+        return None
+    if net.domain in (AF_INET, AF_INET6) and isinstance(address, tuple) and len(address) >= 2:
+        peer_ip = address[0].split("%", 1)[0]
+        if peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            vpeer = linux_vnet.lookup_peer_addr(net.protocol, address[1])
+            if vpeer is not None:
+                return _virt_linux_address(net.domain, vpeer)
+    return linux_address(family, address, netns=net.netns)
 
 
 def sendto(calls, fd, buffer, length, flags, address, address_length):
@@ -1393,6 +1786,8 @@ def getsockname(calls, fd, address, length_address):
             data = SOCKADDR_NL.pack(AF_NETLINK, 0, description.anon.pid, description.anon.groups)
         elif net.domain == AF_UNIX:
             data = unix_address(net.name or b"")
+        elif net.virt_local is not None:
+            data = _virt_linux_address(net.domain, net.virt_local)
         else:
             try:
                 data = linux_address(HOST_FAMILIES[net.domain], on_socket(description.host, lambda s: s.getsockname()),
@@ -1409,6 +1804,9 @@ def getpeername(calls, fd, address, length_address):
             return denied
         if isinstance(description.anon, SeqPacket):
             data = unix_address(net.peer or b"")
+            return put_address(calls, address, length_address, data) if length_address else -EFAULT
+        if net.domain in (AF_INET, AF_INET6) and net.virt_peer is not None:
+            data = _virt_linux_address(net.domain, net.virt_peer)
             return put_address(calls, address, length_address, data) if length_address else -EFAULT
         try:
             peer = on_socket(description.host, lambda s: s.getpeername())
@@ -1481,6 +1879,12 @@ def setsockopt(calls, fd, level, option, address, length):
             on_socket(description.host, lambda s: s.setsockopt(*HOST_OPTIONS[key], value))
         except OSError as error:
             return failed(error)
+        if key == (SOL_SOCKET, 2):
+            net.reuseaddr = bool(value)
+        elif key == (SOL_SOCKET, 15):
+            net.reuseport = bool(value)
+        elif key == (IPPROTO_IPV6, 26):
+            net.v6only = bool(value)
         return 0
 
 
@@ -1616,30 +2020,62 @@ def recvmmsg(calls, fd, msgvec, vlen, flags, timeout_addr):
 
 
 SIOCGIFCONF, SIOCGIFFLAGS, SIOCSIFFLAGS, SIOCGIFADDR, SIOCSIFADDR = 0x8912, 0x8913, 0x8914, 0x8915, 0x8916
-SIOCGIFNETMASK, SIOCSIFNETMASK, SIOCGIFMTU, SIOCSIFMTU, SIOCGIFINDEX = 0x891B, 0x891C, 0x8921, 0x8922, 0x8933
+SIOCGIFNETMASK, SIOCSIFNETMASK, SIOCGIFMTU, SIOCSIFMTU = 0x891B, 0x891C, 0x8921, 0x8922
+SIOCSIFHWADDR, SIOCGIFHWADDR, SIOCGIFINDEX = 0x8924, 0x8927, 0x8933
+SIOCBRADDBR, SIOCBRDELBR, SIOCBRADDIF, SIOCBRDELIF = 0x89A0, 0x89A1, 0x89A2, 0x89A3
 IFF_BROADCAST, IFF_MULTICAST = 0x2, 0x1000
 IFREQ_SIZE = 40
 
 
-def _all_interfaces(loopback_only=False):
-    """Returns [(index, name_bytes, flags, mtu, [(ip4_bytes, prefix)])] including lo."""
-    result = [(1, b"lo", IFF_UP | IFF_LOOPBACK | IFF_RUNNING, 65536, [(socket.inet_aton("127.0.0.1"), 8)])]
+def _all_interfaces(loopback_only=False, netns=None):
+    """Returns [(index, name_bytes, flags, mtu, [(ip4_bytes, prefix)], mac_bytes, arphrd)] including lo."""
+    result = []
+    if netns is not None:
+        for lk in linux_vnet.list_links(netns):
+            v4 = [(a.address, a.prefix) for a in lk.addrs if a.family == AF_INET]
+            result.append((lk.index, lk.name.encode("ascii"), lk.effective_flags(), lk.mtu, v4, lk.mac, lk.arphrd))
+        if linux_vnet.is_root_netns(netns):
+            for index, name, addrs in host_interfaces():
+                v4 = [(addr, prefix) for fam, addr, prefix in addrs if fam == AF_INET]
+                result.append((index, name, IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST, 1500, v4, b"\x00" * 6, ARPHRD_ETHER))
+        return result
+    result.append((1, b"lo", IFF_UP | IFF_LOOPBACK | IFF_RUNNING, 65536, [(socket.inet_aton("127.0.0.1"), 8)], b"\x00" * 6, ARPHRD_LOOPBACK))
     if not loopback_only:
         for index, name, addrs in host_interfaces():
             v4 = [(addr, prefix) for fam, addr, prefix in addrs if fam == AF_INET]
-            result.append((index, name, IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST, 1500, v4))
+            result.append((index, name, IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST, 1500, v4, b"\x00" * 6, ARPHRD_ETHER))
     return result
 
 
 def socket_ioctl(calls, description, request, argument):
-    loopback_only = bool(calls.ns and calls.ns.net.loopback_only)
+    netns = calls.ns.net if calls.ns else None
+    loopback_only = bool(netns and netns.loopback_only)
+    if request in (SIOCBRADDBR, SIOCBRDELBR) and netns is not None:
+        raw = linux_files.memory.read(calls.root, argument, 16)
+        if raw is None:
+            return -EFAULT
+        name = raw.split(b"\0", 1)[0].decode("ascii", errors="replace")
+        if request == SIOCBRADDBR:
+            res = linux_vnet.create_bridge(netns, name=name)
+            return res if isinstance(res, int) else 0
+        return linux_vnet.delete_link(netns, name=name)
+    if request in (SIOCBRADDIF, SIOCBRDELIF) and netns is not None:
+        raw = linux_files.memory.read(calls.root, argument, IFREQ_SIZE)
+        if raw is None:
+            return -EFAULT
+        br_name = raw[:16].split(b"\0", 1)[0].decode("ascii", errors="replace")
+        ifindex = struct.unpack_from("<i", raw, 16)[0]
+        br = linux_vnet.find_link(netns, name=br_name)
+        if br is None:
+            return -linux_files.ENODEV
+        return linux_vnet.set_link(netns, index=ifindex, master_idx=br.index if request == SIOCBRADDIF else 0)
     if request == SIOCGIFCONF:
         raw = linux_files.memory.read(calls.root, argument, 16)
         if raw is None:
             return -EFAULT
         ifc_len, ifc_buf = struct.unpack("<i4xQ", raw)
         records = []
-        for _, name, _, _, v4 in _all_interfaces(loopback_only=loopback_only):
+        for _, name, _, _, v4, _, _ in _all_interfaces(loopback_only=loopback_only, netns=netns):
             for ip4, _ in v4:
                 rec = bytearray(IFREQ_SIZE)
                 rec[:min(15, len(name))] = name[:15]
@@ -1653,28 +2089,42 @@ def socket_ioctl(calls, description, request, argument):
         if payload and not linux_files.memory.write(calls.root, ifc_buf, payload):
             return -EFAULT
         return 0 if linux_files.memory.write(calls.root, argument, struct.pack("<i", len(payload))) else -EFAULT
-    if request in (SIOCSIFFLAGS, SIOCSIFADDR, SIOCSIFNETMASK, SIOCSIFMTU):
+    if request in (SIOCSIFFLAGS, SIOCSIFADDR, SIOCSIFNETMASK, SIOCSIFMTU, SIOCSIFHWADDR):
         raw = linux_files.memory.read(calls.root, argument, IFREQ_SIZE)
         if raw is None:
             return -EFAULT
         name = raw[:16].split(b"\0", 1)[0]
-        match = next((iface for iface in _all_interfaces(loopback_only=loopback_only) if iface[1] == name), None)
+        if netns is not None:
+            lk = linux_vnet.find_link(netns, name=name.decode("ascii", errors="replace"))
+            if lk is not None:
+                if request == SIOCSIFFLAGS:
+                    new_flags = struct.unpack_from("<H", raw, 16)[0]
+                    linux_vnet.set_link(netns, index=lk.index, flags=new_flags, change=0xFFFF)
+                elif request == SIOCSIFMTU:
+                    new_mtu = struct.unpack_from("<i", raw, 16)[0]
+                    linux_vnet.set_link(netns, index=lk.index, mtu=new_mtu)
+                elif request == SIOCSIFHWADDR:
+                    linux_vnet.set_link(netns, index=lk.index, mac=raw[18:24])
+                return 0
+        match = next((iface for iface in _all_interfaces(loopback_only=loopback_only, netns=netns) if iface[1] == name), None)
         return 0 if match is not None else -linux_files.ENODEV
-    if request in (SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFMTU, SIOCGIFINDEX):
+    if request in (SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFMTU, SIOCGIFINDEX, SIOCGIFHWADDR):
         raw = linux_files.memory.read(calls.root, argument, IFREQ_SIZE)
         if raw is None:
             return -EFAULT
         name = raw[:16].split(b"\0", 1)[0]
-        match = next((iface for iface in _all_interfaces(loopback_only=loopback_only) if iface[1] == name), None)
+        match = next((iface for iface in _all_interfaces(loopback_only=loopback_only, netns=netns) if iface[1] == name), None)
         if match is None:
             return -linux_files.ENODEV
-        index, _, flags, mtu, v4 = match
+        index, _, flags, mtu, v4, mac, arphrd = match
         if request == SIOCGIFFLAGS:
-            out = struct.pack("<H", flags)
+            out = struct.pack("<H", flags & 0xFFFF)
         elif request == SIOCGIFMTU:
             out = struct.pack("<i", mtu)
         elif request == SIOCGIFINDEX:
             out = struct.pack("<i", index)
+        elif request == SIOCGIFHWADDR:
+            out = struct.pack("<H6s8x", arphrd, mac)
         elif request == SIOCGIFADDR:
             if not v4:
                 return -99  # EADDRNOTAVAIL
