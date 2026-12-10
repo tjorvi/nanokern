@@ -17,6 +17,7 @@ const PROTECT: usize = 3;
 // pointer in the pages word, SET_TLS in flags.
 const SPAWN: usize = 4;
 pub const SET_TLS: u32 = 1;
+pub const VFORK_WAIT: u32 = 2;
 // Starts a forked child on a copy of the caller's address space, with the
 // same stack and thread pointer words as SPAWN.
 const FORK: usize = 5;

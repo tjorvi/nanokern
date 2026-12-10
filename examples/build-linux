@@ -14,7 +14,7 @@ case "$name" in
         mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -fPIE -pie -static -Os -s \
             examples/linux-snprintf.c -o "$build/$name"
         exit ;;
-    linux-snprintf|linux-threads|linux-files|linux-processes|linux-delivery|linux-events|linux-net|linux-shm|linux-locks|linux-pty|linux-tmpfs|linux-diskfs)
+    linux-snprintf|linux-threads|linux-files|linux-processes|linux-delivery|linux-events|linux-net|linux-shm|linux-locks|linux-pty|linux-tmpfs|linux-diskfs|linux-syscalls)
         # Zig bundles musl. Keep its default static layout and load addresses.
         source=examples/$name.c
         if [ "$name" != linux-snprintf ]; then source=tests/$name.c; fi

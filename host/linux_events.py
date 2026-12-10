@@ -45,6 +45,9 @@ def signal_actions(sig):
 
 EFD_SEMAPHORE = 1
 EVENTFD_MAX = (1 << 64) - 2
+TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET = 1, 2
+ITIMERSPEC = struct.Struct("<qqqq")
+TIMERFD_CLOCKS = {0: time.time_ns, 1: time.monotonic_ns, 7: time.monotonic_ns}
 
 EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD = 1, 2, 3
 EPOLLIN, EPOLLPRI, EPOLLOUT, EPOLLRDNORM, EPOLLRDBAND = 0x1, 0x2, 0x4, 0x40, 0x80
@@ -320,11 +323,9 @@ class SignalFd(Anon):
                 sig = (bits & -bits).bit_length()
                 b = 1 << (sig - 1)
                 if thread is not None and thread.signals.pending & b:
-                    thread.signals.pending &= ~b
-                    info = thread.signals.info.pop(sig, b"\0" * 128)
+                    info = service.dequeue_sig(thread.signals, sig)
                 else:
-                    group.pending &= ~b
-                    info = group.info.pop(sig, b"\0" * 128)
+                    info = service.dequeue_sig(group, sig)
                 taken.append((sig, info))
         return taken
 
@@ -333,8 +334,12 @@ class SignalFd(Anon):
         out = bytearray(128)
         signo, err, code = struct.unpack_from("<iii", info, 0)
         pid, uid, status = struct.unpack_from("<iIi", info, 16)
+        sival_int = struct.unpack_from("<i", info, 24)[0]
+        sival_ptr = struct.unpack_from("<Q", info, 24)[0]
         struct.pack_into("<IiiII", out, 0, signo or sig, err, code, pid & 0xFFFFFFFF, uid)
         struct.pack_into("<i", out, 40, status)
+        struct.pack_into("<i", out, 44, sival_int)
+        struct.pack_into("<Q", out, 48, sival_ptr)
         return bytes(out)
 
     def ready(self):
@@ -376,6 +381,146 @@ def signalfd4(calls, fd, mask_address, sizemask, flags):
         description.anon.mask = mask & ~SIGNALFD_UNBLOCKABLE
         description.rearm()
         return fd
+
+
+class TimerFd(Anon):
+    kind = "[timerfd]"
+
+    def __init__(self, clock):
+        super().__init__()
+        self.clock = clock
+        self.interval = 0
+        self.deadline = 0
+        self.expirations = 0
+        self.generation = 0
+        self.closed = False
+
+    def _schedule_locked(self):
+        gen = self.generation
+        deadline = self.deadline
+        if service is not None:
+            service.timers.add(deadline, lambda: self._fire(gen))
+
+    def _fire(self, gen):
+        notify = False
+        with self.lock:
+            if self.closed or self.generation != gen or self.deadline == 0:
+                return
+            now = time.monotonic_ns()
+            if self.interval > 0:
+                elapsed = max(0, now - self.deadline)
+                count = 1 + elapsed // self.interval
+                self.expirations += count
+                self.deadline += count * self.interval
+                self._schedule_locked()
+            else:
+                self.expirations += 1
+                self.deadline = 0
+            notify = True
+        if notify and self.description is not None:
+            self.description.rearm()
+
+    def settime(self, flags, interval, value):
+        with self.lock:
+            old_interval = self.interval
+            old_remaining = max(0, self.deadline - time.monotonic_ns()) if self.deadline else 0
+            self.generation += 1
+            self.expirations = 0
+            self.interval = interval
+            if value > 0:
+                if flags & TFD_TIMER_ABSTIME:
+                    self.deadline = value - TIMERFD_CLOCKS[self.clock]() + time.monotonic_ns()
+                else:
+                    self.deadline = time.monotonic_ns() + value
+                self._schedule_locked()
+            else:
+                self.deadline = 0
+        if self.description is not None:
+            self.description.rearm()
+        return old_interval, old_remaining
+
+    def gettime(self):
+        with self.lock:
+            remaining = max(0, self.deadline - time.monotonic_ns()) if self.deadline else 0
+            return self.interval, remaining
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self.generation += 1
+            self.deadline = 0
+
+    def ready(self):
+        return EPOLLIN if self.expirations else 0
+
+    def read(self, calls, description, count):
+        if count < 8:
+            return -EINVAL
+        while True:
+            with self.lock:
+                if self.expirations:
+                    value = self.expirations
+                    self.expirations = 0
+                    break
+            if description.flags & O_NONBLOCK:
+                description.rearm()
+                return -EAGAIN
+            if not wait_for(calls, description, lambda: self.expirations):
+                return -ERESTARTSYS
+        description.rearm()
+        return U64.pack(value)
+
+
+def _pack_itimerspec(interval, value):
+    isec, insec = divmod(interval, 1_000_000_000)
+    vsec, vnsec = divmod(value, 1_000_000_000)
+    return ITIMERSPEC.pack(isec, insec, vsec, vnsec)
+
+
+def timerfd_create(calls, clockid, flags):
+    clockid, flags = signed(clockid, 32), flags & 0xFFFFFFFF
+    if clockid not in TIMERFD_CLOCKS or flags & ~(O_NONBLOCK | O_CLOEXEC):
+        return -EINVAL
+    return install(calls, TimerFd(clockid), flags & O_NONBLOCK, flags & O_CLOEXEC)
+
+
+def timerfd_settime(calls, fd, flags, new_address, old_address):
+    flags = flags & 0xFFFFFFFF
+    if flags & ~(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET):
+        return -EINVAL
+    if not new_address:
+        return -EFAULT
+    raw = linux_files.memory.read(calls.root, new_address, ITIMERSPEC.size)
+    if raw is None:
+        return -EFAULT
+    isec, insec, vsec, vnsec = ITIMERSPEC.unpack(raw)
+    if isec < 0 or vsec < 0 or not (0 <= insec < 1_000_000_000) or not (0 <= vnsec < 1_000_000_000):
+        return -EINVAL
+    interval = isec * 1_000_000_000 + insec
+    value = vsec * 1_000_000_000 + vnsec
+    with linux_files.described(calls.files, fd) as description:
+        if description is None:
+            return -EBADF
+        if not isinstance(description.anon, TimerFd):
+            return -EINVAL
+        old_interval, old_remaining = description.anon.settime(flags, interval, value)
+    if old_address and not linux_files.memory.write(calls.root, old_address, _pack_itimerspec(old_interval, old_remaining)):
+        return -EFAULT
+    return 0
+
+
+def timerfd_gettime(calls, fd, curr_address):
+    if not curr_address:
+        return -EFAULT
+    with linux_files.described(calls.files, fd) as description:
+        if description is None:
+            return -EBADF
+        if not isinstance(description.anon, TimerFd):
+            return -EINVAL
+        interval, remaining = description.anon.gettime()
+    if not linux_files.memory.write(calls.root, curr_address, _pack_itimerspec(interval, remaining)):
+        return -EFAULT
+    return 0
 
 
 def eventfd2(calls, count, flags):
@@ -450,7 +595,8 @@ def epoll_pwait2(calls, epfd, address, limit, timeout):
 # take a signal mask in their fifth argument, which the service applies.
 SYSCALLS = {
     19: (eventfd2, 2), 20: (epoll_create1, 1), 21: (epoll_ctl, 4),
-    22: (epoll_pwait, 4), 74: (signalfd4, 4), 441: (epoll_pwait2, 4),
+    22: (epoll_pwait, 4), 74: (signalfd4, 4), 85: (timerfd_create, 2),
+    86: (timerfd_settime, 4), 87: (timerfd_gettime, 2), 441: (epoll_pwait2, 4),
 }
 
 

@@ -258,14 +258,19 @@ class TmpObject(linux_shared.Object):
             self.fs._release_pages(count)
 
 
+# Memfd seal flags (Linux uapi/linux/fcntl.h).
+F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_GROW, F_SEAL_WRITE, F_SEAL_FUTURE_WRITE, F_SEAL_EXEC = 1, 2, 4, 8, 16, 32
+ALL_SEALS = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC
+
+
 class TmpNode:
     __slots__ = (
         "fs", "ino", "mode", "uid", "gid", "nlink", "size",
         "atime_ns", "mtime_ns", "ctime_ns", "birthtime_ns",
-        "entries", "target", "obj", "open_refs",
+        "entries", "target", "obj", "open_refs", "seals",
     )
 
-    def __init__(self, fs, ino, mode, uid=0, gid=0, target=None, name=""):
+    def __init__(self, fs, ino, mode, uid=0, gid=0, target=None, name="", seals=None):
         now = time.time_ns()
         self.fs = fs
         self.ino = ino
@@ -282,6 +287,7 @@ class TmpNode:
         self.target = target
         self.obj = TmpObject(fs, name=name) if stat.S_ISREG(mode) else None
         self.open_refs = 0
+        self.seals = seals
 
     def allocated_pages(self):
         return self.obj.page_count() if self.obj is not None else 0
@@ -336,6 +342,9 @@ class TmpFile:
         with self.fs._lock:
             if self.fs.read_only:
                 return -EROFS
+            seals = self.node.seals or 0
+            if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE):
+                return -EPERM
             if offset is not None:
                 if offset < 0:
                     return -EINVAL
@@ -343,6 +352,8 @@ class TmpFile:
             else:
                 with self._lock:
                     pos = self.node.size if append else self.position
+            if (seals & F_SEAL_GROW) and pos + len(data) > self.node.size:
+                return -EPERM
             written = self.node.obj.write_range(pos, data)
             if written < 0:
                 return written
@@ -381,6 +392,13 @@ class TmpFile:
                 return -EROFS
             if not stat.S_ISREG(self.node.mode):
                 return -EINVAL
+            seals = self.node.seals or 0
+            if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)):
+                return -EPERM
+            if (seals & F_SEAL_SHRINK) and length < self.node.size:
+                return -EPERM
+            if (seals & F_SEAL_GROW) and length > self.node.size:
+                return -EPERM
             if length < self.node.size:
                 self.node.obj.truncate(length)
             self.node.size = length
@@ -395,7 +413,12 @@ class TmpFile:
                 return -EROFS
             if not stat.S_ISREG(self.node.mode):
                 return -EOPNOTSUPP
+            seals = self.node.seals or 0
+            if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE):
+                return -EPERM
             end = offset + length
+            if mode == 0 and (seals & F_SEAL_GROW) and end > self.node.size:
+                return -EPERM
             first_page = offset // PAGE
             last_page = (end - 1) // PAGE
             for pidx in range(first_page, last_page + 1):
@@ -476,6 +499,14 @@ class TmpFS:
         self._next_ino += 1
         self._inode_count += 1
         return TmpNode(self, ino, mode, uid=uid, gid=gid, target=target, name=name)
+
+    def create_memfd(self, name, seals, uid=0, gid=0):
+        """Creates an unlinked regular TmpNode wrapped in a TmpFile for memfd_create."""
+        with self._lock:
+            node = self._new_node(stat.S_IFREG | 0o777, uid=uid, gid=gid, name=f"/memfd:{name}")
+            node.seals = seals
+            node.nlink = 0
+        return TmpFile(self, node)
 
     def _inode_disposed(self):
         self._inode_count = max(0, self._inode_count - 1)

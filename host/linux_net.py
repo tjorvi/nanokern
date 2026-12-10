@@ -125,6 +125,7 @@ HOST_UNIX_PATH_MAX = 103  # macOS's sun_path holds 104 bytes with the NUL.
 # Linux MSG_ flags. MSG_OOB, MSG_PEEK, and MSG_DONTROUTE match macOS.
 MSG_OOB, MSG_PEEK, MSG_DONTROUTE, MSG_CTRUNC, MSG_TRUNC = 1, 2, 4, 8, 0x20
 MSG_DONTWAIT, MSG_EOR, MSG_WAITALL, MSG_CONFIRM = 0x40, 0x80, 0x100, 0x800
+MSG_WAITFORONE = 0x10000
 MSG_ERRQUEUE, MSG_NOSIGNAL, MSG_MORE, MSG_CMSG_CLOEXEC = 0x2000, 0x4000, 0x8000, 0x40000000
 SENDS = MSG_OOB | MSG_DONTROUTE | MSG_DONTWAIT | MSG_EOR | MSG_CONFIRM | MSG_NOSIGNAL | MSG_MORE
 RECEIVES = MSG_OOB | MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL | MSG_ERRQUEUE | MSG_CMSG_CLOEXEC
@@ -1436,14 +1437,69 @@ def sendmmsg(calls, fd, msgvec, vlen, flags):
     return sent
 
 
+def recvmmsg(calls, fd, msgvec, vlen, flags, timeout_addr):
+    flags &= 0xFFFFFFFF
+    waitforone = bool(flags & MSG_WAITFORONE)
+    recv_flags = flags & ~MSG_WAITFORONE
+    deadline = None
+    if timeout_addr:
+        raw = linux_files.memory.read(calls.root, timeout_addr, 16)
+        if raw is None:
+            return -EFAULT
+        sec, nsec = struct.unpack("<qq", raw)
+        if sec < 0 or not (0 <= nsec < 1_000_000_000):
+            return -EINVAL
+        deadline = time.monotonic() + sec + nsec / 1e9
+    count = min(vlen & 0xFFFFFFFF, 1024)
+    stride = MSGHDR.size + 8
+    received = 0
+    while received < count:
+        if deadline is not None:
+            with described(calls.files, fd) as description:
+                net, denied = checked(description)
+                if denied:
+                    return received if received > 0 else denied
+                nonblock = bool((description.flags & O_NONBLOCK) or (recv_flags & MSG_DONTWAIT) or (waitforone and received > 0))
+                if not nonblock:
+                    remaining = max(0.0, (deadline - time.monotonic()) * 1000)
+                    poller = select.poll()
+                    poller.register(description.host, select.POLLIN)
+                    res = linux_files.block(calls.call, poller, remaining)
+                    if res is None:
+                        return received if received > 0 else -EINTR
+                    if not res:
+                        break
+        entry = msgvec + received * stride
+        cur_flags = recv_flags | (MSG_DONTWAIT if (waitforone and received > 0) or deadline is not None else 0)
+        result = recvmsg(calls, fd, entry, cur_flags)
+        if result < 0:
+            if received > 0:
+                break
+            if result == -EAGAIN and deadline is not None:
+                return 0
+            return result
+        if not linux_files.memory.write(calls.root, entry + MSGHDR.size, struct.pack("<I", result)):
+            return received if received > 0 else -EFAULT
+        received += 1
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+    if timeout_addr:
+        rem = max(0.0, deadline - time.monotonic())
+        rsec = int(rem)
+        rnsec = int((rem - rsec) * 1_000_000_000)
+        linux_files.memory.write(calls.root, timeout_addr, struct.pack("<qq", rsec, rnsec))
+    return received
+
+
 # Syscall number -> (function, argument count).
 SYSCALLS = {198: (socket_call, 3), 199: (socketpair, 4), 200: (bind, 3), 201: (listen, 2), 202: (accept, 3),
             203: (connect, 3), 204: (getsockname, 3), 205: (getpeername, 3), 206: (sendto, 6),
             207: (recvfrom, 6), 208: (setsockopt, 5), 209: (getsockopt, 5), 210: (shutdown, 2),
-            211: (sendmsg, 3), 212: (recvmsg, 3), 242: (accept4, 4), 269: (sendmmsg, 4)}
+            211: (sendmsg, 3), 212: (recvmsg, 3), 242: (accept4, 4), 243: (recvmmsg, 5), 269: (sendmmsg, 4)}
 NAMES = {198: "socket", 199: "socketpair", 200: "bind", 201: "listen", 202: "accept", 203: "connect",
          204: "getsockname", 205: "getpeername", 206: "sendto", 207: "recvfrom", 208: "setsockopt",
-         209: "getsockopt", 210: "shutdown", 211: "sendmsg", 212: "recvmsg", 242: "accept4", 269: "sendmmsg"}
+         209: "getsockopt", 210: "shutdown", 211: "sendmsg", 212: "recvmsg", 242: "accept4",
+         243: "recvmmsg", 269: "sendmmsg"}
 
 
 def handle(call, files):

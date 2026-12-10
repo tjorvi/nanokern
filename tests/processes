@@ -261,4 +261,10 @@ perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --mount "$tmp:/run-te
 printf '%s\n' 'diskfs verify phase passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/diskfs-verify-out"
 
+BUILD_DIR="$tmp" ./examples/build-linux linux-syscalls
+perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --mount "$tmp:/run-test:ro" --tmpfs /tmp:size=4M "$build_dir/kernel.bin" /run-test/linux-syscalls \
+    > "$tmp/syscalls-out" 2> "$tmp/syscalls-trace"
+printf '%s\n' 'syscall checks passed' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/syscalls-out"
+
 "$build_dir/nano-python" tests/test_overlay.py

@@ -120,7 +120,7 @@ def caller_ids():
 
 
 def process(pid):
-    """(group, thread ID) for a live PID or thread ID, or None."""
+    """(group, thread ID) for a live PID, thread ID, or zombie child, or None."""
     with service.records_lock:
         group = service.groups.get(pid)
         if group is not None:
@@ -128,6 +128,10 @@ def process(pid):
         thread = service.threads.get(pid)
         if thread is not None and thread.group.status is None and thread.group.tgid in service.groups:
             return thread.group, pid
+        for parent in service.groups.values():
+            child = parent.children.get(pid)
+            if child is not None and child.status is not None:
+                return child, pid
     return None
 
 
@@ -268,7 +272,9 @@ def signal_sets(group, thread):
 
 def comm(group, tid):
     thread = thread_of(group, tid) or thread_of(group, group.tgid)
-    return os.fsdecode(thread.name) if thread else ""
+    if thread:
+        return os.fsdecode(thread.name)
+    return os.path.basename(group.exe)[:15] if group.exe else ""
 
 
 def stat_line(group, tid):
@@ -335,6 +341,18 @@ def limits(group):
 def fd_target(description):
     """(what readlink shows, guest path to follow or None)."""
     if description.path is not None:
+        if description.path.endswith(" (deleted)"):
+            return description.path, None
+        deleted = False
+        try:
+            if description.image_file is not None:
+                deleted = description.image_file.stat().st_nlink == 0
+            elif description.host >= 0:
+                deleted = os.fstat(description.host).st_nlink == 0
+        except OSError:
+            pass
+        if deleted:
+            return description.path + " (deleted)", None
         return description.path, description.path
     if description.anon:
         return f"anon_inode:{description.anon.kind}", None
@@ -467,7 +485,12 @@ def cpuinfo():
 def top():
     me, thread = caller_ids()
     with service.records_lock:
-        pids = sorted(service.groups)
+        pids = set(service.groups)
+        for parent in service.groups.values():
+            for pid, child in parent.children.items():
+                if child.status is not None:
+                    pids.add(pid)
+        pids = sorted(pids)
     children = {str(pid): pid_dir(pid) for pid in pids}
     children.update({
         "self": link(str(me)), "thread-self": link(f"{me}/task/{thread}"),

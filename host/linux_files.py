@@ -26,6 +26,7 @@ import linux_fs
 import linux_locks
 import linux_proc
 import linux_shared
+import linux_tmpfs
 
 EPERM, ENOENT, EIO, EBADF, EAGAIN, EFAULT, EBUSY, EEXIST = 1, 2, 5, 9, 11, 14, 16, 17
 ENOTDIR, EISDIR, EINVAL, EMFILE, ENOTTY, ESPIPE, ERANGE = 20, 21, 22, 24, 25, 29, 34
@@ -70,7 +71,10 @@ AT_FDCWD = -100
 AT_SYMLINK_NOFOLLOW, AT_REMOVEDIR, AT_EACCESS = 0x100, 0x200, 0x200
 AT_SYMLINK_FOLLOW, AT_NO_AUTOMOUNT, AT_EMPTY_PATH = 0x400, 0x800, 0x1000
 F_DUPFD, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_DUPFD_CLOEXEC = 0, 1, 2, 3, 4, 1030
+F_ADD_SEALS, F_GET_SEALS = 1033, 1034
+MFD_CLOEXEC, MFD_ALLOW_SEALING, MFD_NOEXEC_SEAL, MFD_EXEC = 1, 2, 8, 16
 FD_CLOEXEC = 1
+memfd_fs = linux_tmpfs.TmpFS(max_bytes=0)
 FIONREAD, FIONBIO, FIONCLEX, FIOCLEX = 0x541B, 0x5421, 0x5450, 0x5451
 
 PATH_MAX, NAME_MAX, MAX_LINKS = 4096, 255, 40
@@ -1100,8 +1104,22 @@ class Calls:
         if flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH):
             return -EINVAL
         if flags & AT_EMPTY_PATH:
-            return -ENOENT  # Linking a descriptor is not supported.
-        source = self.resolve(olddirfd, old, flags & AT_SYMLINK_FOLLOW)
+            old_str = self.path(old)
+            if isinstance(old_str, int):
+                return old_str
+            if old_str == "":
+                with described(self.files, olddirfd) as description:
+                    if description is None:
+                        return -EBADF
+                    if (description.path is None or description.anon or description.net
+                            or description.path.endswith(" (deleted)")):
+                        return -ENOENT
+                    source_parts = [p for p in description.path.split("/") if p]
+                source = (source_parts, False)
+            else:
+                source = self.resolve(olddirfd, old, flags & AT_SYMLINK_FOLLOW)
+        else:
+            source = self.resolve(olddirfd, old, flags & AT_SYMLINK_FOLLOW)
         if isinstance(source, int):
             return source
         target = self.resolve(newdirfd, new, False)
@@ -1391,6 +1409,31 @@ class Calls:
             return -EBADF
         return self.files.replace(new, description, bool(flags & O_CLOEXEC))
 
+    def memfd_create(self, name_addr, flags):
+        flags &= 0xFFFFFFFF
+        if flags & ~(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC):
+            return -EINVAL
+        if (flags & MFD_NOEXEC_SEAL) and (flags & MFD_EXEC):
+            return -EINVAL
+        raw = memory.string(self.root, name_addr, 250)
+        if raw is None:
+            return -EFAULT
+        if isinstance(raw, int):
+            return -EINVAL if raw == -ENAMETOOLONG else raw
+        if len(raw) > 249:
+            return -EINVAL
+        name = raw.decode("utf-8", errors="surrogateescape")
+        seals = 0 if (flags & MFD_ALLOW_SEALING) else linux_tmpfs.F_SEAL_SEAL
+        if flags & MFD_NOEXEC_SEAL:
+            seals |= linux_tmpfs.F_SEAL_EXEC
+        euid, egid = creds(self.call) if creds else (0, 0)
+        tmpfile = memfd_fs.create_memfd(name, seals, uid=euid, gid=egid)
+        description = Description(-1, O_RDWR, f"/memfd:{name} (deleted)", False, image_file=tmpfile)
+        fd = self.files.install(description, bool(flags & MFD_CLOEXEC))
+        if fd < 0:
+            tmpfile.close()
+        return fd
+
     def fcntl(self, fd, command, argument):
         fd = signed(fd, 32)
         if command in (F_DUPFD, F_DUPFD_CLOEXEC):
@@ -1417,6 +1460,23 @@ class Calls:
                 return 0
             if command == F_GETFL:
                 return description.flags
+            if command == F_GET_SEALS:
+                img = description.image_file
+                if not isinstance(img, linux_tmpfs.TmpFile) or img.node.seals is None:
+                    return -EINVAL
+                return img.node.seals
+            if command == F_ADD_SEALS:
+                img = description.image_file
+                if not isinstance(img, linux_tmpfs.TmpFile) or img.node.seals is None:
+                    return -EINVAL
+                seals = argument & 0xFFFFFFFF
+                if seals & ~linux_tmpfs.ALL_SEALS:
+                    return -EINVAL
+                with img.fs._lock:
+                    if img.node.seals & linux_tmpfs.F_SEAL_SEAL:
+                        return -EPERM
+                    img.node.seals |= seals
+                return 0
             if command == F_SETFL:
                 # O_NONBLOCK stays the guest's: transfer emulates it.
                 if description.host >= 0:
@@ -1770,7 +1830,8 @@ SYSCALLS = {
     5: ("setxattr", 5), 6: ("setxattr", 5), 7: ("setxattr", 5), 8: ("getxattr", 4), 9: ("getxattr", 4),
     10: ("getxattr", 4), 11: ("listxattr", 3), 12: ("listxattr", 3), 13: ("listxattr", 3),
     14: ("removexattr", 2), 15: ("removexattr", 2), 16: ("removexattr", 2),
-    291: ("statx", 5), 43: ("statfs", 2), 44: ("fstatfs", 2), 439: ("faccessat2", 4), 452: ("fchmodat2", 4),
+    291: ("statx", 5), 43: ("statfs", 2), 44: ("fstatfs", 2), 279: ("memfd_create", 2),
+    439: ("faccessat2", 4), 452: ("fchmodat2", 4),
 }
 
 

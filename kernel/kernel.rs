@@ -559,6 +559,7 @@ impl Scheduler {
             child.zombie = false;
             child.link = self.processes;
             process(base).write(child);
+            if flags & linux::VFORK_WAIT != 0 { (*process(parent)).signal = true; }
         }
         self.processes = base;
         self.enqueue(base);
