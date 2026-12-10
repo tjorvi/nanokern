@@ -88,11 +88,12 @@ def strings(memory, root, address):
         items.append(text)
 
 
-def read_program(cwd, path):
+def read_program(cwd, path, mounts=None):
     """(the file's bytes, its guest path), or a negative errno. It must be a
     regular file with an execute bit. A descriptor's link in /proc names its
     file, as fexecve uses."""
-    found = linux_files.walk(cwd, path, True)
+    table = mounts if mounts is not None else linux_files.fs
+    found = linux_files.walk(cwd, path, True, mounts=table)
     if isinstance(found, int):
         return found
     parts, must_dir = found
@@ -121,7 +122,7 @@ def read_program(cwd, path):
         elif linux_files.device(parts):
             return -EACCES
         else:
-            data = linux_files.fs.read_program(parts, FILE_LIMIT)
+            data = table.read_program(parts, FILE_LIMIT)
             if isinstance(data, int):
                 return data
             return data, linux_files.guest_path(parts)
@@ -254,21 +255,22 @@ def start_block(argv, envp, execfn, image, interpreter_base):
     return base, block.ljust(size, b"\0"), auxv_bytes
 
 
-def prepare(cwd, path, argv, envp, depth=0):
+def prepare(cwd, path, argv, envp, depth=0, mounts=None):
     """Reply operations that start path with argv and envp, or a negative errno."""
-    found = read_program(cwd, os.fsdecode(path))
+    found = read_program(cwd, os.fsdecode(path), mounts=mounts)
     if isinstance(found, int):
         return found
     data, exe = found
-    return image_ops(cwd, data, path, argv, envp, exe, depth)
+    return image_ops(cwd, data, path, argv, envp, exe, depth, mounts=mounts)
 
 
-def launch(host_path, argv, guest=False):
+def launch(host_path, argv, guest=False, mounts=None):
     """The Program that starts a catalog app from its host file (or guest path
     when guest=True), with LAUNCH_ENV and argv[0] as AT_EXECFN, or a negative
     errno."""
+    table = mounts if mounts is not None else linux_files.fs
     if guest:
-        return prepare("/", os.fsencode(host_path), argv, LAUNCH_ENV)
+        return prepare("/", os.fsencode(host_path), argv, LAUNCH_ENV, mounts=table)
     try:
         with open(host_path, "rb") as file:
             data = file.read(FILE_LIMIT + 1)
@@ -280,14 +282,14 @@ def launch(host_path, argv, guest=False):
         return -ENOEXEC
     exe = os.fsdecode(argv[0])
     real = os.path.realpath(host_path)
-    if linux_files.fs is not None:
-        mapped = linux_files.fs.guest_path_for_host(real)
+    if table is not None:
+        mapped = table.guest_path_for_host(real)
         if mapped:
             exe = mapped
-    return image_ops("/", data, argv[0], argv, LAUNCH_ENV, exe)
+    return image_ops("/", data, argv[0], argv, LAUNCH_ENV, exe, mounts=table)
 
 
-def image_ops(cwd, data, path, argv, envp, exe, depth=0):
+def image_ops(cwd, data, path, argv, envp, exe, depth=0, mounts=None):
     if data.startswith(b"#!"):
         if depth == SCRIPT_DEPTH:
             return -ELOOP
@@ -297,7 +299,7 @@ def image_ops(cwd, data, path, argv, envp, exe, depth=0):
         interpreter, _, argument = line.replace(b"\t", b" ").partition(b" ")
         argument = argument.strip()
         new_argv = [interpreter] + ([argument] if argument else []) + [path] + argv[1:]
-        return prepare(cwd, interpreter, new_argv, envp, depth + 1)
+        return prepare(cwd, interpreter, new_argv, envp, depth + 1, mounts=mounts)
     image = load_elf(data, PROGRAM_BASE)
     if isinstance(image, int):
         return image
@@ -306,7 +308,7 @@ def image_ops(cwd, data, path, argv, envp, exe, depth=0):
     if image.interpreter is not None:
         # The interpreter (musl's libc.so, say) maps the program's libraries
         # with mmap and then jumps to AT_ENTRY.
-        found = read_program(cwd, os.fsdecode(image.interpreter))
+        found = read_program(cwd, os.fsdecode(image.interpreter), mounts=mounts)
         if isinstance(found, int):
             return found
         loader, loader_path = found

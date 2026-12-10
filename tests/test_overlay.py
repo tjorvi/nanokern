@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "host"))
 import linux_diskfs
 import linux_fs
 import linux_image
+import linux_ns
 
 try:
     from compression import zstd as _zstd
@@ -549,6 +550,60 @@ def test_passthrough_holes():
             table.close()
 
 
+def test_namespace_containers():
+    table = linux_fs.MountTable()
+    try:
+        table.apply_spec({"op": "tmpfs", "source": "size=1M", "target": "/", "ro": False})
+        ns1 = linux_ns.Namespaces(mnt=table)
+        ns2 = ns1.clone(new_mnt=True, new_net=True, new_ipc=True, new_uts=True)
+
+        # Mount tables are distinct but share storage backends and registry.
+        assert ns1.mnt is not ns2.mnt
+        assert ns1.mnt.id != ns2.mnt.id
+        assert ns1.mnt.registry is ns2.mnt.registry
+        assert ns1.mnt.mounts[()] is ns2.mnt.mounts[()]
+
+        # Shared backend writes are visible in both; new mounts in ns2 stay isolated.
+        h, _ = ns1.mnt.open(["shared.txt"], linux_fs.O_RDWR | linux_fs.O_CREAT, 0o644, False)
+        assert h.write(b"shared") == 6
+        h.close()
+        assert ns2.mnt.lstat(["shared.txt"]) is not None
+
+        ns2.mnt.apply_spec({"op": "tmpfs", "source": "size=1M", "target": "/private", "ro": False})
+        h2, _ = ns2.mnt.open(["private", "only.txt"], linux_fs.O_RDWR | linux_fs.O_CREAT, 0o644, False)
+        assert h2.write(b"secret") == 6
+        h2.close()
+        assert ns2.mnt.lstat(["private", "only.txt"]) is not None
+        assert ns1.mnt.lstat(["private", "only.txt"]) is None
+
+        # Closing the cloned MountTable must NOT close shared backends.
+        ns2.mnt.close()
+        assert ns1.mnt.lstat(["shared.txt"]) is not None
+
+        # UTS isolation.
+        ns2.uts.nodename = "box2"
+        assert ns1.uts.nodename == "nano"
+        assert ns2.uts.nodename == "box2"
+
+        # IPC isolation.
+        assert ns1.ipc is not ns2.ipc
+        assert ns1.ipc.id != ns2.ipc.id
+        ns2.ipc.mqueues["q"] = object()
+        assert "q" not in ns1.ipc.mqueues
+
+        # Net isolation (separate abstract Unix socket directories).
+        assert ns1.net is not ns2.net
+        assert ns1.net.id != ns2.net.id
+        assert ns2.net.loopback_only is True
+        p1 = ns1.net.abstract_path(b"svc")
+        p2 = ns2.net.abstract_path(b"svc")
+        assert p1 != p2
+        assert os.path.dirname(p1) != os.path.dirname(p2)
+    finally:
+        linux_ns.cleanup_net_namespaces()
+        table.close()
+
+
 if __name__ == "__main__":
     test_oci_layers_and_overlay()
     test_stacked_overlays_submounts_and_image_overlay()
@@ -556,4 +611,5 @@ if __name__ == "__main__":
     test_tmpfs()
     test_diskfs()
     test_passthrough_holes()
+    test_namespace_containers()
     print("overlay unit tests passed")

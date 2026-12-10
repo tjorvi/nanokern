@@ -20,6 +20,7 @@ import threading
 import time
 
 import linux_files
+import linux_ns
 import linux_proc
 from linux_files import (EBADF, EFAULT, EINVAL, EAGAIN, EACCES, ENAMETOOLONG, O_CLOEXEC, O_NONBLOCK, O_RDWR,
                          Description, described)
@@ -194,8 +195,9 @@ CMSGHDR = struct.Struct("<Qii")  # len, level, type
 class Socket:
     """What the service knows about a socket beyond its host descriptor."""
 
-    def __init__(self, domain, kind, protocol):
+    def __init__(self, domain, kind, protocol, netns=None):
         self.domain, self.kind, self.protocol = domain, kind, protocol
+        self.netns = netns  # Owning NetNamespace.
         self.name = None  # The Linux address a Unix socket was bound to.
         self.peer = None  # The Linux address a Unix socket connected to.
         self.bound_host = None  # Host path a Unix socket was bound to.
@@ -209,13 +211,15 @@ class Socket:
         return self.timeouts[select.POLLIN if events & select.POLLIN else select.POLLOUT]
 
     def close(self):
-        if self.bound_host:
-            with unix_peers_lock:
-                unix_listeners.pop(self.bound_host, None)
-                unix_pending.pop(self.bound_host, None)
+        netns = self.netns
+        if self.bound_host and netns is not None:
+            with netns.unix_peers_lock:
+                netns.unix_listeners.pop(self.bound_host, None)
+                netns.unix_pending.pop(self.bound_host, None)
         if self.abstract:
-            with abstract_lock:
-                abstract_names.pop(self.abstract, None)
+            if netns is not None:
+                with netns.abstract_lock:
+                    netns.abstract_names.pop(self.abstract, None)
             try:
                 os.unlink(self.abstract)
             except OSError:
@@ -500,49 +504,14 @@ def failed(error):
     return -linux_files.linux_errno(error)
 
 
-# Abstract Unix names live as sockets in a private host directory.
-abstract_lock = threading.Lock()
-abstract_names = {}  # Host path -> Linux name, without the leading NUL.
-abstract_directory = None
-
-# Unix socket peer credentials for SO_PEERCRED, keyed by bound host path.
-unix_peers_lock = threading.Lock()
-unix_listeners = {}  # Host path -> (pid, uid, gid)
-unix_pending = {}    # Host path -> deque of (pid, uid, gid)
-
-
 def caller_cred(calls):
     uid, gid = linux_files.creds(calls.call) if linux_files.creds else (0, 0)
     return (calls.call.tgid, uid, gid)
 
 
-def abstract_path(name):
-    global abstract_directory
-    with abstract_lock:
-        if abstract_directory is None:
-            remove_stale_directories()
-            # In /tmp, as $TMPDIR is too long for a Unix socket path.
-            abstract_directory = tempfile.mkdtemp(prefix=f"nano-abstract-{os.getpid()}-", dir="/tmp")
-    return os.path.join(abstract_directory, hashlib.sha256(name).hexdigest()[:24])
-
-
-def remove_stale_directories():
-    """Removes the abstract directories of services that have ended."""
-    for entry in os.listdir("/tmp"):
-        parts = entry.split("-")
-        if entry.startswith("nano-abstract-") and len(parts) == 4 and parts[2].isdigit():
-            try:
-                os.kill(int(parts[2]), 0)
-            except ProcessLookupError:
-                shutil.rmtree(os.path.join("/tmp", entry), True)
-            except OSError:
-                pass
-
-
 def cleanup():
-    """Removes this service's abstract names, before it exits."""
-    if abstract_directory:
-        shutil.rmtree(abstract_directory, True)
+    """Removes all abstract socket directories created by this service."""
+    linux_ns.cleanup_net_namespaces()
 
 
 def read_address(calls, address, length):
@@ -552,21 +521,21 @@ def read_address(calls, address, length):
     return -EFAULT if raw is None else raw
 
 
-def unix_target(calls, raw, binding):
+def unix_target(calls, net, raw, binding):
     """(host path, abstract name or None) for a Linux sockaddr_un, or a negative errno."""
     path = raw[2:UNIX_PATH_MAX + 2]
     if path[:1] == b"\0":
-        return abstract_path(path[1:]), path[1:]
+        return net.netns.abstract_path(path[1:]), path[1:]
     path = path.split(b"\0", 1)[0]
     if not path:
         return -EINVAL
-    resolved = linux_files.walk(calls.files.cwd, os.fsdecode(path), not binding)
+    resolved = linux_files.walk(calls.files.cwd, os.fsdecode(path), not binding, mounts=calls.fs)
     if isinstance(resolved, int):
         return resolved
     parts, _ = resolved
     if linux_proc.inside(parts) or linux_files.device(parts):
         return -EACCES if binding else -ECONNREFUSED
-    host = linux_files.fs.unix_path(parts, binding=binding)
+    host = calls.fs.unix_path(parts, binding=binding)
     if isinstance(host, int):
         return host
     if len(os.fsencode(host)) > HOST_UNIX_PATH_MAX:
@@ -591,7 +560,7 @@ def host_address(calls, net, raw, binding=False):
         port, flow = struct.unpack_from(">HI", raw, 2)
         scope = struct.unpack_from("<I", raw, 24)[0] if len(raw) >= 28 else 0
         return (socket.inet_ntop(socket.AF_INET6, raw[8:24]), port, flow, scope), None
-    return unix_target(calls, raw, binding)
+    return unix_target(calls, net, raw, binding)
 
 
 def unix_address(name):
@@ -601,7 +570,7 @@ def unix_address(name):
     return struct.pack("<H", AF_UNIX) + name + (b"" if name[:1] == b"\0" else b"\0")
 
 
-def linux_address(family, address):
+def linux_address(family, address, netns=None, fs=None):
     """Linux's sockaddr for an address Python's socket module returned."""
     if family == socket.AF_INET:
         return struct.pack("<H", AF_INET) + struct.pack(">H", address[1]) + \
@@ -614,12 +583,13 @@ def linux_address(family, address):
         address = os.fsdecode(address)
     if not address:
         return unix_address(b"")
-    with abstract_lock:
-        name = abstract_names.get(address)
-    if name is not None:
-        return unix_address(b"\0" + name)
-    if linux_files.fs is not None:
-        mapped = linux_files.fs.guest_path_for_host(address)
+    if netns is not None:
+        name = netns.lookup_abstract(address)
+        if name is not None:
+            return unix_address(b"\0" + name)
+    mounts = fs if fs is not None else linux_files.fs
+    if mounts is not None:
+        mapped = mounts.guest_path_for_host(address)
         if mapped:
             return unix_address(os.fsencode(mapped))
     return unix_address(b"")
@@ -667,7 +637,7 @@ def socket_call(calls, domain, kind, protocol):
             return -EPROTONOSUPPORT
         nl = Netlink()
         description = Description(-1, O_RDWR | flags & SOCK_NONBLOCK, None, False, anon=nl)
-        description.net = Socket(AF_NETLINK, kind, protocol)
+        description.net = Socket(AF_NETLINK, kind, protocol, netns=calls.ns.net)
         return calls.files.install(description, bool(flags & SOCK_CLOEXEC))
     if domain not in HOST_FAMILIES:
         return -EAFNOSUPPORT
@@ -681,7 +651,7 @@ def socket_call(calls, domain, kind, protocol):
     except OSError as error:
         return failed(error)
     standard = 0 if domain == AF_UNIX else IPPROTO_TCP if kind == SOCK_STREAM else IPPROTO_UDP
-    return new_socket(calls, host, Socket(domain, kind, standard), flags)
+    return new_socket(calls, host, Socket(domain, kind, standard, netns=calls.ns.net), flags)
 
 
 def socketpair(calls, domain, kind, protocol, address):
@@ -703,7 +673,7 @@ def socketpair(calls, domain, kind, protocol, address):
     fds = []
     cred = caller_cred(calls)
     for end in ends:
-        net = Socket(AF_UNIX, kind, 0)
+        net = Socket(AF_UNIX, kind, 0, netns=calls.ns.net)
         net.peercred = cred
         fd = new_socket(calls, end, net, flags)
         if fd < 0:
@@ -727,7 +697,7 @@ def seqpacket_pair(calls, flags, address):
     for end in (a, b):
         description = Description(-1, O_RDWR | (flags & SOCK_NONBLOCK), None, False, anon=end)
         end.description = description
-        net = Socket(AF_UNIX, SOCK_SEQPACKET, 0)
+        net = Socket(AF_UNIX, SOCK_SEQPACKET, 0, netns=calls.ns.net)
         net.peercred = cred
         description.net = net
         fd = calls.files.install(description, bool(flags & SOCK_CLOEXEC))
@@ -784,13 +754,14 @@ def bind(calls, fd, address, length):
 def bind_abstract(description, net, name, where):
     """Binds to an abstract name's host path. A leftover socket nothing
     listens on, from a service that ended uncleanly, is replaced."""
-    with abstract_lock:
-        if where in abstract_names:
+    netns = net.netns
+    with netns.abstract_lock:
+        if where in netns.abstract_names:
             return -EADDRINUSE
         if os.path.lexists(where):
             os.unlink(where)
         on_socket(description.host, lambda s: s.bind(where))
-        abstract_names[where] = name
+        netns.abstract_names[where] = name
     net.name, net.abstract, net.bound_host = b"\0" + name, where, where
     return 0
 
@@ -803,7 +774,7 @@ def autobind(description, net):
     for _ in range(64):
         name = secrets.token_hex(3)[:5].encode()
         try:
-            if bind_abstract(description, net, name, abstract_path(name)) == 0:
+            if bind_abstract(description, net, name, net.netns.abstract_path(name)) == 0:
                 return 0
         except OSError as error:
             return failed(error)
@@ -823,9 +794,10 @@ def listen(calls, fd, backlog):
             return failed(error)
         net.listening = True
         if net.domain == AF_UNIX and net.bound_host:
-            with unix_peers_lock:
-                unix_listeners[net.bound_host] = caller_cred(calls)
-                unix_pending.setdefault(net.bound_host, collections.deque())
+            netns = net.netns
+            with netns.unix_peers_lock:
+                netns.unix_listeners[net.bound_host] = caller_cred(calls)
+                netns.unix_pending.setdefault(net.bound_host, collections.deque())
         description.notify()
         return 0
 
@@ -844,17 +816,18 @@ def accept4(calls, fd, address, length_address, flags=0):
         if isinstance(accepted, int):
             return accepted
         host, peer = accepted
-        child = Socket(net.domain, net.kind, net.protocol)
+        netns = net.netns
+        child = Socket(net.domain, net.kind, net.protocol, netns=netns)
         child.name = net.name
         if net.domain == AF_UNIX:
-            with unix_peers_lock:
-                queue = unix_pending.get(net.bound_host)
+            with netns.unix_peers_lock:
+                queue = netns.unix_pending.get(net.bound_host)
                 child.peercred = queue.popleft() if queue else (0, 0, 0)
         family = HOST_FAMILIES[net.domain]
         fd = new_socket(calls, socket.socket(family, HOST_TYPES[net.kind], 0, host), child, flags)
         if fd < 0:
             return fd
-    if address and length_address and put_address(calls, address, length_address, linux_address(family, peer)):
+    if address and length_address and put_address(calls, address, length_address, linux_address(family, peer, netns=netns, fs=calls.fs)):
         calls.files.close(fd)
         return -EFAULT
     return fd
@@ -877,10 +850,11 @@ def connect(calls, fd, address, length):
             return target
         where, _ = target
         queued = False
+        netns = net.netns
         if net.domain == AF_UNIX:
             cred = caller_cred(calls)
-            with unix_peers_lock:
-                queue = unix_pending.get(where)
+            with netns.unix_peers_lock:
+                queue = netns.unix_pending.get(where)
                 if queue is not None:
                     queue.append(cred)
                     queued = True
@@ -888,8 +862,8 @@ def connect(calls, fd, address, length):
             on_socket(description.host, lambda s: s.connect(where))
         except BlockingIOError:
             if net.domain == AF_UNIX:
-                with unix_peers_lock:
-                    net.peercred = unix_listeners.get(where, (0, 0, 0))
+                with netns.unix_peers_lock:
+                    net.peercred = netns.unix_listeners.get(where, (0, 0, 0))
             if description.flags & O_NONBLOCK:
                 description.rearm()
                 return -EINPROGRESS
@@ -898,8 +872,8 @@ def connect(calls, fd, address, length):
                 return done
         except OSError as error:
             if queued:
-                with unix_peers_lock:
-                    queue = unix_pending.get(where)
+                with netns.unix_peers_lock:
+                    queue = netns.unix_pending.get(where)
                     if queue:
                         try:
                             queue.remove(cred)
@@ -907,8 +881,8 @@ def connect(calls, fd, address, length):
                             pass
             return failed(error)
         if net.domain == AF_UNIX:
-            with unix_peers_lock:
-                net.peercred = unix_listeners.get(where, (0, 0, 0))
+            with netns.unix_peers_lock:
+                net.peercred = netns.unix_listeners.get(where, (0, 0, 0))
             net.peer = raw[2:UNIX_PATH_MAX + 2]
             if net.peer[:1] != b"\0":
                 net.peer = net.peer.split(b"\0", 1)[0]
@@ -1079,7 +1053,7 @@ def peer_address(net, family, address):
         return None
     if net.domain == AF_UNIX and not address:
         return unix_address(net.peer or b"")
-    return None if address is None else linux_address(family, address)
+    return None if address is None else linux_address(family, address, netns=net.netns)
 
 
 def sendto(calls, fd, buffer, length, flags, address, address_length):
@@ -1337,7 +1311,8 @@ def getsockname(calls, fd, address, length_address):
             data = unix_address(net.name or b"")
         else:
             try:
-                data = linux_address(HOST_FAMILIES[net.domain], on_socket(description.host, lambda s: s.getsockname()))
+                data = linux_address(HOST_FAMILIES[net.domain], on_socket(description.host, lambda s: s.getsockname()),
+                                     netns=net.netns, fs=calls.fs)
             except OSError as error:
                 return failed(error)
     return put_address(calls, address, length_address, data) if length_address else -EFAULT
@@ -1358,7 +1333,8 @@ def getpeername(calls, fd, address, length_address):
         if net.domain == AF_UNIX and net.peer is not None:
             data = unix_address(net.peer)
         else:
-            data = linux_address(HOST_FAMILIES.get(net.domain, socket.AF_UNIX), peer)
+            data = linux_address(HOST_FAMILIES.get(net.domain, socket.AF_UNIX), peer,
+                                 netns=net.netns, fs=calls.fs)
     return put_address(calls, address, length_address, data) if length_address else -EFAULT
 
 
@@ -1625,6 +1601,6 @@ NAMES = {198: "socket", 199: "socketpair", 200: "bind", 201: "listen", 202: "acc
          243: "recvmmsg", 269: "sendmmsg"}
 
 
-def handle(call, files):
+def handle(call, files, ns=None):
     function, count = SYSCALLS[call.number]
-    return function(linux_files.Calls(call, files), *call.args[:count])
+    return function(linux_files.Calls(call, files, ns=ns), *call.args[:count])

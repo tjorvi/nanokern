@@ -302,14 +302,15 @@ def guest_path(parts):
     return "/" + "/".join(parts)
 
 
-def walk(base, path, follow):
+def walk(base, path, follow, mounts=None):
     """(components, must be a directory) for a guest path, or a negative errno.
 
     base is the absolute guest directory a relative path starts from.
     """
     if not path:
         return -ENOENT
-    if fs is None:
+    table = mounts if mounts is not None else fs
+    if table is None:
         return -ENOENT
     parts = [] if path.startswith("/") else [p for p in base.split("/") if p]
     pending = path.split("/")[::-1]
@@ -347,12 +348,12 @@ def walk(base, path, follow):
             continue
         if not last or follow or must_dir:
             if not device(candidate):
-                info = fs.lstat(candidate)
+                info = table.lstat(candidate)
                 if info and stat.S_ISLNK(info.st_mode):
                     links += 1
                     if links > MAX_LINKS:
                         return -ELOOP
-                    target = fs.readlink(candidate)
+                    target = table.readlink(candidate)
                     if isinstance(target, int):
                         return target
                     if target.startswith("/"):
@@ -468,8 +469,10 @@ def wait_ready(call, items, milliseconds, now=False):
 class Calls:
     """File syscalls for one call. Each method returns a result or a negative errno."""
 
-    def __init__(self, call, files):
+    def __init__(self, call, files, ns=None):
         self.call, self.files, self.root = call, files, call.root
+        self.ns = ns
+        self.fs = ns.mnt if ns is not None else fs
 
     def path(self, address):
         data = memory.string(self.root, address, PATH_MAX)
@@ -488,13 +491,13 @@ class Calls:
             return path
         dirfd = signed(dirfd, 32)
         if path.startswith("/") or dirfd == AT_FDCWD:
-            return walk(self.files.cwd, path, follow)
+            return walk(self.files.cwd, path, follow, mounts=self.fs)
         with described(self.files, dirfd) as description:
             if description is None:
                 return -EBADF
             if not description.directory:
                 return -ENOTDIR
-            return walk(description.path, path, follow)
+            return walk(description.path, path, follow, mounts=self.fs)
 
     def openat(self, dirfd, address, flags, mode):
         flags &= 0xFFFFFFFF
@@ -518,8 +521,8 @@ class Calls:
             if fd < 0:
                 return fd
             return self.files.install(Description(fd, status, guest_path(parts), False), cloexec)
-        existed = bool((flags & O_CREAT) and not (flags & O_PATH) and fs.lstat(parts) is not None)
-        res = fs.open(parts, flags, mode & 0o7777 & ~self.files.umask, must_dir)
+        existed = bool((flags & O_CREAT) and not (flags & O_PATH) and self.fs.lstat(parts) is not None)
+        res = self.fs.open(parts, flags, mode & 0o7777 & ~self.files.umask, must_dir)
         if isinstance(res, int):
             return res
         handle, is_dir = res
@@ -527,7 +530,7 @@ class Calls:
             self._stamp_owner(parts, handle if isinstance(handle, int) else None)
         if is_dir:
             description = Description(-1, status, guest_path(parts), True,
-                                      image_file=linux_fs.DirHandle(fs, parts))
+                                      image_file=linux_fs.DirHandle(self.fs, parts))
         elif isinstance(handle, int):
             description = Description(handle, status, guest_path(parts), False)
         else:
@@ -868,7 +871,7 @@ class Calls:
             if found == "":
                 if signed(dirfd, 32) != AT_FDCWD:
                     return self.stat_fd(dirfd)
-                found = walk("/", self.files.cwd, True)
+                found = walk("/", self.files.cwd, True, mounts=self.fs)
                 if isinstance(found, int):
                     return found
             parts, must_dir = found
@@ -883,7 +886,7 @@ class Calls:
             if dev:
                 info = os.lstat("/dev/" + dev)
             else:
-                info = fs.lstat(parts)
+                info = self.fs.lstat(parts)
                 if info is None:
                     return -ENOENT
         except OSError as error:
@@ -893,15 +896,16 @@ class Calls:
         return info
 
     @staticmethod
-    def description_stat(description):
+    def description_stat(description, mounts=None):
         if description.virtual:
             return description.virtual.stat()
         if description.anon:
             return description.anon.stat()
         if description.image_file is not None:
             return description.image_file.stat()
-        if description.host < 0 and fs is not None and description.path:
-            info = fs.lstat([p for p in description.path.split("/") if p])
+        table = mounts if mounts is not None else fs
+        if description.host < 0 and table is not None and description.path:
+            info = table.lstat([p for p in description.path.split("/") if p])
             return info if info is not None else -ENOENT
         try:
             st = os.fstat(description.host)
@@ -999,7 +1003,7 @@ class Calls:
             if must_dir:
                 return -ENOTDIR
             return 0 if (not mode or os.access("/dev/" + dev, mode)) else -EACCES
-        return fs.access(parts, mode, must_dir)
+        return self.fs.access(parts, mode, must_dir)
 
     def faccessat(self, dirfd, address, mode):
         return self.faccessat2(dirfd, address, mode)
@@ -1020,7 +1024,7 @@ class Calls:
         elif device(found[0]):
             return -EINVAL
         else:
-            res = fs.readlink(found[0])
+            res = self.fs.readlink(found[0])
             if isinstance(res, int):
                 return res
             target = os.fsencode(res)
@@ -1046,7 +1050,7 @@ class Calls:
         elif device(found[0]):
             return -ENOTDIR
         else:
-            info = fs.lstat(found[0])
+            info = self.fs.lstat(found[0])
             if info is None:
                 return -ENOENT
             if not stat.S_ISDIR(info.st_mode):
@@ -1070,8 +1074,8 @@ class Calls:
         if uid or gid:
             if fd is not None and fd >= 0:
                 linux_fs.set_owner_fd(fd, uid, gid)
-            elif fs is not None:
-                fs.chown(parts, uid, gid)
+            elif self.fs is not None:
+                self.fs.chown(parts, uid, gid)
 
     def mkdirat(self, dirfd, address, mode):
         found = self.resolve(dirfd, address, False)
@@ -1083,7 +1087,7 @@ class Calls:
             return -EACCES
         if device(found[0]):
             return -EPERM
-        res = fs.mkdir(found[0], mode & 0o7777 & ~self.files.umask)
+        res = self.fs.mkdir(found[0], mode & 0o7777 & ~self.files.umask)
         if res == 0:
             self._stamp_owner(found[0])
         return res
@@ -1107,7 +1111,7 @@ class Calls:
             return -EACCES
         if device(found[0]):
             return -EPERM
-        res = fs.symlink(os.fsdecode(text), found[0])
+        res = self.fs.symlink(os.fsdecode(text), found[0])
         if res == 0:
             self._stamp_owner(found[0])
         return res
@@ -1145,7 +1149,7 @@ class Calls:
             return -EACCES
         if device(source[0]) or device(target[0]):
             return -EPERM
-        return fs.link(source[0], target[0])
+        return self.fs.link(source[0], target[0])
 
     def mknodat(self, dirfd, address, mode, dev):
         """Regular files and FIFOs. Devices need the host's privileges."""
@@ -1164,7 +1168,7 @@ class Calls:
             return -EACCES
         if device(found[0]):
             return -EPERM
-        res = fs.mknod(found[0], kind, permissions)
+        res = self.fs.mknod(found[0], kind, permissions)
         if res == 0:
             self._stamp_owner(found[0])
         return res
@@ -1184,7 +1188,7 @@ class Calls:
             return -EACCES
         if device(parts):
             return -EPERM
-        return fs.unlink(parts, bool(flags & AT_REMOVEDIR))
+        return self.fs.unlink(parts, bool(flags & AT_REMOVEDIR))
 
     def renameat2(self, olddirfd, old, newdirfd, new, flags=0):
         if flags:
@@ -1201,7 +1205,7 @@ class Calls:
             return -EACCES
         if device(source[0]) or device(target[0]):
             return -EPERM
-        return fs.rename(source[0], target[0])
+        return self.fs.rename(source[0], target[0])
 
     def renameat(self, olddirfd, old, newdirfd, new):
         return self.renameat2(olddirfd, old, newdirfd, new)
@@ -1256,8 +1260,8 @@ class Calls:
                     return description.image_file.fsync()
                 return 0
             if description.host < 0:
-                if fs is not None and description.path:
-                    return fs.sync([p for p in description.path.split("/") if p])
+                if self.fs is not None and description.path:
+                    return self.fs.sync([p for p in description.path.split("/") if p])
                 return 0
             try:
                 os.fsync(description.host)
@@ -1277,12 +1281,12 @@ class Calls:
                 return 0
             if description.image_file is not None and hasattr(description.image_file, "chmod"):
                 return description.image_file.chmod(mode & 0o7777)
-            if (description.image_file is not None or description.host < 0) and fs is not None and description.path:
+            if (description.image_file is not None or description.host < 0) and self.fs is not None and description.path:
                 parts = [p for p in description.path.split("/") if p]
-                info = fs.lstat(parts)
+                info = self.fs.lstat(parts)
                 if info is not None and stat.S_ISLNK(info.st_mode):
                     return -EOPNOTSUPP
-                return fs.chmod(parts, mode & 0o7777)
+                return self.fs.chmod(parts, mode & 0o7777)
             try:
                 os.fchmod(description.host, mode & 0o7777)
             except OSError as error:
@@ -1307,12 +1311,12 @@ class Calls:
             return -EACCES
         if device(found[0]):
             return -EPERM
-        info = fs.lstat(found[0])
+        info = self.fs.lstat(found[0])
         if info is None:
             return -ENOENT
         if stat.S_ISLNK(info.st_mode):
             return -EOPNOTSUPP  # As Linux: a symlink's mode cannot change.
-        return fs.chmod(found[0], mode & 0o7777)
+        return self.fs.chmod(found[0], mode & 0o7777)
 
     def fchmodat(self, dirfd, address, mode):
         return self.fchmodat2(dirfd, address, mode)
@@ -1326,8 +1330,8 @@ class Calls:
                 return 0
             if description.image_file is not None and hasattr(description.image_file, "chown"):
                 return description.image_file.chown(uid, gid)
-            if (description.image_file is not None or description.host < 0) and fs is not None and description.path:
-                return fs.chown([p for p in description.path.split("/") if p], uid, gid)
+            if (description.image_file is not None or description.host < 0) and self.fs is not None and description.path:
+                return self.fs.chown([p for p in description.path.split("/") if p], uid, gid)
             if description.host >= 0:
                 return linux_fs.set_owner_fd(description.host, uid, gid)
         return 0
@@ -1347,7 +1351,7 @@ class Calls:
             return -EACCES
         if device(found[0]):
             return 0
-        return fs.chown(found[0], owner & 0xFFFFFFFF, group & 0xFFFFFFFF)
+        return self.fs.chown(found[0], owner & 0xFFFFFFFF, group & 0xFFFFFFFF)
 
     def utimensat(self, dirfd, address, times, flags):
         """Access and modification times; a null path names dirfd itself."""
@@ -1381,8 +1385,8 @@ class Calls:
                         return -EPERM
                     if description.image_file is not None and hasattr(description.image_file, "utimens"):
                         return description.image_file.utimens(pairs)
-                    if description.image_file is not None and fs is not None and description.path:
-                        return fs.utimens([p for p in description.path.split("/") if p], pairs)
+                    if description.image_file is not None and self.fs is not None and description.path:
+                        return self.fs.utimens([p for p in description.path.split("/") if p], pairs)
                     apply(description.host)
                 return 0
             found = self.resolve(dirfd, address, not flags & AT_SYMLINK_NOFOLLOW)
@@ -1392,7 +1396,7 @@ class Calls:
                 return -EACCES
             if device(found[0]):
                 return -EPERM
-            return fs.utimens(found[0], pairs)
+            return self.fs.utimens(found[0], pairs)
         except OSError as error:
             return -linux_errno(error)
         return 0
@@ -1788,7 +1792,7 @@ class Calls:
                 return -ENOTDIR
             kind = None
         else:
-            info = fs.lstat(parts)
+            info = self.fs.lstat(parts)
             if info is None:
                 return -ENOENT
             if must_dir and not stat.S_ISDIR(info.st_mode):
@@ -1816,7 +1820,7 @@ class Calls:
         elif kind == "devpts":
             values = tty.DEVPTS_STATFS
         else:
-            info = fs.statfs(list(parts)) if fs is not None else None
+            info = self.fs.statfs(list(parts)) if self.fs is not None else None
             if info is not None:
                 magic = getattr(info, "f_type", EXT4_SUPER_MAGIC)
                 values = (magic, info.f_frsize, info.f_blocks, info.f_bfree, info.f_bavail,
@@ -1849,6 +1853,6 @@ SYSCALLS = {
 }
 
 
-def handle(call, files):
+def handle(call, files, ns=None):
     name, count = SYSCALLS[call.number]
-    return getattr(Calls(call, files), name)(*call.args[:count])
+    return getattr(Calls(call, files, ns=ns), name)(*call.args[:count])

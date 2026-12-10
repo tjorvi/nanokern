@@ -24,6 +24,7 @@ import time
 
 import linux_diskfs
 import linux_image
+import linux_ns
 import linux_proc
 import linux_tmpfs
 
@@ -1502,27 +1503,70 @@ def normalize_target(target):
     return tuple(parts)
 
 
-class MountTable:
-    """Routes guest paths to mounted FS instances via longest-prefix matching."""
+class StorageRegistry:
+    """Owns the lifetime of mounted FS storage backends across MountTables.
+
+    Multiple mount namespaces (cloned MountTables) share the same underlying
+    FS instances (DiskFS, TmpFS, HostFS, etc.); closing one MountTable does
+    not close shared backends. Closing the registry at VM shutdown closes
+    every registered backend once.
+    """
 
     def __init__(self):
-        self.mounts = {}  # tuple[str, ...] -> FS
-        self._under = {}  # tuple[str, ...] -> underlying FS directly beneath this mountpoint
-        self._owned = []
+        self._lock = threading.RLock()
+        self._backends = []
+        self._seen = set()
+
+    def register(self, fs):
+        with self._lock:
+            ident = id(fs)
+            if ident not in self._seen:
+                self._seen.add(ident)
+                self._backends.append(fs)
+        return fs
 
     def close(self):
-        for fs in self._owned:
+        with self._lock:
+            backends = list(self._backends)
+            self._backends.clear()
+            self._seen.clear()
+        for fs in backends:
             try:
                 fs.close()
             except Exception:
                 pass
-        self._owned.clear()
+
+
+class MountTable:
+    """Routes guest paths to mounted FS instances via longest-prefix matching.
+
+    A MountTable represents one mount namespace's view of paths -> FS backends.
+    Storage backend ownership lives in `registry`, so cloned MountTables share
+    the same underlying DiskFS/TmpFS/HostFS instances without duplicating them.
+    """
+
+    def __init__(self, registry=None, owns_registry=None):
+        self.id = linux_ns._alloc_id()
+        self.registry = registry if registry is not None else StorageRegistry()
+        self._owns_registry = (registry is None) if owns_registry is None else owns_registry
+        self.mounts = {}  # tuple[str, ...] -> FS
+        self._under = {}  # tuple[str, ...] -> underlying FS directly beneath this mountpoint
+
+    def clone(self):
+        """Returns an independent MountTable sharing the same storage backends."""
+        copy = MountTable(registry=self.registry, owns_registry=False)
+        copy.mounts = dict(self.mounts)
+        copy._under = dict(self._under)
+        return copy
+
+    def close(self):
         self.mounts.clear()
         self._under.clear()
+        if self._owns_registry:
+            self.registry.close()
 
     def _register(self, fs):
-        self._owned.append(fs)
-        return fs
+        return self.registry.register(fs)
 
     def mount(self, target, fs):
         """Replaces the directory branch at `target` with `fs`."""

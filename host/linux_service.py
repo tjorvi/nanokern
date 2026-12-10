@@ -19,6 +19,7 @@ import linux_files
 import linux_fs
 import linux_locks
 import linux_net
+import linux_ns
 import linux_proc
 import linux_seccomp
 import linux_shared
@@ -52,7 +53,7 @@ NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
          5: "setxattr", 6: "lsetxattr", 7: "fsetxattr", 8: "getxattr", 9: "lgetxattr", 10: "fgetxattr",
          11: "listxattr", 12: "llistxattr", 13: "flistxattr", 14: "removexattr", 15: "lremovexattr",
          16: "fremovexattr", 134: "rt_sigaction", 135: "rt_sigprocmask", 172: "getpid", 178: "gettid",
-         160: "uname", 169: "gettimeofday", 173: "getppid", 174: "getuid", 175: "geteuid", 176: "getgid", 177: "getegid",
+         160: "uname", 161: "sethostname", 162: "setdomainname", 169: "gettimeofday", 173: "getppid", 174: "getuid", 175: "geteuid", 176: "getgid", 177: "getegid",
          140: "setpriority", 141: "getpriority",
          143: "setregid", 144: "setgid", 145: "setreuid", 146: "setuid", 147: "setresuid",
          148: "getresuid", 149: "setresgid", 150: "getresgid", 151: "setfsuid", 152: "setfsgid",
@@ -918,6 +919,7 @@ class Group:
             self.space = AddressSpace()
             self.actions = {}
             self.files = linux_files.Files(standard)
+            self.ns = root_ns
             self.parent, self.pgid, self.sid = 0, tgid, tgid
             self.ctty = linux_tty.console
             self.limits = dict(DEFAULT_LIMITS)
@@ -932,6 +934,7 @@ class Group:
                 self.space = parent.space.copy()
                 self.actions = dict(parent.actions)
             self.files = parent.files.fork()
+            self.ns = parent.ns
             self.parent, self.pgid, self.sid = parent.tgid, parent.pgid, parent.sid
             self.ctty = parent.ctty
             self.limits = dict(parent.limits)
@@ -1016,6 +1019,7 @@ memory = None
 standard = []  # Descriptions of the runner's stdin, stdout, and stderr
 futexes = Futexes()
 timers = None
+root_ns = None
 
 
 def thread_for(call):
@@ -1698,7 +1702,7 @@ def execve(call, thread):
     """Replaces the caller's program. If a non-leader thread calls execve,
     it takes over the thread group leader's PID, as on Linux."""
     group = thread.group
-    path = linux_files.Calls(call, group.files).path(call.args[0])
+    path = linux_files.Calls(call, group.files, ns=group.ns).path(call.args[0])
     if isinstance(path, int):
         return path
     argv = linux_exec.strings(memory, call.root, call.args[1])
@@ -1707,7 +1711,7 @@ def execve(call, thread):
     envp = linux_exec.strings(memory, call.root, call.args[2])
     if isinstance(envp, int):
         return envp
-    program = linux_exec.prepare(group.files.cwd, os.fsencode(path), argv, envp)
+    program = linux_exec.prepare(group.files.cwd, os.fsencode(path), argv, envp, mounts=group.ns.mnt)
     if isinstance(program, int):
         return program
     # Past this point the old program is gone, as on Linux. The kernel ends
@@ -1943,8 +1947,8 @@ def exited(tgid, status):
             group.waiters.clear()
     futexes.forget(tgid)
     linux_locks.forget(tgid)
-    linux_sysv.forget(tgid)
     if group:
+        linux_sysv.forget(group.ns.ipc, tgid)
         with group.lock, linux_shared.LOCK:
             group.space.release()
             linux_shared.settle()
@@ -2656,8 +2660,28 @@ def dispatch(call):
         return credentials(call)
     if number == 160:
         # struct utsname: six NUL-padded 65-byte fields.
-        fields = (b"Linux", b"nano", b"6.1.0-nano", b"#1 Nano", b"aarch64", b"(none)")
+        uts = thread_for(call).group.ns.uts
+        with uts.lock:
+            nodename = uts.nodename.encode("utf-8", errors="surrogateescape")[:64]
+            domainname = (uts.domainname or "(none)").encode("utf-8", errors="surrogateescape")[:64]
+        fields = (b"Linux", nodename, b"6.1.0-nano", b"#1 Nano", b"aarch64", domainname)
         return 0 if memory.write(root, args[0], b"".join(f.ljust(65, b"\0") for f in fields)) else -EFAULT
+    if number in (161, 162):
+        # sethostname (161) / setdomainname (162).
+        length = linux_files.signed(args[1], 64)
+        if not 0 <= length <= 64:
+            return -EINVAL
+        data = memory.read(root, args[0], length)
+        if data is None:
+            return -EFAULT
+        value = data.decode("utf-8", errors="surrogateescape")
+        uts = thread_for(call).group.ns.uts
+        with uts.lock:
+            if number == 161:
+                uts.nodename = value
+            else:
+                uts.domainname = value
+        return 0
     if number == 178:
         return call.tid
     if number == 124:
@@ -2766,7 +2790,7 @@ def dispatch(call):
                 s = thread.signals
                 s.saved_mask, s.mask = s.mask, struct.unpack("<Q", data)[0] & ~UNBLOCKABLE
         reload = linux_shared.before(call, thread.group.files)
-        result = module.handle(call, thread.group.files)
+        result = module.handle(call, thread.group.files, ns=thread.group.ns)
         if reload:
             linux_shared.after(reload)
         flags_at = SEND_FLAGS.get(number)
@@ -2815,7 +2839,7 @@ def dispatch(call):
             space = group.space
             space.ops = []
             if number == 222:
-                result = map_call(call, space, group.files, args)
+                result = map_call(call, space, group.files, args, ns=group.ns)
             elif number == 215:
                 result = space.munmap(args[0], args[1])
             elif number == 216:
@@ -2825,7 +2849,7 @@ def dispatch(call):
             elif number == 214:
                 result = space.brk(args[0])
             elif number == 196:
-                result = shmat(call, space, *args[:3])
+                result = shmat(call, group.ns.ipc, space, *args[:3])
             elif number == 197:
                 result = shmdt(space, args[0])
             else:
@@ -2835,30 +2859,31 @@ def dispatch(call):
         return None
     if number == 227:
         return msync(thread.group, *args[:3])
+    ipc = thread.group.ns.ipc
     if number == 186:
-        return linux_sysv.msgget(call, args[0], args[1])
+        return linux_sysv.msgget(ipc, call, args[0], args[1])
     if number == 187:
-        return linux_sysv.msgctl(call, args[0], args[1], args[2])
+        return linux_sysv.msgctl(ipc, call, args[0], args[1], args[2])
     if number == 188:
-        return linux_sysv.msgrcv(call, args[0], args[1], args[2], args[3], args[4])
+        return linux_sysv.msgrcv(ipc, call, args[0], args[1], args[2], args[3], args[4])
     if number == 189:
-        return linux_sysv.msgsnd(call, args[0], args[1], args[2], args[3])
+        return linux_sysv.msgsnd(ipc, call, args[0], args[1], args[2], args[3])
     if number == 190:
-        return linux_sysv.semget(call, args[0], args[1], args[2])
+        return linux_sysv.semget(ipc, call, args[0], args[1], args[2])
     if number == 191:
-        return linux_sysv.semctl(call, args[0], args[1], args[2], args[3])
+        return linux_sysv.semctl(ipc, call, args[0], args[1], args[2], args[3])
     if number == 192:
-        return linux_sysv.semtimedop(call, args[0], args[1], args[2], args[3])
+        return linux_sysv.semtimedop(ipc, call, args[0], args[1], args[2], args[3])
     if number == 193:
-        return linux_sysv.semtimedop(call, args[0], args[1], args[2], 0)
+        return linux_sysv.semtimedop(ipc, call, args[0], args[1], args[2], 0)
     if number == 194:
-        return linux_shared.shmget(args[0], args[1], args[2], call.tgid, int(time.time()))
+        return linux_shared.shmget(ipc, args[0], args[1], args[2], call.tgid, int(time.time()))
     if number == 195:
-        return linux_shared.shmctl(memory, root, args[0], args[1], args[2], int(time.time()))
+        return linux_shared.shmctl(ipc, memory, root, args[0], args[1], args[2], int(time.time()))
     return -ENOSYS
 
 
-def map_call(call, space, files, args):
+def map_call(call, space, files, args, ns=None):
     """mmap (222). A private file mapping copies the file's bytes through the
     descriptor; a shared one maps the file's object."""
     addr, length, prot, flags, fd, offset = args
@@ -2866,7 +2891,7 @@ def map_call(call, space, files, args):
         return space.mmap(addr, length, prot, flags)
     if length == 0 or offset % PAGE:
         return -EINVAL
-    source = linux_files.Calls(call, files).map_source(
+    source = linux_files.Calls(call, files, ns=ns).map_source(
         fd, offset, (length + PAGE - 1) & ~(PAGE - 1), prot, flags & 3 == MAP_SHARED)
     if isinstance(source, int):
         return source
@@ -2907,9 +2932,9 @@ def msync(group, addr, length, flags):
 SHMLBA = PAGE
 
 
-def shmat(call, space, shmid, addr, flags):
+def shmat(call, ipc, space, shmid, addr, flags):
     """Attaches a System V segment like a shared mapping of all of it."""
-    segment = linux_shared.segments.get(shmid)
+    segment = ipc.shm_segments.get(shmid)
     if segment is None:
         return -EINVAL
     if addr % SHMLBA:
@@ -3045,6 +3070,8 @@ def load_catalog(channel, stdin_fd):
         except Exception as error:
             return f"NANO_ROOT {os.environ['NANO_ROOT']}: {error}"
         linux_files.fs = table
+    global root_ns
+    root_ns = linux_ns.Namespaces(mnt=linux_files.fs)
     for app in apps:
         argv = [os.fsencode(word) for word in app["argv"]]
         guest = bool(app.get("guest", False))
@@ -3157,17 +3184,19 @@ def serve(channel):
                 exited(tid, args[0])
                 continue
             pool.submit(handle, Call(request, tid, number, args, root, tgid, reserved, base))
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         linux_shared.flush_all()
-        if linux_files.fs is not None:
-            linux_files.fs.close()
+        if root_ns is not None and root_ns.mnt is not None:
+            root_ns.mnt.registry.close()
         linux_net.cleanup()
         os._exit(0)  # The VM has gone away, including any blocked callers.
 
 
 def terminated(signum, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     linux_shared.flush_all()
-    if linux_files.fs is not None:
-        linux_files.fs.close()
+    if root_ns is not None and root_ns.mnt is not None:
+        root_ns.mnt.registry.close()
     linux_net.cleanup()
     os._exit(0)
 

@@ -675,6 +675,16 @@ def net_dir():
     })
 
 
+def _uts_field(field, default):
+    call = getattr(caller, "call", None)
+    if call is not None and service is not None:
+        with service.records_lock:
+            group = service.groups.get(call.tgid)
+        if group is not None and group.ns is not None:
+            return getattr(group.ns.uts, field)
+    return default
+
+
 def top():
     me, thread = caller_ids()
     with service.records_lock:
@@ -695,7 +705,9 @@ def top():
         "filesystems": text(lambda: "\text4\nnodev\tproc\nnodev\ttmpfs\n"), "mounts": link("self/mounts"),
         "sys": directory({
             "kernel": directory({
-                "hostname": text(lambda: HOSTNAME + "\n"), "osrelease": text(lambda: RELEASE + "\n"),
+                "hostname": text(lambda: _uts_field("nodename", HOSTNAME) + "\n"),
+                "domainname": text(lambda: (_uts_field("domainname", "") or "(none)") + "\n"),
+                "osrelease": text(lambda: RELEASE + "\n"),
                 "ostype": text(lambda: "Linux\n"), "version": text(lambda: VERSION + "\n"),
                 "pid_max": text(lambda: "32768\n"),
                 "random": directory({"boot_id": text(lambda: BOOT_ID + "\n"),

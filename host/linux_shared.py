@@ -311,14 +311,10 @@ class Segment(Object):
         return self.refs // self.pages_count()
 
 
-segments = {}  # shmid -> Segment
-next_id = 0
-
-
-def shmget(key, size, flags, pid, now):
-    global next_id
+def shmget(ipc, key, size, flags, pid, now):
     key = struct.unpack("<i", struct.pack("<I", key & 0xFFFFFFFF))[0]
     with LOCK:
+        segments = ipc.shm_segments
         if key != IPC_PRIVATE:
             for shmid, segment in segments.items():
                 if segment.key == key and not segment.mode & SHM_DEST:
@@ -335,14 +331,16 @@ def shmget(key, size, flags, pid, now):
         if not segment.ensure(0, segment.pages_count()):
             segment.dispose()
             return -errno.ENOSPC
-        shmid, next_id = next_id, next_id + 1
+        shmid = ipc.next_shmid
+        ipc.next_shmid += 1
         segments[shmid] = segment
         return shmid
 
 
-def shmctl(memory, root, shmid, command, buffer, now):
+def shmctl(ipc, memory, root, shmid, command, buffer, now):
     command &= ~IPC_64
     with LOCK:
+        segments = ipc.shm_segments
         if command == IPC_INFO:
             if not buffer:
                 return -errno.EFAULT

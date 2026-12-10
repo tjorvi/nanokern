@@ -34,14 +34,6 @@ MSQID_DS = struct.Struct("<i5IH6x16x3q3Q2i2Q")
 MSGINFO = struct.Struct("<8i")
 
 service = None
-LOCK = threading.Lock()
-
-sem_sets = {}   # semid -> SemSet
-next_semid = 0
-sem_undos = {}  # tgid -> {(semid, semnum): adj}
-
-msg_queues = {}  # msqid -> MsgQueue
-next_msqid = 0
 
 
 def init(svc):
@@ -73,8 +65,8 @@ class SemWaiter:
         self.done = False
 
 
-def _try_semops(semset, ops, tgid, now):
-    """Attempts to apply ops atomically under LOCK. Returns 0 on success,
+def _try_semops(ipc, semset, ops, tgid, now):
+    """Attempts to apply ops atomically under ipc.sysv_lock. Returns 0 on success,
     None if must wait, or a negative errno."""
     deltas = {}
     for sem_num, sem_op, sem_flg in ops:
@@ -98,7 +90,7 @@ def _try_semops(semset, ops, tgid, now):
     for sem_num, sem_op, sem_flg in ops:
         semset.pids[sem_num] = tgid
         if (sem_flg & SEM_UNDO) and sem_op != 0:
-            per_proc = sem_undos.setdefault(tgid, {})
+            per_proc = ipc.sem_undos.setdefault(tgid, {})
             key = (semset.semid, sem_num)
             new_adj = per_proc.get(key, 0) - sem_op
             if new_adj:
@@ -109,8 +101,8 @@ def _try_semops(semset, ops, tgid, now):
     return 0
 
 
-def _wake_sem_waiters(semset, now):
-    """Retries waiting semop callers under LOCK; returns [(call, result)] to reply."""
+def _wake_sem_waiters(ipc, semset, now):
+    """Retries waiting semop callers under ipc.sysv_lock; returns [(call, result)] to reply."""
     replies = []
     progress = True
     while progress and semset.waiters:
@@ -119,7 +111,7 @@ def _wake_sem_waiters(semset, now):
             if waiter.done:
                 semset.waiters.remove(waiter)
                 continue
-            res = _try_semops(semset, waiter.ops, waiter.call.tgid, now)
+            res = _try_semops(ipc, semset, waiter.ops, waiter.call.tgid, now)
             if res is not None:
                 waiter.done = True
                 semset.waiters.remove(waiter)
@@ -129,15 +121,14 @@ def _wake_sem_waiters(semset, now):
     return replies
 
 
-def semget(call, key, nsems, flags):
-    global next_semid
+def semget(ipc, call, key, nsems, flags):
     key = linux_files.signed(key, 32)
     nsems = linux_files.signed(nsems, 32)
     flags &= 0xFFFFFFFF
     now = int(time.time())
-    with LOCK:
+    with ipc.sysv_lock:
         if key != IPC_PRIVATE:
-            for semid, ss in sem_sets.items():
+            for semid, ss in ipc.sem_sets.items():
                 if ss.key == key:
                     if (flags & IPC_CREAT) and (flags & IPC_EXCL):
                         return -EEXIST
@@ -148,29 +139,30 @@ def semget(call, key, nsems, flags):
                 return -ENOENT
         if not 1 <= nsems <= SEMMSL:
             return -EINVAL
-        semid, next_semid = next_semid, next_semid + 1
-        sem_sets[semid] = SemSet(semid, key, nsems, flags, now)
+        semid = ipc.next_semid
+        ipc.next_semid += 1
+        ipc.sem_sets[semid] = SemSet(semid, key, nsems, flags, now)
         return semid
 
 
-def semctl(call, semid, semnum, cmd, arg):
+def semctl(ipc, call, semid, semnum, cmd, arg):
     semid = linux_files.signed(semid, 32)
     semnum = linux_files.signed(semnum, 32)
     cmd = (cmd & 0xFFFFFFFF) & ~IPC_64
     now = int(time.time())
     replies = []
-    with LOCK:
+    with ipc.sysv_lock:
         if cmd in (IPC_INFO, SEM_INFO):
             if not arg:
                 return -EFAULT
-            total_sems = sum(ss.nsems for ss in sem_sets.values())
+            total_sems = sum(ss.nsems for ss in ipc.sem_sets.values())
             data = SEMINFO.pack(0, 32000, 32000, 32000, SEMMSL, 500, 32000, 32000, SEMVMX, SEMVMX)
             if cmd == SEM_INFO:
-                data = SEMINFO.pack(0, 32000, 32000, len(sem_sets), SEMMSL, 500, 32000, total_sems, SEMVMX, SEMVMX)
+                data = SEMINFO.pack(0, 32000, 32000, len(ipc.sem_sets), SEMMSL, 500, 32000, total_sems, SEMVMX, SEMVMX)
             if not service.memory.write(call.root, arg, data):
                 return -EFAULT
-            return max(sem_sets, default=0)
-        ss = sem_sets.get(semid)
+            return max(ipc.sem_sets, default=0)
+        ss = ipc.sem_sets.get(semid)
         if ss is None:
             return -EINVAL
         if cmd in (IPC_STAT, SEM_STAT, SEM_STAT_ANY):
@@ -191,14 +183,14 @@ def semctl(call, semid, semnum, cmd, arg):
             ss.uid, ss.gid, ss.mode, ss.ctime = uid, gid, mode & 0o777, now
             return 0
         if cmd == IPC_RMID:
-            del sem_sets[semid]
+            del ipc.sem_sets[semid]
             ss.removed = True
             for waiter in ss.waiters:
                 if not waiter.done:
                     waiter.done = True
                     replies.append((waiter.call, -EIDRM))
             ss.waiters.clear()
-            for per_proc in sem_undos.values():
+            for per_proc in ipc.sem_undos.values():
                 for k in [k for k in per_proc if k[0] == semid]:
                     del per_proc[k]
             result = 0
@@ -218,10 +210,10 @@ def semctl(call, semid, semnum, cmd, arg):
                 return -ERANGE
             ss.vals = vals
             ss.ctime = now
-            for per_proc in sem_undos.values():
+            for per_proc in ipc.sem_undos.values():
                 for k in [k for k in per_proc if k[0] == semid]:
                     del per_proc[k]
-            replies = _wake_sem_waiters(ss, now)
+            replies = _wake_sem_waiters(ipc, ss, now)
             result = 0
         elif cmd in (GETVAL, SETVAL, GETPID, GETNCNT, GETZCNT):
             if not 0 <= semnum < ss.nsems:
@@ -239,9 +231,9 @@ def semctl(call, semid, semnum, cmd, arg):
                 return -ERANGE
             ss.vals[semnum] = val
             ss.ctime = now
-            for per_proc in sem_undos.values():
+            for per_proc in ipc.sem_undos.values():
                 per_proc.pop((semid, semnum), None)
-            replies = _wake_sem_waiters(ss, now)
+            replies = _wake_sem_waiters(ipc, ss, now)
             result = 0
         else:
             return -EINVAL
@@ -250,7 +242,7 @@ def semctl(call, semid, semnum, cmd, arg):
     return result
 
 
-def semtimedop(call, semid, sops_addr, nsops, timeout_addr=0):
+def semtimedop(ipc, call, semid, sops_addr, nsops, timeout_addr=0):
     semid = linux_files.signed(semid, 32)
     if nsops == 0 or nsops > 500:
         return -EINVAL if nsops == 0 else -E2BIG
@@ -266,14 +258,14 @@ def semtimedop(call, semid, sops_addr, nsops, timeout_addr=0):
         deadline = time.monotonic_ns() + ns
     now = int(time.time())
     replies = []
-    with LOCK:
-        ss = sem_sets.get(semid)
+    with ipc.sysv_lock:
+        ss = ipc.sem_sets.get(semid)
         if ss is None:
             return -EINVAL
-        res = _try_semops(ss, ops, call.tgid, now)
+        res = _try_semops(ipc, ss, ops, call.tgid, now)
         if res is not None:
             if res == 0:
-                replies = _wake_sem_waiters(ss, now)
+                replies = _wake_sem_waiters(ipc, ss, now)
             result = res
         elif deadline is not None and deadline <= time.monotonic_ns():
             return -EAGAIN
@@ -287,7 +279,7 @@ def semtimedop(call, semid, sops_addr, nsops, timeout_addr=0):
         return result
 
     def cancel(code):
-        with LOCK:
+        with ipc.sysv_lock:
             if waiter.done:
                 return
             waiter.done = True
@@ -399,44 +391,44 @@ def _wake_msg_waiters(mq, now):
     return replies
 
 
-def msgget(call, key, flags):
-    global next_msqid
+def msgget(ipc, call, key, flags):
     key = linux_files.signed(key, 32)
     flags &= 0xFFFFFFFF
     now = int(time.time())
-    with LOCK:
+    with ipc.sysv_lock:
         if key != IPC_PRIVATE:
-            for msqid, mq in msg_queues.items():
+            for msqid, mq in ipc.msg_queues.items():
                 if mq.key == key:
                     if (flags & IPC_CREAT) and (flags & IPC_EXCL):
                         return -EEXIST
                     return msqid
             if not (flags & IPC_CREAT):
                 return -ENOENT
-        msqid, next_msqid = next_msqid, next_msqid + 1
-        msg_queues[msqid] = MsgQueue(msqid, key, flags, now)
+        msqid = ipc.next_msqid
+        ipc.next_msqid += 1
+        ipc.msg_queues[msqid] = MsgQueue(msqid, key, flags, now)
         return msqid
 
 
-def msgctl(call, msqid, cmd, buf):
+def msgctl(ipc, call, msqid, cmd, buf):
     msqid = linux_files.signed(msqid, 32)
     cmd = (cmd & 0xFFFFFFFF) & ~IPC_64
     now = int(time.time())
     replies = []
-    with LOCK:
+    with ipc.sysv_lock:
         if cmd in (IPC_INFO, MSG_INFO):
             if not buf:
                 return -EFAULT
             if cmd == MSG_INFO:
-                total_msgs = sum(len(q.messages) for q in msg_queues.values())
-                total_bytes = sum(q.cbytes for q in msg_queues.values())
-                data = MSGINFO.pack(len(msg_queues), total_msgs, MSGMAX, MSGMNB, 32000, 0, total_bytes, 16)
+                total_msgs = sum(len(q.messages) for q in ipc.msg_queues.values())
+                total_bytes = sum(q.cbytes for q in ipc.msg_queues.values())
+                data = MSGINFO.pack(len(ipc.msg_queues), total_msgs, MSGMAX, MSGMNB, 32000, 0, total_bytes, 16)
             else:
                 data = MSGINFO.pack(2048, 2048, MSGMAX, MSGMNB, 32000, 16, 16384, 16)
             if not service.memory.write(call.root, buf, data):
                 return -EFAULT
-            return max(msg_queues, default=0)
-        mq = msg_queues.get(msqid)
+            return max(ipc.msg_queues, default=0)
+        mq = ipc.msg_queues.get(msqid)
         if mq is None:
             return -EINVAL
         if cmd in (IPC_STAT, MSG_STAT, MSG_STAT_ANY):
@@ -459,7 +451,7 @@ def msgctl(call, msqid, cmd, buf):
             replies = _wake_msg_waiters(mq, now)
             result = 0
         elif cmd == IPC_RMID:
-            del msg_queues[msqid]
+            del ipc.msg_queues[msqid]
             mq.removed = True
             for w in mq.senders + mq.receivers:
                 if not w.done:
@@ -475,7 +467,7 @@ def msgctl(call, msqid, cmd, buf):
     return result
 
 
-def msgsnd(call, msqid, msgp, msgsz, flags):
+def msgsnd(ipc, call, msqid, msgp, msgsz, flags):
     msqid = linux_files.signed(msqid, 32)
     flags &= 0xFFFFFFFF
     if msgsz > MSGMAX:
@@ -489,8 +481,8 @@ def msgsnd(call, msqid, msgp, msgsz, flags):
     payload = raw[8:]
     now = int(time.time())
     replies = []
-    with LOCK:
-        mq = msg_queues.get(msqid)
+    with ipc.sysv_lock:
+        mq = ipc.msg_queues.get(msqid)
         if mq is None:
             return -EINVAL
         if mq.cbytes + msgsz <= mq.qbytes or (not mq.messages and msgsz <= mq.qbytes):
@@ -512,7 +504,7 @@ def msgsnd(call, msqid, msgp, msgsz, flags):
         return result
 
     def cancel():
-        with LOCK:
+        with ipc.sysv_lock:
             if waiter.done:
                 return
             waiter.done = True
@@ -524,14 +516,14 @@ def msgsnd(call, msqid, msgp, msgsz, flags):
     return None
 
 
-def msgrcv(call, msqid, msgp, msgsz, msgtyp, flags):
+def msgrcv(ipc, call, msqid, msgp, msgsz, msgtyp, flags):
     msqid = linux_files.signed(msqid, 32)
     msgtyp = linux_files.signed(msgtyp, 64)
     flags &= 0xFFFFFFFF
     now = int(time.time())
     replies = []
-    with LOCK:
-        mq = msg_queues.get(msqid)
+    with ipc.sysv_lock:
+        mq = ipc.msg_queues.get(msqid)
         if mq is None:
             return -EINVAL
         res = _try_recv(mq, call, msgp, msgsz, msgtyp, flags, now)
@@ -551,7 +543,7 @@ def msgrcv(call, msqid, msgp, msgsz, msgtyp, flags):
         return result
 
     def cancel():
-        with LOCK:
+        with ipc.sysv_lock:
             if waiter.done:
                 return
             waiter.done = True
@@ -563,23 +555,23 @@ def msgrcv(call, msqid, msgp, msgsz, msgtyp, flags):
     return None
 
 
-def forget(tgid):
+def forget(ipc, tgid):
     """Applies SEM_UNDO adjustments when a process exits."""
     now = int(time.time())
     replies = []
-    with LOCK:
-        per_proc = sem_undos.pop(tgid, None)
+    with ipc.sysv_lock:
+        per_proc = ipc.sem_undos.pop(tgid, None)
         if not per_proc:
             return
         touched = set()
         for (semid, semnum), adj in per_proc.items():
-            ss = sem_sets.get(semid)
+            ss = ipc.sem_sets.get(semid)
             if ss is None or semnum >= ss.nsems:
                 continue
             ss.vals[semnum] = max(0, min(SEMVMX, ss.vals[semnum] + adj))
             ss.otime = now
             touched.add(ss)
         for ss in touched:
-            replies += _wake_sem_waiters(ss, now)
+            replies += _wake_sem_waiters(ipc, ss, now)
     for c, r in replies:
         c.reply(r)

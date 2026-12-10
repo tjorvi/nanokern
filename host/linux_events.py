@@ -715,8 +715,6 @@ def pidfd_getfd(calls, pidfd, targetfd, flags):
 
 MQ_ATTR = struct.Struct("<4q32x")
 EMSGSIZE, ETIMEDOUT = 90, 110
-mqueues_lock = threading.Lock()
-mqueues = {}  # name -> PosixMQueue
 
 
 class PosixMQueue:
@@ -789,8 +787,9 @@ def mq_open(calls, name_addr, oflag, mode, attr_addr):
         _, maxmsg, msgsize, _ = MQ_ATTR.unpack(raw)
         if maxmsg <= 0 or msgsize <= 0 or maxmsg > 65536 or msgsize > (1 << 20):
             return -EINVAL
-    with mqueues_lock:
-        q = mqueues.get(name)
+    ipc = calls.ns.ipc
+    with ipc.mqueues_lock:
+        q = ipc.mqueues.get(name)
         if q is not None:
             if (oflag & linux_files.O_CREAT) and (oflag & linux_files.O_EXCL):
                 return -EEXIST
@@ -798,7 +797,7 @@ def mq_open(calls, name_addr, oflag, mode, attr_addr):
             if not (oflag & linux_files.O_CREAT):
                 return -ENOENT
             q = PosixMQueue(maxmsg, msgsize)
-            mqueues[name] = q
+            ipc.mqueues[name] = q
     anon = MQueueFd(q, accmode)
     host = os.open("/dev/null", os.O_RDONLY)
     desc = Description(host, accmode | (O_NONBLOCK if oflag & O_NONBLOCK else 0), None, False, anon=anon)
@@ -813,10 +812,11 @@ def mq_unlink(calls, name_addr):
     name = _mq_name(calls.root, name_addr)
     if isinstance(name, int):
         return name
-    with mqueues_lock:
-        if name not in mqueues:
+    ipc = calls.ns.ipc
+    with ipc.mqueues_lock:
+        if name not in ipc.mqueues:
             return -ENOENT
-        del mqueues[name]
+        del ipc.mqueues[name]
     return 0
 
 
@@ -940,6 +940,6 @@ SYSCALLS = {
 }
 
 
-def handle(call, files):
+def handle(call, files, ns=None):
     function, count = SYSCALLS[call.number]
-    return function(linux_files.Calls(call, files), *call.args[:count])
+    return function(linux_files.Calls(call, files, ns=ns), *call.args[:count])
