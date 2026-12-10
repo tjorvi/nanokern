@@ -10,7 +10,7 @@ Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, 
 
 The `nixos/nix` image runs `nix-build` as root with build users and fetches from the binary cache. Its sandbox needs namespaces, so set `sandbox = false`.
 
-- **Namespaces.** `unshare`, `setns`, `pivot_root`, `mount`, and `clone`'s `CLONE_NEW*` flags are missing, which Nix's sandbox, and anything like systemd, needs.
+- **Namespaces (user & pid).** `mnt`, `uts`, `ipc`, and `net` namespaces (`unshare`, `setns`, `clone` `CLONE_NEWNS|NEWUTS|NEWIPC|NEWNET`, `/proc/<pid>/ns/*`, `mount`, `umount2`, `pivot_root`, `chroot`, and loopback-only `net` namespaces) are implemented. `CLONE_NEWUSER` (UID/GID maps + capability elevation) and `CLONE_NEWPID` (hierarchical PID namespaces + PID 1 reaper) are still needed for Nix's sandbox and full container isolation.
 - **Case-insensitive host volumes.** An overlay on APFS's default case-insensitive volume cannot hold store paths that differ only in case; put the upper directory on a case-sensitive volume.
 
 ## Signals

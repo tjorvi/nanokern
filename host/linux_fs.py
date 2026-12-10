@@ -800,8 +800,88 @@ class SubtreeFS(FS):
     def access(self, parts, mode, must_dir):
         return self.fs.access(self._p(parts), mode, must_dir)
 
+    def mkdir(self, parts, mode):
+        return self.fs.mkdir(self._p(parts), mode)
+
+    def symlink(self, target, parts):
+        return self.fs.symlink(target, self._p(parts))
+
+    def link(self, old_parts, new_parts):
+        return self.fs.link(self._p(old_parts), self._p(new_parts))
+
+    def mknod(self, parts, kind, permissions):
+        return self.fs.mknod(self._p(parts), kind, permissions)
+
+    def unlink(self, parts, rmdir):
+        return self.fs.unlink(self._p(parts), rmdir)
+
+    def rename(self, old_parts, new_parts):
+        return self.fs.rename(self._p(old_parts), self._p(new_parts))
+
+    def chmod(self, parts, mode):
+        return self.fs.chmod(self._p(parts), mode)
+
+    def chown(self, parts, uid, gid):
+        return self.fs.chown(self._p(parts), uid, gid)
+
+    def utimens(self, parts, pairs):
+        return self.fs.utimens(self._p(parts), pairs)
+
     def statfs(self, parts):
         return self.fs.statfs(self._p(parts))
+
+    def unix_path(self, parts, binding=False):
+        return self.fs.unix_path(self._p(parts), binding=binding)
+
+    def sync(self):
+        return self.fs.sync() if hasattr(self.fs, "sync") else 0
+
+    def host_root(self):
+        hroot = self.fs.host_root()
+        if not hroot:
+            return None
+        return hroot + "".join("/" + part for part in self.prefix)
+
+
+class ReadOnlyFS(FS):
+    """Read-only wrapper over any FS (used for MS_RDONLY bind/remount)."""
+
+    read_only = True
+
+    def __init__(self, fs):
+        self.fs = fs
+
+    def lstat(self, parts):
+        return self.fs.lstat(parts)
+
+    def readlink(self, parts):
+        return self.fs.readlink(parts)
+
+    def open(self, parts, flags, mode, must_dir):
+        writing = not (flags & O_PATH) and ((flags & O_ACCMODE) != O_RDONLY or bool(flags & (O_CREAT | O_TRUNC)))
+        if writing:
+            return -EROFS
+        return self.fs.open(parts, flags, mode, must_dir)
+
+    def copy_to_fd(self, parts, dst_fd):
+        return self.fs.copy_to_fd(parts, dst_fd)
+
+    def read_program(self, parts, limit):
+        return self.fs.read_program(parts, limit)
+
+    def listing(self, parts):
+        return self.fs.listing(parts)
+
+    def statfs(self, parts):
+        return self.fs.statfs(parts)
+
+    def unix_path(self, parts, binding=False):
+        if binding:
+            return -EROFS
+        return self.fs.unix_path(parts, binding=False)
+
+    def host_root(self):
+        return self.fs.host_root()
 
 
 class OverlayFS(FS):
@@ -1623,6 +1703,115 @@ class MountTable:
             self._under.pop(mp, None)
         else:
             self._under.pop(mp, None)
+
+    def umount(self, target, detach=False):
+        """Unmounts `target`. Returns 0 or negative Linux errno."""
+        mp = normalize_target(target) if isinstance(target, str) else tuple(target)
+        if mp == ():
+            return -EBUSY
+        children = [other for other in self.mounts if len(other) > len(mp) and other[:len(mp)] == mp]
+        if mp not in self.mounts:
+            if detach and children:
+                for child in children:
+                    self.mounts.pop(child, None)
+                    self._under.pop(child, None)
+                return 0
+            return -EINVAL if self.lstat(list(mp)) is not None else -ENOENT
+        if children and not detach:
+            return -EBUSY
+        del self.mounts[mp]
+        self._under.pop(mp, None)
+        for child in children:
+            self.mounts.pop(child, None)
+            self._under.pop(child, None)
+        return 0
+
+    def remount(self, target, read_only):
+        """Toggles read-only flag on an existing mount point."""
+        mp = normalize_target(target) if isinstance(target, str) else tuple(target)
+        cur = self.mounts.get(mp)
+        if cur is None:
+            return -EINVAL
+        if read_only:
+            if not isinstance(cur, ReadOnlyFS):
+                self.mounts[mp] = ReadOnlyFS(cur)
+        else:
+            if isinstance(cur, ReadOnlyFS):
+                cur = cur.fs
+            if cur.read_only:
+                return -EACCES
+            self.mounts[mp] = cur
+        return 0
+
+    def bind_mount(self, source_parts, target_parts, recursive=False, read_only=False):
+        """Bind-mounts `source_parts` onto `target_parts`."""
+        src_mp = tuple(source_parts)
+        tgt_mp = tuple(target_parts)
+        _, base_fs, rel = self.resolve(list(src_mp))
+        if base_fs is None:
+            return -ENOENT
+        src_fs = base_fs if not rel else SubtreeFS(base_fs, rel)
+        if read_only and not isinstance(src_fs, ReadOnlyFS):
+            src_fs = ReadOnlyFS(src_fs)
+        # Snapshot submounts before modifying self.mounts (in case target == source).
+        submounts = []
+        if recursive:
+            for existing_mp, existing_fs in list(self.mounts.items()):
+                if len(existing_mp) > len(src_mp) and existing_mp[:len(src_mp)] == src_mp:
+                    suffix = existing_mp[len(src_mp):]
+                    sub_fs = ReadOnlyFS(existing_fs) if (read_only and not isinstance(existing_fs, ReadOnlyFS)) else existing_fs
+                    submounts.append((tgt_mp + suffix, sub_fs))
+        self.mount(tgt_mp, src_fs)
+        for sub_mp, sub_fs in submounts:
+            self.mounts[sub_mp] = self._register(sub_fs)
+        return 0
+
+    def move_mount(self, source_parts, target_parts):
+        """Moves an existing mount (and its submounts) from `source_parts` to `target_parts`."""
+        src_mp = tuple(source_parts)
+        tgt_mp = tuple(target_parts)
+        if src_mp not in self.mounts:
+            return -EINVAL
+        if src_mp == () or tgt_mp[:len(src_mp)] == src_mp:
+            return -EINVAL
+        moved = {}
+        for mp in list(self.mounts):
+            if mp[:len(src_mp)] == src_mp:
+                moved[tgt_mp + mp[len(src_mp):]] = self.mounts.pop(mp)
+                self._under.pop(mp, None)
+        for mp in list(self.mounts):
+            if mp[:len(tgt_mp)] == tgt_mp:
+                self.mounts.pop(mp)
+                self._under.pop(mp, None)
+        self.mounts.update(moved)
+        return 0
+
+    def pivot_root(self, new_root_parts, put_old_parts):
+        """Pivots the root mount to `new_root_parts`, placing the old root at `put_old_parts`."""
+        new_mp = tuple(new_root_parts)
+        old_mp = tuple(put_old_parts)
+        if new_mp == ():
+            return -EBUSY
+        if new_mp not in self.mounts:
+            return -EINVAL
+        if len(old_mp) < len(new_mp) or old_mp[:len(new_mp)] != new_mp:
+            return -EINVAL
+        put_old_rel = old_mp[len(new_mp):]
+        old_mounts = dict(self.mounts)
+        old_under = dict(self._under)
+        new_mounts = {}
+        new_under = {}
+        for mp, fs in old_mounts.items():
+            if len(mp) >= len(new_mp) and mp[:len(new_mp)] == new_mp:
+                dst = mp[len(new_mp):]
+            else:
+                dst = put_old_rel + mp
+            new_mounts[dst] = fs
+            if mp in old_under:
+                new_under[dst] = old_under[mp]
+        self.mounts = new_mounts
+        self._under = new_under
+        return 0
 
     def apply_spec(self, spec):
         op = spec["op"]

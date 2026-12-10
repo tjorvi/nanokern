@@ -46,7 +46,7 @@ CHECK, FAULTED = 0x1000, 0x1001
 NUDGE = 0xFFFFFFFFFFFFFFFF  # Reply request ID that asks the kernel for a CHECK.
 FAULT_STATUS = 256  # Kernel exit statuses from here up are deaths by signal.
 NAMES = {number: name for number, (name, _) in linux_files.SYSCALLS.items()}
-NAMES.update({93: "exit", 94: "exit_group", 96: "set_tid_address",
+NAMES.update({39: "umount2", 40: "mount", 41: "pivot_root", 51: "chroot", 93: "exit", 94: "exit_group", 96: "set_tid_address", 97: "unshare", 268: "setns",
          98: "futex", 101: "nanosleep", 102: "getitimer", 103: "setitimer", 107: "timer_create", 108: "timer_gettime",
          109: "timer_getoverrun", 110: "timer_settime", 111: "timer_delete", 113: "clock_gettime", 115: "clock_nanosleep",
          123: "sched_getaffinity", 124: "sched_yield", 132: "sigaltstack",
@@ -897,9 +897,19 @@ CLONE_THREAD, CLONE_SYSVSEM, CLONE_SETTLS = 0x10000, 0x40000, 0x80000
 CLONE_PARENT_SETTID, CLONE_CHILD_CLEARTID, CLONE_DETACHED = 0x100000, 0x200000, 0x400000
 CLONE_CHILD_SETTID = 0x1000000
 CLONE_VFORK = 0x4000
+CLONE_NEWNS = linux_ns.CLONE_NEWNS
+CLONE_NEWUTS = linux_ns.CLONE_NEWUTS
+CLONE_NEWIPC = linux_ns.CLONE_NEWIPC
+CLONE_NEWNET = linux_ns.CLONE_NEWNET
+CLONE_NS_SUPPORTED = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET
+CAP_SYS_ADMIN = 21
 THREAD_FLAGS = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
 CLONE_KNOWN = (THREAD_FLAGS | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID
                | CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_CHILD_SETTID)
+
+
+def has_sys_admin(thread):
+    return thread.group.euid == 0 or bool(thread.caps[0] & (1 << CAP_SYS_ADMIN))
 
 
 class Group:
@@ -1621,6 +1631,14 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
         return -EFAULT
     parent = thread.group
     child = Group(pid, parent, parent_tid=thread.tid)
+    ns_flags = flags & CLONE_NS_SUPPORTED
+    if ns_flags:
+        child.ns = parent.ns.clone(
+            new_mnt=bool(ns_flags & CLONE_NEWNS),
+            new_net=bool(ns_flags & CLONE_NEWNET),
+            new_ipc=bool(ns_flags & CLONE_NEWIPC),
+            new_uts=bool(ns_flags & CLONE_NEWUTS),
+        )
     leader = Thread(pid, child, thread.signals.mask, thread.name)
     leader.signals.altstack = thread.signals.altstack
     leader.no_new_privs = thread.no_new_privs
@@ -1648,9 +1666,12 @@ def clone(call, thread):
         # The exit signal is accepted; children always send SIGCHLD.
         allowed = (CLONE_VFORK | CLONE_SETTLS | CLONE_PARENT_SETTID |
                    CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID |
+                   CLONE_NS_SUPPORTED |
                    (CLONE_VM if flags & CLONE_VFORK else 0))
         if flags & ~0xFF & ~allowed:
             return -ENOSYS
+        if (flags & CLONE_NS_SUPPORTED) and not has_sys_admin(thread):
+            return -EPERM
         return fork(call, thread, flags, stack, tls, parent_tid, child_tid)
     if flags & 0xFF or flags & ~CLONE_KNOWN & ~0xFF:
         return -EINVAL if flags & 0xFF and flags & CLONE_THREAD else -ENOSYS
@@ -1675,6 +1696,47 @@ def clone(call, thread):
         threads[tid] = child
     call.reply(tid, [(SPAWN, SET_TLS if flags & CLONE_SETTLS else 0, stack, tls)])
     return None
+
+
+def unshare_call(thread, flags):
+    flags &= 0xFFFFFFFF
+    allowed = CLONE_NS_SUPPORTED | CLONE_FS | CLONE_FILES | CLONE_SYSVSEM
+    if flags & ~allowed:
+        return -EINVAL
+    ns_flags = flags & CLONE_NS_SUPPORTED
+    if not ns_flags:
+        return 0
+    if not has_sys_admin(thread):
+        return -EPERM
+    group = thread.group
+    with records_lock:
+        group.ns = group.ns.clone(
+            new_mnt=bool(ns_flags & CLONE_NEWNS),
+            new_net=bool(ns_flags & CLONE_NEWNET),
+            new_ipc=bool(ns_flags & CLONE_NEWIPC),
+            new_uts=bool(ns_flags & CLONE_NEWUTS),
+        )
+    return 0
+
+
+def setns_call(thread, fd, nstype):
+    nstype &= 0xFFFFFFFF
+    if nstype and nstype not in (CLONE_NEWNS, CLONE_NEWUTS, CLONE_NEWIPC, CLONE_NEWNET):
+        return -EINVAL
+    group = thread.group
+    with linux_files.described(group.files, fd) as description:
+        if description is None:
+            return -EBADF
+        handle = description.anon
+        if not isinstance(handle, linux_ns.NsHandle):
+            return -EINVAL
+        if nstype and nstype != handle.flag:
+            return -EINVAL
+        if not has_sys_admin(thread):
+            return -EPERM
+        with records_lock:
+            group.ns = group.ns.with_ns(handle.kind, handle.ns)
+    return 0
 
 
 def exit_thread(call, thread):
@@ -1711,7 +1773,8 @@ def execve(call, thread):
     envp = linux_exec.strings(memory, call.root, call.args[2])
     if isinstance(envp, int):
         return envp
-    program = linux_exec.prepare(group.files.cwd, os.fsencode(path), argv, envp, mounts=group.ns.mnt)
+    program = linux_exec.prepare(group.files.cwd, os.fsencode(path), argv, envp,
+                                 mounts=group.ns.mnt, chroot=group.files.chroot)
     if isinstance(program, int):
         return program
     # Past this point the old program is gone, as on Linux. The kernel ends
@@ -2876,6 +2939,26 @@ def dispatch(call):
         return linux_sysv.semtimedop(ipc, call, args[0], args[1], args[2], args[3])
     if number == 193:
         return linux_sysv.semtimedop(ipc, call, args[0], args[1], args[2], 0)
+    if number == 39:  # umount2(target, flags)
+        if not has_sys_admin(thread):
+            return -EPERM
+        return linux_files.Calls(call, thread.group.files, ns=thread.group.ns).umount2(args[0], args[1])
+    if number == 40:  # mount(source, target, fstype, flags, data)
+        if not has_sys_admin(thread):
+            return -EPERM
+        return linux_files.Calls(call, thread.group.files, ns=thread.group.ns).mount(*args[:5])
+    if number == 41:  # pivot_root(new_root, put_old)
+        if not has_sys_admin(thread):
+            return -EPERM
+        return linux_files.Calls(call, thread.group.files, ns=thread.group.ns).pivot_root(args[0], args[1])
+    if number == 51:  # chroot(path)
+        if not has_sys_admin(thread):
+            return -EPERM
+        return linux_files.Calls(call, thread.group.files, ns=thread.group.ns).chroot(args[0])
+    if number == 97:  # unshare(flags)
+        return unshare_call(thread, args[0])
+    if number == 268:  # setns(fd, nstype)
+        return setns_call(thread, args[0], args[1])
     if number == 194:
         return linux_shared.shmget(ipc, args[0], args[1], args[2], call.tgid, int(time.time()))
     if number == 195:

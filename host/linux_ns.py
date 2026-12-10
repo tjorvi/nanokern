@@ -12,8 +12,23 @@ table, epoll, memory pool, storage backend lifetime) stays in the Linux core.
 import hashlib
 import os
 import shutil
+import stat
 import tempfile
 import threading
+import time
+
+CLONE_NEWNS  = 0x00020000
+CLONE_NEWUTS = 0x04000000
+CLONE_NEWIPC = 0x08000000
+CLONE_NEWNET = 0x40000000
+
+NS_FLAGS = {
+    "mnt": CLONE_NEWNS,
+    "uts": CLONE_NEWUTS,
+    "ipc": CLONE_NEWIPC,
+    "net": CLONE_NEWNET,
+}
+NSFS_DEV = 4  # Synthetic device ID for namespace inodes.
 
 _id_lock = threading.Lock()
 _next_id = 0xF000_0001
@@ -130,6 +145,32 @@ def cleanup_net_namespaces():
         ns.close()
 
 
+class NsHandle:
+    """Open file handle for /proc/<pid>/ns/<kind>, usable with setns(2)."""
+
+    def __init__(self, kind, ns):
+        self.kind = kind
+        self.ns = ns
+        self.flag = NS_FLAGS[kind]
+
+    @property
+    def label(self):
+        return f"{self.kind}:[{self.ns.id}]"
+
+    def ready(self):
+        return 0
+
+    def stat(self):
+        now = time.time_ns()
+        return type("Stat", (), dict(
+            st_dev=NSFS_DEV, st_ino=self.ns.id, st_mode=stat.S_IFREG | 0o444, st_nlink=1,
+            st_rdev=0, st_size=0, st_blksize=4096, st_blocks=0,
+            st_atime_ns=now, st_mtime_ns=now, st_ctime_ns=now))()
+
+    def close(self):
+        pass
+
+
 class Namespaces:
     """Bundle of namespace references held by a Group (like Linux struct nsproxy)."""
 
@@ -146,3 +187,9 @@ class Namespaces:
             ipc=IpcNamespace() if new_ipc else self.ipc,
             uts=self.uts.copy() if new_uts else self.uts,
         )
+
+    def with_ns(self, kind, ns):
+        """Returns a new Namespaces bundle with `kind` replaced by `ns`."""
+        kwargs = {"mnt": self.mnt, "net": self.net, "ipc": self.ipc, "uts": self.uts}
+        kwargs[kind] = ns
+        return Namespaces(**kwargs)

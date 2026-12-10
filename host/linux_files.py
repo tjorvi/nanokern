@@ -214,7 +214,11 @@ class Files:
         self.lock = threading.Lock()
         self.table = {fd: [description.get(), False] for fd, description in enumerate(standard)}
         self.cwd = "/"
+        self.chroot = ()
         self.umask = 0o022
+
+    def chroot_path(self):
+        return "/" + "/".join(self.chroot)
 
     def get(self, fd):
         """The description behind fd with a reference the caller must put, or None."""
@@ -257,7 +261,7 @@ class Files:
         copy = Files(())
         with self.lock:
             copy.table = {fd: [description.get(), cloexec] for fd, (description, cloexec) in self.table.items()}
-            copy.cwd, copy.umask = self.cwd, self.umask
+            copy.cwd, copy.chroot, copy.umask = self.cwd, self.chroot, self.umask
         return copy
 
     def exec(self):
@@ -302,7 +306,7 @@ def guest_path(parts):
     return "/" + "/".join(parts)
 
 
-def walk(base, path, follow, mounts=None):
+def walk(base, path, follow, mounts=None, chroot=()):
     """(components, must be a directory) for a guest path, or a negative errno.
 
     base is the absolute guest directory a relative path starts from.
@@ -312,7 +316,8 @@ def walk(base, path, follow, mounts=None):
     table = mounts if mounts is not None else fs
     if table is None:
         return -ENOENT
-    parts = [] if path.startswith("/") else [p for p in base.split("/") if p]
+    root_prefix = list(chroot) if chroot else []
+    parts = list(root_prefix) if path.startswith("/") else [p for p in base.split("/") if p]
     pending = path.split("/")[::-1]
     links = 0
     must_dir = path.endswith("/")
@@ -321,7 +326,10 @@ def walk(base, path, follow, mounts=None):
         if name in ("", "."):
             continue
         if name == "..":
-            if parts:
+            if root_prefix and parts[:len(root_prefix)] == root_prefix:
+                if len(parts) > len(root_prefix):
+                    parts.pop()
+            elif parts:
                 parts.pop()
             continue
         if len(name.encode(errors="surrogateescape")) > NAME_MAX:
@@ -341,7 +349,7 @@ def walk(base, path, follow, mounts=None):
                     if links > MAX_LINKS:
                         return -ELOOP
                     if node.path.startswith("/"):
-                        parts = []
+                        parts = list(root_prefix)
                     pending.extend(node.path.split("/")[::-1])
                     continue
             parts = candidate
@@ -357,7 +365,7 @@ def walk(base, path, follow, mounts=None):
                     if isinstance(target, int):
                         return target
                     if target.startswith("/"):
-                        parts = []
+                        parts = list(root_prefix)
                     pending.extend(target.split("/")[::-1])
                     continue
         parts = candidate
@@ -491,13 +499,13 @@ class Calls:
             return path
         dirfd = signed(dirfd, 32)
         if path.startswith("/") or dirfd == AT_FDCWD:
-            return walk(self.files.cwd, path, follow, mounts=self.fs)
+            return walk(self.files.cwd, path, follow, mounts=self.fs, chroot=self.files.chroot)
         with described(self.files, dirfd) as description:
             if description is None:
                 return -EBADF
             if not description.directory:
                 return -ENOTDIR
-            return walk(description.path, path, follow, mounts=self.fs)
+            return walk(description.path, path, follow, mounts=self.fs, chroot=self.files.chroot)
 
     def openat(self, dirfd, address, flags, mode):
         flags &= 0xFFFFFFFF
@@ -547,15 +555,25 @@ class Calls:
         status, cloexec = flags & STATUS_FLAGS, bool(flags & O_CLOEXEC)
         try:
             if node.kind == "link" and not flags & O_NOFOLLOW:
-                # Only a descriptor's link to an unnamed file gets here
-                # unfollowed. It opens the same file again.
-                source = node.description
-                if source.image_file is not None:
-                    description = Description(-1, status, source.path, source.directory,
-                                              virtual=source.virtual, image_file=source.image_file.dup_handle())
+                if node.ns_handle is not None:
+                    if flags & O_DIRECTORY or must_dir:
+                        return -ENOTDIR
+                    if writing:
+                        return -EACCES
+                    description = Description(-1, status, None, False, anon=node.ns_handle)
                 else:
-                    description = Description(os.dup(source.host), status, source.path, source.directory,
-                                              virtual=source.virtual)
+                    # Only a descriptor's link to an unnamed file gets here
+                    # unfollowed. It opens the same file again.
+                    source = node.description
+                    if source.anon is not None:
+                        description = Description(-1, status, source.path, source.directory,
+                                                  virtual=source.virtual, anon=source.anon)
+                    elif source.image_file is not None:
+                        description = Description(-1, status, source.path, source.directory,
+                                                  virtual=source.virtual, image_file=source.image_file.dup_handle())
+                    else:
+                        description = Description(os.dup(source.host), status, source.path, source.directory,
+                                                  virtual=source.virtual)
             elif node.kind == "link" and not flags & O_PATH:
                 return -ELOOP
             elif node.kind == "dir":
@@ -584,6 +602,8 @@ class Calls:
         node = linux_proc.lookup(parts)
         if node is None:
             return -ENOENT
+        if follow and node.ns_handle is not None:
+            return -ENOTDIR if must_dir else node.ns_handle
         if follow and node.description is not None:
             return node.description
         if must_dir and node.kind != "dir":
@@ -1032,7 +1052,15 @@ class Calls:
         return len(target) if memory.write(self.root, buffer, target) else -EFAULT
 
     def getcwd(self, buffer, size):
-        path = os.fsencode(self.files.cwd) + b"\0"
+        cwd = self.files.cwd
+        if self.files.chroot:
+            cwd_parts = [p for p in cwd.split("/") if p]
+            root_parts = list(self.files.chroot)
+            if cwd_parts[:len(root_parts)] == root_parts:
+                cwd = guest_path(cwd_parts[len(root_parts):])
+            else:
+                cwd = "(unreachable)" + cwd
+        path = os.fsencode(cwd) + b"\0"
         if len(path) > size:
             return -ERANGE
         return len(path) if memory.write(self.root, buffer, path) else -EFAULT
@@ -1066,6 +1094,121 @@ class Calls:
                 return -ENOTDIR
             self.files.cwd = description.path
         return 0
+
+    def _check_dir(self, parts):
+        if linux_proc.inside(parts):
+            node = self.proc_node(parts, True, True)
+            if isinstance(node, Description):
+                return -ENOTDIR
+            return node if isinstance(node, int) else 0
+        if tty and tty.handles(parts):
+            info = tty.stat_path(parts, True)
+            return info if isinstance(info, int) else 0
+        if device(parts):
+            return -ENOTDIR
+        info = self.fs.lstat(parts)
+        if info is None:
+            return -ENOENT
+        if not stat.S_ISDIR(info.st_mode):
+            return -ENOTDIR
+        return 0
+
+    def chroot(self, address):
+        found = self.resolve(AT_FDCWD, address, True)
+        if isinstance(found, int):
+            return found
+        err = self._check_dir(found[0])
+        if err:
+            return err
+        self.files.chroot = tuple(found[0])
+        return 0
+
+    def mount(self, source_addr, target_addr, fstype_addr, flags, data_addr):
+        MS_RDONLY, MS_REMOUNT, MS_BIND, MS_MOVE, MS_REC = 1, 32, 4096, 8192, 16384
+        MS_PROPAGATION = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)
+        flags &= 0xFFFFFFFF
+        found = self.resolve(AT_FDCWD, target_addr, True)
+        if isinstance(found, int):
+            return found
+        target_parts, _ = found
+        err = self._check_dir(target_parts)
+        if err:
+            return err
+        if flags & MS_PROPAGATION:
+            return 0
+        if flags & MS_REMOUNT:
+            return self.fs.remount(target_parts, bool(flags & MS_RDONLY))
+        if flags & MS_BIND:
+            if not source_addr:
+                return -EINVAL
+            src_found = self.resolve(AT_FDCWD, source_addr, True)
+            if isinstance(src_found, int):
+                return src_found
+            src_parts, _ = src_found
+            src_err = self._check_dir(src_parts)
+            if src_err:
+                return src_err
+            return self.fs.bind_mount(src_parts, target_parts, recursive=bool(flags & MS_REC),
+                                      read_only=bool(flags & MS_RDONLY))
+        if flags & MS_MOVE:
+            if not source_addr:
+                return -EINVAL
+            src_found = self.resolve(AT_FDCWD, source_addr, True)
+            if isinstance(src_found, int):
+                return src_found
+            return self.fs.move_mount(src_found[0], target_parts)
+        if not fstype_addr:
+            return -EINVAL
+        fstype = self.path(fstype_addr)
+        if isinstance(fstype, int):
+            return fstype
+        if fstype in ("proc", "devpts"):
+            return 0
+        if fstype in ("tmpfs", "ramfs"):
+            max_bytes = 0
+            if data_addr:
+                opts = self.path(data_addr)
+                if isinstance(opts, int):
+                    return opts
+                for item in opts.split(","):
+                    if item.startswith("size="):
+                        try:
+                            max_bytes = linux_tmpfs.parse_size(item[5:])
+                        except ValueError:
+                            return -EINVAL
+            self.fs.mount(target_parts, linux_fs.TmpFS(max_bytes=max_bytes, read_only=bool(flags & MS_RDONLY)))
+            return 0
+        return -ENODEV
+
+    def umount2(self, target_addr, flags):
+        MNT_FORCE, MNT_DETACH, MNT_EXPIRE, UMOUNT_NOFOLLOW = 1, 2, 4, 8
+        flags &= 0xFFFFFFFF
+        if flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW):
+            return -EINVAL
+        found = self.resolve(AT_FDCWD, target_addr, not (flags & UMOUNT_NOFOLLOW))
+        if isinstance(found, int):
+            return found
+        parts, _ = found
+        if parts == ["proc"] or parts == ["dev", "pts"]:
+            return 0
+        return self.fs.umount(parts, detach=bool(flags & MNT_DETACH))
+
+    def pivot_root(self, new_root_addr, put_old_addr):
+        new_found = self.resolve(AT_FDCWD, new_root_addr, True)
+        if isinstance(new_found, int):
+            return new_found
+        old_found = self.resolve(AT_FDCWD, put_old_addr, True)
+        if isinstance(old_found, int):
+            return old_found
+        for parts in (new_found[0], old_found[0]):
+            err = self._check_dir(parts)
+            if err:
+                return err
+        rc = self.fs.pivot_root(new_found[0], old_found[0])
+        if rc == 0:
+            self.files.chroot = ()
+            self.files.cwd = "/"
+        return rc
 
     def _stamp_owner(self, parts, fd=None):
         if creds is None:

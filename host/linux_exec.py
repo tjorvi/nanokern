@@ -88,12 +88,12 @@ def strings(memory, root, address):
         items.append(text)
 
 
-def read_program(cwd, path, mounts=None):
+def read_program(cwd, path, mounts=None, chroot=()):
     """(the file's bytes, its guest path), or a negative errno. It must be a
     regular file with an execute bit. A descriptor's link in /proc names its
     file, as fexecve uses."""
     table = mounts if mounts is not None else linux_files.fs
-    found = linux_files.walk(cwd, path, True, mounts=table)
+    found = linux_files.walk(cwd, path, True, mounts=table, chroot=chroot)
     if isinstance(found, int):
         return found
     parts, must_dir = found
@@ -255,13 +255,13 @@ def start_block(argv, envp, execfn, image, interpreter_base):
     return base, block.ljust(size, b"\0"), auxv_bytes
 
 
-def prepare(cwd, path, argv, envp, depth=0, mounts=None):
+def prepare(cwd, path, argv, envp, depth=0, mounts=None, chroot=()):
     """Reply operations that start path with argv and envp, or a negative errno."""
-    found = read_program(cwd, os.fsdecode(path), mounts=mounts)
+    found = read_program(cwd, os.fsdecode(path), mounts=mounts, chroot=chroot)
     if isinstance(found, int):
         return found
     data, exe = found
-    return image_ops(cwd, data, path, argv, envp, exe, depth, mounts=mounts)
+    return image_ops(cwd, data, path, argv, envp, exe, depth, mounts=mounts, chroot=chroot)
 
 
 def launch(host_path, argv, guest=False, mounts=None):
@@ -289,7 +289,7 @@ def launch(host_path, argv, guest=False, mounts=None):
     return image_ops("/", data, argv[0], argv, LAUNCH_ENV, exe, mounts=table)
 
 
-def image_ops(cwd, data, path, argv, envp, exe, depth=0, mounts=None):
+def image_ops(cwd, data, path, argv, envp, exe, depth=0, mounts=None, chroot=()):
     if data.startswith(b"#!"):
         if depth == SCRIPT_DEPTH:
             return -ELOOP
@@ -299,7 +299,7 @@ def image_ops(cwd, data, path, argv, envp, exe, depth=0, mounts=None):
         interpreter, _, argument = line.replace(b"\t", b" ").partition(b" ")
         argument = argument.strip()
         new_argv = [interpreter] + ([argument] if argument else []) + [path] + argv[1:]
-        return prepare(cwd, interpreter, new_argv, envp, depth + 1, mounts=mounts)
+        return prepare(cwd, interpreter, new_argv, envp, depth + 1, mounts=mounts, chroot=chroot)
     image = load_elf(data, PROGRAM_BASE)
     if isinstance(image, int):
         return image
@@ -308,7 +308,7 @@ def image_ops(cwd, data, path, argv, envp, exe, depth=0, mounts=None):
     if image.interpreter is not None:
         # The interpreter (musl's libc.so, say) maps the program's libraries
         # with mmap and then jumps to AT_ENTRY.
-        found = read_program(cwd, os.fsdecode(image.interpreter), mounts=mounts)
+        found = read_program(cwd, os.fsdecode(image.interpreter), mounts=mounts, chroot=chroot)
         if isinstance(found, int):
             return found
         loader, loader_path = found

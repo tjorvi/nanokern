@@ -19,6 +19,8 @@ import zlib
 
 import linux_files
 import linux_locks
+import linux_ns
+import linux_tmpfs
 
 service = None  # The linux_service module, set when it starts serving.
 caller = threading.local()  # .call: the call this worker thread is handling.
@@ -53,11 +55,12 @@ class Node:
     factory), or a link (target as readlink shows it, path to follow or None,
     and description for a descriptor's link, which reopens it)."""
 
-    def __init__(self, parts, mode, children=None, content=None, target=None, path=None, description=None, writer=None):
+    def __init__(self, parts, mode, children=None, content=None, target=None, path=None, description=None, writer=None, ns_handle=None):
         self.parts, self.mode = parts, mode
         self.children, self.content = children, content
         self.target, self.path, self.description = target, path, description
         self.writer = writer
+        self.ns_handle = ns_handle
 
     @property
     def kind(self):
@@ -374,6 +377,8 @@ def fd_target(description):
             return description.path + " (deleted)", None
         return description.path, description.path
     if description.anon:
+        if hasattr(description.anon, "label"):
+            return description.anon.label, None
         return f"anon_inode:{description.anon.kind}", None
     try:
         info = os.fstat(description.host)
@@ -492,6 +497,54 @@ def oom_score_adj_node(group):
     )
 
 
+def ns_link(group, kind):
+    def make(parts):
+        ns_obj = getattr(group.ns, kind, None) if group.ns is not None else None
+        if ns_obj is None:
+            return None
+        handle = linux_ns.NsHandle(kind, ns_obj)
+        return Node(parts, LINK, target=handle.label, path=None, ns_handle=handle)
+    return make
+
+
+def format_mounts(group):
+    table = group.ns.mnt if group.ns is not None else None
+    if table is None or not table.mounts:
+        return MOUNTS
+    lines = []
+    for mp, fs_obj in sorted(table.mounts.items()):
+        target = "/" + "/".join(mp)
+        raw_fs = fs_obj.fs if hasattr(fs_obj, "fs") and fs_obj.__class__.__name__ == "ReadOnlyFS" else fs_obj
+        fstype = "tmpfs" if isinstance(raw_fs, linux_tmpfs.TmpFS) else "ext4"
+        src = "tmpfs" if fstype == "tmpfs" else ("/dev/root" if not mp else "none")
+        opts = "ro" if fs_obj.read_only else "rw"
+        lines.append(f"{src} {target} {fstype} {opts} 0 0\n")
+    lines.append("proc /proc proc rw,nosuid,nodev,noexec 0 0\n")
+    lines.append("devpts /dev/pts devpts rw,nosuid,noexec,relatime,mode=620,ptmxmode=000 0 0\n")
+    return "".join(lines)
+
+
+def format_mountinfo(group):
+    table = group.ns.mnt if group.ns is not None else None
+    if table is None or not table.mounts:
+        return MOUNTINFO
+    lines = []
+    mnt_id = 1
+    for mp, fs_obj in sorted(table.mounts.items()):
+        target = "/" + "/".join(mp)
+        parent_id = 0 if not mp else 1
+        raw_fs = fs_obj.fs if hasattr(fs_obj, "fs") and fs_obj.__class__.__name__ == "ReadOnlyFS" else fs_obj
+        fstype = "tmpfs" if isinstance(raw_fs, linux_tmpfs.TmpFS) else "ext4"
+        src = "tmpfs" if fstype == "tmpfs" else ("/dev/root" if not mp else "none")
+        opts = "ro" if fs_obj.read_only else "rw"
+        lines.append(f"{mnt_id} {parent_id} 0:{mnt_id} / {target} {opts} - {fstype} {src} {opts}\n")
+        mnt_id += 1
+    lines.append(f"{mnt_id} 1 0:22 / /proc rw,nosuid,nodev,noexec - proc proc rw\n")
+    mnt_id += 1
+    lines.append(f"{mnt_id} 1 0:14 / /dev/pts rw,nosuid,noexec - devpts devpts rw,mode=620,ptmxmode=000\n")
+    return "".join(lines)
+
+
 def thread_files(group, tid):
     """A process's or thread's own directory."""
     def children():
@@ -504,9 +557,11 @@ def thread_files(group, tid):
             "statm": text(lambda: statm(group)), "status": text(lambda: status(group, tid)),
             "limits": text(lambda: limits(group)), "maps": text(lambda: Memory(group).maps()),
             "smaps": text(lambda: Memory(group).smaps()),
-            "mounts": text(lambda: MOUNTS), "mountinfo": text(lambda: MOUNTINFO),
+            "mounts": text(lambda: format_mounts(group)), "mountinfo": text(lambda: format_mountinfo(group)),
             "cgroup": text(lambda: "0::/\n"),
-            "exe": link(group.exe), "cwd": link(group.files.cwd), "root": link("/"),
+            "exe": link(group.exe), "cwd": link(group.files.cwd), "root": link(group.files.chroot_path()),
+            "ns": lambda parts: Node(parts, DIR, children=lambda: {
+                kind: ns_link(group, kind) for kind in ("mnt", "uts", "ipc", "net")}),
             "fd": lambda parts: Node(parts, DIR, children=lambda: {
                 str(fd): fd_link(group, fd) for fd in sorted(descriptors(group))}),
             "fdinfo": lambda parts: Node(parts, DIR, children=lambda: {
@@ -570,20 +625,32 @@ def cpuinfo():
             "CPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\nCPU revision\t: 0\n\n")
 
 
+def _caller_netns():
+    call = getattr(caller, "call", None)
+    if call is not None and service is not None:
+        with service.records_lock:
+            group = service.groups.get(call.tgid)
+        if group is not None and group.ns is not None:
+            return group.ns.net
+    return None
+
+
 def net_dev():
+    netns = _caller_netns()
     lines = [
         "Inter-|   Receive                                                |  Transmit\n",
         " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
     ]
-    for _, name, _, _, _ in service.linux_net._all_interfaces():
+    for _, name, _, _, _ in service.linux_net._all_interfaces(loopback_only=bool(netns and netns.loopback_only)):
         ifname = name.decode("ascii", errors="replace")
         lines.append(f"{ifname:>6}:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n")
     return "".join(lines)
 
 
 def net_route():
+    netns = _caller_netns()
     lines = ["Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"]
-    for _, name, _, mtu, v4 in service.linux_net._all_interfaces():
+    for _, name, _, mtu, v4 in service.linux_net._all_interfaces(loopback_only=bool(netns and netns.loopback_only)):
         ifname = name.decode("ascii", errors="replace")
         for ip4, prefix in v4:
             ip_int = struct.unpack("!I", ip4)[0]
@@ -595,6 +662,7 @@ def net_route():
 
 
 def _open_sockets():
+    netns = _caller_netns()
     seen = set()
     found = []
     with service.records_lock:
@@ -602,6 +670,8 @@ def _open_sockets():
     for group in groups:
         for desc in descriptors(group).values():
             if desc.net is not None and id(desc) not in seen:
+                if netns is not None and desc.net.netns is not None and desc.net.netns is not netns:
+                    continue
                 seen.add(id(desc))
                 found.append((desc, desc.net))
     return found

@@ -27,7 +27,7 @@ from linux_files import (EBADF, EFAULT, EINVAL, EAGAIN, EACCES, ENAMETOOLONG, O_
 
 EINTR, EPIPE, ENOTSOCK, ENOPROTOOPT = 4, 32, 88, 92
 EPROTONOSUPPORT, ESOCKTNOSUPPORT, EOPNOTSUPP, EAFNOSUPPORT = 93, 94, 95, 97
-EADDRINUSE, ECONNREFUSED, EINPROGRESS = 98, 111, 115
+EADDRINUSE, EADDRNOTAVAIL, ENETUNREACH, ECONNREFUSED, EINPROGRESS = 98, 99, 101, 111, 115
 AF_UNSPEC, AF_UNIX, AF_INET, AF_INET6, AF_NETLINK = 0, 1, 2, 10, 16
 HOST_FAMILIES = {AF_UNIX: socket.AF_UNIX, AF_INET: socket.AF_INET, AF_INET6: socket.AF_INET6}
 LINUX_FAMILIES = {host: linux for linux, host in HOST_FAMILIES.items()}
@@ -231,7 +231,8 @@ class Netlink:
     the host's interfaces."""
     kind = "[netlink]"
 
-    def __init__(self):
+    def __init__(self, netns=None):
+        self.netns = netns
         self.lock = threading.Lock()
         self.pid = 0
         self.groups = 0
@@ -269,12 +270,13 @@ class Netlink:
         _, kind, _, seq, pid = NLMSGHDR.unpack_from(data, 0)
         reply_pid = self.pid or pid or default_pid
         replies = []
+        extra_ifaces = () if (self.netns and self.netns.loopback_only) else host_interfaces()
         if kind == RTM_GETLINK:
             body = IFINFOMSG.pack(AF_UNSPEC, ARPHRD_LOOPBACK, 1, IFF_UP | IFF_LOOPBACK | IFF_RUNNING, 0)
             body += self._nla(IFLA_IFNAME, b"lo\0")
             body += self._nla(IFLA_MTU, struct.pack("<I", 65536))
             replies.append(self._msg(RTM_NEWLINK, NLM_F_MULTI, seq, reply_pid, body))
-            for index, name, _ in host_interfaces():
+            for index, name, _ in extra_ifaces:
                 flags = IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST
                 body = IFINFOMSG.pack(AF_UNSPEC, ARPHRD_ETHER, index, flags, 0)
                 body += self._nla(IFLA_IFNAME, name + b"\0") + self._nla(IFLA_MTU, struct.pack("<I", 1500))
@@ -292,7 +294,7 @@ class Netlink:
                 body = IFADDRMSG.pack(AF_INET6, 128, 0x80, 254, 1)
                 body += self._nla(IFA_ADDRESS, v6)
                 replies.append(self._msg(RTM_NEWADDR, NLM_F_MULTI, seq, reply_pid, body))
-            for index, name, addresses in host_interfaces():
+            for index, name, addresses in extra_ifaces:
                 for kind, address, prefix in addresses:
                     if family not in (AF_UNSPEC, kind):
                         continue
@@ -317,7 +319,7 @@ class Netlink:
                 body += self._nla(RTA_DST, v6) + self._nla(RTA_OIF, struct.pack("<I", 1))
                 replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
             default_emitted = False
-            for index, _, addresses in host_interfaces():
+            for index, _, addresses in extra_ifaces:
                 for addr_fam, address, prefix in addresses:
                     if family not in (AF_UNSPEC, addr_fam):
                         continue
@@ -529,7 +531,8 @@ def unix_target(calls, net, raw, binding):
     path = path.split(b"\0", 1)[0]
     if not path:
         return -EINVAL
-    resolved = linux_files.walk(calls.files.cwd, os.fsdecode(path), not binding, mounts=calls.fs)
+    resolved = linux_files.walk(calls.files.cwd, os.fsdecode(path), not binding,
+                                mounts=calls.fs, chroot=calls.files.chroot)
     if isinstance(resolved, int):
         return resolved
     parts, _ = resolved
@@ -549,17 +552,36 @@ def host_address(calls, net, raw, binding=False):
     family = struct.unpack_from("<H", raw)[0]
     if family != net.domain:
         return -EAFNOSUPPORT if net.domain != AF_UNIX else -EINVAL
+    loopback_only = bool(net.netns and net.netns.loopback_only)
     if family == AF_INET:
         if len(raw) < 16:
             return -EINVAL
         port, = struct.unpack_from(">H", raw, 2)
-        return (socket.inet_ntop(socket.AF_INET, raw[4:8]), port), None
+        ip4 = raw[4:8]
+        if loopback_only:
+            if ip4 == b"\0\0\0\0":
+                if not binding:
+                    return -ENETUNREACH
+                return ("127.0.0.1", port), None
+            if ip4[0] != 127:
+                return -EADDRNOTAVAIL if binding else -ENETUNREACH
+        return (socket.inet_ntop(socket.AF_INET, ip4), port), None
     if family == AF_INET6:
         if len(raw) < 24:
             return -EINVAL
         port, flow = struct.unpack_from(">HI", raw, 2)
         scope = struct.unpack_from("<I", raw, 24)[0] if len(raw) >= 28 else 0
-        return (socket.inet_ntop(socket.AF_INET6, raw[8:24]), port, flow, scope), None
+        ip6 = raw[8:24]
+        if loopback_only:
+            is_unspec = ip6 == b"\0" * 16
+            is_lo = ip6 == b"\0" * 15 + b"\1" or (ip6[:12] == b"\0" * 10 + b"\xff\xff" and ip6[12] == 127)
+            if is_unspec:
+                if not binding:
+                    return -ENETUNREACH
+                return ("::1", port, flow, scope), None
+            if not is_lo:
+                return -EADDRNOTAVAIL if binding else -ENETUNREACH
+        return (socket.inet_ntop(socket.AF_INET6, ip6), port, flow, scope), None
     return unix_target(calls, net, raw, binding)
 
 
@@ -635,7 +657,7 @@ def socket_call(calls, domain, kind, protocol):
             return -ESOCKTNOSUPPORT
         if protocol != NETLINK_ROUTE:
             return -EPROTONOSUPPORT
-        nl = Netlink()
+        nl = Netlink(netns=calls.ns.net)
         description = Description(-1, O_RDWR | flags & SOCK_NONBLOCK, None, False, anon=nl)
         description.net = Socket(AF_NETLINK, kind, protocol, netns=calls.ns.net)
         return calls.files.install(description, bool(flags & SOCK_CLOEXEC))
@@ -848,7 +870,7 @@ def connect(calls, fd, address, length):
         target = host_address(calls, net, raw)
         if isinstance(target, int):
             return target
-        where, _ = target
+        where, abstract = target
         queued = False
         netns = net.netns
         if net.domain == AF_UNIX:
@@ -879,6 +901,8 @@ def connect(calls, fd, address, length):
                             queue.remove(cred)
                         except ValueError:
                             pass
+            if abstract is not None and error.errno == 2:
+                return -ECONNREFUSED
             return failed(error)
         if net.domain == AF_UNIX:
             with netns.unix_peers_lock:
@@ -1531,23 +1555,25 @@ IFF_BROADCAST, IFF_MULTICAST = 0x2, 0x1000
 IFREQ_SIZE = 40
 
 
-def _all_interfaces():
+def _all_interfaces(loopback_only=False):
     """Returns [(index, name_bytes, flags, mtu, [(ip4_bytes, prefix)])] including lo."""
     result = [(1, b"lo", IFF_UP | IFF_LOOPBACK | IFF_RUNNING, 65536, [(socket.inet_aton("127.0.0.1"), 8)])]
-    for index, name, addrs in host_interfaces():
-        v4 = [(addr, prefix) for fam, addr, prefix in addrs if fam == AF_INET]
-        result.append((index, name, IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST, 1500, v4))
+    if not loopback_only:
+        for index, name, addrs in host_interfaces():
+            v4 = [(addr, prefix) for fam, addr, prefix in addrs if fam == AF_INET]
+            result.append((index, name, IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST, 1500, v4))
     return result
 
 
 def socket_ioctl(calls, description, request, argument):
+    loopback_only = bool(calls.ns and calls.ns.net.loopback_only)
     if request == SIOCGIFCONF:
         raw = linux_files.memory.read(calls.root, argument, 16)
         if raw is None:
             return -EFAULT
         ifc_len, ifc_buf = struct.unpack("<i4xQ", raw)
         records = []
-        for _, name, _, _, v4 in _all_interfaces():
+        for _, name, _, _, v4 in _all_interfaces(loopback_only=loopback_only):
             for ip4, _ in v4:
                 rec = bytearray(IFREQ_SIZE)
                 rec[:min(15, len(name))] = name[:15]
@@ -1566,7 +1592,7 @@ def socket_ioctl(calls, description, request, argument):
         if raw is None:
             return -EFAULT
         name = raw[:16].split(b"\0", 1)[0]
-        match = next((iface for iface in _all_interfaces() if iface[1] == name), None)
+        match = next((iface for iface in _all_interfaces(loopback_only=loopback_only) if iface[1] == name), None)
         if match is None:
             return -linux_files.ENODEV
         index, _, flags, mtu, v4 = match
