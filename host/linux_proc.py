@@ -67,7 +67,10 @@ class Node:
         return {DIR: "dir", FILE: "file", WRITABLE_FILE: "file", LINK: "link"}[self.mode]
 
     def ino(self, parts=None):
-        return zlib.crc32("/".join(parts or self.parts).encode()) | 1 << 32
+        p = parts or self.parts
+        if p == ["proc"]:
+            return 1  # PROC_ROOT_INO
+        return zlib.crc32("/".join(p).encode()) | 1 << 32
 
     def stat(self):
         now = time.time_ns()
@@ -404,7 +407,7 @@ def limits(group):
     return "".join(line.rstrip() + "\n" for line in lines)
 
 
-def fd_target(description):
+def fd_target(description, mount_gen=None):
     """(what readlink shows, guest path to follow or None)."""
     if description.path is not None:
         if description.path.endswith(" (deleted)"):
@@ -419,6 +422,8 @@ def fd_target(description):
             pass
         if deleted:
             return description.path + " (deleted)", None
+        if description.mount_gen is not None and mount_gen is not None and description.mount_gen != mount_gen:
+            return description.path, None
         return description.path, description.path
     if description.anon:
         if hasattr(description.anon, "label"):
@@ -450,7 +455,8 @@ def fd_link(group, fd):
         description = descriptors(group).get(fd)
         if description is None:
             return None
-        target, path = fd_target(description)
+        mount_gen = group.ns.mnt.generation if group.ns.mnt is not None else None
+        target, path = fd_target(description, mount_gen=mount_gen)
         return Node(parts, LINK, target=target, path=path, description=description)
     return make
 
@@ -653,10 +659,11 @@ def thread_files(group, tid):
             "smaps": text(lambda: Memory(group).smaps()),
             "mounts": text(lambda: format_mounts(group)), "mountinfo": text(lambda: format_mountinfo(group)),
             "cgroup": text(lambda: "0::/\n"),
-            "exe": link(group.exe), "cwd": link(group.files.cwd), "root": link(group.files.chroot_path()),
+            "exe": (lambda parts: Node(parts, LINK, target=group.exe, path=None, description=group.exe_desc)) if group.exe_desc is not None else link(group.exe),
+            "cwd": link(group.files.cwd), "root": link(group.files.chroot_path()),
             "ns": lambda parts: Node(parts, DIR, children=lambda: {
                 kind: ns_link(group, kind)
-                for kind in ("mnt", "uts", "ipc", "net", "user", "pid", "pid_for_children")}),
+                for kind in ("mnt", "uts", "ipc", "net", "user", "pid", "pid_for_children", "cgroup")}),
             "fd": lambda parts: Node(parts, DIR, children=lambda: {
                 str(fd): fd_link(group, fd) for fd in sorted(descriptors(group))}),
             "fdinfo": lambda parts: Node(parts, DIR, children=lambda: {
@@ -881,6 +888,7 @@ def top():
                 "osrelease": text(lambda: RELEASE + "\n"),
                 "ostype": text(lambda: "Linux\n"), "version": text(lambda: VERSION + "\n"),
                 "pid_max": text(lambda: "32768\n"),
+                "cap_last_cap": text(lambda: "40\n"),
                 "overflowuid": text(lambda: f"{linux_ns.OVERFLOW_ID}\n"),
                 "overflowgid": text(lambda: f"{linux_ns.OVERFLOW_ID}\n"),
                 "random": directory({"boot_id": text(lambda: BOOT_ID + "\n"),

@@ -8,6 +8,7 @@ import os
 import select
 import signal
 import socket
+import stat
 import struct
 import sys
 import threading
@@ -24,6 +25,7 @@ import linux_proc
 import linux_seccomp
 import linux_shared
 import linux_sysv
+import linux_tmpfs
 import linux_tty
 
 # Linux errno values. Python's errno module has the host's, which differ
@@ -64,11 +66,11 @@ NAMES.update({39: "umount2", 40: "mount", 41: "pivot_root", 51: "chroot", 93: "e
          194: "shmget", 195: "shmctl", 196: "shmat", 197: "shmdt", 227: "msync",
          215: "munmap", 216: "mremap", 220: "clone", 222: "mmap", 226: "mprotect", 233: "madvise",
          129: "kill", 154: "setpgid", 155: "getpgid", 156: "getsid", 157: "setsid",
-         214: "brk", 221: "execve", 95: "waitid", 260: "wait4", 130: "tkill", 131: "tgkill",
+         214: "brk", 221: "execve", 281: "execveat", 95: "waitid", 260: "wait4", 130: "tkill", 131: "tgkill",
          133: "rt_sigsuspend", 136: "rt_sigpending", 137: "rt_sigtimedwait", 138: "rt_sigqueueinfo", 139: "rt_sigreturn",
          240: "rt_tgsigqueueinfo", 167: "prctl",
          163: "getrlimit", 164: "setrlimit", 165: "getrusage", 179: "sysinfo",
-         261: "prlimit64", 277: "seccomp", 278: "getrandom", 90: "capget", 91: "capset", 114: "clock_getres", 283: "membarrier",
+         261: "prlimit64", 277: "seccomp", 278: "getrandom", 280: "bpf", 90: "capget", 91: "capset", 114: "clock_getres", 283: "membarrier",
          19: "eventfd2", 20: "epoll_create1", 21: "epoll_ctl", 22: "epoll_pwait", 74: "signalfd4",
          85: "timerfd_create", 86: "timerfd_settime", 87: "timerfd_gettime",
          424: "pidfd_send_signal", 434: "pidfd_open", 438: "pidfd_getfd", 441: "epoll_pwait2",
@@ -903,7 +905,8 @@ CLONE_NEWIPC = linux_ns.CLONE_NEWIPC
 CLONE_NEWUSER = linux_ns.CLONE_NEWUSER
 CLONE_NEWPID = linux_ns.CLONE_NEWPID
 CLONE_NEWNET = linux_ns.CLONE_NEWNET
-CLONE_NS_SUPPORTED = (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
+CLONE_NEWCGROUP = linux_ns.CLONE_NEWCGROUP
+CLONE_NS_SUPPORTED = (CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC |
                       CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET)
 CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN = 6, 7, 21
 THREAD_FLAGS = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
@@ -941,6 +944,7 @@ class Group:
             self.ctty = linux_tty.console
             self.limits = dict(DEFAULT_LIMITS)
             self.exe, self.argv, self.envp, self.images, self.auxv = "/", [], [], [], b""
+            self.exe_desc = None
             self.ruid = self.euid = self.suid = self.fsuid = 0
             self.rgid = self.egid = self.sgid = self.fsgid = 0
             self.groups = []
@@ -957,6 +961,7 @@ class Group:
             self.limits = dict(parent.limits)
             self.exe, self.argv, self.envp, self.images, self.auxv = (
                 parent.exe, parent.argv, parent.envp, parent.images, parent.auxv)
+            self.exe_desc = parent.exe_desc.get() if parent.exe_desc is not None else None
             self.ruid, self.euid, self.suid, self.fsuid = parent.ruid, parent.euid, parent.suid, parent.fsuid
             self.rgid, self.egid, self.sgid, self.fsgid = parent.rgid, parent.egid, parent.sgid, parent.fsgid
             self.groups = list(parent.groups)
@@ -976,6 +981,7 @@ class Group:
         # until a fault forces one on it.
         self.unkillable = tgid == 1
         self.dumpable = 1
+        self.child_subreaper = False
         self.vfork_parent = None  # Parent tid parked in CLONE_VFORK until exec or exit.
 
 
@@ -1011,6 +1017,7 @@ class Thread:
 
     def __init__(self, tid, group, mask=0, name=b""):
         self.tid, self.group = tid, group
+        self.ns = group.ns
         self.signals = Signals(group.actions, mask)
         self.clear_child_tid = 0
         self.name = name  # prctl's PR_SET_NAME; exec sets the program's name.
@@ -1019,6 +1026,10 @@ class Thread:
         self.seccomp_mode = linux_seccomp.SECCOMP_MODE_DISABLED
         self.seccomp_filters = []
         self.caps = (ALL_CAPS, ALL_CAPS, 0)  # (effective, permitted, inheritable)
+        self.cap_bset = ALL_CAPS
+        self.cap_ambient = 0
+        self.keepcaps = False
+        self.securebits = 0
         self.call = None
         self.cancel = None
         self.vfork_child = None   # Child tgid we are waiting on for CLONE_VFORK.
@@ -1684,7 +1695,7 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
     child = Group(pid, parent, parent_tid=owner_tid)
     child.parent = owner.tgid
     ns_flags = flags & CLONE_NS_SUPPORTED
-    child_ns = parent.ns.clone(
+    child_ns = thread.ns.clone(
         new_mnt=bool(ns_flags & CLONE_NEWNS),
         new_net=bool(ns_flags & CLONE_NEWNET),
         new_ipc=bool(ns_flags & CLONE_NEWIPC),
@@ -1695,6 +1706,7 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
         new_pid=bool(ns_flags & CLONE_NEWPID),
         pid_for_children_only=False,
         for_child=True,
+        new_cgroup=bool(ns_flags & CLONE_NEWCGROUP),
     )
     child.ns = child_ns
     with records_lock:
@@ -1713,6 +1725,10 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
     leader.seccomp_mode = thread.seccomp_mode
     leader.seccomp_filters = list(thread.seccomp_filters)
     leader.caps = (ALL_CAPS, ALL_CAPS, 0) if (ns_flags & CLONE_NEWUSER) else thread.caps
+    leader.cap_bset = ALL_CAPS if (ns_flags & CLONE_NEWUSER) else thread.cap_bset
+    leader.cap_ambient = 0 if (ns_flags & CLONE_NEWUSER) else thread.cap_ambient
+    leader.keepcaps = False if (ns_flags & CLONE_NEWUSER) else thread.keepcaps
+    leader.securebits = 0 if (ns_flags & CLONE_NEWUSER) else thread.securebits
     if flags & CLONE_CHILD_CLEARTID:
         leader.clear_child_tid = child_tid
     child.dumpable = parent.dumpable
@@ -1764,10 +1780,15 @@ def clone(call, thread):
             thread.group.ns.pid.unregister(tid)
         return -EFAULT
     child = Thread(tid, thread.group, thread.signals.mask, thread.name)
+    child.ns = thread.ns
     child.no_new_privs = thread.no_new_privs
     child.seccomp_mode = thread.seccomp_mode
     child.seccomp_filters = list(thread.seccomp_filters)
     child.caps = thread.caps
+    child.cap_bset = thread.cap_bset
+    child.cap_ambient = thread.cap_ambient
+    child.keepcaps = thread.keepcaps
+    child.securebits = thread.securebits
     if flags & CLONE_CHILD_CLEARTID:
         child.clear_child_tid = child_tid
     with records_lock:
@@ -1791,7 +1812,7 @@ def unshare_call(thread, flags):
     with records_lock:
         if new_user and len(members(group)) > 1:
             return -EINVAL
-        group.ns = group.ns.clone(
+        new_ns = thread.ns.clone(
             new_mnt=bool(ns_flags & CLONE_NEWNS),
             new_net=bool(ns_flags & CLONE_NEWNET),
             new_ipc=bool(ns_flags & CLONE_NEWIPC),
@@ -1801,15 +1822,21 @@ def unshare_call(thread, flags):
             owner_gid=group.egid,
             new_pid=bool(ns_flags & CLONE_NEWPID),
             pid_for_children_only=True,
+            new_cgroup=bool(ns_flags & CLONE_NEWCGROUP),
         )
+        thread.ns = new_ns
+        if len(members(group)) <= 1:
+            group.ns = new_ns
         if new_user:
             thread.caps = (ALL_CAPS, ALL_CAPS, 0)
+            thread.cap_bset = ALL_CAPS
+            thread.cap_ambient = 0
     return 0
 
 
 def setns_call(thread, fd, nstype):
     nstype &= 0xFFFFFFFF
-    valid_types = (CLONE_NEWNS, CLONE_NEWUTS, CLONE_NEWIPC, CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET)
+    valid_types = (CLONE_NEWNS, CLONE_NEWCGROUP, CLONE_NEWUTS, CLONE_NEWIPC, CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET)
     if nstype and nstype not in valid_types:
         return -EINVAL
     group = thread.group
@@ -1825,9 +1852,10 @@ def setns_call(thread, fd, nstype):
             if handle.flag == CLONE_NEWUSER:
                 if len(members(group)) > 1:
                     return -EINVAL
-                if not has_sys_admin(thread) and not group.ns.user.is_ancestor_of(handle.ns):
+                if not has_sys_admin(thread) and not thread.ns.user.is_ancestor_of(handle.ns):
                     return -EPERM
-                group.ns = group.ns.with_ns("user", handle.ns)
+                new_ns = thread.ns.with_ns("user", handle.ns)
+                thread.ns = group.ns = new_ns
                 if group.euid == handle.ns.owner_uid or handle.ns.view_uid(group.euid) == 0:
                     thread.caps = (ALL_CAPS, ALL_CAPS, 0)
                 else:
@@ -1835,13 +1863,19 @@ def setns_call(thread, fd, nstype):
             elif handle.flag == CLONE_NEWPID:
                 if not has_sys_admin(thread):
                     return -EPERM
-                if not group.ns.pid.is_ancestor_of(handle.ns):
+                if not thread.ns.pid.is_ancestor_of(handle.ns):
                     return -EINVAL
-                group.ns = group.ns.with_ns("pid", handle.ns)
+                new_ns = thread.ns.with_ns("pid", handle.ns)
+                thread.ns = new_ns
+                if len(members(group)) <= 1:
+                    group.ns = new_ns
             else:
                 if not has_sys_admin(thread):
                     return -EPERM
-                group.ns = group.ns.with_ns(handle.kind, handle.ns)
+                new_ns = thread.ns.with_ns(handle.kind, handle.ns)
+                thread.ns = new_ns
+                if len(members(group)) <= 1:
+                    group.ns = new_ns
     return 0
 
 
@@ -1869,23 +1903,9 @@ def exit_thread(call, thread):
     return 0
 
 
-def execve(call, thread):
-    """Replaces the caller's program. If a non-leader thread calls execve,
-    it takes over the thread group leader's PID, as on Linux."""
+def _finish_execve(call, thread, path_bytes, program, exe_desc=None):
+    """Commits a prepared Program, replacing the caller's address space and threads."""
     group = thread.group
-    path = linux_files.Calls(call, group.files, ns=group.ns).path(call.args[0])
-    if isinstance(path, int):
-        return path
-    argv = linux_exec.strings(memory, call.root, call.args[1])
-    if isinstance(argv, int):
-        return argv
-    envp = linux_exec.strings(memory, call.root, call.args[2])
-    if isinstance(envp, int):
-        return envp
-    program = linux_exec.prepare(group.files.cwd, os.fsencode(path), argv, envp,
-                                 mounts=group.ns.mnt, chroot=group.files.chroot)
-    if isinstance(program, int):
-        return program
     # Past this point the old program is gone, as on Linux. The kernel ends
     # the group's other threads, and the caller takes over the leader's PID.
     with records_lock:
@@ -1915,15 +1935,100 @@ def execve(call, thread):
         thread.signals.altstack = STACK_T.pack(0, SS_DISABLE, 0, 0)
         thread.signals.saved_mask = None
         thread.clear_child_tid = 0
-        thread.name = os.fsencode(path).rsplit(b"/", 1)[-1][:15]
+        thread.name = path_bytes.rsplit(b"/", 1)[-1][:15]
         if group.ns.user.view_uid(group.euid) == 0:
-            thread.caps = (ALL_CAPS, ALL_CAPS, 0)
+            eff = thread.cap_bset & ALL_CAPS
+            thread.caps = (eff, eff, thread.caps[2])
+        else:
+            perm = thread.cap_ambient & thread.caps[2]
+            thread.caps = (perm, perm, thread.caps[2])
+        thread.keepcaps = False
         group.dumpable = 1
+        group.ns = thread.ns
+        old_exe_desc = group.exe_desc
+        group.exe_desc = exe_desc
         record(group, program)
         vfork_actions = release_vfork(group)
         call.reply(0, program.ops)
+    if old_exe_desc is not None:
+        old_exe_desc.put()
     run(vfork_actions)
     return None
+
+
+def execve(call, thread):
+    """Replaces the caller's program. If a non-leader thread calls execve,
+    it takes over the thread group leader's PID, as on Linux."""
+    group = thread.group
+    path = linux_files.Calls(call, group.files, ns=thread.ns).path(call.args[0])
+    if isinstance(path, int):
+        return path
+    argv = linux_exec.strings(memory, call.root, call.args[1])
+    if isinstance(argv, int):
+        return argv
+    envp = linux_exec.strings(memory, call.root, call.args[2])
+    if isinstance(envp, int):
+        return envp
+    program = linux_exec.prepare(group.files.cwd, os.fsencode(path), argv, envp,
+                                 mounts=thread.ns.mnt, chroot=group.files.chroot)
+    if isinstance(program, int):
+        return program
+    return _finish_execve(call, thread, os.fsencode(path), program)
+
+
+def execveat(call, thread):
+    """execveat(dirfd, pathname, argv, envp, flags)."""
+    group = thread.group
+    dirfd = linux_files.signed(call.args[0], 32)
+    flags = call.args[4] & 0xFFFFFFFF
+    AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW = 0x1000, 0x100
+    if flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW):
+        return -EINVAL
+    calls = linux_files.Calls(call, group.files, ns=thread.ns)
+    path = calls.path(call.args[1])
+    if isinstance(path, int):
+        return path
+    argv = linux_exec.strings(memory, call.root, call.args[2])
+    if isinstance(argv, int):
+        return argv
+    envp = linux_exec.strings(memory, call.root, call.args[3])
+    if isinstance(envp, int):
+        return envp
+    exe_desc = None
+    if path == "" and (flags & AT_EMPTY_PATH):
+        with linux_files.described(group.files, dirfd) as description:
+            if description is None:
+                return -EBADF
+            name = os.fsencode(description.path or f"/dev/fd/{dirfd}")
+            program = linux_exec.prepare_description(
+                group.files.cwd, description, name, argv, envp,
+                mounts=thread.ns.mnt, chroot=group.files.chroot,
+            )
+            if not isinstance(program, int):
+                exe_desc = description.get()
+    else:
+        if path == "":
+            return -ENOENT
+        if path.startswith("/") or dirfd == linux_files.AT_FDCWD:
+            base_cwd = group.files.cwd
+        else:
+            with linux_files.described(group.files, dirfd) as description:
+                if description is None:
+                    return -EBADF
+                if not description.directory:
+                    return -ENOTDIR
+                base_cwd = description.path
+        name = os.fsencode(path)
+        program = linux_exec.prepare(
+            base_cwd, name, argv, envp,
+            mounts=thread.ns.mnt, chroot=group.files.chroot,
+            follow=not (flags & AT_SYMLINK_NOFOLLOW),
+        )
+    if isinstance(program, int):
+        if exe_desc is not None:
+            exe_desc.put()
+        return program
+    return _finish_execve(call, thread, name, program, exe_desc=exe_desc)
 
 
 WNOHANG, WUNTRACED, WEXITED, WCONTINUED, WNOWAIT = 1, 2, 4, 8, 0x01000000
@@ -2177,11 +2282,21 @@ def exited(tgid, status):
 
 
 def _find_reaper(group):
-    """Finds the live PID 1 reaper for group's PID namespace (or an ancestor)."""
+    """Finds the nearest live subreaper ancestor in group's PID namespace,
+    else the live PID 1 reaper for group's PID namespace (or an ancestor)."""
     ns = group.ns.pid
+    seen = {group.tgid}
+    cur = groups.get(group.parent)
+    while cur is not None and cur.tgid not in seen:
+        seen.add(cur.tgid)
+        if cur.status is None and cur.ns.pid is ns and cur.child_subreaper:
+            return cur
+        if ns.init_tgid == cur.tgid:
+            break
+        cur = groups.get(cur.parent)
     while ns is not None:
         init = groups.get(ns.init_tgid) if ns.init_tgid is not None else None
-        if init is not None and init is not group:
+        if init is not None and init is not group and init.status is None:
             return init
         ns = ns.parent
     return None
@@ -2229,8 +2344,16 @@ def orphan(group):
 
 
 PR_SET_PDEATHSIG, PR_GET_PDEATHSIG, PR_GET_DUMPABLE, PR_SET_DUMPABLE = 1, 2, 3, 4
+PR_GET_KEEPCAPS, PR_SET_KEEPCAPS = 7, 8
 PR_SET_NAME, PR_GET_NAME, PR_GET_SECCOMP, PR_SET_SECCOMP = 15, 16, 21, 22
+PR_CAPBSET_READ, PR_CAPBSET_DROP = 23, 24
+PR_GET_SECUREBITS, PR_SET_SECUREBITS = 27, 28
+PR_SET_CHILD_SUBREAPER, PR_GET_CHILD_SUBREAPER = 36, 37
 PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS = 38, 39
+PR_CAP_AMBIENT = 47
+PR_CAP_AMBIENT_IS_SET, PR_CAP_AMBIENT_RAISE, PR_CAP_AMBIENT_LOWER, PR_CAP_AMBIENT_CLEAR_ALL = 1, 2, 3, 4
+CAP_LAST_CAP = 40
+CAP_SETPCAP = 8
 
 
 def seccomp_op(call, thread, op, flags, args_addr):
@@ -2356,6 +2479,59 @@ def prctl(call, thread):
         return 0
     if option == PR_GET_NO_NEW_PRIVS:
         return -EINVAL if any(call.args[1:5]) else int(thread.no_new_privs)
+    if option == PR_GET_KEEPCAPS:
+        return int(thread.keepcaps)
+    if option == PR_SET_KEEPCAPS:
+        if arg not in (0, 1):
+            return -EINVAL
+        thread.keepcaps = bool(arg)
+        return 0
+    if option == PR_CAPBSET_READ:
+        if arg > CAP_LAST_CAP:
+            return -EINVAL
+        return (thread.cap_bset >> arg) & 1
+    if option == PR_CAPBSET_DROP:
+        if arg > CAP_LAST_CAP:
+            return -EINVAL
+        if not (thread.caps[0] & (1 << CAP_SETPCAP)):
+            return -EPERM
+        thread.cap_bset &= ~(1 << arg)
+        return 0
+    if option == PR_GET_SECUREBITS:
+        return thread.securebits
+    if option == PR_SET_SECUREBITS:
+        if not (thread.caps[0] & (1 << CAP_SETPCAP)):
+            return -EPERM
+        thread.securebits = arg & 0xFFFFFFFF
+        return 0
+    if option == PR_SET_CHILD_SUBREAPER:
+        thread.group.child_subreaper = bool(arg)
+        return 0
+    if option == PR_GET_CHILD_SUBREAPER:
+        return 0 if memory.write(root, arg, struct.pack("<i", int(thread.group.child_subreaper))) else -EFAULT
+    if option == PR_CAP_AMBIENT:
+        cap = call.args[2]
+        if any(call.args[3:5]):
+            return -EINVAL
+        if arg == PR_CAP_AMBIENT_CLEAR_ALL:
+            if cap != 0:
+                return -EINVAL
+            thread.cap_ambient = 0
+            return 0
+        if cap > CAP_LAST_CAP:
+            return -EINVAL
+        bit = 1 << cap
+        if arg == PR_CAP_AMBIENT_IS_SET:
+            return 1 if (thread.cap_ambient & bit) else 0
+        if arg == PR_CAP_AMBIENT_RAISE:
+            if not (thread.caps[1] & bit) or not (thread.caps[2] & bit):
+                return -EPERM
+            thread.cap_ambient |= bit
+            return 0
+        if arg == PR_CAP_AMBIENT_LOWER:
+            thread.cap_ambient &= ~bit
+            return 0
+        return -EINVAL
     return -EINVAL
 
 
@@ -2420,6 +2596,66 @@ RUSAGE_SELF, RUSAGE_CHILDREN, RUSAGE_THREAD = 0, -1, 1
 SYSINFO = struct.Struct("<q3Q6QH6x2QI4x")
 WINDOW_SIZE = 8 << 30  # The host memory window, which holds Linux memory.
 BOOT = time.monotonic_ns()
+
+
+class BpfProgHandle:
+    """Stub fd for cgroup2 device BPF programs (BPF_PROG_TYPE_CGROUP_DEVICE)."""
+
+    def ready(self):
+        return 0
+
+    def stat(self):
+        now = time.time_ns()
+        return type("Stat", (), dict(
+            st_dev=0, st_ino=id(self) & 0xFFFFFFFF, st_mode=stat.S_IFREG | 0o600, st_nlink=1,
+            st_rdev=0, st_size=0, st_blksize=4096, st_blocks=0,
+            st_atime_ns=now, st_mtime_ns=now, st_ctime_ns=now))()
+
+    def close(self):
+        pass
+
+
+def bpf_call(call, thread):
+    """Minimal bpf(2) stub for cgroup v2 device filters used by crun/runc."""
+    cmd, attr_addr, size = call.args[0] & 0xFFFFFFFF, call.args[1], call.args[2] & 0xFFFFFFFF
+    BPF_PROG_LOAD, BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_PROG_QUERY = 5, 8, 9, 16
+    BPF_PROG_TYPE_CGROUP_DEVICE = 15
+    BPF_CGROUP_DEVICE = 6
+    if cmd == BPF_PROG_LOAD:
+        if size < 4:
+            return -EINVAL
+        head = memory.read(call.root, attr_addr, 4)
+        if head is None:
+            return -EFAULT
+        (prog_type,) = struct.unpack("<I", head)
+        if prog_type != BPF_PROG_TYPE_CGROUP_DEVICE:
+            return -ENOSYS
+        desc = linux_files.Description(-1, linux_files.O_RDWR, None, False, anon=BpfProgHandle())
+        return thread.group.files.install(desc, True)
+    if cmd in (BPF_PROG_ATTACH, BPF_PROG_DETACH):
+        if size < 12:
+            return -EINVAL
+        head = memory.read(call.root, attr_addr, 12)
+        if head is None:
+            return -EFAULT
+        _, _, attach_type = struct.unpack("<III", head)
+        if attach_type != BPF_CGROUP_DEVICE:
+            return -ENOSYS
+        return 0
+    if cmd == BPF_PROG_QUERY:
+        if size < 28:
+            return -EINVAL
+        head = memory.read(call.root, attr_addr, 28)
+        if head is None:
+            return -EFAULT
+        _, attach_type = struct.unpack("<II", head[:8])
+        if attach_type != BPF_CGROUP_DEVICE:
+            return -ENOSYS
+        # Report 0 attached programs (prog_cnt at offset 24).
+        if not memory.write(call.root, attr_addr + 24, struct.pack("<I", 0)):
+            return -EFAULT
+        return 0
+    return -ENOSYS
 
 
 def limits(call, group):
@@ -3108,7 +3344,7 @@ def dispatch(call):
                 s = thread.signals
                 s.saved_mask, s.mask = s.mask, struct.unpack("<Q", data)[0] & ~UNBLOCKABLE
         reload = linux_shared.before(call, thread.group.files)
-        result = module.handle(call, thread.group.files, ns=thread.group.ns)
+        result = module.handle(call, thread.group.files, ns=thread.ns)
         if reload:
             linux_shared.after(reload)
         flags_at = SEND_FLAGS.get(number)
@@ -3129,12 +3365,16 @@ def dispatch(call):
         return clone(call, thread)
     if number == 221:
         return execve(call, thread)
+    if number == 281:
+        return execveat(call, thread)
     if number == 95:
         return waitid(call, thread.group)
     if number == 260:
         return wait4(call, thread.group)
     if number in (154, 155, 156, 157, 173):
         return processes(call, thread.group)
+    if number == 280:
+        return bpf_call(call, thread)
     if number in (163, 164, 261):
         return limits(call, thread.group)
     if number in (132, 134, 135):
@@ -3198,19 +3438,19 @@ def dispatch(call):
     if number == 39:  # umount2(target, flags)
         if not has_sys_admin(thread):
             return -EPERM
-        return linux_files.Calls(call, thread.group.files, ns=thread.group.ns).umount2(args[0], args[1])
+        return linux_files.Calls(call, thread.group.files, ns=thread.ns).umount2(args[0], args[1])
     if number == 40:  # mount(source, target, fstype, flags, data)
         if not has_sys_admin(thread):
             return -EPERM
-        return linux_files.Calls(call, thread.group.files, ns=thread.group.ns).mount(*args[:5])
+        return linux_files.Calls(call, thread.group.files, ns=thread.ns).mount(*args[:5])
     if number == 41:  # pivot_root(new_root, put_old)
         if not has_sys_admin(thread):
             return -EPERM
-        return linux_files.Calls(call, thread.group.files, ns=thread.group.ns).pivot_root(args[0], args[1])
+        return linux_files.Calls(call, thread.group.files, ns=thread.ns).pivot_root(args[0], args[1])
     if number == 51:  # chroot(path)
         if not has_sys_admin(thread):
             return -EPERM
-        return linux_files.Calls(call, thread.group.files, ns=thread.group.ns).chroot(args[0])
+        return linux_files.Calls(call, thread.group.files, ns=thread.ns).chroot(args[0])
     if number == 97:  # unshare(flags)
         return unshare_call(thread, args[0])
     if number == 268:  # setns(fd, nstype)
@@ -3409,6 +3649,10 @@ def load_catalog(channel, stdin_fd):
         except Exception as error:
             return f"NANO_ROOT {os.environ['NANO_ROOT']}: {error}"
         linux_files.fs = table
+    if (linux_files.fs is not None
+            and ("sys", "fs", "cgroup") not in linux_files.fs.mounts
+            and linux_files.fs.lstat(["sys"]) is not None):
+        linux_files.fs.mount("/sys/fs/cgroup", linux_tmpfs.Cgroup2FS())
     global root_ns
     root_ns = linux_ns.Namespaces(mnt=linux_files.fs)
     for app in apps:

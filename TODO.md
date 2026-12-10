@@ -8,7 +8,7 @@ Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, 
 
 ## Nix
 
-The `nixos/nix` image runs `nix-build` as root with build users and fetches from the binary cache. `mnt`, `uts`, `ipc`, `net`, `user`, and `pid` namespaces are implemented.
+The `nixos/nix` image runs `nix-build` as root with build users and fetches from the binary cache. `mnt`, `uts`, `ipc`, `net`, `user`, `pid`, and `cgroup` namespaces are implemented, and OCI runtimes (`crun` and `runc`, with default `cgroupfs`) run containers inside the guest.
 
 - **Case-insensitive host volumes.** An overlay on APFS's default case-insensitive volume cannot hold store paths that differ only in case; put the upper directory on a case-sensitive volume.
 

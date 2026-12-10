@@ -155,9 +155,15 @@ def get_owner_fd(fd):
 
 def set_owner_fd(fd, uid, gid):
     """0, or a negative Linux errno."""
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError as error:
+        return -linux_errno(error)
+    if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) or stat.S_ISCHR(mode):
+        return 0
     data = _owner_data(get_owner_fd(fd), uid, gid)
     return _write_owner(lambda d: _libc.fsetxattr(fd, OWNER_XATTR, d, 8, 0, 0),
-                        lambda m: os.fchmod(fd, m), os.fstat(fd).st_mode, data)
+                        lambda m: os.fchmod(fd, m), mode, data)
 
 
 def _apply_utimens(path, pairs, follow_symlinks=True):
@@ -223,19 +229,34 @@ class DirHandle:
 
     is_dir = True
 
-    def __init__(self, table, parts):
+    def __init__(self, table, parts, backed_fs=None, backed_rel=None, generation=None):
         self.table = table
         self.parts = list(parts)
+        self.generation = table.generation if generation is None else generation
+        if backed_fs is None:
+            _, self.backed_fs, self.backed_rel = table.resolve(parts)
+        else:
+            self.backed_fs = backed_fs
+            self.backed_rel = list(backed_rel)
+
+    @property
+    def detached(self):
+        return self.backed_fs is not None and self.generation != self.table.generation
 
     def stat(self):
-        info = self.table.lstat(self.parts)
+        if self.detached:
+            info = self.backed_fs.lstat(self.backed_rel)
+        else:
+            info = self.table.lstat(self.parts)
         return info if info is not None else -ENOENT
 
     def listing(self, tty_mod=None):
+        if self.detached:
+            return self.backed_fs.listing(self.backed_rel)
         return self.table.listing(self.parts, tty_mod=tty_mod)
 
     def dup_handle(self):
-        return DirHandle(self.table, self.parts)
+        return DirHandle(self.table, self.parts, self.backed_fs, self.backed_rel, self.generation)
 
 
 class FS:
@@ -285,7 +306,7 @@ class FS:
     def link(self, old_parts, new_parts):
         return -EROFS
 
-    def mknod(self, parts, kind, permissions):
+    def mknod(self, parts, kind, permissions, rdev=0):
         return -EROFS
 
     def unlink(self, parts, rmdir):
@@ -389,7 +410,7 @@ class HostFS(FS):
             if st is None and (must_dir or (flags & O_DIRECTORY)):
                 return -EISDIR if (flags & O_CREAT) and not (flags & O_PATH) else -ENOENT
             if flags & O_PATH:
-                host_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+                host_flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
             else:
                 host_flags = _host_open_flags(flags)
             fd = os.open(name, host_flags, mode, dir_fd=parent)
@@ -552,9 +573,11 @@ class HostFS(FS):
         except OSError as error:
             return -linux_errno(error)
 
-    def mknod(self, parts, kind, permissions):
+    def mknod(self, parts, kind, permissions, rdev=0):
         if self.read_only:
             return -EROFS
+        if kind == stat.S_IFCHR:
+            return -EPERM
         if not parts:
             return -EEXIST
         try:
@@ -809,8 +832,8 @@ class SubtreeFS(FS):
     def link(self, old_parts, new_parts):
         return self.fs.link(self._p(old_parts), self._p(new_parts))
 
-    def mknod(self, parts, kind, permissions):
-        return self.fs.mknod(self._p(parts), kind, permissions)
+    def mknod(self, parts, kind, permissions, rdev=0):
+        return self.fs.mknod(self._p(parts), kind, permissions, rdev=rdev)
 
     def unlink(self, parts, rmdir):
         return self.fs.unlink(self._p(parts), rmdir)
@@ -881,7 +904,7 @@ class ReadOnlyFS(FS):
     def symlink(self, target, parts):
         return -EEXIST if self.lstat(parts) is not None else -EROFS
 
-    def mknod(self, parts, kind, mode):
+    def mknod(self, parts, kind, mode, rdev=0):
         return -EEXIST if self.lstat(parts) is not None else -EROFS
 
     def unix_path(self, parts, binding=False):
@@ -1137,7 +1160,7 @@ class OverlayFS(FS):
         if source == "upper":
             try:
                 if flags & O_PATH:
-                    host_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+                    host_flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
                 else:
                     host_flags = _host_open_flags(flags)
                 fd = os.open(self.upper_path(parts), host_flags, mode)
@@ -1309,9 +1332,11 @@ class OverlayFS(FS):
         except OSError as error:
             return -linux_errno(error)
 
-    def mknod(self, parts, kind, permissions):
+    def mknod(self, parts, kind, permissions, rdev=0):
         if self.read_only:
             return -EROFS
+        if kind == stat.S_IFCHR:
+            return -EPERM
         if not parts:
             return -EEXIST
         if any(self._is_whiteout_name(part) for part in parts):
@@ -1642,6 +1667,8 @@ class MountTable:
         self._under = {}  # tuple[str, ...] -> underlying FS directly beneath this mountpoint
         self.old_root = None
         self._stacked_old_root = False
+        self._detached_old_root = False
+        self.generation = 0
 
     def clone(self):
         """Returns an independent MountTable sharing the same storage backends."""
@@ -1650,6 +1677,8 @@ class MountTable:
         copy._under = dict(self._under)
         copy.old_root = self.old_root
         copy._stacked_old_root = self._stacked_old_root
+        copy._detached_old_root = self._detached_old_root
+        copy.generation = self.generation
         return copy
 
     def close(self):
@@ -1723,7 +1752,11 @@ class MountTable:
         if mp == ():
             if detach and self._stacked_old_root:
                 self._stacked_old_root = False
+                self._detached_old_root = True
                 return 0
+            if detach and self._detached_old_root:
+                self._detached_old_root = False
+                return -EINVAL
             return -EBUSY
         if self.old_root == mp:
             self.old_root = None
@@ -1832,6 +1865,8 @@ class MountTable:
             self._under = new_under
             self.old_root = None
             self._stacked_old_root = True
+            self._detached_old_root = False
+            self.generation += 1
             return 0
         for mp, fs in old_mounts.items():
             if len(mp) >= len(new_mp) and mp[:len(new_mp)] == new_mp:
@@ -1845,6 +1880,7 @@ class MountTable:
         self._under = new_under
         self.old_root = put_old_rel
         self._stacked_old_root = False
+        self.generation += 1
         return 0
 
     def apply_spec(self, spec):
@@ -2029,13 +2065,13 @@ class MountTable:
             return -EPERM
         return fs1.link(rel1, rel2)
 
-    def mknod(self, parts, kind, permissions):
+    def mknod(self, parts, kind, permissions, rdev=0):
         if tuple(parts) in self.mounts or self._is_mount_ancestor(parts):
             return -EEXIST
         _, fs, rel = self.resolve(parts)
         if fs is None:
             return -ENOENT
-        return fs.mknod(rel, kind, permissions)
+        return fs.mknod(rel, kind, permissions, rdev=rdev)
 
     def unlink(self, parts, rmdir):
         if tuple(parts) in self.mounts or (rmdir and self._is_mount_ancestor(parts)):
@@ -2081,6 +2117,12 @@ class MountTable:
         if fs is None:
             return None
         return fs.statfs(rel)
+
+    def is_readonly(self, parts):
+        _, fs, _ = self.resolve(parts)
+        if fs is None:
+            return False
+        return isinstance(fs, ReadOnlyFS) or bool(getattr(fs, "read_only", False))
 
     def sync(self, parts):
         _, fs, _ = self.resolve(parts)

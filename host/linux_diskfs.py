@@ -1147,7 +1147,9 @@ class DiskFS:
                 raise
             return 0
 
-    def mknod(self, parts, kind, permissions):
+    def mknod(self, parts, kind, permissions, rdev=0):
+        if kind == stat.S_IFCHR:
+            return -EPERM
         with self._lock:
             if self.read_only:
                 return -EROFS

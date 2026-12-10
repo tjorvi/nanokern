@@ -19,6 +19,9 @@ import linux_shared
 PAGE = linux_shared.PAGE  # 16384
 DEFAULT_MAX_BYTES = 256 << 20  # 256 MiB default cap per tmpfs mount.
 TMPFS_MAGIC = 0x01021994
+CGROUP2_SUPER_MAGIC = 0x63677270
+SYSFS_MAGIC = 0x62656572
+MQUEUE_MAGIC = 0x19800202
 
 EPERM, ENOENT, EIO, EACCES, EBUSY, EEXIST, EXDEV = 1, 2, 5, 13, 16, 17, 18
 ENOTDIR, EISDIR, EINVAL, ENOSPC, EROFS, ENOTEMPTY, EOPNOTSUPP, ENOMEM = 20, 21, 22, 28, 30, 39, 95, 12
@@ -68,7 +71,7 @@ class TmpStat:
         "st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid",
         "st_size", "st_atime", "st_mtime", "st_ctime",
         "st_atime_ns", "st_mtime_ns", "st_ctime_ns", "st_birthtime_ns",
-        "st_blocks", "st_blksize", "st_rdev", "guest_uid", "guest_gid",
+        "st_blocks", "st_blksize", "st_rdev", "linux_rdev", "guest_uid", "guest_gid",
     )
 
     def __init__(self, node, dev):
@@ -90,15 +93,16 @@ class TmpStat:
         self.st_ctime = node.ctime_ns // 1_000_000_000
         self.st_blocks = (node.allocated_pages() * PAGE) // 512
         self.st_blksize = PAGE
-        self.st_rdev = 0
+        self.st_rdev = node.rdev
+        self.linux_rdev = True
 
 
 class TmpStatVFS:
     """statvfs-compatible object for tmpfs mounts (carrying TMPFS_MAGIC)."""
     __slots__ = ("f_type", "f_frsize", "f_blocks", "f_bfree", "f_bavail", "f_files", "f_ffree")
 
-    def __init__(self, total_pages, free_pages, total_inodes, free_inodes):
-        self.f_type = TMPFS_MAGIC
+    def __init__(self, total_pages, free_pages, total_inodes, free_inodes, magic=TMPFS_MAGIC):
+        self.f_type = magic
         self.f_frsize = PAGE
         self.f_blocks = total_pages
         self.f_bfree = free_pages
@@ -267,10 +271,10 @@ class TmpNode:
     __slots__ = (
         "fs", "ino", "mode", "uid", "gid", "nlink", "size",
         "atime_ns", "mtime_ns", "ctime_ns", "birthtime_ns",
-        "entries", "target", "obj", "open_refs", "seals",
+        "entries", "target", "obj", "open_refs", "seals", "rdev",
     )
 
-    def __init__(self, fs, ino, mode, uid=0, gid=0, target=None, name="", seals=None):
+    def __init__(self, fs, ino, mode, uid=0, gid=0, target=None, name="", seals=None, rdev=0):
         now = time.time_ns()
         self.fs = fs
         self.ino = ino
@@ -288,6 +292,7 @@ class TmpNode:
         self.obj = TmpObject(fs, name=name) if stat.S_ISREG(mode) else None
         self.open_refs = 0
         self.seals = seals
+        self.rdev = rdev
 
     def allocated_pages(self):
         return self.obj.page_count() if self.obj is not None else 0
@@ -482,9 +487,10 @@ class TmpFile:
 class TmpFS:
     """In-memory POSIX tmpfs implementing the linux_fs.FS interface."""
 
-    def __init__(self, max_bytes=DEFAULT_MAX_BYTES, read_only=False):
+    def __init__(self, max_bytes=DEFAULT_MAX_BYTES, read_only=False, magic=TMPFS_MAGIC):
         self.dev = _alloc_dev()
-        self.max_bytes = max(PAGE, int(max_bytes))
+        self.magic = magic
+        self.max_bytes = DEFAULT_MAX_BYTES if not max_bytes else max(PAGE, int(max_bytes))
         self.max_pages = self.max_bytes // PAGE
         self.read_only = bool(read_only)
         self._lock = threading.RLock()
@@ -604,7 +610,7 @@ class TmpFS:
                     node.mtime_ns = now
                     node.ctime_ns = now
                 if flags & O_PATH:
-                    return (TmpFile(self, node), False) if stat.S_ISREG(node.mode) else (None, False)
+                    return (TmpFile(self, node), False)
                 if not stat.S_ISREG(node.mode):
                     return -EOPNOTSUPP
                 return (TmpFile(self, node), False)
@@ -675,8 +681,6 @@ class TmpFS:
 
     def mkdir(self, parts, mode):
         with self._lock:
-            if self.read_only:
-                return -EROFS
             if not parts:
                 return -EEXIST
             parent, name, err = self._parent(parts)
@@ -684,6 +688,8 @@ class TmpFS:
                 return err
             if name in parent.entries:
                 return -EEXIST
+            if self.read_only:
+                return -EROFS
             child = self._new_node(S_IFDIR | (mode & 0o7777))
             parent.entries[name] = child
             parent.nlink += 1
@@ -732,19 +738,20 @@ class TmpFS:
             parent.ctime_ns = now
             return 0
 
-    def mknod(self, parts, kind, permissions):
+    def mknod(self, parts, kind, permissions, rdev=0):
         with self._lock:
             if self.read_only:
                 return -EROFS
-            if kind not in (0, S_IFREG, S_IFIFO):
+            if kind not in (0, S_IFREG, S_IFIFO, stat.S_IFCHR):
                 return -EPERM
             parent, name, err = self._parent(parts)
             if err:
                 return err
             if name in parent.entries:
                 return -EEXIST
-            file_type = S_IFREG if kind in (0, S_IFREG) else S_IFIFO
+            file_type = S_IFREG if kind in (0, S_IFREG) else kind
             child = self._new_node(file_type | (permissions & 0o7777), name="/" + "/".join(parts))
+            child.rdev = rdev
             parent.entries[name] = child
             now = time.time_ns()
             parent.mtime_ns = now
@@ -895,7 +902,73 @@ class TmpFS:
         max_inodes = max(65536, self.max_pages)
         with self._lock:
             inodes = self._inode_count
-        return TmpStatVFS(self.max_pages, free, max_inodes, max(0, max_inodes - inodes))
+        return TmpStatVFS(self.max_pages, free, max_inodes, max(0, max_inodes - inodes), magic=self.magic)
+
+
+class Cgroup2FS(TmpFS):
+    """Minimal synthetic cgroup v2 filesystem for container runtimes."""
+
+    CONTROL_FILES = {
+        "cgroup.controllers": b"",
+        "cgroup.subtree_control": b"",
+        "cgroup.procs": b"",
+        "cgroup.threads": b"",
+        "cgroup.events": b"populated 0\nfrozen 0\n",
+        "cgroup.stat": b"nr_descendants 0\nnr_dying_descendants 0\n",
+        "cgroup.type": b"domain\n",
+        "cgroup.freeze": b"0\n",
+        "cgroup.kill": b"",
+        "cgroup.max.depth": b"max\n",
+        "cgroup.max.descendants": b"max\n",
+    }
+
+    def __init__(self, read_only=False):
+        super().__init__(max_bytes=16 << 20, read_only=read_only, magic=CGROUP2_SUPER_MAGIC)
+        self._populate_dir(self.root, [])
+
+    def _populate_dir(self, node, parts):
+        for fname, content in self.CONTROL_FILES.items():
+            if fname in node.entries:
+                continue
+            child = self._new_node(stat.S_IFREG | 0o644, name="/" + "/".join(parts + [fname]))
+            if content:
+                child.obj.write_range(0, content)
+                child.size = len(content)
+            node.entries[fname] = child
+
+    def mkdir(self, parts, mode):
+        res = super().mkdir(parts, mode)
+        if res == 0:
+            with self._lock:
+                node, err = self._walk(parts)
+                if not err and node is not None and stat.S_ISDIR(node.mode):
+                    self._populate_dir(node, parts)
+        return res
+
+    def unlink(self, parts, rmdir):
+        if rmdir:
+            with self._lock:
+                if self.read_only:
+                    return -EROFS
+                if not parts:
+                    return -EBUSY
+                parent, name, err = self._parent(parts)
+                if err:
+                    return err
+                node = parent.entries.get(name)
+                if node is None:
+                    return -ENOENT
+                if not stat.S_ISDIR(node.mode):
+                    return -ENOTDIR
+                # Only reject rmdir if there are child cgroup subdirectories.
+                for child in node.entries.values():
+                    if stat.S_ISDIR(child.mode):
+                        return -EBUSY
+                for cname, child in list(node.entries.items()):
+                    child.nlink = 0
+                    child.maybe_dispose()
+                    del node.entries[cname]
+        return super().unlink(parts, rmdir)
 
     def unix_path(self, parts, binding=False):
         return -EOPNOTSUPP if binding else -ENOENT

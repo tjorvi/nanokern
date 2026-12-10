@@ -13,9 +13,11 @@
 #include <sys/ioctl.h>
 #include <sys/ipc.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/utsname.h>
@@ -545,6 +547,80 @@ static void test_pid_ns(void) {
     CHECK(waitpid(unpriv, &status, 0) == unpriv && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void test_oci_runtime_primitives(void) {
+    /* /proc root inode must be 1 (PROC_ROOT_INO) and cap_last_cap readable. */
+    struct stat proc_st;
+    CHECK(stat("/proc", &proc_st) == 0 && proc_st.st_ino == 1);
+    int cap_fd = open("/proc/sys/kernel/cap_last_cap", O_RDONLY);
+    CHECK(cap_fd >= 0);
+    char cap_buf[16] = {0};
+    CHECK(read(cap_fd, cap_buf, sizeof(cap_buf) - 1) > 0);
+    close(cap_fd);
+    CHECK(atoi(cap_buf) == 40);
+
+    /* Mount synthetic cgroup2 and verify magic + control files + rmdir. */
+    CHECK(mkdir("/tmp/cg2", 0755) == 0 || errno == EEXIST);
+    CHECK(mount("cgroup2", "/tmp/cg2", "cgroup2", 0, NULL) == 0);
+    struct statfs cg_sfs;
+    CHECK(statfs("/tmp/cg2", &cg_sfs) == 0);
+    CHECK((unsigned long)cg_sfs.f_type == 0x63677270UL);
+    CHECK(mkdir("/tmp/cg2/test-cg", 0755) == 0);
+    CHECK(access("/tmp/cg2/test-cg/cgroup.procs", F_OK) == 0);
+    CHECK(rmdir("/tmp/cg2/test-cg") == 0);
+    CHECK(umount2("/tmp/cg2", 0) == 0);
+
+    /* CLONE_NEWCGROUP + PR_CAPBSET_* + PR_SET_CHILD_SUBREAPER. */
+    struct stat cg_ns_parent;
+    CHECK(stat("/proc/self/ns/cgroup", &cg_ns_parent) == 0);
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        CHECK(unshare(0x02000000 /* CLONE_NEWCGROUP */) == 0);
+        struct stat cg_ns_child;
+        CHECK(stat("/proc/self/ns/cgroup", &cg_ns_child) == 0);
+        CHECK(cg_ns_child.st_ino != cg_ns_parent.st_ino);
+
+        CHECK(prctl(PR_CAPBSET_READ, 0, 0, 0, 0) == 1);
+        CHECK(prctl(PR_CAPBSET_READ, 40, 0, 0, 0) == 1);
+        errno = 0;
+        CHECK(prctl(PR_CAPBSET_READ, 41, 0, 0, 0) == -1 && errno == EINVAL);
+        CHECK(prctl(PR_CAPBSET_DROP, 21 /* CAP_SYS_ADMIN */, 0, 0, 0) == 0);
+        CHECK(prctl(PR_CAPBSET_READ, 21, 0, 0, 0) == 0);
+
+        /* Subreaper catches orphaned grandchild. */
+        CHECK(prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0);
+        int sr = 0;
+        CHECK(prctl(PR_GET_CHILD_SUBREAPER, &sr, 0, 0, 0) == 0 && sr == 1);
+        int pfd[2];
+        CHECK(pipe(pfd) == 0);
+        pid_t mid = fork();
+        CHECK(mid >= 0);
+        if (mid == 0) {
+            close(pfd[0]);
+            pid_t grand = fork();
+            CHECK(grand >= 0);
+            if (grand == 0) {
+                close(pfd[1]);
+                _exit(37);
+            }
+            CHECK(write(pfd[1], &grand, sizeof(grand)) == sizeof(grand));
+            close(pfd[1]);
+            _exit(0);
+        }
+        close(pfd[1]);
+        pid_t grand = 0;
+        CHECK(read(pfd[0], &grand, sizeof(grand)) == sizeof(grand));
+        close(pfd[0]);
+        int st = 0;
+        CHECK(waitpid(mid, &st, 0) == mid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        CHECK(waitpid(grand, &st, 0) == grand && WIFEXITED(st) && WEXITSTATUS(st) == 37);
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void) {
     test_uts_and_setns();
     test_ipc_ns();
@@ -554,6 +630,7 @@ int main(void) {
     test_clone_newuts();
     test_user_ns();
     test_pid_ns();
+    test_oci_runtime_primitives();
     puts("namespace checks passed");
     return 0;
 }

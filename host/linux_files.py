@@ -94,7 +94,7 @@ STATX_SIZE = 256
 STATX_BASIC_STATS, STATX_BTIME = 0x7FF, 0x800
 TIMESPEC = struct.Struct("<qq")
 STATFS = struct.Struct("<qqQQQQQiiqqq32x")  # type, bsize, blocks to ffree, fsid, namelen, frsize, flags
-EXT4_SUPER_MAGIC, ST_VALID = 0xEF53, 0x20
+EXT4_SUPER_MAGIC, ST_RDONLY, ST_VALID = 0xEF53, 1, 0x20
 UTIME_NOW, UTIME_OMIT = (1 << 30) - 1, (1 << 30) - 2
 AT_STATX_SYNC_TYPE = 0x6000
 S_IFMT, S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG = 0o170000, 0o010000, 0o020000, 0o060000, 0o100000
@@ -130,6 +130,8 @@ class Description:
         self.anon = anon  # An eventfd or epoll the service implements, if any.
         self.image_file = image_file  # Overlay ImageFile or ImageDir, if any.
         self.net = None  # A socket's linux_net.Socket, if any.
+        self.mount_readonly = False  # Whether the mount was read-only when opened.
+        self.mount_gen = None  # MountTable.generation when opened (for /proc/self/fd across pivot_root).
         self.locked = False  # Whether it ever held an OFD lock or flock.
         self.refs = refs
         self.closed = False
@@ -418,12 +420,19 @@ def linux_dev(rdev):
     return (major & 0xFFF) << 8 | minor & 0xFF | (minor & ~0xFF) << 12 | (major & ~0xFFF) << 32
 
 
+def linux_major_minor(dev):
+    major = ((dev >> 8) & 0xFFF) | ((dev >> 32) & ~0xFFF)
+    minor = (dev & 0xFF) | ((dev >> 12) & ~0xFF)
+    return major, minor
+
+
 def pack_stat(info):
     def split(ns):
         return ns // 1_000_000_000, ns % 1_000_000_000
     uid, gid = getattr(info, "guest_uid", 0), getattr(info, "guest_gid", 0)
+    rdev = info.st_rdev if getattr(info, "linux_rdev", False) else (linux_dev(info.st_rdev) if info.st_rdev else 0)
     return STAT.pack(info.st_dev & (2**64 - 1), info.st_ino, info.st_mode, info.st_nlink, uid, gid,
-                     linux_dev(info.st_rdev) if info.st_rdev else 0, 0, info.st_size, info.st_blksize or 4096, 0,
+                     rdev, 0, info.st_size, info.st_blksize or 4096, 0,
                      info.st_blocks, *split(info.st_atime_ns), *split(info.st_mtime_ns),
                      *split(info.st_ctime_ns), 0, 0)
 
@@ -451,6 +460,26 @@ def poll_now(items):
         for host, result in poller.poll(0):
             for i in wanted[host]:
                 revents[i] = result & (items[i][1] | POLLERR | POLLHUP | POLLNVAL)
+        # macOS poll() fails to report POLLHUP/POLLIN on a named FIFO at EOF,
+        # whereas select() reports it readable. Check idle named FIFOs.
+        fifo_check = []
+        for host, indexes in wanted.items():
+            if host < 1024 and all(revents[i] == 0 for i in indexes):
+                desc = items[indexes[0]][0]
+                if desc.path is not None and (desc.flags & O_ACCMODE) != O_WRONLY:
+                    try:
+                        if stat.S_ISFIFO(os.fstat(host).st_mode):
+                            fifo_check.append(host)
+                    except OSError:
+                        pass
+        if fifo_check:
+            try:
+                readable, _, _ = select.select(fifo_check, [], [], 0)
+            except (OSError, ValueError):
+                readable = ()
+            for host in readable:
+                for i in wanted[host]:
+                    revents[i] |= POLLHUP | (items[i][1] & select.POLLIN)
     return revents
 
 
@@ -514,6 +543,27 @@ class Calls:
                 return -ENOTDIR
             return walk(description.path, path, follow, mounts=self.fs, chroot=self.files.chroot)
 
+    def _detached_dir(self, dirfd, address):
+        """If dirfd is a directory opened before pivot_root and address is a
+        relative path, return (backed_fs, backed_parts, guest_path, must_dir)."""
+        dirfd = signed(dirfd, 32)
+        if dirfd == AT_FDCWD:
+            return None
+        text = self.path(address)
+        if isinstance(text, int) or not text or text.startswith("/"):
+            return None
+        with described(self.files, dirfd) as description:
+            if description is None or not description.directory:
+                return None
+            handle = description.image_file
+            if not isinstance(handle, linux_fs.DirHandle) or not handle.detached:
+                return None
+            must_dir = text.endswith("/")
+            rel = [p for p in text.split("/") if p and p != "."]
+            if any(p == ".." for p in rel):
+                return None
+            return handle.backed_fs, list(handle.backed_rel) + rel, guest_path(list(handle.parts) + rel), must_dir
+
     def openat(self, dirfd, address, flags, mode):
         flags &= 0xFFFFFFFF
         if flags & O_TMPFILE == O_TMPFILE:
@@ -521,6 +571,25 @@ class Calls:
         access = flags & O_ACCMODE
         if access == 3 and not flags & O_PATH:
             return -EINVAL
+        detached = self._detached_dir(dirfd, address)
+        if detached is not None:
+            backed_fs, bparts, gpath, must_dir = detached
+            status, cloexec = flags & STATUS_FLAGS, bool(flags & O_CLOEXEC)
+            res = backed_fs.open(bparts, flags, mode & 0o7777 & ~self.files.umask, must_dir)
+            if isinstance(res, int):
+                return res
+            handle, is_dir = res
+            if is_dir:
+                description = Description(-1, status, gpath, True,
+                                          image_file=linux_fs.DirHandle(self.fs, [p for p in gpath.split("/") if p],
+                                                                        backed_fs=backed_fs, backed_rel=bparts,
+                                                                        generation=self.fs.generation - 1))
+            elif isinstance(handle, int):
+                description = Description(handle, status, gpath, False)
+            else:
+                description = Description(-1, status, gpath, False, image_file=handle)
+            description.mount_readonly = isinstance(backed_fs, linux_fs.ReadOnlyFS) or bool(getattr(backed_fs, "read_only", False))
+            return self.files.install(description, cloexec)
         found = self.resolve(dirfd, address, not flags & O_NOFOLLOW)
         if isinstance(found, int):
             return found
@@ -550,6 +619,8 @@ class Calls:
             description = Description(handle, status, guest_path(parts), False)
         else:
             description = Description(-1, status, guest_path(parts), False, image_file=handle)
+        description.mount_readonly = self.fs.is_readonly(parts)
+        description.mount_gen = self.fs.generation
         return self.files.install(description, cloexec)
 
     def open_proc(self, parts, flags, must_dir):
@@ -579,8 +650,16 @@ class Calls:
                         description = Description(-1, status, source.path, source.directory,
                                                   virtual=source.virtual, image_file=source.image_file.dup_handle())
                     else:
-                        description = Description(os.dup(source.host), status, source.path, source.directory,
-                                                  virtual=source.virtual)
+                        if (source.flags & O_PATH) and not (flags & O_PATH) and source.host >= 0:
+                            host_path = fcntl.fcntl(source.host, 50, b"\0" * 1024).split(b"\0", 1)[0]
+                            reopened = os.open(host_path, linux_fs._host_open_flags(flags))
+                            description = Description(reopened, status, source.path, source.directory,
+                                                      virtual=source.virtual)
+                        else:
+                            description = Description(os.dup(source.host), status, source.path, source.directory,
+                                                      virtual=source.virtual)
+                    description.mount_readonly = source.mount_readonly
+                    description.mount_gen = source.mount_gen
             elif node.kind == "link" and not flags & O_PATH:
                 return -ELOOP
             elif node.kind == "dir":
@@ -704,13 +783,23 @@ class Calls:
                 poller = select.poll()
                 poller.register(description.host, events)
                 if os.get_blocking(description.host) and not poller.poll(0):
-                    if nonblocking:
-                        description.rearm()
-                        return -EAGAIN
-                    ended = wait(poller)
-                    if ended:
-                        return ended
-                    continue
+                    # macOS poll() returns [] for a named FIFO at EOF; select() reports it readable.
+                    fifo_eof = False
+                    if (events & select.POLLIN) and description.path is not None and description.host < 1024:
+                        try:
+                            if stat.S_ISFIFO(os.fstat(description.host).st_mode):
+                                r, _, _ = select.select([description.host], [], [], 0)
+                                fifo_eof = bool(r)
+                        except (OSError, ValueError):
+                            pass
+                    if not fifo_eof:
+                        if nonblocking:
+                            description.rearm()
+                            return -EAGAIN
+                        ended = wait(poller)
+                        if ended:
+                            return ended
+                        continue
             try:
                 return operation()
             except BlockingIOError:
@@ -980,7 +1069,7 @@ class Calls:
                          info.st_blksize or 4096, 0, info.st_nlink, uid, gid, info.st_mode, info.st_ino,
                          info.st_size, info.st_blocks, 0, *time(info.st_atime_ns), *time(birth or 0),
                          *time(info.st_ctime_ns), *time(info.st_mtime_ns),
-                         *(device_number(info.st_rdev) if info.st_rdev else (0, 0)),
+                         *(linux_major_minor(info.st_rdev) if getattr(info, "linux_rdev", False) else (device_number(info.st_rdev) if info.st_rdev else (0, 0))),
                          os.major(info.st_dev), os.minor(info.st_dev), 0)
         return 0 if memory.write(self.root, buffer, out.ljust(STATX_SIZE, b"\0")) else -EFAULT
 
@@ -1038,6 +1127,33 @@ class Calls:
     def readlinkat(self, dirfd, address, buffer, size):
         if signed(size) <= 0:
             return -EINVAL
+        text = self.path(address)
+        if isinstance(text, int):
+            return text
+        if text == "":
+            with described(self.files, dirfd) as description:
+                if description is None:
+                    return -EBADF
+                if description.virtual is not None:
+                    if description.virtual.kind != "link":
+                        return -EINVAL
+                    target = os.fsencode(description.virtual.target)
+                elif description.path:
+                    parts = [p for p in description.path.split("/") if p]
+                    if linux_proc.inside(parts):
+                        node = linux_proc.lookup(parts)
+                        if node is None or node.kind != "link":
+                            return -EINVAL
+                        target = os.fsencode(node.target)
+                    else:
+                        res = self.fs.readlink(parts)
+                        if isinstance(res, int):
+                            return res
+                        target = os.fsencode(res)
+                else:
+                    return -EINVAL
+            piece = target[:size]
+            return len(piece) if memory.write(self.root, buffer, piece) else -EFAULT
         found = self.resolve(dirfd, address, False)
         if isinstance(found, int):
             return found
@@ -1181,6 +1297,21 @@ class Calls:
             return fstype
         if fstype == "proc":
             return 0
+        if fstype == "sysfs":
+            sysfs = linux_tmpfs.TmpFS(max_bytes=16 << 20, read_only=False, magic=linux_tmpfs.SYSFS_MAGIC)
+            for subdir in (["fs"], ["fs", "cgroup"], ["kernel"], ["devices"], ["class"]):
+                sysfs.mkdir(subdir, 0o755)
+            if flags & MS_RDONLY:
+                sysfs.read_only = True
+            self.fs.mount(target_parts, sysfs)
+            return 0
+        if fstype in ("cgroup2", "cgroup"):
+            self.fs.mount(target_parts, linux_tmpfs.Cgroup2FS(read_only=bool(flags & MS_RDONLY)))
+            return 0
+        if fstype == "mqueue":
+            self.fs.mount(target_parts, linux_tmpfs.TmpFS(max_bytes=16 << 20, read_only=bool(flags & MS_RDONLY),
+                                                          magic=linux_tmpfs.MQUEUE_MAGIC))
+            return 0
         if fstype == "devpts":
             if target_parts != ["dev", "pts"]:
                 fs = linux_fs.TmpFS(max_bytes=65536, read_only=bool(flags & MS_RDONLY))
@@ -1322,11 +1453,14 @@ class Calls:
         return self.fs.link(source[0], target[0])
 
     def mknodat(self, dirfd, address, mode, dev):
-        """Regular files and FIFOs. Devices need the host's privileges."""
+        """Regular files, FIFOs, and char devices on tmpfs in the root userns."""
         kind = mode & S_IFMT
-        if kind in (S_IFCHR, S_IFBLK):
+        if kind == S_IFBLK:
             return -EPERM
-        if kind not in (0, S_IFREG, S_IFIFO):
+        if kind == S_IFCHR:
+            if self.ns is not None and self.ns.user.parent is not None:
+                return -EPERM
+        elif kind not in (0, S_IFREG, S_IFIFO):
             return -EINVAL
         found = self.resolve(dirfd, address, False)
         if isinstance(found, int):
@@ -1338,7 +1472,7 @@ class Calls:
             return -EEXIST if linux_proc.lookup(found[0]) is not None else -EACCES
         if device(found[0]):
             return -EPERM
-        res = self.fs.mknod(found[0], kind, permissions)
+        res = self.fs.mknod(found[0], kind, permissions, rdev=dev & 0xFFFFFFFF)
         if res == 0:
             self._stamp_owner(found[0])
         return res
@@ -1346,6 +1480,12 @@ class Calls:
     def unlinkat(self, dirfd, address, flags):
         if flags & ~AT_REMOVEDIR:
             return -EINVAL
+        detached = self._detached_dir(dirfd, address)
+        if detached is not None:
+            backed_fs, bparts, _, must_dir = detached
+            if must_dir and not flags & AT_REMOVEDIR:
+                return -EISDIR
+            return backed_fs.unlink(bparts, bool(flags & AT_REMOVEDIR))
         found = self.resolve(dirfd, address, False)
         if isinstance(found, int):
             return found
@@ -1363,6 +1503,10 @@ class Calls:
     def renameat2(self, olddirfd, old, newdirfd, new, flags=0):
         if flags:
             return -EINVAL
+        d_old = self._detached_dir(olddirfd, old)
+        d_new = self._detached_dir(newdirfd, new)
+        if d_old is not None and d_new is not None and d_old[0] is d_new[0]:
+            return d_old[0].rename(d_old[1], d_new[1])
         source = self.resolve(olddirfd, old, False)
         if isinstance(source, int):
             return source
@@ -1981,9 +2125,9 @@ class Calls:
             else:
                 kind = None
             parts = [p for p in (description.path or "").split("/") if p]
-            return self.put_statfs(buffer, kind, parts)
+            return self.put_statfs(buffer, kind, parts, readonly=description.mount_readonly)
 
-    def put_statfs(self, buffer, kind, parts=()):
+    def put_statfs(self, buffer, kind, parts=(), readonly=False):
         """/proc's or /dev/pts's statfs, or the mount's statvfs (reporting as ext4)."""
         if kind == "proc":
             values = linux_proc.PROC_STATFS
@@ -1991,12 +2135,13 @@ class Calls:
             values = tty.DEVPTS_STATFS
         else:
             info = self.fs.statfs(list(parts)) if self.fs is not None else None
+            flags = ST_VALID | (ST_RDONLY if (readonly or (self.fs is not None and self.fs.is_readonly(list(parts)))) else 0)
             if info is not None:
                 magic = getattr(info, "f_type", EXT4_SUPER_MAGIC)
                 values = (magic, info.f_frsize, info.f_blocks, info.f_bfree, info.f_bavail,
-                          info.f_files, info.f_ffree, 0, 0, NAME_MAX, info.f_frsize, ST_VALID)
+                          info.f_files, info.f_ffree, 0, 0, NAME_MAX, info.f_frsize, flags)
             else:
-                values = (EXT4_SUPER_MAGIC, 4096, 0, 0, 0, 0, 0, 0, 0, NAME_MAX, 4096, ST_VALID)
+                values = (EXT4_SUPER_MAGIC, 4096, 0, 0, 0, 0, 0, 0, 0, NAME_MAX, 4096, flags)
         return 0 if memory.write(self.root, buffer, STATFS.pack(*values)) else -EFAULT
 
     def umask(self, mask):

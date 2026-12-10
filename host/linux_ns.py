@@ -17,15 +17,17 @@ import tempfile
 import threading
 import time
 
-CLONE_NEWNS   = 0x00020000
-CLONE_NEWUTS  = 0x04000000
-CLONE_NEWIPC  = 0x08000000
-CLONE_NEWUSER = 0x10000000
-CLONE_NEWPID  = 0x20000000
-CLONE_NEWNET  = 0x40000000
+CLONE_NEWNS     = 0x00020000
+CLONE_NEWCGROUP = 0x02000000
+CLONE_NEWUTS    = 0x04000000
+CLONE_NEWIPC    = 0x08000000
+CLONE_NEWUSER   = 0x10000000
+CLONE_NEWPID    = 0x20000000
+CLONE_NEWNET    = 0x40000000
 
 NS_FLAGS = {
     "mnt": CLONE_NEWNS,
+    "cgroup": CLONE_NEWCGROUP,
     "uts": CLONE_NEWUTS,
     "ipc": CLONE_NEWIPC,
     "user": CLONE_NEWUSER,
@@ -393,10 +395,19 @@ class NsHandle:
         pass
 
 
+class CgroupNamespace:
+    """Cgroup namespace (root cgroup path visibility)."""
+
+    def __init__(self, root="/"):
+        self.id = _alloc_id()
+        self.root = root
+
+
 class Namespaces:
     """Bundle of namespace references held by a Group (like Linux struct nsproxy)."""
 
-    def __init__(self, mnt=None, net=None, ipc=None, uts=None, user=None, pid=None, pid_for_children=None):
+    def __init__(self, mnt=None, net=None, ipc=None, uts=None, user=None, pid=None,
+                 pid_for_children=None, cgroup=None):
         self.mnt = mnt
         self.net = net if net is not None else NetNamespace()
         self.ipc = ipc if ipc is not None else IpcNamespace()
@@ -404,10 +415,12 @@ class Namespaces:
         self.user = user if user is not None else UserNamespace()
         self.pid = pid if pid is not None else PidNamespace()
         self.pid_for_children = pid_for_children if pid_for_children is not None else self.pid
+        self.cgroup = cgroup if cgroup is not None else CgroupNamespace()
 
     def clone(self, new_mnt=False, new_net=False, new_ipc=False, new_uts=False,
               new_user=False, owner_uid=0, owner_gid=0,
-              new_pid=False, pid_for_children_only=False, for_child=False):
+              new_pid=False, pid_for_children_only=False, for_child=False,
+              new_cgroup=False):
         if new_pid:
             child_pid = PidNamespace(parent=self.pid_for_children)
             if pid_for_children_only:
@@ -428,6 +441,7 @@ class Namespaces:
             user=UserNamespace(parent=self.user, owner_uid=owner_uid, owner_gid=owner_gid) if new_user else self.user,
             pid=pid_ns,
             pid_for_children=pid_children_ns,
+            cgroup=CgroupNamespace(self.cgroup.root) if new_cgroup else self.cgroup,
         )
 
     def with_ns(self, kind, ns):
@@ -435,6 +449,7 @@ class Namespaces:
         kwargs = {
             "mnt": self.mnt, "net": self.net, "ipc": self.ipc, "uts": self.uts,
             "user": self.user, "pid": self.pid, "pid_for_children": self.pid_for_children,
+            "cgroup": self.cgroup,
         }
         if kind in ("pid", "pid_for_children"):
             kwargs["pid_for_children"] = ns

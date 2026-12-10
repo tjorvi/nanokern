@@ -88,46 +88,29 @@ def strings(memory, root, address):
         items.append(text)
 
 
-def read_program(cwd, path, mounts=None, chroot=()):
-    """(the file's bytes, its guest path), or a negative errno. It must be a
-    regular file with an execute bit. A descriptor's link in /proc names its
-    file, as fexecve uses."""
-    table = mounts if mounts is not None else linux_files.fs
-    found = linux_files.walk(cwd, path, True, mounts=table, chroot=chroot)
-    if isinstance(found, int):
-        return found
-    parts, must_dir = found
-    if must_dir:
+def read_program_description(description, fallback_path=""):
+    """Read an executable from an open Description (for execveat AT_EMPTY_PATH
+    and /proc/<pid>/fd/<n>)."""
+    if description is None or description.virtual or description.directory:
+        return -EACCES
+    if description.image_file is not None:
+        info = description.image_file.stat()
+        if isinstance(info, int) or not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111:
+            return -EACCES
+        if info.st_size > FILE_LIMIT:
+            return -ENOMEM
+        if hasattr(description.image_file, "read_all"):
+            data = description.image_file.read_all(0, info.st_size)
+        else:
+            data = description.image_file.image.read(description.image_file.node, 0, info.st_size)
+        return data, description.path or fallback_path
+    if description.host < 0:
         return -EACCES
     try:
-        if linux_proc.inside(parts):
-            node = linux_proc.lookup(parts)
-            if node is None:
-                return -linux_files.ENOENT
-            if node.description is None or node.description.virtual:
-                return -EACCES
-            if node.description.image_file is not None:
-                info = node.description.image_file.stat()
-                if isinstance(info, int) or not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111:
-                    return -EACCES
-                if info.st_size > FILE_LIMIT:
-                    return -ENOMEM
-                if hasattr(node.description.image_file, "read_all"):
-                    data = node.description.image_file.read_all(0, info.st_size)
-                else:
-                    data = node.description.image_file.image.read(node.description.image_file.node, 0, info.st_size)
-                return data, node.description.path or path
-            fd = os.dup(node.description.host)
-            where = node.description.path or path
-        elif linux_files.device(parts):
-            return -EACCES
-        else:
-            data = table.read_program(parts, FILE_LIMIT)
-            if isinstance(data, int):
-                return data
-            return data, linux_files.guest_path(parts)
+        fd = os.dup(description.host)
     except OSError as error:
         return -linux_files.linux_errno(error)
+    where = description.path or fallback_path
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111:
@@ -143,6 +126,34 @@ def read_program(cwd, path, mounts=None, chroot=()):
         return -linux_files.linux_errno(error)
     finally:
         os.close(fd)
+
+
+def read_program(cwd, path, mounts=None, chroot=(), follow=True):
+    """(the file's bytes, its guest path), or a negative errno. It must be a
+    regular file with an execute bit. A descriptor's link in /proc names its
+    file, as fexecve uses."""
+    table = mounts if mounts is not None else linux_files.fs
+    found = linux_files.walk(cwd, path, follow, mounts=table, chroot=chroot)
+    if isinstance(found, int):
+        return found
+    parts, must_dir = found
+    if must_dir:
+        return -EACCES
+    try:
+        if linux_proc.inside(parts):
+            node = linux_proc.lookup(parts)
+            if node is None:
+                return -linux_files.ENOENT
+            return read_program_description(node.description, path)
+        elif linux_files.device(parts):
+            return -EACCES
+        else:
+            data = table.read_program(parts, FILE_LIMIT)
+            if isinstance(data, int):
+                return data
+            return data, linux_files.guest_path(parts)
+    except OSError as error:
+        return -linux_files.linux_errno(error)
 
 
 class Program:
@@ -255,13 +266,22 @@ def start_block(argv, envp, execfn, image, interpreter_base):
     return base, block.ljust(size, b"\0"), auxv_bytes
 
 
-def prepare(cwd, path, argv, envp, depth=0, mounts=None, chroot=()):
+def prepare(cwd, path, argv, envp, depth=0, mounts=None, chroot=(), follow=True):
     """Reply operations that start path with argv and envp, or a negative errno."""
-    found = read_program(cwd, os.fsdecode(path), mounts=mounts, chroot=chroot)
+    found = read_program(cwd, os.fsdecode(path), mounts=mounts, chroot=chroot, follow=follow)
     if isinstance(found, int):
         return found
     data, exe = found
     return image_ops(cwd, data, path, argv, envp, exe, depth, mounts=mounts, chroot=chroot)
+
+
+def prepare_description(cwd, description, path, argv, envp, mounts=None, chroot=()):
+    """Reply operations that start an open Description (execveat AT_EMPTY_PATH)."""
+    found = read_program_description(description, os.fsdecode(path))
+    if isinstance(found, int):
+        return found
+    data, exe = found
+    return image_ops(cwd, data, path, argv, envp, exe, 0, mounts=mounts, chroot=chroot)
 
 
 def launch(host_path, argv, guest=False, mounts=None):
