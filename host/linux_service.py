@@ -896,20 +896,27 @@ CLONE_VM, CLONE_FS, CLONE_FILES, CLONE_SIGHAND = 0x100, 0x200, 0x400, 0x800
 CLONE_THREAD, CLONE_SYSVSEM, CLONE_SETTLS = 0x10000, 0x40000, 0x80000
 CLONE_PARENT_SETTID, CLONE_CHILD_CLEARTID, CLONE_DETACHED = 0x100000, 0x200000, 0x400000
 CLONE_CHILD_SETTID = 0x1000000
-CLONE_VFORK = 0x4000
+CLONE_VFORK, CLONE_PARENT = 0x4000, 0x8000
 CLONE_NEWNS = linux_ns.CLONE_NEWNS
 CLONE_NEWUTS = linux_ns.CLONE_NEWUTS
 CLONE_NEWIPC = linux_ns.CLONE_NEWIPC
+CLONE_NEWUSER = linux_ns.CLONE_NEWUSER
+CLONE_NEWPID = linux_ns.CLONE_NEWPID
 CLONE_NEWNET = linux_ns.CLONE_NEWNET
-CLONE_NS_SUPPORTED = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET
-CAP_SYS_ADMIN = 21
+CLONE_NS_SUPPORTED = (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
+                      CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET)
+CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN = 6, 7, 21
 THREAD_FLAGS = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
 CLONE_KNOWN = (THREAD_FLAGS | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID
                | CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_CHILD_SETTID)
 
 
+def has_cap(thread, cap):
+    return bool(thread.caps[0] & (1 << cap))
+
+
 def has_sys_admin(thread):
-    return thread.group.euid == 0 or bool(thread.caps[0] & (1 << CAP_SYS_ADMIN))
+    return has_cap(thread, CAP_SYS_ADMIN)
 
 
 class Group:
@@ -1495,12 +1502,24 @@ def timed_wait(call, thread):
 
 
 def may_signal(sender, target, sig):
-    """Linux's kill permission: root, a matching real or effective uid
-    against the target's real or saved uid, or SIGCONT within a session.
-    Holds records_lock."""
+    """Linux's kill permission: root (or userns root over a descendant userns),
+    a matching real or effective uid against the target's real or saved uid,
+    or SIGCONT within a session. Holds records_lock."""
     if sender.euid == 0 or sig == SIGCONT and sender.sid == target.sid:
         return True
+    if sender.ns.user.view_uid(sender.euid) == 0 and sender.ns.user.is_ancestor_of(target.ns.user):
+        return True
     return bool({sender.ruid, sender.euid} & {target.ruid, target.suid})
+
+
+def _can_force_init_signal(sender, target, sig):
+    """Whether a signal from sender to a non-root PID 1 target forces delivery
+    (SIGKILL/SIGSTOP from an ancestor PID namespace)."""
+    if not target.unkillable or target.ns.pid.parent is None:
+        return False
+    if sig not in (SIGKILL, SIGSTOP):
+        return False
+    return sender.ns.pid is not target.ns.pid and sender.ns.pid.is_ancestor_of(target.ns.pid)
 
 
 def signal_calls(call, thread):
@@ -1525,9 +1544,13 @@ def signal_calls(call, thread):
         info = struct.pack("<i", sig) + raw[4:]
         actions = []
         with records_lock:
+            pns = thread.group.ns.pid
             if number == 138:
-                tgid = linux_files.signed(args[0], 32)
-                if tgid <= 0:
+                local_tgid = linux_files.signed(args[0], 32)
+                if local_tgid <= 0:
+                    return -ESRCH
+                tgid = pns.to_global(local_tgid)
+                if tgid is None:
                     return -ESRCH
                 target = groups.get(tgid)
                 if target is None:
@@ -1541,13 +1564,17 @@ def signal_calls(call, thread):
                 if sig:
                     if sig >= SIGRTMIN and len(target.info.get(sig, ())) >= MAX_QUEUED_SIGNALS:
                         return -EAGAIN
+                    if _can_force_init_signal(thread.group, target, sig):
+                        target.unkillable = False
                     actions = send_group(target, sig, info)
             else:
-                tgid = linux_files.signed(args[0], 32)
-                tid = linux_files.signed(args[1], 32)
-                if tgid <= 0 or tid <= 0:
+                local_tgid = linux_files.signed(args[0], 32)
+                local_tid = linux_files.signed(args[1], 32)
+                if local_tgid <= 0 or local_tid <= 0:
                     return -EINVAL
-                target = threads.get(tid)
+                tgid = pns.to_global(local_tgid)
+                tid = pns.to_global(local_tid)
+                target = threads.get(tid) if tid is not None else None
                 if target is None or target.group.tgid != tgid:
                     return -ESRCH
                 if (si_code >= 0 or si_code == SI_TKILL) and tid != call.tid:
@@ -1557,6 +1584,8 @@ def signal_calls(call, thread):
                 if sig:
                     if sig >= SIGRTMIN and len(target.signals.info.get(sig, ())) >= MAX_QUEUED_SIGNALS:
                         return -EAGAIN
+                    if _can_force_init_signal(thread.group, target.group, sig):
+                        target.group.unkillable = False
                     actions = send_thread(target, sig, info)
         run(actions)
         return 0
@@ -1565,43 +1594,58 @@ def signal_calls(call, thread):
         return -EINVAL
     actions = []
     with records_lock:
+        group = thread.group
+        pns = group.ns.pid
         if number == 129:
             pid = linux_files.signed(args[0], 32)
-            group = thread.group
             if pid > 0:
-                targets = [groups[pid]] if pid in groups else []
+                tgid = pns.to_global(pid)
+                targets = [groups[tgid]] if (tgid is not None and tgid in groups) else []
             elif pid == -1:
-                targets = [g for g in groups.values() if g.tgid != 1 and g is not group]
+                targets = [g for g in groups.values()
+                           if pns.to_local(g.tgid) > 1 and g is not group]
             else:
-                pgid = group.pgid if pid == 0 else -pid
-                targets = [g for g in groups.values() if g.pgid == pgid]
+                pgid = group.pgid if pid == 0 else pns.to_global(-pid)
+                targets = ([g for g in groups.values() if g.pgid == pgid and pns.to_local(g.tgid) > 0]
+                           if pgid is not None else [])
             if not targets:
                 # A zombie keeps its PID and process group until it is
                 # reaped: signalling it succeeds and does nothing.
-                zombies = [c for g in groups.values() for c in g.children.values() if c.status is not None]
+                zombies = [c for g in groups.values() for c in g.children.values()
+                           if c.status is not None and pns.to_local(c.tgid) > 0]
                 if pid > 0:
-                    zombies = [c for c in zombies if c.tgid == pid]
+                    zombies = [c for c in zombies if c.tgid == tgid]
                 elif pid == -1:
                     zombies = []
                 else:
-                    zombies = [c for c in zombies if c.pgid == pgid]
+                    zombies = [c for c in zombies if pgid is not None and c.pgid == pgid]
                 return 0 if zombies else -ESRCH
             targets = [target for target in targets if may_signal(group, target, sig)]
             if not targets:
                 return -EPERM
-            info = siginfo(sig, SI_USER, call.tgid, 0)
             for target in targets:
+                if _can_force_init_signal(group, target, sig):
+                    target.unkillable = False
+                sender_local = target.ns.pid.to_local(call.tgid)
+                info = siginfo(sig, SI_USER, sender_local, target.ns.user.view_uid(group.ruid))
                 actions += send_group(target, sig, info)
         else:
-            tid = linux_files.signed(args[1 if number == 131 else 0], 32)
-            target = threads.get(tid)
-            if tid <= 0 or number == 131 and linux_files.signed(args[0], 32) <= 0:
+            local_tid = linux_files.signed(args[1 if number == 131 else 0], 32)
+            local_tgid = linux_files.signed(args[0], 32) if number == 131 else 0
+            if local_tid <= 0 or number == 131 and local_tgid <= 0:
                 return -EINVAL
-            if target is None or number == 131 and target.group.tgid != args[0] & 0xFFFFFFFF:
+            tid = pns.to_global(local_tid)
+            tgid = pns.to_global(local_tgid) if number == 131 else None
+            target = threads.get(tid) if tid is not None else None
+            if target is None or number == 131 and target.group.tgid != tgid:
                 return -ESRCH
-            if not may_signal(thread.group, target.group, sig):
+            if not may_signal(group, target.group, sig):
                 return -EPERM
-            actions = send_thread(target, sig, siginfo(sig, SI_TKILL, call.tgid, 0))
+            if _can_force_init_signal(group, target.group, sig):
+                target.group.unkillable = False
+            sender_local = target.group.ns.pid.to_local(call.tgid)
+            actions = send_thread(target, sig, siginfo(sig, SI_TKILL, sender_local,
+                                                       target.group.ns.user.view_uid(group.ruid)))
     run(actions)
     return 0
 
@@ -1627,36 +1671,60 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
     pid = call.reserved
     if pid == 0:
         return -EAGAIN
-    if flags & CLONE_PARENT_SETTID and not memory.write(call.root, parent_tid, struct.pack("<i", pid)):
-        return -EFAULT
     parent = thread.group
-    child = Group(pid, parent, parent_tid=thread.tid)
+    owner = parent
+    owner_tid = thread.tid
+    if flags & CLONE_PARENT:
+        with records_lock:
+            real_parent = groups.get(parent.parent)
+        if real_parent is None:
+            return -EINVAL
+        owner = real_parent
+        owner_tid = real_parent.tgid
+    child = Group(pid, parent, parent_tid=owner_tid)
+    child.parent = owner.tgid
     ns_flags = flags & CLONE_NS_SUPPORTED
-    if ns_flags:
-        child.ns = parent.ns.clone(
-            new_mnt=bool(ns_flags & CLONE_NEWNS),
-            new_net=bool(ns_flags & CLONE_NEWNET),
-            new_ipc=bool(ns_flags & CLONE_NEWIPC),
-            new_uts=bool(ns_flags & CLONE_NEWUTS),
-        )
+    child_ns = parent.ns.clone(
+        new_mnt=bool(ns_flags & CLONE_NEWNS),
+        new_net=bool(ns_flags & CLONE_NEWNET),
+        new_ipc=bool(ns_flags & CLONE_NEWIPC),
+        new_uts=bool(ns_flags & CLONE_NEWUTS),
+        new_user=bool(ns_flags & CLONE_NEWUSER),
+        owner_uid=parent.euid,
+        owner_gid=parent.egid,
+        new_pid=bool(ns_flags & CLONE_NEWPID),
+        pid_for_children_only=False,
+        for_child=True,
+    )
+    child.ns = child_ns
+    with records_lock:
+        if not child_ns.pid.register(pid, is_leader=True):
+            return -ENOMEM
+        ret_pid = parent.ns.pid.to_local(pid)
+    if flags & CLONE_PARENT_SETTID and not memory.write(call.root, parent_tid, struct.pack("<i", ret_pid)):
+        with records_lock:
+            child_ns.pid.unregister(pid)
+        return -EFAULT
+    if child_ns.pid.parent is not None and child_ns.pid.init_tgid == pid:
+        child.unkillable = True
     leader = Thread(pid, child, thread.signals.mask, thread.name)
     leader.signals.altstack = thread.signals.altstack
     leader.no_new_privs = thread.no_new_privs
     leader.seccomp_mode = thread.seccomp_mode
     leader.seccomp_filters = list(thread.seccomp_filters)
-    leader.caps = thread.caps
+    leader.caps = (ALL_CAPS, ALL_CAPS, 0) if (ns_flags & CLONE_NEWUSER) else thread.caps
     if flags & CLONE_CHILD_CLEARTID:
         leader.clear_child_tid = child_tid
     child.dumpable = parent.dumpable
     with records_lock:
         groups[pid] = child
         threads[pid] = leader
-        parent.children[pid] = child
+        owner.children[pid] = child
         if flags & CLONE_VFORK:
             child.vfork_parent = thread.tid
             thread.vfork_child = pid
     op_flags = (SET_TLS if flags & CLONE_SETTLS else 0) | (VFORK_WAIT if flags & CLONE_VFORK else 0)
-    call.reply(pid, [(FORK, op_flags, stack, tls)])
+    call.reply(ret_pid, [(FORK, op_flags, stack, tls)])
     return None
 
 
@@ -1664,13 +1732,15 @@ def clone(call, thread):
     flags, stack, parent_tid, tls, child_tid = call.args[:5]
     if not flags & CLONE_THREAD:
         # The exit signal is accepted; children always send SIGCHLD.
-        allowed = (CLONE_VFORK | CLONE_SETTLS | CLONE_PARENT_SETTID |
+        allowed = (CLONE_VFORK | CLONE_PARENT | CLONE_SETTLS | CLONE_PARENT_SETTID |
                    CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID |
                    CLONE_NS_SUPPORTED |
                    (CLONE_VM if flags & CLONE_VFORK else 0))
         if flags & ~0xFF & ~allowed:
             return -ENOSYS
-        if (flags & CLONE_NS_SUPPORTED) and not has_sys_admin(thread):
+        # CLONE_NEWUSER is allowed unprivileged and grants CAP_SYS_ADMIN in the
+        # child for any other namespaces created in the same clone() call.
+        if (flags & (CLONE_NS_SUPPORTED & ~CLONE_NEWUSER)) and not (flags & CLONE_NEWUSER) and not has_sys_admin(thread):
             return -EPERM
         return fork(call, thread, flags, stack, tls, parent_tid, child_tid)
     if flags & 0xFF or flags & ~CLONE_KNOWN & ~0xFF:
@@ -1680,10 +1750,18 @@ def clone(call, thread):
     tid = call.reserved
     if tid == 0:
         return -EAGAIN
-    packed = struct.pack("<i", tid)
+    with records_lock:
+        if not thread.group.ns.pid.register(tid, is_leader=False):
+            return -ENOMEM
+        local_tid = thread.group.ns.pid.to_local(tid)
+    packed = struct.pack("<i", local_tid)
     if flags & CLONE_PARENT_SETTID and not memory.write(call.root, parent_tid, packed):
+        with records_lock:
+            thread.group.ns.pid.unregister(tid)
         return -EFAULT
     if flags & CLONE_CHILD_SETTID and not memory.write(call.root, child_tid, packed):
+        with records_lock:
+            thread.group.ns.pid.unregister(tid)
         return -EFAULT
     child = Thread(tid, thread.group, thread.signals.mask, thread.name)
     child.no_new_privs = thread.no_new_privs
@@ -1694,7 +1772,7 @@ def clone(call, thread):
         child.clear_child_tid = child_tid
     with records_lock:
         threads[tid] = child
-    call.reply(tid, [(SPAWN, SET_TLS if flags & CLONE_SETTLS else 0, stack, tls)])
+    call.reply(local_tid, [(SPAWN, SET_TLS if flags & CLONE_SETTLS else 0, stack, tls)])
     return None
 
 
@@ -1706,22 +1784,33 @@ def unshare_call(thread, flags):
     ns_flags = flags & CLONE_NS_SUPPORTED
     if not ns_flags:
         return 0
-    if not has_sys_admin(thread):
+    new_user = bool(ns_flags & CLONE_NEWUSER)
+    if (ns_flags & ~CLONE_NEWUSER) and not new_user and not has_sys_admin(thread):
         return -EPERM
     group = thread.group
     with records_lock:
+        if new_user and len(members(group)) > 1:
+            return -EINVAL
         group.ns = group.ns.clone(
             new_mnt=bool(ns_flags & CLONE_NEWNS),
             new_net=bool(ns_flags & CLONE_NEWNET),
             new_ipc=bool(ns_flags & CLONE_NEWIPC),
             new_uts=bool(ns_flags & CLONE_NEWUTS),
+            new_user=new_user,
+            owner_uid=group.euid,
+            owner_gid=group.egid,
+            new_pid=bool(ns_flags & CLONE_NEWPID),
+            pid_for_children_only=True,
         )
+        if new_user:
+            thread.caps = (ALL_CAPS, ALL_CAPS, 0)
     return 0
 
 
 def setns_call(thread, fd, nstype):
     nstype &= 0xFFFFFFFF
-    if nstype and nstype not in (CLONE_NEWNS, CLONE_NEWUTS, CLONE_NEWIPC, CLONE_NEWNET):
+    valid_types = (CLONE_NEWNS, CLONE_NEWUTS, CLONE_NEWIPC, CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET)
+    if nstype and nstype not in valid_types:
         return -EINVAL
     group = thread.group
     with linux_files.described(group.files, fd) as description:
@@ -1732,10 +1821,27 @@ def setns_call(thread, fd, nstype):
             return -EINVAL
         if nstype and nstype != handle.flag:
             return -EINVAL
-        if not has_sys_admin(thread):
-            return -EPERM
         with records_lock:
-            group.ns = group.ns.with_ns(handle.kind, handle.ns)
+            if handle.flag == CLONE_NEWUSER:
+                if len(members(group)) > 1:
+                    return -EINVAL
+                if not has_sys_admin(thread) and not group.ns.user.is_ancestor_of(handle.ns):
+                    return -EPERM
+                group.ns = group.ns.with_ns("user", handle.ns)
+                if group.euid == handle.ns.owner_uid or handle.ns.view_uid(group.euid) == 0:
+                    thread.caps = (ALL_CAPS, ALL_CAPS, 0)
+                else:
+                    thread.caps = (0, 0, thread.caps[2])
+            elif handle.flag == CLONE_NEWPID:
+                if not has_sys_admin(thread):
+                    return -EPERM
+                if not group.ns.pid.is_ancestor_of(handle.ns):
+                    return -EINVAL
+                group.ns = group.ns.with_ns("pid", handle.ns)
+            else:
+                if not has_sys_admin(thread):
+                    return -EPERM
+                group.ns = group.ns.with_ns(handle.kind, handle.ns)
     return 0
 
 
@@ -1754,8 +1860,11 @@ def exit_thread(call, thread):
                 for member in members(child):
                     if member.pdeathsig:
                         actions += send_thread(member, member.pdeathsig,
-                                               siginfo(member.pdeathsig, SI_USER, group.tgid, 0))
+                                               siginfo(member.pdeathsig, SI_USER,
+                                                       child.ns.pid.to_local(group.tgid), 0))
         threads.pop(call.tid, None)
+        if call.tid != group.tgid:
+            group.ns.pid.unregister(call.tid)
     run(actions)
     return 0
 
@@ -1783,10 +1892,13 @@ def execve(call, thread):
         for tid in [t for t, other in threads.items() if other.group is group and t != call.tid]:
             other = threads.pop(tid)
             other.dead = True
+            if tid != group.tgid:
+                group.ns.pid.unregister(tid)
             if other.wake:
                 other.wake.ring()
         if call.tid != group.tgid:
             threads.pop(call.tid, None)
+            group.ns.pid.unregister(call.tid)
             thread.tid = group.tgid
             threads[group.tgid] = thread
         if thread.call is call:
@@ -1804,6 +1916,8 @@ def execve(call, thread):
         thread.signals.saved_mask = None
         thread.clear_child_tid = 0
         thread.name = os.fsencode(path).rsplit(b"/", 1)[-1][:15]
+        if group.ns.user.view_uid(group.euid) == 0:
+            thread.caps = (ALL_CAPS, ALL_CAPS, 0)
         group.dumpable = 1
         record(group, program)
         vfork_actions = release_vfork(group)
@@ -1834,6 +1948,8 @@ class Waiter:
 
 
 def matches(group, child, pid):
+    if pid is None:
+        return False
     if pid > 0:
         return child.tgid == pid
     if pid == -1:
@@ -1869,7 +1985,9 @@ def reap(group, waiter):
                 code = CLD_STOPPED if stopped else CLD_CONTINUED
                 si_status = (tr >> 8) if stopped else SIGCONT
             if waiter.status:
-                info = siginfo(SIGCHLD, code, child.tgid, child.ruid, si_status, form="<iIi")
+                local_pid = group.ns.pid.to_local(child.tgid)
+                local_uid = group.ns.user.view_uid(child.ruid)
+                info = siginfo(SIGCHLD, code, local_pid, local_uid, si_status, form="<iIi")
                 if not memory.write(root, waiter.status, info):
                     return -EFAULT
             if waiter.rusage and not memory.write(root, waiter.rusage, bytes(RUSAGE_SIZE)):
@@ -1879,6 +1997,7 @@ def reap(group, waiter):
                     child.transition = None
                 else:
                     del group.children[child.tgid]
+                    child.ns.pid.unregister(child.tgid)
             return 0
         return None
     for child in candidates:
@@ -1892,21 +2011,30 @@ def reap(group, waiter):
             return -EFAULT
         if waiter.rusage and not memory.write(root, waiter.rusage, bytes(RUSAGE_SIZE)):
             return -EFAULT
+        local_pid = group.ns.pid.to_local(child.tgid)
         if child.status is None:
             child.transition = None
         else:
             del group.children[child.tgid]
-        return child.tgid
+            child.ns.pid.unregister(child.tgid)
+        return local_pid
     return None
 
 
 def wait4(call, group):
-    pid = linux_files.signed(call.args[0], 32)
+    local_pid = linux_files.signed(call.args[0], 32)
     status, options, rusage = call.args[1], call.args[2] & 0xFFFFFFFF, call.args[3]
     if options & ~WAIT_OPTIONS:
         return -EINVAL
-    waiter = Waiter(call, pid, status, rusage)
     with records_lock:
+        if local_pid > 0:
+            pid = group.ns.pid.to_global(local_pid)
+        elif local_pid < -1:
+            g = group.ns.pid.to_global(-local_pid)
+            pid = -g if g is not None else None
+        else:
+            pid = local_pid
+        waiter = Waiter(call, pid, status, rusage)
         result = reap(group, waiter)
         if result is None:
             if options & WNOHANG:
@@ -1935,11 +2063,17 @@ def waitid(call, group):
     elif which == P_PID:
         if ident <= 0:
             return -EINVAL
-        pid = ident
+        with records_lock:
+            pid = group.ns.pid.to_global(ident)
     elif which == P_PGID:
         if ident < 0:
             return -EINVAL
-        pid = 0 if ident == 0 else -ident
+        if ident == 0:
+            pid = 0
+        else:
+            with records_lock:
+                g = group.ns.pid.to_global(ident)
+                pid = -g if g is not None else None
     elif which == P_PIDFD:
         with linux_files.described(group.files, ident) as desc:
             if desc is None:
@@ -1981,10 +2115,21 @@ def exited(tgid, status):
             # End any poll the thread was in, now that nobody gets the reply.
             thread = threads.pop(gone)
             thread.dead = True
+            if group and gone != tgid:
+                group.ns.pid.unregister(gone)
             if thread.wake:
                 thread.wake.ring()
         if group:
+            # If PID 1 of a non-root PID namespace exits, mark the namespace dead
+            # and send SIGKILL to every remaining process inside it.
+            if group.ns.pid.parent is not None and group.ns.pid.init_tgid == tgid:
+                group.ns.pid.dead = True
+                for other in list(groups.values()):
+                    if group.ns.pid.is_ancestor_of(other.ns.pid):
+                        other.unkillable = False
+                        actions += send_group(other, SIGKILL, siginfo(SIGKILL, SI_USER, 0, 0))
             parent = groups.get(group.parent)
+            kept_zombie = False
             if status == NOT_STARTED:
                 if parent:
                     parent.children.pop(tgid, None)
@@ -1992,18 +2137,26 @@ def exited(tgid, status):
                 group.status = wait_status(status)
                 killed = status >= FAULT_STATUS
                 code = group.status if killed else status & 0xFF
-                actions = send_group(parent, SIGCHLD, siginfo(
-                    SIGCHLD, CLD_KILLED if killed else CLD_EXITED, tgid, 0, code, form="<iIi"))
+                local_pid = parent.ns.pid.to_local(tgid)
+                local_uid = parent.ns.user.view_uid(group.ruid)
+                actions += send_group(parent, SIGCHLD, siginfo(
+                    SIGCHLD, CLD_KILLED if killed else CLD_EXITED, local_pid, local_uid, code, form="<iIi"))
                 # A parent ignoring SIGCHLD leaves no zombies to collect.
                 action = parent.actions.get(SIGCHLD)
                 handler, flags = SIGACTION.unpack(action)[:2] if action else (SIG_DFL, 0)
                 if handler == SIG_IGN or flags & SA_NOCLDWAIT:
                     del parent.children[tgid]
+                else:
+                    kept_zombie = True
                 for waiter in list(parent.waiters):
                     result = reap(parent, waiter)
                     if result is not None:
                         parent.waiters.remove(waiter)
                         replies.append((waiter.call, result))
+                        if tgid not in parent.children:
+                            kept_zombie = False
+            if not kept_zombie:
+                group.ns.pid.unregister(tgid)
             actions += orphan(group)
             actions += release_vfork(group)
             actions += linux_events.pidfd_exited(tgid)
@@ -2023,14 +2176,24 @@ def exited(tgid, status):
     run(actions)
 
 
+def _find_reaper(group):
+    """Finds the live PID 1 reaper for group's PID namespace (or an ancestor)."""
+    ns = group.ns.pid
+    while ns is not None:
+        init = groups.get(ns.init_tgid) if ns.init_tgid is not None else None
+        if init is not None and init is not group:
+            return init
+        ns = ns.parent
+    return None
+
+
 def orphan(group):
-    """Hands an exiting group's children to PID 1, as Linux does, after
-    sending each its parent-death signal. PID 1 is told of children that have
-    already exited. Holds records_lock; returns the follow-up actions."""
+    """Hands an exiting group's children to its PID namespace's PID 1, as
+    Linux does, after sending each its parent-death signal. PID 1 is told of
+    children that have already exited. Holds records_lock; returns the
+    follow-up actions."""
     actions = []
-    init = groups.get(1)
-    if init is group:
-        init = None
+    init = _find_reaper(group)
     action = init and init.actions.get(SIGCHLD)
     handler, flags = SIGACTION.unpack(action)[:2] if action else (SIG_DFL, 0)
     reaps = handler == SIG_IGN or flags & SA_NOCLDWAIT
@@ -2040,16 +2203,21 @@ def orphan(group):
             for thread in members(child):
                 if thread.pdeathsig:
                     actions += send_thread(thread, thread.pdeathsig,
-                                           siginfo(thread.pdeathsig, SI_USER, group.tgid, 0))
+                                           siginfo(thread.pdeathsig, SI_USER,
+                                                   child.ns.pid.to_local(group.tgid), 0))
         child.parent = init.tgid if init else 0
         if init is None or child.status is not None and reaps:
+            if child.status is not None:
+                child.ns.pid.unregister(pid)
             continue
         init.children[pid] = child
         if child.status is not None:
             killed = child.status & 0x7F != 0
             code = child.status & 0x7F if killed else child.status >> 8
+            local_pid = init.ns.pid.to_local(pid)
+            local_uid = init.ns.user.view_uid(child.ruid)
             actions += send_group(init, SIGCHLD, siginfo(
-                SIGCHLD, CLD_KILLED if killed else CLD_EXITED, pid, 0, code, form="<iIi"))
+                SIGCHLD, CLD_KILLED if killed else CLD_EXITED, local_pid, local_uid, code, form="<iIi"))
     group.children.clear()
     if init:
         for waiter in list(init.waiters):
@@ -2196,28 +2364,37 @@ def processes(call, group):
     number, args = call.number, call.args
     if number == 173:
         with records_lock:
-            return group.parent if group.parent in groups else 0
+            return group.ns.pid.to_local(group.parent) if group.parent in groups else 0
     if number == 157:
         with records_lock:
             if group.pgid == group.tgid:
                 return -EPERM
             group.pgid = group.sid = group.tgid
             group.ctty = None
-            return group.tgid
-    pid = linux_files.signed(args[0], 32)
+            return group.ns.pid.to_local(group.tgid)
+    local_pid = linux_files.signed(args[0], 32)
     with records_lock:
-        target = group if pid in (0, group.tgid) else groups.get(pid)
+        pns = group.ns.pid
+        if local_pid == 0:
+            target = group
+        else:
+            global_pid = pns.to_global(local_pid)
+            target = groups.get(global_pid) if global_pid is not None else None
         if number == 154:
-            pgid = linux_files.signed(args[1], 32)
-            if pgid < 0:
+            local_pgid = linux_files.signed(args[1], 32)
+            if local_pgid < 0:
                 return -EINVAL
             if target is None or target is not group and target.tgid not in group.children:
                 return -ESRCH
-            target.pgid = pgid or target.tgid
+            if local_pgid == 0:
+                target.pgid = target.tgid
+            else:
+                global_pgid = pns.to_global(local_pgid)
+                target.pgid = global_pgid if global_pgid is not None else local_pgid
             return 0
         if target is None:
             return -ESRCH
-        return target.pgid if number == 155 else target.sid
+        return pns.to_local(target.pgid) if number == 155 else pns.to_local(target.sid)
 
 
 RLIM_INFINITY = (1 << 64) - 1
@@ -2250,9 +2427,13 @@ def limits(call, group):
     stored, inherited, and reported; see DEFAULT_LIMITS."""
     number, args, root = call.number, call.args, call.root
     if number == 261:
-        pid, resource, new, old = linux_files.signed(args[0], 32), args[1], args[2], args[3]
+        local_pid, resource, new, old = linux_files.signed(args[0], 32), args[1], args[2], args[3]
         with records_lock:
-            target = group if pid in (0, group.tgid) else groups.get(pid)
+            if local_pid == 0:
+                target = group
+            else:
+                global_pid = group.ns.pid.to_global(local_pid)
+                target = groups.get(global_pid) if global_pid is not None else None
             if target is None or target.status is not None:
                 return -ESRCH
     else:
@@ -2299,7 +2480,12 @@ def capget(call):
     if pid < 0:
         return -EINVAL
     with records_lock:
-        target = threads.get(pid if pid else call.tid)
+        caller_thread = thread_for(call)
+        if pid == 0:
+            target = caller_thread
+        else:
+            global_tid = caller_thread.group.ns.pid.to_global(pid)
+            target = threads.get(global_tid) if global_tid is not None else None
         if target is None:
             return -ESRCH
         eff, perm, inh = target.caps
@@ -2323,8 +2509,6 @@ def capset(call):
         if not memory.write(call.root, header, struct.pack("<I", 0x20080522)):
             return -EFAULT
         return -EINVAL
-    if pid not in (0, call.tid):
-        return -EPERM
     if not data:
         return -EFAULT
     raw_data = memory.read(call.root, data, 12 * words)
@@ -2345,8 +2529,11 @@ def capset(call):
         target = threads.get(call.tid)
         if target is None:
             return -ESRCH
+        local_self = target.group.ns.pid.to_local(call.tid)
+        if pid not in (0, local_self):
+            return -EPERM
         _, cur_perm, _ = target.caps
-        if (perm & ~cur_perm) and target.group.euid != 0:
+        if (perm & ~cur_perm) and target.group.ns.user.view_uid(target.group.euid) != 0:
             return -EPERM
         target.caps = (eff, perm, inh)
     return 0
@@ -2541,23 +2728,41 @@ NO_ID = 0xFFFFFFFF
 NGROUPS_MAX = 65536
 
 
+def _adjust_caps_on_uid_change(group, user, old_euid_zero):
+    """Drops or restores capabilities when mapped UIDs transition across 0."""
+    ruid_z = user.view_uid(group.ruid) == 0
+    euid_z = user.view_uid(group.euid) == 0
+    suid_z = user.view_uid(group.suid) == 0
+    if not (ruid_z or euid_z or suid_z):
+        for t in members(group):
+            t.caps = (0, 0, t.caps[2])
+    elif old_euid_zero and not euid_z:
+        for t in members(group):
+            t.caps = (0, t.caps[1], t.caps[2])
+    elif not old_euid_zero and euid_z:
+        for t in members(group):
+            t.caps = (t.caps[1], t.caps[1], t.caps[2])
+
+
 def credentials(call):
     number, args, root = call.number, call.args, call.root
     with records_lock:
-        group = thread_for(call).group
+        thread = thread_for(call)
+        group = thread.group
+        user = group.ns.user
         if number == 174:
-            return group.ruid
+            return user.view_uid(group.ruid)
         if number == 175:
-            return group.euid
+            return user.view_uid(group.euid)
         if number == 176:
-            return group.rgid
+            return user.view_gid(group.rgid)
         if number == 177:
-            return group.egid
+            return user.view_gid(group.egid)
         if number == 148:
-            vals = (group.ruid, group.euid, group.suid)
+            vals = (user.view_uid(group.ruid), user.view_uid(group.euid), user.view_uid(group.suid))
             return 0 if all(memory.write(root, addr, struct.pack("<I", v)) for addr, v in zip(args[:3], vals)) else -EFAULT
         if number == 150:
-            vals = (group.rgid, group.egid, group.sgid)
+            vals = (user.view_gid(group.rgid), user.view_gid(group.egid), user.view_gid(group.sgid))
             return 0 if all(memory.write(root, addr, struct.pack("<I", v)) for addr, v in zip(args[:3], vals)) else -EFAULT
         if number == 158:
             size = linux_files.signed(args[0], 32)
@@ -2568,113 +2773,155 @@ def credentials(call):
                 return count
             if size < count:
                 return -EINVAL
-            if count and not memory.write(root, args[1], struct.pack(f"<{count}I", *group.groups)):
+            mapped = [user.view_gid(g) for g in group.groups]
+            if count and not memory.write(root, args[1], struct.pack(f"<{count}I", *mapped)):
                 return -EFAULT
             return count
         if number == 159:
             size = args[0]
             if size > NGROUPS_MAX:
                 return -EINVAL
-            if group.euid != 0:
+            if user.setgroups == "deny" or not has_cap(thread, CAP_SETGID):
                 return -EPERM
             if size:
                 raw = memory.read(root, args[1], size * 4)
                 if raw is None:
                     return -EFAULT
-                group.groups = list(struct.unpack(f"<{size}I", raw))
+                new_groups = []
+                for g in struct.unpack(f"<{size}I", raw):
+                    kg = user.to_global_gid(g)
+                    if kg is None:
+                        return -EINVAL
+                    new_groups.append(kg)
+                group.groups = new_groups
             else:
                 group.groups = []
             return 0
         if number == 151:
-            old, uid = group.fsuid, args[0] & NO_ID
-            if uid != NO_ID and (group.euid == 0 or uid in (group.ruid, group.euid, group.suid, group.fsuid)):
-                group.fsuid = uid
+            old, uid = user.view_uid(group.fsuid), args[0] & NO_ID
+            if uid != NO_ID:
+                kuid = user.to_global_uid(uid)
+                if kuid is not None and (has_cap(thread, CAP_SETUID) or kuid in (group.ruid, group.euid, group.suid, group.fsuid)):
+                    group.fsuid = kuid
             return old
         if number == 152:
-            old, gid = group.fsgid, args[0] & NO_ID
-            if gid != NO_ID and (group.euid == 0 or gid in (group.rgid, group.egid, group.sgid, group.fsgid)):
-                group.fsgid = gid
+            old, gid = user.view_gid(group.fsgid), args[0] & NO_ID
+            if gid != NO_ID:
+                kgid = user.to_global_gid(gid)
+                if kgid is not None and (has_cap(thread, CAP_SETGID) or kgid in (group.rgid, group.egid, group.sgid, group.fsgid)):
+                    group.fsgid = kgid
             return old
         if number == 146:  # setuid
             uid = args[0] & NO_ID
             if uid == NO_ID:
                 return -EINVAL
-            if group.euid == 0:
-                group.ruid = group.euid = group.suid = group.fsuid = uid
+            kuid = user.to_global_uid(uid)
+            if kuid is None:
+                return -EINVAL
+            old_zero = user.view_uid(group.euid) == 0
+            if has_cap(thread, CAP_SETUID):
+                group.ruid = group.euid = group.suid = group.fsuid = kuid
+                _adjust_caps_on_uid_change(group, user, old_zero)
                 return 0
-            if uid in (group.ruid, group.euid, group.suid):
-                group.euid = group.fsuid = uid
+            if kuid in (group.ruid, group.euid, group.suid):
+                group.euid = group.fsuid = kuid
+                _adjust_caps_on_uid_change(group, user, old_zero)
                 return 0
             return -EPERM
         if number == 144:  # setgid
             gid = args[0] & NO_ID
             if gid == NO_ID:
                 return -EINVAL
-            if group.euid == 0:
-                group.rgid = group.egid = group.sgid = group.fsgid = gid
+            kgid = user.to_global_gid(gid)
+            if kgid is None:
+                return -EINVAL
+            if has_cap(thread, CAP_SETGID):
+                group.rgid = group.egid = group.sgid = group.fsgid = kgid
                 return 0
-            if gid in (group.rgid, group.egid, group.sgid):
-                group.egid = group.fsgid = gid
+            if kgid in (group.rgid, group.egid, group.sgid):
+                group.egid = group.fsgid = kgid
                 return 0
             return -EPERM
         if number == 145:  # setreuid
             ruid, euid = args[0] & NO_ID, args[1] & NO_ID
-            if group.euid != 0:
-                if ruid != NO_ID and ruid not in (group.ruid, group.euid):
+            kruid = user.to_global_uid(ruid) if ruid != NO_ID else NO_ID
+            keuid = user.to_global_uid(euid) if euid != NO_ID else NO_ID
+            if kruid is None or keuid is None:
+                return -EINVAL
+            if not has_cap(thread, CAP_SETUID):
+                if kruid != NO_ID and kruid not in (group.ruid, group.euid):
                     return -EPERM
-                if euid != NO_ID and euid not in (group.ruid, group.euid, group.suid):
+                if keuid != NO_ID and keuid not in (group.ruid, group.euid, group.suid):
                     return -EPERM
+            old_zero = user.view_uid(group.euid) == 0
             old_ruid = group.ruid
-            if ruid != NO_ID:
-                group.ruid = ruid
-            if euid != NO_ID:
-                group.euid = euid
-            if ruid != NO_ID or (euid != NO_ID and euid != old_ruid):
+            if kruid != NO_ID:
+                group.ruid = kruid
+            if keuid != NO_ID:
+                group.euid = keuid
+            if kruid != NO_ID or (keuid != NO_ID and keuid != old_ruid):
                 group.suid = group.euid
             group.fsuid = group.euid
+            _adjust_caps_on_uid_change(group, user, old_zero)
             return 0
         if number == 143:  # setregid
             rgid, egid = args[0] & NO_ID, args[1] & NO_ID
-            if group.euid != 0:
-                if rgid != NO_ID and rgid not in (group.rgid, group.egid):
+            krgid = user.to_global_gid(rgid) if rgid != NO_ID else NO_ID
+            kegid = user.to_global_gid(egid) if egid != NO_ID else NO_ID
+            if krgid is None or kegid is None:
+                return -EINVAL
+            if not has_cap(thread, CAP_SETGID):
+                if krgid != NO_ID and krgid not in (group.rgid, group.egid):
                     return -EPERM
-                if egid != NO_ID and egid not in (group.rgid, group.egid, group.sgid):
+                if kegid != NO_ID and kegid not in (group.rgid, group.egid, group.sgid):
                     return -EPERM
             old_rgid = group.rgid
-            if rgid != NO_ID:
-                group.rgid = rgid
-            if egid != NO_ID:
-                group.egid = egid
-            if rgid != NO_ID or (egid != NO_ID and egid != old_rgid):
+            if krgid != NO_ID:
+                group.rgid = krgid
+            if kegid != NO_ID:
+                group.egid = kegid
+            if krgid != NO_ID or (kegid != NO_ID and kegid != old_rgid):
                 group.sgid = group.egid
             group.fsgid = group.egid
             return 0
         if number == 147:  # setresuid
             ruid, euid, suid = args[0] & NO_ID, args[1] & NO_ID, args[2] & NO_ID
-            if group.euid != 0:
+            kruid = user.to_global_uid(ruid) if ruid != NO_ID else NO_ID
+            keuid = user.to_global_uid(euid) if euid != NO_ID else NO_ID
+            ksuid = user.to_global_uid(suid) if suid != NO_ID else NO_ID
+            if kruid is None or keuid is None or ksuid is None:
+                return -EINVAL
+            if not has_cap(thread, CAP_SETUID):
                 allowed = (group.ruid, group.euid, group.suid)
-                if any(v != NO_ID and v not in allowed for v in (ruid, euid, suid)):
+                if any(v != NO_ID and v not in allowed for v in (kruid, keuid, ksuid)):
                     return -EPERM
-            if ruid != NO_ID:
-                group.ruid = ruid
-            if euid != NO_ID:
-                group.euid = euid
-            if suid != NO_ID:
-                group.suid = suid
+            old_zero = user.view_uid(group.euid) == 0
+            if kruid != NO_ID:
+                group.ruid = kruid
+            if keuid != NO_ID:
+                group.euid = keuid
+            if ksuid != NO_ID:
+                group.suid = ksuid
             group.fsuid = group.euid
+            _adjust_caps_on_uid_change(group, user, old_zero)
             return 0
         if number == 149:  # setresgid
             rgid, egid, sgid = args[0] & NO_ID, args[1] & NO_ID, args[2] & NO_ID
-            if group.euid != 0:
+            krgid = user.to_global_gid(rgid) if rgid != NO_ID else NO_ID
+            kegid = user.to_global_gid(egid) if egid != NO_ID else NO_ID
+            ksgid = user.to_global_gid(sgid) if sgid != NO_ID else NO_ID
+            if krgid is None or kegid is None or ksgid is None:
+                return -EINVAL
+            if not has_cap(thread, CAP_SETGID):
                 allowed = (group.rgid, group.egid, group.sgid)
-                if any(v != NO_ID and v not in allowed for v in (rgid, egid, sgid)):
+                if any(v != NO_ID and v not in allowed for v in (krgid, kegid, ksgid)):
                     return -EPERM
-            if rgid != NO_ID:
-                group.rgid = rgid
-            if egid != NO_ID:
-                group.egid = egid
-            if sgid != NO_ID:
-                group.sgid = sgid
+            if krgid != NO_ID:
+                group.rgid = krgid
+            if kegid != NO_ID:
+                group.egid = kegid
+            if ksgid != NO_ID:
+                group.sgid = ksgid
             group.fsgid = group.egid
             return 0
     return -ENOSYS
@@ -2688,21 +2935,24 @@ def dispatch(call):
         if blocked:
             return sec_result
     if number == 172:
-        return call.tgid
+        with records_lock:
+            return thread_for(call).group.ns.pid.to_local(call.tgid)
     if number == 140:  # setpriority(which, who, prio)
         which, who, prio = args[0], args[1], linux_files.signed(args[2], 32)
         if which not in (0, 1, 2):
             return -EINVAL
         prio = max(-20, min(19, prio))
         with records_lock:
-            group = thread_for(call).group
-            if which == 0 and who not in (0, group.tgid):
-                target = groups.get(who)
+            thread = thread_for(call)
+            group = thread.group
+            if which == 0 and who != 0:
+                global_who = group.ns.pid.to_global(who)
+                target = groups.get(global_who) if global_who is not None else None
                 if target is None:
                     return -ESRCH
             else:
                 target = group
-            if prio < target.nice and group.euid != 0:
+            if prio < target.nice and not has_sys_admin(thread):
                 return -EACCES
             target.nice = prio
         return 0
@@ -2712,8 +2962,9 @@ def dispatch(call):
             return -EINVAL
         with records_lock:
             group = thread_for(call).group
-            if which == 0 and who not in (0, group.tgid):
-                target = groups.get(who)
+            if which == 0 and who != 0:
+                global_who = group.ns.pid.to_global(who)
+                target = groups.get(global_who) if global_who is not None else None
                 if target is None:
                     return -ESRCH
             else:
@@ -2731,6 +2982,9 @@ def dispatch(call):
         return 0 if memory.write(root, args[0], b"".join(f.ljust(65, b"\0") for f in fields)) else -EFAULT
     if number in (161, 162):
         # sethostname (161) / setdomainname (162).
+        thread = thread_for(call)
+        if not has_sys_admin(thread):
+            return -EPERM
         length = linux_files.signed(args[1], 64)
         if not 0 <= length <= 64:
             return -EINVAL
@@ -2738,7 +2992,7 @@ def dispatch(call):
         if data is None:
             return -EFAULT
         value = data.decode("utf-8", errors="surrogateescape")
-        uts = thread_for(call).group.ns.uts
+        uts = thread.group.ns.uts
         with uts.lock:
             if number == 161:
                 uts.nodename = value
@@ -2746,7 +3000,8 @@ def dispatch(call):
                 uts.domainname = value
         return 0
     if number == 178:
-        return call.tid
+        with records_lock:
+            return thread_for(call).group.ns.pid.to_local(call.tid)
     if number == 124:
         return 0  # The kernel's timer preempts; yielding early is optional.
     if number == 114:
@@ -2868,7 +3123,8 @@ def dispatch(call):
         return 0
     if number == 96:
         thread.clear_child_tid = args[0]
-        return call.tid
+        with records_lock:
+            return thread.group.ns.pid.to_local(call.tid)
     if number == 220:
         return clone(call, thread)
     if number == 221:

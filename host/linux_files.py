@@ -355,7 +355,7 @@ def walk(base, path, follow, mounts=None, chroot=()):
             parts = candidate
             continue
         if not last or follow or must_dir:
-            if not device(candidate):
+            if not device(candidate, table):
                 info = table.lstat(candidate)
                 if info and stat.S_ISLNK(info.st_mode):
                     links += 1
@@ -374,13 +374,20 @@ def walk(base, path, follow, mounts=None, chroot=()):
 
 # Character devices every guest sees in /dev, whatever the root holds: the
 # host's own, and their Linux device numbers.
-DEVICES = {"null": (1, 3), "zero": (1, 5), "random": (1, 8), "urandom": (1, 9)}
-HOST_DEVICES = {name: os.stat("/dev/" + name).st_rdev for name in DEVICES}
+DEVICES = {"null": (1, 3), "zero": (1, 5), "full": (1, 7), "random": (1, 8), "urandom": (1, 9)}
+HOST_DEVICES = {name: os.stat("/dev/" + ("zero" if name == "full" else name)).st_rdev for name in DEVICES}
 
 
-def device(parts):
-    """The device name if parts is one of /dev's DEVICES, else None."""
-    return parts[1] if len(parts) == 2 and parts[0] == "dev" and parts[1] in DEVICES else None
+def device(parts, mounts=None):
+    """The device name if parts is one of /dev's DEVICES (or under old_root after
+    pivot_root), else None."""
+    if len(parts) == 2 and parts[0] == "dev" and parts[1] in DEVICES:
+        return parts[1]
+    old = getattr(mounts, "old_root", None) if mounts is not None else None
+    if old and len(parts) == len(old) + 2 and tuple(parts[:len(old)]) == old:
+        if parts[-2] == "dev" and parts[-1] in DEVICES:
+            return parts[-1]
+    return None
 
 
 def open_device(name, flags, must_dir):
@@ -392,7 +399,7 @@ def open_device(name, flags, must_dir):
     if not (flags & O_PATH) and (flags & O_NONBLOCK):
         host |= os.O_NONBLOCK
     try:
-        return os.open("/dev/" + name, host)
+        return os.open("/dev/" + ("zero" if name == "full" else name), host)
     except OSError as error:
         return -linux_errno(error)
 
@@ -518,12 +525,12 @@ class Calls:
         if isinstance(found, int):
             return found
         parts, must_dir = found
-        if tty and tty.handles(parts):
+        if tty and tty.handles(parts, self.fs):
             return tty.open_path(self, parts, flags, must_dir)
         if linux_proc.inside(parts):
             return self.open_proc(parts, flags, must_dir)
         status, cloexec = flags & STATUS_FLAGS, bool(flags & O_CLOEXEC)
-        dev = device(parts)
+        dev = device(parts, self.fs)
         if dev:
             fd = open_device(dev, flags, must_dir)
             if fd < 0:
@@ -895,16 +902,16 @@ class Calls:
                 if isinstance(found, int):
                     return found
             parts, must_dir = found
-            if tty and tty.handles(parts):
-                return tty.stat_path(parts, must_dir)
+            if tty and tty.handles(parts, self.fs):
+                return tty.stat_path(parts, must_dir, self.fs)
             if linux_proc.inside(parts):
                 node = self.proc_node(parts, must_dir, follow)
                 if isinstance(node, Description):
                     return self.description_stat(node)
                 return node if isinstance(node, int) else node.stat()
-            dev = device(parts)
+            dev = device(parts, self.fs)
             if dev:
-                info = os.lstat("/dev/" + dev)
+                info = os.lstat("/dev/" + ("zero" if dev == "full" else dev))
             else:
                 info = self.fs.lstat(parts)
                 if info is None:
@@ -1006,8 +1013,8 @@ class Calls:
         if isinstance(found, int):
             return found
         parts, must_dir = found
-        if tty and tty.handles(parts):
-            info = tty.stat_path(parts, must_dir)
+        if tty and tty.handles(parts, self.fs):
+            info = tty.stat_path(parts, must_dir, self.fs)
             if isinstance(info, int):
                 return info
             permitted = 5 if stat.S_ISDIR(info.st_mode) else 6
@@ -1018,11 +1025,11 @@ class Calls:
                 return node
             permitted = 6 if isinstance(node, Description) else 5 if node.kind == "dir" else 4
             return -EACCES if mode & ~permitted else 0
-        dev = device(parts)
+        dev = device(parts, self.fs)
         if dev:
             if must_dir:
                 return -ENOTDIR
-            return 0 if (not mode or os.access("/dev/" + dev, mode)) else -EACCES
+            return 0 if (not mode or os.access("/dev/" + ("zero" if dev == "full" else dev), mode)) else -EACCES
         return self.fs.access(parts, mode, must_dir)
 
     def faccessat(self, dirfd, address, mode):
@@ -1101,8 +1108,8 @@ class Calls:
             if isinstance(node, Description):
                 return -ENOTDIR
             return node if isinstance(node, int) else 0
-        if tty and tty.handles(parts):
-            info = tty.stat_path(parts, True)
+        if tty and tty.handles(parts, self.fs):
+            info = tty.stat_path(parts, True, self.fs)
             return info if isinstance(info, int) else 0
         if device(parts):
             return -ENOTDIR
@@ -1131,12 +1138,13 @@ class Calls:
         if isinstance(found, int):
             return found
         target_parts, _ = found
-        err = self._check_dir(target_parts)
-        if err:
-            return err
         if flags & MS_PROPAGATION:
             return 0
         if flags & MS_REMOUNT:
+            if not (flags & MS_BIND):
+                err = self._check_dir(target_parts)
+                if err:
+                    return err
             return self.fs.remount(target_parts, bool(flags & MS_RDONLY))
         if flags & MS_BIND:
             if not source_addr:
@@ -1145,11 +1153,20 @@ class Calls:
             if isinstance(src_found, int):
                 return src_found
             src_parts, _ = src_found
-            src_err = self._check_dir(src_parts)
-            if src_err:
-                return src_err
+            if device(src_parts, self.fs) or (tty is not None and tty.handles(src_parts, self.fs)):
+                if self.fs.lstat(target_parts) is None:
+                    return -ENOENT
+                return self.fs.bind_mount(target_parts, target_parts,
+                                          read_only=bool(flags & MS_RDONLY))
+            if self.fs.lstat(src_parts) is None:
+                return -ENOENT
+            if self.fs.lstat(target_parts) is None:
+                return -ENOENT
             return self.fs.bind_mount(src_parts, target_parts, recursive=bool(flags & MS_REC),
                                       read_only=bool(flags & MS_RDONLY))
+        err = self._check_dir(target_parts)
+        if err:
+            return err
         if flags & MS_MOVE:
             if not source_addr:
                 return -EINVAL
@@ -1162,7 +1179,17 @@ class Calls:
         fstype = self.path(fstype_addr)
         if isinstance(fstype, int):
             return fstype
-        if fstype in ("proc", "devpts"):
+        if fstype == "proc":
+            return 0
+        if fstype == "devpts":
+            if target_parts != ["dev", "pts"]:
+                fs = linux_fs.TmpFS(max_bytes=65536, read_only=bool(flags & MS_RDONLY))
+                fd = fs.open(["ptmx"], O_CREAT | O_RDWR, 0o666, False)
+                if isinstance(fd, int) and fd >= 0:
+                    os.close(fd)
+                elif hasattr(fd, "close"):
+                    fd.close()
+                self.fs.mount(target_parts, fs)
             return 0
         if fstype in ("tmpfs", "ramfs"):
             max_bytes = 0
@@ -1226,8 +1253,8 @@ class Calls:
             return found
         if not found[0]:
             return -EEXIST
-        if linux_proc.inside(found[0]):
-            return -EACCES
+        if linux_proc.inside(found[0]) and len(found[0]) > 1:
+            return -EEXIST if linux_proc.lookup(found[0]) is not None else -EACCES
         if device(found[0]):
             return -EPERM
         res = self.fs.mkdir(found[0], mode & 0o7777 & ~self.files.umask)
@@ -1250,8 +1277,8 @@ class Calls:
             return found
         if not found[0]:
             return -EEXIST
-        if linux_proc.inside(found[0]):
-            return -EACCES
+        if linux_proc.inside(found[0]) and len(found[0]) > 1:
+            return -EEXIST if linux_proc.lookup(found[0]) is not None else -EACCES
         if device(found[0]):
             return -EPERM
         res = self.fs.symlink(os.fsdecode(text), found[0])
@@ -1308,7 +1335,7 @@ class Calls:
             return -EEXIST if not found[0] else -ENOENT
         permissions = mode & 0o7777 & ~self.files.umask
         if linux_proc.inside(found[0]):
-            return -EACCES
+            return -EEXIST if linux_proc.lookup(found[0]) is not None else -EACCES
         if device(found[0]):
             return -EPERM
         res = self.fs.mknod(found[0], kind, permissions)
@@ -1920,8 +1947,8 @@ class Calls:
         if isinstance(found, int):
             return found
         parts, must_dir = found
-        if tty and tty.handles(parts):
-            info = tty.stat_path(parts, must_dir)
+        if tty and tty.handles(parts, self.fs):
+            info = tty.stat_path(parts, must_dir, self.fs)
             if isinstance(info, int):
                 return info
             return self.put_statfs(buffer, "devpts" if parts[:2] == ["dev", "pts"] else None)

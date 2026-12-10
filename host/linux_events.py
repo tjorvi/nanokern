@@ -646,17 +646,20 @@ def pidfd_open(calls, pid, flags):
     if pid <= 0 or flags & ~O_NONBLOCK:
         return -EINVAL
     with service.records_lock:
-        group = service.groups.get(pid)
+        global_pid = calls.ns.pid.to_global(pid) if calls.ns is not None else pid
+        if global_pid is None:
+            return -3  # ESRCH
+        group = service.groups.get(global_pid)
         if group is None:
             for parent in service.groups.values():
-                child = parent.children.get(pid)
+                child = parent.children.get(global_pid)
                 if child is not None and child.status is not None:
                     group = child
                     break
         if group is None:
             return -3  # ESRCH
     # Linux pidfd_open always sets O_CLOEXEC on the returned descriptor.
-    return install(calls, PidFd(pid, group), flags & O_NONBLOCK, True)
+    return install(calls, PidFd(global_pid, group), flags & O_NONBLOCK, True)
 
 
 def pidfd_send_signal(calls, pidfd, sig, info_addr, flags):

@@ -8,9 +8,8 @@ Workloads in order of difficulty. BusyBox (including `ps`, `top`, `free`, `df`, 
 
 ## Nix
 
-The `nixos/nix` image runs `nix-build` as root with build users and fetches from the binary cache. Its sandbox needs namespaces, so set `sandbox = false`.
+The `nixos/nix` image runs `nix-build` as root with build users and fetches from the binary cache. `mnt`, `uts`, `ipc`, `net`, `user`, and `pid` namespaces are implemented.
 
-- **Namespaces (user & pid).** `mnt`, `uts`, `ipc`, and `net` namespaces (`unshare`, `setns`, `clone` `CLONE_NEWNS|NEWUTS|NEWIPC|NEWNET`, `/proc/<pid>/ns/*`, `mount`, `umount2`, `pivot_root`, `chroot`, and loopback-only `net` namespaces) are implemented. `CLONE_NEWUSER` (UID/GID maps + capability elevation) and `CLONE_NEWPID` (hierarchical PID namespaces + PID 1 reaper) are still needed for Nix's sandbox and full container isolation.
 - **Case-insensitive host volumes.** An overlay on APFS's default case-insensitive volume cannot hold store paths that differ only in case; put the upper directory on a case-sensitive volume.
 
 ## Signals
@@ -28,7 +27,7 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 - **`io_uring_setup`** returns `-ENOSYS`; libuv and Python's asyncio fall back without it.
 - **epoll edges.** Edge-triggered interests on host descriptors rearm on `EAGAIN`, not on new data, so a guest that stops reading early gets no new edge.
 - **Resource limits and usage.** Limits are stored but not enforced, and `getrusage` and `/proc` report zero CPU time.
-- **`/proc` gaps.** Most of `/proc` is read-only (only `/proc/<pid>/oom_score_adj` is writable), so writes under `/proc/sys` fail. There is no `pagemap` or `/sys`.
+- **`/proc` gaps.** Most of `/proc` is read-only (only `/proc/<pid>/oom_score_adj`, `uid_map`, `gid_map`, and `setgroups` are writable), so writes under `/proc/sys` fail. There is no `pagemap` or `/sys`.
 
 ## Networking
 

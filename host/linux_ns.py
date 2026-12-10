@@ -17,18 +17,26 @@ import tempfile
 import threading
 import time
 
-CLONE_NEWNS  = 0x00020000
-CLONE_NEWUTS = 0x04000000
-CLONE_NEWIPC = 0x08000000
-CLONE_NEWNET = 0x40000000
+CLONE_NEWNS   = 0x00020000
+CLONE_NEWUTS  = 0x04000000
+CLONE_NEWIPC  = 0x08000000
+CLONE_NEWUSER = 0x10000000
+CLONE_NEWPID  = 0x20000000
+CLONE_NEWNET  = 0x40000000
 
 NS_FLAGS = {
     "mnt": CLONE_NEWNS,
     "uts": CLONE_NEWUTS,
     "ipc": CLONE_NEWIPC,
+    "user": CLONE_NEWUSER,
+    "pid": CLONE_NEWPID,
+    "pid_for_children": CLONE_NEWPID,
     "net": CLONE_NEWNET,
 }
 NSFS_DEV = 4  # Synthetic device ID for namespace inodes.
+OVERFLOW_ID = 65534  # nobody / nogroup for unmapped IDs in a user namespace.
+MAX_ID_MAP_EXTENTS = 340
+EPERM, EINVAL, ENOMEM = 1, 22, 12
 
 _id_lock = threading.Lock()
 _next_id = 0xF000_0001
@@ -145,6 +153,220 @@ def cleanup_net_namespaces():
         ns.close()
 
 
+class UserNamespace:
+    """User and group ID mapping (user namespace)."""
+
+    def __init__(self, parent=None, owner_uid=0, owner_gid=0):
+        self.id = _alloc_id()
+        self.parent = parent
+        self.owner_uid = owner_uid
+        self.owner_gid = owner_gid
+        self.lock = threading.Lock()
+        if parent is None:
+            self.uid_map = [(0, 0, 0xFFFFFFFF)]
+            self.gid_map = [(0, 0, 0xFFFFFFFF)]
+        else:
+            self.uid_map = None
+            self.gid_map = None
+        self.setgroups = "allow"
+
+    def is_ancestor_of(self, other):
+        cur = other
+        while cur is not None:
+            if cur is self:
+                return True
+            cur = cur.parent
+        return False
+
+    def _to_global(self, local_id, is_gid):
+        if self.parent is None:
+            return local_id
+        with self.lock:
+            entries = self.gid_map if is_gid else self.uid_map
+        if entries is None:
+            return None
+        for inside, outside, length in entries:
+            if inside <= local_id < inside + length:
+                return self.parent._to_global(outside + (local_id - inside), is_gid)
+        return None
+
+    def _from_global(self, global_id, is_gid):
+        if self.parent is None:
+            return global_id
+        parent_id = self.parent._from_global(global_id, is_gid)
+        if parent_id is None:
+            return None
+        with self.lock:
+            entries = self.gid_map if is_gid else self.uid_map
+        if entries is None:
+            return None
+        for inside, outside, length in entries:
+            if outside <= parent_id < outside + length:
+                return inside + (parent_id - outside)
+        return None
+
+    def to_global_uid(self, uid):
+        return self._to_global(uid, False)
+
+    def to_global_gid(self, gid):
+        return self._to_global(gid, True)
+
+    def from_global_uid(self, kuid):
+        return self._from_global(kuid, False)
+
+    def from_global_gid(self, kgid):
+        return self._from_global(kgid, True)
+
+    def view_uid(self, kuid):
+        mapped = self.from_global_uid(kuid)
+        return OVERFLOW_ID if mapped is None else mapped
+
+    def view_gid(self, kgid):
+        mapped = self.from_global_gid(kgid)
+        return OVERFLOW_ID if mapped is None else mapped
+
+    def format_map(self, is_gid=False):
+        with self.lock:
+            entries = self.gid_map if is_gid else self.uid_map
+        if entries is None:
+            return ""
+        return "".join(f"{i:10d} {o:10d} {l:10d}\n" for i, o, l in entries)
+
+    def write_map(self, data, is_gid=False, writer_privileged=False, writer_id=0):
+        try:
+            text = data.decode("ascii")
+        except UnicodeDecodeError:
+            return -EINVAL
+        entries = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) != 3:
+                return -EINVAL
+            try:
+                inside, outside, length = int(parts[0]), int(parts[1]), int(parts[2])
+            except ValueError:
+                return -EINVAL
+            if inside < 0 or outside < 0 or length <= 0:
+                return -EINVAL
+            if inside + length > 0xFFFFFFFF or outside + length > 0xFFFFFFFF:
+                return -EINVAL
+            entries.append((inside, outside, length))
+        if not entries or len(entries) > MAX_ID_MAP_EXTENTS:
+            return -EINVAL
+        # Reject overlapping inside or outside ranges.
+        for idx, (i1, o1, l1) in enumerate(entries):
+            for i2, o2, l2 in entries[idx + 1:]:
+                if i1 < i2 + l2 and i2 < i1 + l1:
+                    return -EINVAL
+                if o1 < o2 + l2 and o2 < o1 + l1:
+                    return -EINVAL
+        with self.lock:
+            current = self.gid_map if is_gid else self.uid_map
+            if current is not None:
+                return -EPERM
+            if is_gid and not writer_privileged and self.setgroups != "deny":
+                return -EPERM
+            if not writer_privileged:
+                if len(entries) != 1 or entries[0][2] != 1 or entries[0][1] != writer_id:
+                    return -EPERM
+            if self.parent is not None:
+                for _, outside, length in entries:
+                    if self.parent._to_global(outside, is_gid) is None:
+                        return -EPERM
+                    if length > 1 and self.parent._to_global(outside + length - 1, is_gid) is None:
+                        return -EPERM
+            if is_gid:
+                self.gid_map = entries
+            else:
+                self.uid_map = entries
+        return len(data)
+
+    def write_setgroups(self, data):
+        try:
+            text = data.decode("ascii").strip()
+        except UnicodeDecodeError:
+            return -EINVAL
+        with self.lock:
+            if text == "deny":
+                if self.gid_map is not None:
+                    return -EPERM
+                self.setgroups = "deny"
+                return len(data)
+            if text == "allow":
+                if self.setgroups == "deny":
+                    return -EPERM
+                return len(data)
+        return -EINVAL
+
+
+class PidNamespace:
+    """Hierarchical PID namespace. Protected by linux_service.records_lock."""
+
+    def __init__(self, parent=None):
+        self.id = _alloc_id()
+        self.parent = parent
+        self.level = 0 if parent is None else parent.level + 1
+        self.next_pid = 1
+        self.dead = False
+        self.init_tgid = 1 if parent is None else None
+        self.global_to_local = {}  # global tid/tgid -> local pid in this ns
+        self.local_to_global = {}  # local pid in this ns -> global tid/tgid
+
+    def is_ancestor_of(self, other):
+        cur = other
+        while cur is not None:
+            if cur is self:
+                return True
+            cur = cur.parent
+        return False
+
+    def register(self, global_id, is_leader=True):
+        """Registers global_id in this namespace and every non-root ancestor.
+        Returns False if any namespace in the chain is dead (init exited)."""
+        chain = []
+        ns = self
+        while ns is not None and ns.parent is not None:
+            if ns.dead:
+                return False
+            chain.append(ns)
+            ns = ns.parent
+        for ns in chain:
+            local_pid = ns.next_pid
+            while local_pid in ns.local_to_global:
+                local_pid += 1
+            ns.next_pid = local_pid + 1
+            ns.global_to_local[global_id] = local_pid
+            ns.local_to_global[local_pid] = global_id
+            if is_leader and local_pid == 1:
+                ns.init_tgid = global_id
+        return True
+
+    def unregister(self, global_id):
+        ns = self
+        while ns is not None and ns.parent is not None:
+            local_pid = ns.global_to_local.pop(global_id, None)
+            if local_pid is not None:
+                ns.local_to_global.pop(local_pid, None)
+            ns = ns.parent
+
+    def to_local(self, global_id):
+        if global_id <= 0:
+            return 0
+        if self.parent is None:
+            return global_id
+        return self.global_to_local.get(global_id, 0)
+
+    def to_global(self, local_id):
+        if local_id <= 0:
+            return None
+        if self.parent is None:
+            return local_id
+        return self.local_to_global.get(local_id)
+
+
 class NsHandle:
     """Open file handle for /proc/<pid>/ns/<kind>, usable with setns(2)."""
 
@@ -174,22 +396,48 @@ class NsHandle:
 class Namespaces:
     """Bundle of namespace references held by a Group (like Linux struct nsproxy)."""
 
-    def __init__(self, mnt=None, net=None, ipc=None, uts=None):
+    def __init__(self, mnt=None, net=None, ipc=None, uts=None, user=None, pid=None, pid_for_children=None):
         self.mnt = mnt
         self.net = net if net is not None else NetNamespace()
         self.ipc = ipc if ipc is not None else IpcNamespace()
         self.uts = uts if uts is not None else UtsNamespace()
+        self.user = user if user is not None else UserNamespace()
+        self.pid = pid if pid is not None else PidNamespace()
+        self.pid_for_children = pid_for_children if pid_for_children is not None else self.pid
 
-    def clone(self, new_mnt=False, new_net=False, new_ipc=False, new_uts=False):
+    def clone(self, new_mnt=False, new_net=False, new_ipc=False, new_uts=False,
+              new_user=False, owner_uid=0, owner_gid=0,
+              new_pid=False, pid_for_children_only=False, for_child=False):
+        if new_pid:
+            child_pid = PidNamespace(parent=self.pid_for_children)
+            if pid_for_children_only:
+                pid_ns, pid_children_ns = self.pid, child_pid
+            else:
+                pid_ns, pid_children_ns = child_pid, child_pid
+        elif for_child:
+            pid_ns = self.pid_for_children
+            pid_children_ns = self.pid_for_children
+        else:
+            pid_ns = self.pid
+            pid_children_ns = self.pid_for_children
         return Namespaces(
             mnt=self.mnt.clone() if (new_mnt and self.mnt is not None) else self.mnt,
             net=NetNamespace(loopback_only=True) if new_net else self.net,
             ipc=IpcNamespace() if new_ipc else self.ipc,
             uts=self.uts.copy() if new_uts else self.uts,
+            user=UserNamespace(parent=self.user, owner_uid=owner_uid, owner_gid=owner_gid) if new_user else self.user,
+            pid=pid_ns,
+            pid_for_children=pid_children_ns,
         )
 
     def with_ns(self, kind, ns):
         """Returns a new Namespaces bundle with `kind` replaced by `ns`."""
-        kwargs = {"mnt": self.mnt, "net": self.net, "ipc": self.ipc, "uts": self.uts}
-        kwargs[kind] = ns
+        kwargs = {
+            "mnt": self.mnt, "net": self.net, "ipc": self.ipc, "uts": self.uts,
+            "user": self.user, "pid": self.pid, "pid_for_children": self.pid_for_children,
+        }
+        if kind in ("pid", "pid_for_children"):
+            kwargs["pid_for_children"] = ns
+        else:
+            kwargs[kind] = ns
         return Namespaces(**kwargs)

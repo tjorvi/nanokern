@@ -905,57 +905,76 @@ class PtsDir:
 PTS_DIR = PtsDir()
 
 
-def handles(parts):
+def _strip_old_root(parts, mounts=None):
+    old = getattr(mounts, "old_root", None) if mounts is not None else None
+    if old and len(parts) > len(old) and tuple(parts[:len(old)]) == old:
+        return parts[len(old):]
+    return parts
+
+
+def handles(parts, mounts=None):
     """Whether path components belong to the virtual PTY device layer."""
-    if parts in (["dev", "ptmx"], ["dev", "tty"], ["dev", "pts"]):
+    rel = _strip_old_root(parts, mounts)
+    if rel in (["dev", "ptmx"], ["dev", "tty"], ["dev", "pts"]):
         return True
-    return len(parts) == 3 and parts[:2] == ["dev", "pts"]
+    return len(rel) == 3 and rel[:2] == ["dev", "pts"]
 
 
-def stat_path(parts, must_dir):
-    if parts == ["dev", "pts"]:
+def stat_path(parts, must_dir, mounts=None):
+    rel = _strip_old_root(parts, mounts)
+    if rel == ["dev", "pts"]:
         return PTS_DIR.stat()
     if must_dir:
         return -ENOTDIR
-    if parts in (["dev", "ptmx"], ["dev", "pts", "ptmx"]):
+    if rel in (["dev", "ptmx"], ["dev", "pts", "ptmx"]):
         return _stat(S_IFCHR | 0o666, 2, os.makedev(TTYAUX_MAJOR, 2))
-    if parts == ["dev", "tty"]:
+    if rel == ["dev", "tty"]:
         return _stat(S_IFCHR | 0o666, 3, os.makedev(TTYAUX_MAJOR, 0))
-    if len(parts) == 3 and parts[:2] == ["dev", "pts"] and parts[2].isdigit():
-        pty = _lookup(int(parts[2]))
+    if len(rel) == 3 and rel[:2] == ["dev", "pts"] and rel[2].isdigit():
+        pty = _lookup(int(rel[2]))
         if pty is not None:
             return _stat(S_IFCHR | 0o620, 100 + pty.number, os.makedev(PTY_MAJOR, pty.number))
     return -ENOENT
 
 
 def open_path(calls, parts, flags, must_dir):
-    if parts == ["dev", "pts"]:
+    rel = _strip_old_root(parts, calls.fs)
+    full_path = "/" + "/".join(parts)
+    if rel == ["dev", "pts"]:
         if flags & linux_files.O_ACCMODE != linux_files.O_RDONLY and not flags & O_PATH:
             return -linux_files.EISDIR
         host = os.open("/var/empty", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        description = Description(host, flags & linux_files.STATUS_FLAGS, "/dev/pts", True, virtual=PTS_DIR)
+        description = Description(host, flags & linux_files.STATUS_FLAGS, full_path, True, virtual=PTS_DIR)
         return calls.files.install(description, bool(flags & O_CLOEXEC))
     if must_dir or flags & O_DIRECTORY:
         return -ENOTDIR
-    if parts in (["dev", "ptmx"], ["dev", "pts", "ptmx"]):
+    if rel in (["dev", "ptmx"], ["dev", "pts", "ptmx"]):
+        if flags & O_PATH:
+            host = os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
+            description = Description(host, flags & linux_files.STATUS_FLAGS, full_path, False)
+            return calls.files.install(description, bool(flags & O_CLOEXEC))
         pty = _allocate(locked=True)
         master = Master(pty)
         host = os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
-        description = Description(host, flags & linux_files.STATUS_FLAGS, "/dev/ptmx", False, anon=master)
+        description = Description(host, flags & linux_files.STATUS_FLAGS, full_path, False, anon=master)
         master.description = description
         with pty.lock:
             pty.masters.add(description)
         return calls.files.install(description, bool(flags & O_CLOEXEC))
-    if parts == ["dev", "tty"]:
+    if rel == ["dev", "tty"]:
+        if flags & O_PATH:
+            host = os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
+            description = Description(host, flags & linux_files.STATUS_FLAGS, full_path, False)
+            return calls.files.install(description, bool(flags & O_CLOEXEC))
         with service.records_lock:
             group = service.groups.get(calls.call.tgid)
             pty = group.ctty if group else None
         if pty is None:
             return -ENXIO
-        description = make_slave_description(pty, flags & linux_files.STATUS_FLAGS, path="/dev/tty")
+        description = make_slave_description(pty, flags & linux_files.STATUS_FLAGS, path=full_path)
         return calls.files.install(description, bool(flags & O_CLOEXEC))
-    if len(parts) == 3 and parts[:2] == ["dev", "pts"] and parts[2].isdigit():
-        pty = _lookup(int(parts[2]))
+    if len(rel) == 3 and rel[:2] == ["dev", "pts"] and rel[2].isdigit():
+        pty = _lookup(int(rel[2]))
         if pty is None:
             return -ENOENT
         with pty.lock:

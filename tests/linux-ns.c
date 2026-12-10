@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sched.h>
@@ -321,6 +323,228 @@ static void test_clone_newuts(void) {
     CHECK(uname(&u) == 0 && strcmp(u.nodename, "nano") == 0);
 }
 
+static int try_write_file(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return -1;
+    ssize_t n = write(fd, text, strlen(text));
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return n == (ssize_t)strlen(text) ? 0 : -1;
+}
+
+static void test_user_ns(void) {
+    struct stat st_parent;
+    CHECK(stat("/proc/self/ns/user", &st_parent) == 0);
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        CHECK(setgid(1000) == 0);
+        CHECK(setuid(1000) == 0);
+        CHECK(getuid() == 1000 && geteuid() == 1000);
+        CHECK(getgid() == 1000 && getegid() == 1000);
+
+        /* Without CAP_SYS_ADMIN, unshare(CLONE_NEWUTS) must fail with EPERM. */
+        errno = 0;
+        CHECK(unshare(CLONE_NEWUTS) == -1 && errno == EPERM);
+
+        /* Unprivileged CLONE_NEWUSER + other namespaces must succeed. */
+        CHECK(unshare(CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNS) == 0);
+        struct stat st_child;
+        CHECK(stat("/proc/self/ns/user", &st_child) == 0);
+        CHECK(st_child.st_ino != st_parent.st_ino);
+
+        /* Before uid_map/gid_map are written, IDs map to overflow (65534). */
+        CHECK(getuid() == 65534 && geteuid() == 65534);
+        CHECK(getgid() == 65534 && getegid() == 65534);
+
+        /* Unprivileged gid_map before writing "deny" to setgroups fails with EPERM. */
+        errno = 0;
+        CHECK(try_write_file("/proc/self/gid_map", "0 1000 1\n") == -1 && errno == EPERM);
+
+        CHECK(try_write_file("/proc/self/setgroups", "deny\n") == 0);
+        CHECK(try_write_file("/proc/self/uid_map", "0 1000 1\n") == 0);
+        CHECK(try_write_file("/proc/self/gid_map", "0 1000 1\n") == 0);
+
+        CHECK(getuid() == 0 && geteuid() == 0);
+        CHECK(getgid() == 0 && getegid() == 0);
+
+        /* Maps are write-once; setgroups is denied. */
+        errno = 0;
+        CHECK(try_write_file("/proc/self/uid_map", "0 1000 1\n") == -1 && errno == EPERM);
+        errno = 0;
+        CHECK(setgroups(0, NULL) == -1 && errno == EPERM);
+
+        /* Capabilities inside the new userns allow sethostname and mount. */
+        CHECK(sethostname("userns-host", 11) == 0);
+        struct utsname u;
+        CHECK(uname(&u) == 0 && strcmp(u.nodename, "userns-host") == 0);
+        CHECK(mkdir("/tmp/userns-mnt", 0755) == 0 || errno == EEXIST);
+        CHECK(mount("tmpfs", "/tmp/userns-mnt", "tmpfs", 0, "size=1M") == 0);
+        write_file("/tmp/userns-mnt/ok", "yes");
+        _exit(0);
+    }
+
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    /* Host UTS and mount namespaces unaffected. */
+    struct utsname u;
+    CHECK(uname(&u) == 0 && strcmp(u.nodename, "nano") == 0);
+    CHECK(access("/tmp/userns-mnt/ok", F_OK) == -1 && errno == ENOENT);
+}
+
+static void test_pid_ns(void) {
+    pid_t outer_pid = getpid();
+    CHECK(outer_pid >= 1);
+
+    /* 1. unshare(CLONE_NEWPID): caller keeps PID, first child becomes PID 1. */
+    pid_t holder = fork();
+    CHECK(holder >= 0);
+    if (holder == 0) {
+        pid_t my_pid = getpid();
+        CHECK(my_pid > 1);
+        struct stat st_pid, st_children;
+        CHECK(unshare(CLONE_NEWPID) == 0);
+        CHECK(getpid() == my_pid);
+        CHECK(stat("/proc/self/ns/pid", &st_pid) == 0);
+        CHECK(stat("/proc/self/ns/pid_for_children", &st_children) == 0);
+        CHECK(st_pid.st_ino != st_children.st_ino);
+
+        pid_t init_child = fork();
+        CHECK(init_child > 0 || init_child == 0);
+        if (init_child == 0) {
+            CHECK(getpid() == 1);
+            CHECK(getppid() == 0);
+            CHECK((pid_t)syscall(SYS_gettid) == 1);
+
+            char self_link[32];
+            ssize_t n = readlink("/proc/self", self_link, sizeof(self_link) - 1);
+            CHECK(n > 0);
+            self_link[n] = '\0';
+            CHECK(strcmp(self_link, "1") == 0);
+
+            /* /proc must only list PID 1 inside this PID namespace. */
+            DIR *d = opendir("/proc");
+            CHECK(d != NULL);
+            int saw_one = 0, saw_other = 0;
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (ent->d_name[0] >= '0' && ent->d_name[0] <= '9') {
+                    if (strcmp(ent->d_name, "1") == 0) saw_one = 1;
+                    else saw_other = 1;
+                }
+            }
+            closedir(d);
+            CHECK(saw_one && !saw_other);
+
+            /* Fork PID 2, which forks an orphan (PID 3) and exits; PID 1 reaps PID 3. */
+            int sync_pipe[2];
+            CHECK(pipe(sync_pipe) == 0);
+            pid_t c2 = fork();
+            CHECK(c2 >= 0);
+            if (c2 == 0) {
+                CHECK(getpid() == 2);
+                CHECK(getppid() == 1);
+                pid_t c3 = fork();
+                CHECK(c3 >= 0);
+                if (c3 == 0) {
+                    close(sync_pipe[0]);
+                    CHECK(getpid() == 3);
+                    /* Wait until parent (PID 2) exits and we are reparented to PID 1. */
+                    while (getppid() != 1) {
+                        usleep(5000);
+                    }
+                    CHECK(write(sync_pipe[1], "R", 1) == 1);
+                    close(sync_pipe[1]);
+                    _exit(33);
+                }
+                close(sync_pipe[0]);
+                close(sync_pipe[1]);
+                _exit(22);
+            }
+            close(sync_pipe[1]);
+            int st2 = 0;
+            CHECK(waitpid(c2, &st2, 0) == 2 && WIFEXITED(st2) && WEXITSTATUS(st2) == 22);
+            char ch = 0;
+            CHECK(read(sync_pipe[0], &ch, 1) == 1 && ch == 'R');
+            close(sync_pipe[0]);
+            int st3 = 0;
+            CHECK(waitpid(3, &st3, 0) == 3 && WIFEXITED(st3) && WEXITSTATUS(st3) == 33);
+            _exit(0);
+        }
+
+        int status = 0;
+        CHECK(waitpid(init_child, &status, 0) == init_child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+        /* After PID 1 of the child pidns exited, forking into it must fail with ENOMEM. */
+        errno = 0;
+        CHECK(fork() == -1 && errno == ENOMEM);
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(holder, &status, 0) == holder && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* 2. clone(CLONE_NEWPID): exiting PID 1 must SIGKILL surviving children. */
+    int alive_pipe[2];
+    CHECK(pipe(alive_pipe) == 0);
+    pid_t ns_init = (pid_t)syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, NULL, NULL, NULL);
+    CHECK(ns_init >= 0);
+    if (ns_init == 0) {
+        close(alive_pipe[0]);
+        CHECK(getpid() == 1);
+        pid_t sleeper = fork();
+        CHECK(sleeper >= 0);
+        if (sleeper == 0) {
+            /* Hold alive_pipe[1] open and sleep indefinitely. */
+            CHECK(write(alive_pipe[1], "S", 1) == 1);
+            for (;;) {
+                pause();
+            }
+        }
+        close(alive_pipe[1]);
+        /* Wait briefly until sleeper has started, then exit as PID 1. */
+        usleep(20000);
+        _exit(0);
+    }
+    close(alive_pipe[1]);
+    char started = 0;
+    CHECK(read(alive_pipe[0], &started, 1) == 1 && started == 'S');
+    CHECK(waitpid(ns_init, &status, 0) == ns_init && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    /* Sleeper must have been killed by SIGKILL, closing alive_pipe[1] -> EOF. */
+    char eof_buf = 0;
+    CHECK(read(alive_pipe[0], &eof_buf, 1) == 0);
+    close(alive_pipe[0]);
+
+    /* 3. Unprivileged combined CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWUTS (Nix sandbox pattern). */
+    pid_t unpriv = fork();
+    CHECK(unpriv >= 0);
+    if (unpriv == 0) {
+        CHECK(setgid(1000) == 0);
+        CHECK(setuid(1000) == 0);
+        pid_t box = (pid_t)syscall(SYS_clone,
+            CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWNS | SIGCHLD,
+            0, NULL, NULL, NULL);
+        CHECK(box >= 0);
+        if (box == 0) {
+            CHECK(getpid() == 1);
+            CHECK(getppid() == 0);
+            CHECK(try_write_file("/proc/self/setgroups", "deny\n") == 0);
+            CHECK(try_write_file("/proc/self/uid_map", "0 1000 1\n") == 0);
+            CHECK(try_write_file("/proc/self/gid_map", "0 1000 1\n") == 0);
+            CHECK(getuid() == 0 && getgid() == 0);
+            CHECK(sethostname("sandbox", 7) == 0);
+            struct utsname u;
+            CHECK(uname(&u) == 0 && strcmp(u.nodename, "sandbox") == 0);
+            _exit(0);
+        }
+        int bst = 0;
+        CHECK(waitpid(box, &bst, 0) == box && WIFEXITED(bst) && WEXITSTATUS(bst) == 0);
+        _exit(0);
+    }
+    CHECK(waitpid(unpriv, &status, 0) == unpriv && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void) {
     test_uts_and_setns();
     test_ipc_ns();
@@ -328,6 +552,8 @@ int main(void) {
     test_mnt_ns_and_ops();
     test_chroot_and_pivot_root();
     test_clone_newuts();
+    test_user_ns();
+    test_pid_ns();
     puts("namespace checks passed");
     return 0;
 }

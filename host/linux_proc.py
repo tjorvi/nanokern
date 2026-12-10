@@ -120,24 +120,51 @@ def directory(children):
 
 # Process records, read under the service's locks.
 
+def _caller_group():
+    call = getattr(caller, "call", None)
+    if call is not None and service is not None:
+        with service.records_lock:
+            return service.groups.get(call.tgid)
+    return None
+
+
+def _caller_pidns():
+    group = _caller_group()
+    return group.ns.pid if (group is not None and group.ns is not None) else None
+
+
 def caller_ids():
     call = getattr(caller, "call", None)
-    return (call.tgid, call.tid) if call else (0, 0)
+    if not call:
+        return (0, 0)
+    with service.records_lock:
+        group = service.groups.get(call.tgid)
+        if group is not None and group.ns is not None:
+            pns = group.ns.pid
+            return pns.to_local(call.tgid), pns.to_local(call.tid)
+    return (call.tgid, call.tid)
 
 
 def process(pid):
-    """(group, thread ID) for a live PID, thread ID, or zombie child, or None."""
+    """(group, global thread ID) for a live PID, thread ID, or zombie child
+    visible in the caller's PID namespace, or None."""
     with service.records_lock:
-        group = service.groups.get(pid)
+        call = getattr(caller, "call", None)
+        caller_group = service.groups.get(call.tgid) if call else None
+        pns = caller_group.ns.pid if (caller_group and caller_group.ns) else None
+        global_pid = pns.to_global(pid) if pns is not None else pid
+        if global_pid is None:
+            return None
+        group = service.groups.get(global_pid)
         if group is not None:
-            return group, pid
-        thread = service.threads.get(pid)
+            return group, global_pid
+        thread = service.threads.get(global_pid)
         if thread is not None and thread.group.status is None and thread.group.tgid in service.groups:
-            return thread.group, pid
+            return thread.group, global_pid
         for parent in service.groups.values():
-            child = parent.children.get(pid)
+            child = parent.children.get(global_pid)
             if child is not None and child.status is not None:
-                return child, pid
+                return child, global_pid
     return None
 
 
@@ -305,8 +332,15 @@ def stat_line(group, tid):
     pending, shared, blocked, ignored, caught = signal_sets(group, thread)
     started = (group.start - service.BOOT) // (1_000_000_000 // HZ)
     tty = group.ctty
-    device, foreground = ((136 << 8) | tty.number, tty.foreground) if tty and tty.sid == group.sid else (0, -1)
-    fields = [tid, f"({comm(group, tid)})", state(thread)[0], group.parent, group.pgid, group.sid, device, foreground,
+    pns = _caller_pidns() or group.ns.pid
+    with service.records_lock:
+        local_tid = pns.to_local(tid)
+        local_ppid = pns.to_local(group.parent) if group.parent in service.groups else 0
+        local_pgid = pns.to_local(group.pgid)
+        local_sid = pns.to_local(group.sid)
+        fg = pns.to_local(tty.foreground) if (tty and tty.sid == group.sid and tty.foreground > 0) else -1
+    device, foreground = ((136 << 8) | tty.number, fg) if tty and tty.sid == group.sid else (0, -1)
+    fields = [local_tid, f"({comm(group, tid)})", state(thread)[0], local_ppid, local_pgid, local_sid, device, foreground,
               0x400040, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, len(members(group)), 0, started, used.size,
               used.rss // service.PAGE, group.limits[5][0], 0, 0, 0, 0, 0, pending | shared, blocked,
               ignored, caught, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, service.BRK_BASE, 0, 0, 0, 0, 0]
@@ -327,21 +361,31 @@ def status(group, tid):
     with group.files.lock:
         fds = max(group.files.table, default=0) + 1
         umask = group.files.umask
+    pns = _caller_pidns() or group.ns.pid
+    user = group.ns.user
+    with service.records_lock:
+        local_tgid = pns.to_local(group.tgid)
+        local_tid = pns.to_local(tid)
+        local_ppid = pns.to_local(group.parent) if group.parent in service.groups else 0
+        uids = "\t".join(str(user.view_uid(u)) for u in (group.ruid, group.euid, group.suid, group.fsuid))
+        gids = "\t".join(str(user.view_gid(g)) for g in (group.rgid, group.egid, group.sgid, group.fsgid))
+        supp = " ".join(str(user.view_gid(g)) for g in group.groups)
+        eff, perm, inh = thread.caps if thread is not None else (0, 0, 0)
 
     def kb(n):
         return f"{n // 1024:8d} kB"
     rows = [("Name", comm(group, tid)), ("Umask", f"{umask:04o}"), ("State", f"{letter} ({word})"),
-            ("Tgid", group.tgid), ("Ngid", 0), ("Pid", tid), ("PPid", group.parent), ("TracerPid", 0),
-            ("Uid", "0\t0\t0\t0"), ("Gid", "0\t0\t0\t0"), ("FDSize", max(64, (fds + 63) // 64 * 64)),
-            ("Groups", ""), ("VmPeak", kb(used.size)), ("VmSize", kb(used.size)), ("VmLck", kb(0)),
+            ("Tgid", local_tgid), ("Ngid", 0), ("Pid", local_tid), ("PPid", local_ppid), ("TracerPid", 0),
+            ("Uid", uids), ("Gid", gids), ("FDSize", max(64, (fds + 63) // 64 * 64)),
+            ("Groups", supp), ("VmPeak", kb(used.size)), ("VmSize", kb(used.size)), ("VmLck", kb(0)),
             ("VmPin", kb(0)), ("VmHWM", kb(used.rss)), ("VmRSS", kb(used.rss)), ("RssAnon", kb(used.anon)),
             ("RssFile", kb(used.rss - used.anon)), ("RssShmem", kb(0)), ("VmData", kb(used.data)),
             ("VmStk", kb(used.stack)), ("VmExe", kb(used.text)), ("VmLib", kb(0)), ("VmPTE", kb(0)),
             ("VmSwap", kb(0)), ("Threads", len(members(group))),
             ("SigQ", f"0/{group.limits[11][0]}"), ("SigPnd", f"{pending:016x}"), ("ShdPnd", f"{shared:016x}"),
             ("SigBlk", f"{blocked:016x}"), ("SigIgn", f"{ignored:016x}"), ("SigCgt", f"{caught:016x}"),
-            ("CapInh", "0" * 16), ("CapPrm", "000001ffffffffff"), ("CapEff", "000001ffffffffff"),
-            ("CapBnd", "000001ffffffffff"), ("CapAmb", "0" * 16),
+            ("CapInh", f"{inh:016x}"), ("CapPrm", f"{perm:016x}"), ("CapEff", f"{eff:016x}"),
+            ("CapBnd", f"{service.ALL_CAPS:016x}"), ("CapAmb", "0" * 16),
             ("NoNewPrivs", int(bool(thread and thread.no_new_privs))), ("Seccomp", 0),
             ("Cpus_allowed", 1), ("Cpus_allowed_list", 0), ("Mems_allowed", 1), ("Mems_allowed_list", 0),
             ("voluntary_ctxt_switches", 0), ("nonvoluntary_ctxt_switches", 0)]
@@ -497,6 +541,52 @@ def oom_score_adj_node(group):
     )
 
 
+def id_map_node(group, is_gid=False):
+    def write_map(data):
+        target_user = group.ns.user
+        parent_user = target_user.parent
+        if parent_user is None:
+            return -1  # EPERM: cannot remap root user namespace.
+        call = getattr(caller, "call", None)
+        if call is None:
+            return -1
+        with service.records_lock:
+            writer_thread = service.threads.get(call.tid)
+            if writer_thread is None:
+                return -1
+            writer_group = writer_thread.group
+            cap = service.CAP_SETGID if is_gid else service.CAP_SETUID
+            # Privileged if writer holds CAP_SETUID/CAP_SETGID in parent_user
+            # (or an ancestor of parent_user), or is global root.
+            writer_priv = (
+                writer_group.euid == 0 or (
+                    writer_group.ns.user.is_ancestor_of(parent_user)
+                    and service.has_cap(writer_thread, cap)
+                )
+            )
+            writer_id = (parent_user.from_global_gid(writer_group.egid) if is_gid
+                         else parent_user.from_global_uid(writer_group.euid))
+        if writer_id is None and not writer_priv:
+            return -1
+        return target_user.write_map(
+            data, is_gid=is_gid, writer_privileged=writer_priv,
+            writer_id=writer_id if writer_id is not None else 0,
+        )
+    return lambda parts: Node(
+        parts, WRITABLE_FILE,
+        content=lambda: group.ns.user.format_map(is_gid=is_gid).encode(),
+        writer=write_map,
+    )
+
+
+def setgroups_node(group):
+    return lambda parts: Node(
+        parts, WRITABLE_FILE,
+        content=lambda: (group.ns.user.setgroups + "\n").encode(),
+        writer=lambda data: group.ns.user.write_setgroups(data),
+    )
+
+
 def ns_link(group, kind):
     def make(parts):
         ns_obj = getattr(group.ns, kind, None) if group.ns is not None else None
@@ -548,11 +638,15 @@ def format_mountinfo(group):
 def thread_files(group, tid):
     """A process's or thread's own directory."""
     def children():
+        pns = _caller_pidns() or group.ns.pid
         return {
             "cmdline": strings(group.argv), "environ": strings(group.envp),
             "auxv": lambda parts: Node(parts, FILE, content=lambda: group.auxv),
             "oom_score": text(lambda: "0\n"),
             "oom_score_adj": oom_score_adj_node(group),
+            "uid_map": id_map_node(group, is_gid=False),
+            "gid_map": id_map_node(group, is_gid=True),
+            "setgroups": setgroups_node(group),
             "comm": text(lambda: comm(group, tid) + "\n"), "stat": text(lambda: stat_line(group, tid)),
             "statm": text(lambda: statm(group)), "status": text(lambda: status(group, tid)),
             "limits": text(lambda: limits(group)), "maps": text(lambda: Memory(group).maps()),
@@ -561,14 +655,15 @@ def thread_files(group, tid):
             "cgroup": text(lambda: "0::/\n"),
             "exe": link(group.exe), "cwd": link(group.files.cwd), "root": link(group.files.chroot_path()),
             "ns": lambda parts: Node(parts, DIR, children=lambda: {
-                kind: ns_link(group, kind) for kind in ("mnt", "uts", "ipc", "net")}),
+                kind: ns_link(group, kind)
+                for kind in ("mnt", "uts", "ipc", "net", "user", "pid", "pid_for_children")}),
             "fd": lambda parts: Node(parts, DIR, children=lambda: {
                 str(fd): fd_link(group, fd) for fd in sorted(descriptors(group))}),
             "fdinfo": lambda parts: Node(parts, DIR, children=lambda: {
                 str(fd): fdinfo(group, fd) for fd in sorted(descriptors(group))}),
             "task": lambda parts: Node(parts, DIR, children=lambda: {
-                str(t): lambda p, t=t: Node(p, DIR, children=thread_files(group, t))
-                for t, _ in members(group)}),
+                str(pns.to_local(t)): lambda p, t=t: Node(p, DIR, children=thread_files(group, t))
+                for t, _ in members(group) if pns.to_local(t) > 0}),
         }
     return children
 
@@ -758,12 +853,18 @@ def _uts_field(field, default):
 def top():
     me, thread = caller_ids()
     with service.records_lock:
-        pids = set(service.groups)
+        call = getattr(caller, "call", None)
+        caller_group = service.groups.get(call.tgid) if call else None
+        pns = caller_group.ns.pid if (caller_group and caller_group.ns) else None
+        raw_pids = set(service.groups)
         for parent in service.groups.values():
             for pid, child in parent.children.items():
                 if child.status is not None:
-                    pids.add(pid)
-        pids = sorted(pids)
+                    raw_pids.add(pid)
+        if pns is not None:
+            pids = sorted(lp for gp in raw_pids if (lp := pns.to_local(gp)) > 0)
+        else:
+            pids = sorted(raw_pids)
     children = {str(pid): pid_dir(pid) for pid in pids}
     children.update({
         "self": link(str(me)), "thread-self": link(f"{me}/task/{thread}"),
@@ -780,9 +881,12 @@ def top():
                 "osrelease": text(lambda: RELEASE + "\n"),
                 "ostype": text(lambda: "Linux\n"), "version": text(lambda: VERSION + "\n"),
                 "pid_max": text(lambda: "32768\n"),
+                "overflowuid": text(lambda: f"{linux_ns.OVERFLOW_ID}\n"),
+                "overflowgid": text(lambda: f"{linux_ns.OVERFLOW_ID}\n"),
                 "random": directory({"boot_id": text(lambda: BOOT_ID + "\n"),
                                      "uuid": text(lambda: str(uuid.uuid4()) + "\n")}),
             }),
+            "user": directory({"max_user_namespaces": text(lambda: "65536\n")}),
             "net": directory({"core": directory({"somaxconn": text(lambda: "4096\n")})}),
             "vm": directory({"overcommit_memory": text(lambda: "1\n")}),
         }),

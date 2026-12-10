@@ -340,6 +340,11 @@ class Netlink:
                         body += self._nla(RTA_DST, address) + self._nla(RTA_OIF, struct.pack("<I", index))
                         replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
             replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
+        elif kind in (RTM_NEWLINK, RTM_NEWADDR):
+            # Bringing up / configuring loopback in a new network namespace
+            # succeeds as a no-op since lo is already up with 127.0.0.1 and ::1.
+            replies.append(self._msg(NLMSG_ERROR, 0, seq, reply_pid,
+                                     struct.pack("<i", 0) + data[:NLMSGHDR.size]))
         else:
             replies.append(self._msg(NLMSG_ERROR, 0, seq, reply_pid,
                                      struct.pack("<i", -EOPNOTSUPP) + data[:NLMSGHDR.size]))
@@ -1460,7 +1465,13 @@ def getsockopt(calls, fd, level, option, address, length_address):
             elif key == (SOL_SOCKET, SO_PEERCRED):
                 if net.domain != AF_UNIX:
                     return -ENOPROTOOPT
-                value = UCRED.pack(*(net.peercred or (0, 0xFFFFFFFF, 0xFFFFFFFF)))
+                if net.peercred is not None and calls.ns is not None:
+                    ppid, puid, pgid = net.peercred
+                    value = UCRED.pack(calls.ns.pid.to_local(ppid),
+                                       calls.ns.user.view_uid(puid),
+                                       calls.ns.user.view_gid(pgid))
+                else:
+                    value = UCRED.pack(*(net.peercred or (0, 0xFFFFFFFF, 0xFFFFFFFF)))
             elif key in KEPT_OPTIONS or (isinstance(description.anon, SeqPacket) and key in HOST_OPTIONS):
                 value = struct.pack("<i", net.kept.get(key, 0))
             elif key in HOST_OPTIONS:
@@ -1549,8 +1560,8 @@ def recvmmsg(calls, fd, msgvec, vlen, flags, timeout_addr):
     return received
 
 
-SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFADDR = 0x8912, 0x8913, 0x8915
-SIOCGIFNETMASK, SIOCGIFMTU, SIOCGIFINDEX = 0x891B, 0x8921, 0x8933
+SIOCGIFCONF, SIOCGIFFLAGS, SIOCSIFFLAGS, SIOCGIFADDR, SIOCSIFADDR = 0x8912, 0x8913, 0x8914, 0x8915, 0x8916
+SIOCGIFNETMASK, SIOCSIFNETMASK, SIOCGIFMTU, SIOCSIFMTU, SIOCGIFINDEX = 0x891B, 0x891C, 0x8921, 0x8922, 0x8933
 IFF_BROADCAST, IFF_MULTICAST = 0x2, 0x1000
 IFREQ_SIZE = 40
 
@@ -1587,6 +1598,13 @@ def socket_ioctl(calls, description, request, argument):
         if payload and not linux_files.memory.write(calls.root, ifc_buf, payload):
             return -EFAULT
         return 0 if linux_files.memory.write(calls.root, argument, struct.pack("<i", len(payload))) else -EFAULT
+    if request in (SIOCSIFFLAGS, SIOCSIFADDR, SIOCSIFNETMASK, SIOCSIFMTU):
+        raw = linux_files.memory.read(calls.root, argument, IFREQ_SIZE)
+        if raw is None:
+            return -EFAULT
+        name = raw[:16].split(b"\0", 1)[0]
+        match = next((iface for iface in _all_interfaces(loopback_only=loopback_only) if iface[1] == name), None)
+        return 0 if match is not None else -linux_files.ENODEV
     if request in (SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFMTU, SIOCGIFINDEX):
         raw = linux_files.memory.read(calls.root, argument, IFREQ_SIZE)
         if raw is None:

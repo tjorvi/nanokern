@@ -875,6 +875,15 @@ class ReadOnlyFS(FS):
     def statfs(self, parts):
         return self.fs.statfs(parts)
 
+    def mkdir(self, parts, mode):
+        return -EEXIST if self.lstat(parts) is not None else -EROFS
+
+    def symlink(self, target, parts):
+        return -EEXIST if self.lstat(parts) is not None else -EROFS
+
+    def mknod(self, parts, kind, mode):
+        return -EEXIST if self.lstat(parts) is not None else -EROFS
+
     def unix_path(self, parts, binding=False):
         if binding:
             return -EROFS
@@ -1631,12 +1640,16 @@ class MountTable:
         self._owns_registry = (registry is None) if owns_registry is None else owns_registry
         self.mounts = {}  # tuple[str, ...] -> FS
         self._under = {}  # tuple[str, ...] -> underlying FS directly beneath this mountpoint
+        self.old_root = None
+        self._stacked_old_root = False
 
     def clone(self):
         """Returns an independent MountTable sharing the same storage backends."""
         copy = MountTable(registry=self.registry, owns_registry=False)
         copy.mounts = dict(self.mounts)
         copy._under = dict(self._under)
+        copy.old_root = self.old_root
+        copy._stacked_old_root = self._stacked_old_root
         return copy
 
     def close(self):
@@ -1708,7 +1721,12 @@ class MountTable:
         """Unmounts `target`. Returns 0 or negative Linux errno."""
         mp = normalize_target(target) if isinstance(target, str) else tuple(target)
         if mp == ():
+            if detach and self._stacked_old_root:
+                self._stacked_old_root = False
+                return 0
             return -EBUSY
+        if self.old_root == mp:
+            self.old_root = None
         children = [other for other in self.mounts if len(other) > len(mp) and other[:len(mp)] == mp]
         if mp not in self.mounts:
             if detach and children:
@@ -1801,6 +1819,20 @@ class MountTable:
         old_under = dict(self._under)
         new_mounts = {}
         new_under = {}
+        if put_old_rel == ():
+            # pivot_root(".", ".") stacks the new root over the old root;
+            # a subsequent umount2(".", MNT_DETACH) drops the stacked old root.
+            for mp, fs in old_mounts.items():
+                if len(mp) >= len(new_mp) and mp[:len(new_mp)] == new_mp:
+                    dst = mp[len(new_mp):]
+                    new_mounts[dst] = fs
+                    if mp in old_under:
+                        new_under[dst] = old_under[mp]
+            self.mounts = new_mounts
+            self._under = new_under
+            self.old_root = None
+            self._stacked_old_root = True
+            return 0
         for mp, fs in old_mounts.items():
             if len(mp) >= len(new_mp) and mp[:len(new_mp)] == new_mp:
                 dst = mp[len(new_mp):]
@@ -1811,6 +1843,8 @@ class MountTable:
                 new_under[dst] = old_under[mp]
         self.mounts = new_mounts
         self._under = new_under
+        self.old_root = put_old_rel
+        self._stacked_old_root = False
         return 0
 
     def apply_spec(self, spec):
