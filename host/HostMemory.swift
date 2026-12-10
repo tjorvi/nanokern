@@ -51,6 +51,7 @@ final class HostMemory {
     private var freeRuns: [(first: Int, count: Int)] = []
     private var freeRunPages = 0
     private var owners: [UInt64: [UInt64: Int]] = [:]  // pid -> VA page -> window page
+    private var dead: Set<UInt64> = []                 // pids whose address space has been released on exit
 
     init() {
         descriptor = nano_shared_memory(hostMemorySize)
@@ -158,6 +159,7 @@ final class HostMemory {
     // Exec drops every page the process had before its loads fill the new
     // space; nothing runs in the guest between here and the kernel applying it.
     func translate(_ pid: UInt64, _ ops: [ServiceOp]) -> [KernelOp]? {
+        if dead.contains(pid) { return [] }
         let needed = ops.filter { $0.kind == MemoryOp.map.rawValue || $0.kind == MemoryOp.load.rawValue }
             .reduce(0) { $0 + Int($1.pages) }
         guard needed <= availablePages else { return nil }
@@ -177,7 +179,7 @@ final class HostMemory {
                 result.append(KernelOp(kind: MemoryOp.map.rawValue, flags: op.flags, address: op.address,
                                        pages: op.pages, physical: op.physical))
             case .exec:
-                release(pid)
+                dropAll(pid)
                 result.append(KernelOp(kind: op.kind, flags: 0, address: op.address, pages: op.pages, physical: 0))
             case .map, .load:
                 drop(pid, first, op.pages)
@@ -230,7 +232,12 @@ final class HostMemory {
         return physical(run.first)
     }
 
-    func release(_ pid: UInt64) {
+    private func dropAll(_ pid: UInt64) {
         if let owned = owners.removeValue(forKey: pid) { for page in owned.values { free(page) } }
+    }
+
+    func release(_ pid: UInt64) {
+        dead.insert(pid)
+        dropAll(pid)
     }
 }

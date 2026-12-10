@@ -713,12 +713,229 @@ def pidfd_getfd(calls, pidfd, targetfd, flags):
     return calls.files.install(target_desc, True)
 
 
+MQ_ATTR = struct.Struct("<4q32x")
+EMSGSIZE, ETIMEDOUT = 90, 110
+mqueues_lock = threading.Lock()
+mqueues = {}  # name -> PosixMQueue
+
+
+class PosixMQueue:
+    def __init__(self, maxmsg, msgsize):
+        self.lock = threading.Lock()
+        self.maxmsg = maxmsg
+        self.msgsize = msgsize
+        self.messages = []  # [(prio, seq, bytes)]
+        self.seq = 0
+        self.watchers = set()  # open MQueueFd descriptions
+
+    def notify_all(self):
+        with self.lock:
+            targets = list(self.watchers)
+        for d in targets:
+            d.rearm()
+
+
+class MQueueFd(Anon):
+    kind = "[mqueue]"
+
+    def __init__(self, queue, accmode):
+        super().__init__()
+        self.queue = queue
+        self.accmode = accmode
+
+    def attach(self, description):
+        self.description = description
+        with self.queue.lock:
+            self.queue.watchers.add(description)
+
+    def close(self):
+        with self.queue.lock:
+            self.queue.watchers.discard(self.description)
+
+    def ready(self):
+        with self.queue.lock:
+            n = len(self.queue.messages)
+            cap = self.queue.maxmsg
+        return (EPOLLIN if n > 0 else 0) | (EPOLLOUT if n < cap else 0)
+
+
+def _mq_name(root, addr):
+    raw = linux_files.memory.string(root, addr, 256)
+    if raw is None:
+        return -EFAULT
+    if isinstance(raw, int):
+        return raw
+    name = raw.decode("utf-8", errors="surrogateescape")
+    if name.startswith("/"):
+        name = name[1:]
+    if not name or "/" in name or name in (".", ".."):
+        return -EINVAL
+    return name
+
+
+def mq_open(calls, name_addr, oflag, mode, attr_addr):
+    name = _mq_name(calls.root, name_addr)
+    if isinstance(name, int):
+        return name
+    oflag &= 0xFFFFFFFF
+    accmode = oflag & linux_files.O_ACCMODE
+    if accmode not in (linux_files.O_RDONLY, linux_files.O_WRONLY, linux_files.O_RDWR):
+        return -EINVAL
+    maxmsg, msgsize = 10, 8192
+    if (oflag & linux_files.O_CREAT) and attr_addr:
+        raw = linux_files.memory.read(calls.root, attr_addr, MQ_ATTR.size)
+        if raw is None:
+            return -EFAULT
+        _, maxmsg, msgsize, _ = MQ_ATTR.unpack(raw)
+        if maxmsg <= 0 or msgsize <= 0 or maxmsg > 65536 or msgsize > (1 << 20):
+            return -EINVAL
+    with mqueues_lock:
+        q = mqueues.get(name)
+        if q is not None:
+            if (oflag & linux_files.O_CREAT) and (oflag & linux_files.O_EXCL):
+                return -EEXIST
+        else:
+            if not (oflag & linux_files.O_CREAT):
+                return -ENOENT
+            q = PosixMQueue(maxmsg, msgsize)
+            mqueues[name] = q
+    anon = MQueueFd(q, accmode)
+    host = os.open("/dev/null", os.O_RDONLY)
+    desc = Description(host, accmode | (O_NONBLOCK if oflag & O_NONBLOCK else 0), None, False, anon=anon)
+    anon.attach(desc)
+    fd = calls.files.install(desc, True)
+    if fd < 0:
+        desc.put()
+    return fd
+
+
+def mq_unlink(calls, name_addr):
+    name = _mq_name(calls.root, name_addr)
+    if isinstance(name, int):
+        return name
+    with mqueues_lock:
+        if name not in mqueues:
+            return -ENOENT
+        del mqueues[name]
+    return 0
+
+
+def _mq_wait(calls, description, condition, deadline):
+    while not condition():
+        remaining = None if deadline is None else max(0.0, (deadline - time.monotonic()) * 1000)
+        if remaining == 0:
+            return -ETIMEDOUT
+        if linux_files.block(calls.call, select.poll(), remaining, [description], condition) is None:
+            return -ERESTARTSYS
+    return 0
+
+
+def mq_timedsend(calls, mqdes, msg_ptr, msg_len, msg_prio, timeout_addr):
+    if msg_prio > 32767:
+        return -EINVAL
+    deadline = None
+    if timeout_addr:
+        raw_ts = linux_files.memory.read(calls.root, timeout_addr, 16)
+        if raw_ts is None:
+            return -EFAULT
+        sec, nsec = struct.unpack("<qq", raw_ts)
+        if sec < 0 or not (0 <= nsec < 1_000_000_000):
+            return -EINVAL
+        deadline = time.monotonic() + max(0.0, (sec + nsec / 1e9) - time.time())
+    with linux_files.described(calls.files, mqdes) as desc:
+        if desc is None or not isinstance(desc.anon, MQueueFd):
+            return -EBADF
+        if desc.anon.accmode == linux_files.O_RDONLY:
+            return -EBADF
+        q = desc.anon.queue
+        if msg_len > q.msgsize:
+            return -EMSGSIZE
+        data = linux_files.memory.read(calls.root, msg_ptr, msg_len) if msg_len else b""
+        if data is None:
+            return -EFAULT
+        while True:
+            with q.lock:
+                if len(q.messages) < q.maxmsg:
+                    q.seq += 1
+                    q.messages.append((msg_prio, q.seq, data))
+                    q.messages.sort(key=lambda m: (-m[0], m[1]))
+                    break
+            if desc.flags & O_NONBLOCK:
+                return -EAGAIN
+            err = _mq_wait(calls, desc, lambda: len(q.messages) < q.maxmsg, deadline)
+            if err:
+                return err
+        q.notify_all()
+        return 0
+
+
+def mq_timedreceive(calls, mqdes, msg_ptr, msg_len, prio_addr, timeout_addr):
+    deadline = None
+    if timeout_addr:
+        raw_ts = linux_files.memory.read(calls.root, timeout_addr, 16)
+        if raw_ts is None:
+            return -EFAULT
+        sec, nsec = struct.unpack("<qq", raw_ts)
+        if sec < 0 or not (0 <= nsec < 1_000_000_000):
+            return -EINVAL
+        deadline = time.monotonic() + max(0.0, (sec + nsec / 1e9) - time.time())
+    with linux_files.described(calls.files, mqdes) as desc:
+        if desc is None or not isinstance(desc.anon, MQueueFd):
+            return -EBADF
+        if desc.anon.accmode == linux_files.O_WRONLY:
+            return -EBADF
+        q = desc.anon.queue
+        if msg_len < q.msgsize:
+            return -EMSGSIZE
+        while True:
+            with q.lock:
+                if q.messages:
+                    prio, _, data = q.messages.pop(0)
+                    break
+            if desc.flags & O_NONBLOCK:
+                return -EAGAIN
+            err = _mq_wait(calls, desc, lambda: bool(q.messages), deadline)
+            if err:
+                return err
+        if data and not linux_files.memory.write(calls.root, msg_ptr, data):
+            with q.lock:
+                q.messages.insert(0, (prio, 0, data))
+            return -EFAULT
+        if prio_addr and not linux_files.memory.write(calls.root, prio_addr, struct.pack("<I", prio)):
+            return -EFAULT
+        q.notify_all()
+        return len(data)
+
+
+def mq_getsetattr(calls, mqdes, newattr_addr, oldattr_addr):
+    new_flags = None
+    if newattr_addr:
+        raw = linux_files.memory.read(calls.root, newattr_addr, MQ_ATTR.size)
+        if raw is None:
+            return -EFAULT
+        new_flags = MQ_ATTR.unpack(raw)[0]
+    with linux_files.described(calls.files, mqdes) as desc:
+        if desc is None or not isinstance(desc.anon, MQueueFd):
+            return -EBADF
+        q = desc.anon.queue
+        with q.lock:
+            cur_flags = O_NONBLOCK if (desc.flags & O_NONBLOCK) else 0
+            old_data = MQ_ATTR.pack(cur_flags, q.maxmsg, q.msgsize, len(q.messages))
+            if new_flags is not None:
+                desc.flags = (desc.flags & ~O_NONBLOCK) | (O_NONBLOCK if (new_flags & O_NONBLOCK) else 0)
+    if oldattr_addr and not linux_files.memory.write(calls.root, oldattr_addr, old_data):
+        return -EFAULT
+    return 0
+
+
 # Syscall number -> (function, argument count). epoll_pwait and epoll_pwait2
 # take a signal mask in their fifth argument, which the service applies.
 SYSCALLS = {
     19: (eventfd2, 2), 20: (epoll_create1, 1), 21: (epoll_ctl, 4),
     22: (epoll_pwait, 4), 74: (signalfd4, 4), 85: (timerfd_create, 2),
-    86: (timerfd_settime, 4), 87: (timerfd_gettime, 2), 424: (pidfd_send_signal, 4),
+    86: (timerfd_settime, 4), 87: (timerfd_gettime, 2), 180: (mq_open, 4),
+    181: (mq_unlink, 1), 182: (mq_timedsend, 5), 183: (mq_timedreceive, 5),
+    185: (mq_getsetattr, 3), 424: (pidfd_send_signal, 4),
     434: (pidfd_open, 2), 438: (pidfd_getfd, 3), 441: (epoll_pwait2, 4),
 }
 

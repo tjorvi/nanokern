@@ -37,6 +37,9 @@ IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IPPROTO_IPV6 = 0, 6, 17, 41
 NETLINK_ROUTE = 0
 NLMSG_ERROR, NLMSG_DONE, NLM_F_MULTI = 2, 3, 2
 RTM_NEWLINK, RTM_GETLINK, RTM_NEWADDR, RTM_GETADDR = 16, 18, 20, 22
+RTM_NEWROUTE, RTM_GETROUTE = 24, 26
+RTA_DST, RTA_OIF, RTA_PREFSRC = 1, 4, 7
+RT_TABLE_MAIN, RTPROT_KERNEL, RTN_UNICAST = 254, 2, 1
 IFLA_IFNAME, IFLA_MTU = 3, 4
 IFA_ADDRESS, IFA_LOCAL, IFA_LABEL = 1, 2, 3
 IFF_UP, IFF_LOOPBACK, IFF_RUNNING, ARPHRD_LOOPBACK = 1, 8, 0x40, 772
@@ -117,6 +120,7 @@ def host_interfaces():
 NLMSGHDR = struct.Struct("<IHHII")
 IFINFOMSG = struct.Struct("<BxHIII")
 IFADDRMSG = struct.Struct("<BBBBI")
+RTMSG = struct.Struct("<BBBBBBBBI")
 SOCKADDR_NL = struct.Struct("<HHII")
 SOCKADDR_MAX = 128  # sizeof(struct sockaddr_storage)
 UNIX_PATH_MAX = 108
@@ -294,6 +298,41 @@ class Netlink:
                     if kind == AF_INET:
                         body += self._nla(IFA_LOCAL, address) + self._nla(IFA_LABEL, name + b"\0")
                     replies.append(self._msg(RTM_NEWADDR, NLM_F_MULTI, seq, reply_pid, body))
+            replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
+        elif kind == RTM_GETROUTE:
+            family = data[NLMSGHDR.size] if len(data) > NLMSGHDR.size else AF_UNSPEC
+            if family in (AF_UNSPEC, AF_INET):
+                lo_net = socket.inet_pton(socket.AF_INET, "127.0.0.0")
+                lo_src = socket.inet_pton(socket.AF_INET, "127.0.0.1")
+                body = RTMSG.pack(AF_INET, 8, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_HOST, RTN_UNICAST, 0)
+                body += self._nla(RTA_DST, lo_net) + self._nla(RTA_PREFSRC, lo_src) + self._nla(RTA_OIF, struct.pack("<I", 1))
+                replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
+            if family in (AF_UNSPEC, AF_INET6):
+                v6 = socket.inet_pton(socket.AF_INET6, "::1")
+                body = RTMSG.pack(AF_INET6, 128, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_HOST, RTN_UNICAST, 0)
+                body += self._nla(RTA_DST, v6) + self._nla(RTA_OIF, struct.pack("<I", 1))
+                replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
+            default_emitted = False
+            for index, _, addresses in host_interfaces():
+                for addr_fam, address, prefix in addresses:
+                    if family not in (AF_UNSPEC, addr_fam):
+                        continue
+                    if addr_fam == AF_INET:
+                        ip_int = struct.unpack("!I", address)[0]
+                        mask = ((0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF) if prefix else 0
+                        dst = struct.pack("!I", ip_int & mask)
+                        body = RTMSG.pack(AF_INET, prefix, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_LINK, RTN_UNICAST, 0)
+                        body += self._nla(RTA_DST, dst) + self._nla(RTA_PREFSRC, address) + self._nla(RTA_OIF, struct.pack("<I", index))
+                        replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
+                        if not default_emitted:
+                            default_emitted = True
+                            dbody = RTMSG.pack(AF_INET, 0, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_UNIVERSE, RTN_UNICAST, 0)
+                            dbody += self._nla(RTA_OIF, struct.pack("<I", index)) + self._nla(RTA_PREFSRC, address)
+                            replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, dbody))
+                    elif addr_fam == AF_INET6:
+                        body = RTMSG.pack(AF_INET6, prefix, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_LINK, RTN_UNICAST, 0)
+                        body += self._nla(RTA_DST, address) + self._nla(RTA_OIF, struct.pack("<I", index))
+                        replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
             replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
         else:
             replies.append(self._msg(NLMSG_ERROR, 0, seq, reply_pid,

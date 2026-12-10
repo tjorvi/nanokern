@@ -6,6 +6,9 @@
 #include <linux/capability.h>
 #include <linux/membarrier.h>
 #include <linux/memfd.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <mqueue.h>
 #include <net/if.h>
 #include <poll.h>
 #include <pthread.h>
@@ -688,6 +691,64 @@ static void test_scm_credentials_and_siocgif(void) {
     close(s);
 }
 
+static void test_proc_net_rtm_route_and_mqueue(void) {
+    /* /proc/net/dev and /proc/net/route */
+    int dfd = open("/proc/net/dev", O_RDONLY);
+    CHECK(dfd >= 0);
+    char buf[1024] = {0};
+    ssize_t n = read(dfd, buf, sizeof(buf) - 1);
+    close(dfd);
+    CHECK(n > 0 && strstr(buf, "lo:") != NULL);
+
+    int rfd = open("/proc/net/route", O_RDONLY);
+    CHECK(rfd >= 0);
+    memset(buf, 0, sizeof(buf));
+    n = read(rfd, buf, sizeof(buf) - 1);
+    close(rfd);
+    CHECK(n > 0 && strstr(buf, "lo\t") != NULL);
+
+    /* AF_NETLINK RTM_GETROUTE */
+    int nl = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_ROUTE);
+    CHECK(nl >= 0);
+    struct {
+        struct nlmsghdr hdr;
+        struct rtmsg rt;
+    } req;
+    memset(&req, 0, sizeof(req));
+    req.hdr.nlmsg_len = sizeof(req);
+    req.hdr.nlmsg_type = RTM_GETROUTE;
+    req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req.hdr.nlmsg_seq = 1;
+    req.rt.rtm_family = AF_INET;
+    CHECK(send(nl, &req, sizeof(req), 0) == (ssize_t)sizeof(req));
+    char nlbuf[4096];
+    ssize_t nl_len = recv(nl, nlbuf, sizeof(nlbuf), 0);
+    CHECK(nl_len >= (ssize_t)sizeof(struct nlmsghdr));
+    struct nlmsghdr *nh = (struct nlmsghdr *)nlbuf;
+    CHECK(nh->nlmsg_type == RTM_NEWROUTE);
+    close(nl);
+
+    /* POSIX message queue: priority ordering, poll(), mq_getattr, mq_unlink. */
+    struct mq_attr attr = { .mq_flags = 0, .mq_maxmsg = 4, .mq_msgsize = 64 };
+    mqd_t mq = mq_open("/nano_mq", O_CREAT | O_EXCL | O_RDWR, 0600, &attr);
+    CHECK(mq != (mqd_t)-1);
+    CHECK(mq_send(mq, "low", 3, 1) == 0);
+    CHECK(mq_send(mq, "high", 4, 10) == 0);
+
+    struct mq_attr got = {0};
+    CHECK(mq_getattr(mq, &got) == 0 && got.mq_curmsgs == 2 && got.mq_msgsize == 64);
+
+    struct pollfd pf = { .fd = (int)mq, .events = POLLIN };
+    CHECK(poll(&pf, 1, 0) == 1 && (pf.revents & POLLIN));
+
+    char mbuf[64] = {0};
+    unsigned prio = 0;
+    CHECK(mq_receive(mq, mbuf, sizeof(mbuf), &prio) == 4 && prio == 10 && memcmp(mbuf, "high", 4) == 0);
+    CHECK(mq_receive(mq, mbuf, sizeof(mbuf), &prio) == 3 && prio == 1 && memcmp(mbuf, "low", 3) == 0);
+    CHECK(mq_close(mq) == 0);
+    CHECK(mq_unlink("/nano_mq") == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--exec-child") == 0) {
         CHECK(getpid() == (pid_t)syscall(SYS_gettid));
@@ -710,6 +771,7 @@ int main(int argc, char **argv) {
     test_shmctl_info_and_proc_locks_maps();
     test_sysv_sem_and_msg();
     test_scm_credentials_and_siocgif();
+    test_proc_net_rtm_route_and_mqueue();
     puts("syscall checks passed");
     return 0;
 }

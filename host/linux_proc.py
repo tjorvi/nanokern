@@ -10,6 +10,7 @@ read as zero.
 """
 import os
 import stat
+import struct
 import threading
 import time
 import types
@@ -569,6 +570,111 @@ def cpuinfo():
             "CPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\nCPU revision\t: 0\n\n")
 
 
+def net_dev():
+    lines = [
+        "Inter-|   Receive                                                |  Transmit\n",
+        " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
+    ]
+    for _, name, _, _, _ in service.linux_net._all_interfaces():
+        ifname = name.decode("ascii", errors="replace")
+        lines.append(f"{ifname:>6}:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n")
+    return "".join(lines)
+
+
+def net_route():
+    lines = ["Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"]
+    for _, name, _, mtu, v4 in service.linux_net._all_interfaces():
+        ifname = name.decode("ascii", errors="replace")
+        for ip4, prefix in v4:
+            ip_int = struct.unpack("!I", ip4)[0]
+            mask_int = ((0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF) if prefix else 0
+            dst_le = struct.unpack("<I", struct.pack("!I", ip_int & mask_int))[0]
+            mask_le = struct.unpack("<I", struct.pack("!I", mask_int))[0]
+            lines.append(f"{ifname}\t{dst_le:08X}\t00000000\t0001\t0\t0\t0\t{mask_le:08X}\t{mtu}\t0\t0\n")
+    return "".join(lines)
+
+
+def _open_sockets():
+    seen = set()
+    found = []
+    with service.records_lock:
+        groups = list(service.groups.values())
+    for group in groups:
+        for desc in descriptors(group).values():
+            if desc.net is not None and id(desc) not in seen:
+                seen.add(id(desc))
+                found.append((desc, desc.net))
+    return found
+
+
+def net_unix():
+    ln = service.linux_net
+    lines = ["Num       RefCount Protocol Flags    Type St Inode Path\n"]
+    for idx, (desc, net) in enumerate(_open_sockets()):
+        if net.domain != ln.AF_UNIX:
+            continue
+        try:
+            ino = os.fstat(desc.host).st_ino if desc.host >= 0 else 0
+        except OSError:
+            ino = 0
+        st = 1 if net.listening else 3
+        path = ""
+        if net.name:
+            path = ("@" + net.name[1:].decode("utf-8", errors="replace")) if net.name[:1] == b"\0" else net.name.decode("utf-8", errors="replace")
+        lines.append(f"{idx:016x}: 00000002 00000000 {0x10000 if net.listening else 0:08x} {net.kind:04x} {st:02x} {ino} {path}\n")
+    return "".join(lines)
+
+
+def net_inet(family, kind):
+    ln = service.linux_net
+    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    lines = [header]
+    import socket as _sock
+    slot = 0
+    for desc, net in _open_sockets():
+        if net.domain != family or net.kind != kind or desc.host < 0:
+            continue
+        try:
+            s = _sock.fromfd(desc.host, ln.HOST_FAMILIES[family], ln.HOST_TYPES[kind])
+            try:
+                laddr = s.getsockname()
+                try:
+                    raddr = s.getpeername()
+                except OSError:
+                    raddr = ("::" if family == ln.AF_INET6 else "0.0.0.0", 0)
+            finally:
+                s.close()
+            ino = os.fstat(desc.host).st_ino
+        except OSError:
+            continue
+        if family == ln.AF_INET:
+            lip = struct.unpack("<I", _sock.inet_pton(_sock.AF_INET, laddr[0]))[0]
+            rip = struct.unpack("<I", _sock.inet_pton(_sock.AF_INET, raddr[0]))[0]
+            lstr = f"{lip:08X}:{laddr[1]:04X}"
+            rstr = f"{rip:08X}:{raddr[1]:04X}"
+        else:
+            lw = struct.unpack("<4I", _sock.inet_pton(_sock.AF_INET6, laddr[0]))
+            rw = struct.unpack("<4I", _sock.inet_pton(_sock.AF_INET6, raddr[0]))
+            lstr = f"{lw[0]:08X}{lw[1]:08X}{lw[2]:08X}{lw[3]:08X}:{laddr[1]:04X}"
+            rstr = f"{rw[0]:08X}{rw[1]:08X}{rw[2]:08X}{rw[3]:08X}:{raddr[1]:04X}"
+        st = 0x0A if net.listening else (0x01 if raddr[1] else 0x07)
+        lines.append(f"{slot:4d}: {lstr} {rstr} {st:02X} 00000000:00000000 00:00000000 00000000     0        0 {ino} 1 0\n")
+        slot += 1
+    return "".join(lines)
+
+
+def net_dir():
+    return directory({
+        "dev": text(net_dev),
+        "route": text(net_route),
+        "unix": text(net_unix),
+        "tcp": text(lambda: net_inet(service.linux_net.AF_INET, service.linux_net.SOCK_STREAM)),
+        "tcp6": text(lambda: net_inet(service.linux_net.AF_INET6, service.linux_net.SOCK_STREAM)),
+        "udp": text(lambda: net_inet(service.linux_net.AF_INET, service.linux_net.SOCK_DGRAM)),
+        "udp6": text(lambda: net_inet(service.linux_net.AF_INET6, service.linux_net.SOCK_DGRAM)),
+    })
+
+
 def top():
     me, thread = caller_ids()
     with service.records_lock:
@@ -584,6 +690,7 @@ def top():
         "meminfo": text(meminfo), "uptime": text(lambda: f"{uptime_seconds():.2f} 0.00\n"),
         "loadavg": text(loadavg), "stat": text(system_stat), "cpuinfo": text(cpuinfo),
         "locks": text(linux_locks.format_proc_locks),
+        "net": net_dir(),
         "version": text(lambda: f"Linux version {RELEASE} (nano@{HOSTNAME}) {VERSION}\n"),
         "filesystems": text(lambda: "\text4\nnodev\tproc\nnodev\ttmpfs\n"), "mounts": link("self/mounts"),
         "sys": directory({
