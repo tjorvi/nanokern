@@ -332,8 +332,76 @@ def test_classic_docker_layout_and_tar():
             img2.close()
 
 
+def test_tmpfs():
+    import linux_tmpfs
+
+    table = linux_fs.MountTable()
+    table.apply_spec({"op": "tmpfs", "source": "size=64K", "target": "/tmp", "ro": False})
+    try:
+        # Basic create, write, read, lseek, sparse holes
+        h, is_dir = table.open(["tmp", "a.txt"], linux_fs.O_RDWR | linux_fs.O_CREAT | linux_fs.O_TRUNC, 0o644, False)
+        assert not is_dir and isinstance(h, linux_tmpfs.TmpFile)
+        assert h.write(b"hello") == 5
+        assert h.lseek(0, 0) == 0
+        assert h.read(10) == b"hello"
+        # Sparse write at offset 20000 (page 1; page 0 already allocated)
+        assert h.write(b"world", offset=20000) == 5
+        assert h.stat().st_size == 20005
+        assert h.read(5, offset=20000) == b"world"
+        assert h.read(10, offset=100) == bytes(10)
+
+        # Hardlink & unlink while open (open-unlinked file keeps working)
+        assert table.link(["tmp", "a.txt"], ["tmp", "a-link.txt"]) == 0
+        assert table.lstat(["tmp", "a.txt"]).st_nlink == 2
+        assert table.unlink(["tmp", "a.txt"], False) == 0
+        assert table.lstat(["tmp", "a.txt"]) is None
+        assert table.lstat(["tmp", "a-link.txt"]).st_nlink == 1
+        assert table.unlink(["tmp", "a-link.txt"], False) == 0
+        assert h.stat().st_nlink == 0
+        assert h.read(5, offset=0) == b"hello"
+        assert h.chmod(0o755) == 0
+        assert (h.stat().st_mode & 0o777) == 0o755
+        assert h.chown(1000, 1001) == 0
+        assert (h.stat().guest_uid, h.stat().guest_gid) == (1000, 1001)
+        h.close()  # Frees its 2 pages back to the 4-page (64 KiB) budget
+
+        # statfs reports TMPFS_MAGIC and full 4 pages free again
+        vfs = table.statfs(["tmp"])
+        assert vfs.f_type == linux_tmpfs.TMPFS_MAGIC
+        assert vfs.f_frsize == linux_tmpfs.PAGE
+        assert vfs.f_blocks == 4 and vfs.f_bfree == 4
+
+        # Size cap enforcement (-ENOSPC) and page reclamation on truncate
+        h2, _ = table.open(["tmp", "big"], linux_fs.O_RDWR | linux_fs.O_CREAT, 0o600, False)
+        assert h2.write(b"x" * (4 * linux_tmpfs.PAGE)) == 4 * linux_tmpfs.PAGE
+        assert table.statfs(["tmp"]).f_bfree == 0
+        assert h2.write(b"y") == -linux_tmpfs.ENOSPC
+        assert h2.truncate(linux_tmpfs.PAGE) == 0
+        assert table.statfs(["tmp"]).f_bfree == 3
+        h2.close()
+
+        # Case-sensitive filenames, directories, symlinks, rename
+        assert table.mkdir(["tmp", "Dir"], 0o755) == 0
+        assert table.mkdir(["tmp", "dir"], 0o755) == 0
+        assert table.symlink("../target", ["tmp", "Dir", "link"]) == 0
+        assert table.readlink(["tmp", "Dir", "link"]) == "../target"
+        assert table.rename(["tmp", "Dir", "link"], ["tmp", "dir", "moved"]) == 0
+        assert table.readlink(["tmp", "dir", "moved"]) == "../target"
+        assert table.unlink(["tmp", "dir"], True) == -linux_fs.ENOTEMPTY
+        assert table.unlink(["tmp", "dir", "moved"], False) == 0
+        assert table.unlink(["tmp", "dir"], True) == 0
+
+        # Read-only tmpfs rejects writes
+        table.apply_spec({"op": "tmpfs", "source": "size=32K", "target": "/ro", "ro": True})
+        assert table.open(["ro", "x"], linux_fs.O_WRONLY | linux_fs.O_CREAT, 0o644, False) == -linux_fs.EROFS
+        assert table.mkdir(["ro", "sub"], 0o755) == -linux_fs.EROFS
+    finally:
+        table.close()
+
+
 if __name__ == "__main__":
     test_oci_layers_and_overlay()
     test_stacked_overlays_submounts_and_image_overlay()
     test_classic_docker_layout_and_tar()
+    test_tmpfs()
     print("overlay unit tests passed")

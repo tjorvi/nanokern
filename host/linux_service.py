@@ -2465,12 +2465,15 @@ def map_call(call, space, files, args):
         name = description.path or "" if description else ""
     if flags & 3 == MAP_SHARED:
         host, writable = source
-        try:
-            found = linux_shared.file_object(host, writable, name)
-        except OSError as error:
-            return -linux_files.linux_errno(error)
-        finally:
-            os.close(host)
+        if isinstance(host, linux_shared.Object):
+            found = host
+        else:
+            try:
+                found = linux_shared.file_object(host, writable, name)
+            except OSError as error:
+                return -linux_files.linux_errno(error)
+            finally:
+                os.close(host)
         return space.mmap(addr, length, prot, flags, name=name, shared=(found, offset // PAGE, writable))
     return space.mmap(addr, length, prot, flags, source, name)
 

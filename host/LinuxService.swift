@@ -10,7 +10,7 @@ struct LinuxApp {
 }
 
 struct MountSpec {
-    var op: String      // "mount", "image", "overlay", "overlay-image"
+    var op: String      // "mount", "image", "overlay", "overlay-image", "tmpfs"
     var source: String
     var target: String
     var readOnly: Bool

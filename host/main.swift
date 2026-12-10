@@ -12,7 +12,7 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw]]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
 var interactive = false
@@ -47,6 +47,28 @@ func parseMount(_ op: String, _ spec: String, alwaysReadOnly: Bool) -> MountSpec
     return MountSpec(op: op, source: source, target: target, readOnly: ro)
 }
 
+func parseTmpfs(_ spec: String) -> MountSpec {
+    var rest = spec
+    var ro = false
+    if rest.hasSuffix(":ro") {
+        ro = true
+        rest = String(rest.dropLast(3))
+    } else if rest.hasSuffix(":rw") {
+        rest = String(rest.dropLast(3))
+    }
+    let target: String
+    let size: String
+    if let colon = rest.lastIndex(of: ":") {
+        target = String(rest[..<colon])
+        size = String(rest[rest.index(after: colon)...])
+    } else {
+        target = rest
+        size = ""
+    }
+    guard target.hasPrefix("/") else { fail("mount target must start with / in --tmpfs: " + spec) }
+    return MountSpec(op: "tmpfs", source: size, target: target, readOnly: ro)
+}
+
 while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     cliArgs.removeFirst()
     if arg == "-it" {
@@ -65,6 +87,8 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
         mounts.append(parseMount("overlay", takeValue(flag, inline), alwaysReadOnly: false))
     case "--overlay-image":
         mounts.append(parseMount("overlay-image", takeValue(flag, inline), alwaysReadOnly: true))
+    case "--tmpfs":
+        mounts.append(parseTmpfs(takeValue(flag, inline)))
     default:
         fail("unknown option: " + flag)
     }

@@ -24,6 +24,9 @@ import time
 
 import linux_image
 import linux_proc
+import linux_tmpfs
+
+TmpFS = linux_tmpfs.TmpFS
 
 WHITEOUT_PREFIX = linux_image.WHITEOUT_PREFIX
 OPAQUE_MARKER = linux_image.OPAQUE_MARKER
@@ -1557,6 +1560,8 @@ class MountTable:
             self.overlay(target, source, read_only=ro)
         elif op == "overlay-image":
             self.overlay_image(target, source)
+        elif op == "tmpfs":
+            self.mount(target, TmpFS(max_bytes=linux_tmpfs.parse_size(source), read_only=ro))
         else:
             raise ValueError(f"unknown mount operation: {op}")
 

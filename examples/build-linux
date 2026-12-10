@@ -14,14 +14,14 @@ case "$name" in
         mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -fPIE -pie -static -Os -s \
             examples/linux-snprintf.c -o "$build/$name"
         exit ;;
-    linux-snprintf|linux-threads|linux-files|linux-processes|linux-delivery|linux-events|linux-net|linux-shm|linux-locks|linux-pty)
+    linux-snprintf|linux-threads|linux-files|linux-processes|linux-delivery|linux-events|linux-net|linux-shm|linux-locks|linux-pty|linux-tmpfs)
         # Zig bundles musl. Keep its default static layout and load addresses.
         source=examples/$name.c
         if [ "$name" != linux-snprintf ]; then source=tests/$name.c; fi
         mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -static -Os -s \
             "$source" -o "$build/$name"
         exit ;;
-    *) echo "expected linux-hello, linux-checksum, linux-mmap, linux-signals, linux-snprintf, linux-pie, linux-threads, linux-files, linux-processes, linux-delivery, linux-events, linux-net, linux-shm, linux-locks, or linux-pty" >&2; exit 2 ;;
+    *) echo "expected linux-hello, linux-checksum, linux-mmap, linux-signals, linux-snprintf, linux-pie, linux-threads, linux-files, linux-processes, linux-delivery, linux-events, linux-net, linux-shm, linux-locks, linux-pty, or linux-tmpfs" >&2; exit 2 ;;
 esac
 sysroot=$(mise exec rust@1.98.1 -- rustc --print sysroot)
 xcrun clang --target=aarch64-linux-gnu -Oz -ffreestanding -fno-stack-protector -mgeneral-regs-only -c "$source" -o "$build/$name.o"

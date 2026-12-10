@@ -111,7 +111,10 @@ def read_program(cwd, path):
                     return -EACCES
                 if info.st_size > FILE_LIMIT:
                     return -ENOMEM
-                data = node.description.image_file.image.read(node.description.image_file.node, 0, info.st_size)
+                if hasattr(node.description.image_file, "read_all"):
+                    data = node.description.image_file.read_all(0, info.st_size)
+                else:
+                    data = node.description.image_file.image.read(node.description.image_file.node, 0, info.st_size)
                 return data, node.description.path or path
             fd = os.dup(node.description.host)
             where = node.description.path or path

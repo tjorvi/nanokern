@@ -245,4 +245,10 @@ if [ -x "$build_dir/interactive/bin/bash" ]; then
     "$build_dir/nano-python" tests/interactive.py
 fi
 
+BUILD_DIR="$tmp" ./examples/build-linux linux-tmpfs
+perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --mount "$tmp:/run-test:ro" --tmpfs /tmp:size=1M "$build_dir/kernel.bin" /run-test/linux-tmpfs \
+    > "$tmp/tmpfs-out" 2> "$tmp/tmpfs-trace"
+printf '%s\n' 'tmpfs checks passed' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/tmpfs-out"
+
 "$build_dir/nano-python" tests/test_overlay.py

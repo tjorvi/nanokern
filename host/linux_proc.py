@@ -474,7 +474,7 @@ def top():
         "meminfo": text(meminfo), "uptime": text(lambda: f"{uptime_seconds():.2f} 0.00\n"),
         "loadavg": text(loadavg), "stat": text(system_stat), "cpuinfo": text(cpuinfo),
         "version": text(lambda: f"Linux version {RELEASE} (nano@{HOSTNAME}) {VERSION}\n"),
-        "filesystems": text(lambda: "\text4\nnodev\tproc\n"), "mounts": link("self/mounts"),
+        "filesystems": text(lambda: "\text4\nnodev\tproc\nnodev\ttmpfs\n"), "mounts": link("self/mounts"),
         "sys": directory({
             "kernel": directory({
                 "hostname": text(lambda: HOSTNAME + "\n"), "osrelease": text(lambda: RELEASE + "\n"),

@@ -166,6 +166,8 @@ class Description:
                 self.anon.close()
             if self.net:
                 self.net.close()
+            if self.image_file is not None and hasattr(self.image_file, "close"):
+                self.image_file.close()
             if self.host >= 0:
                 os.close(self.host)
 
@@ -623,6 +625,10 @@ class Calls:
                 return data or 0
             if description.anon:
                 return -ESPIPE if offset is not None else description.anon.write(self, description, data)
+            if description.image_file is not None:
+                if not hasattr(description.image_file, "write"):
+                    return -EBADF
+                return description.image_file.write(data, offset, append=bool(description.flags & O_APPEND))
             if offset is None:
                 return self.transfer(description, select.POLLOUT, lambda: os.write(description.host, data))
             try:
@@ -1174,6 +1180,10 @@ class Calls:
         with described(self.files, fd) as description:
             if self.writable(description) or description.directory:
                 return -EBADF if description is None else -EINVAL
+            if description.image_file is not None:
+                if not hasattr(description.image_file, "truncate"):
+                    return -EINVAL
+                return description.image_file.truncate(signed(length))
             try:
                 os.ftruncate(description.host, signed(length))
             except OSError as error:
@@ -1192,16 +1202,9 @@ class Calls:
             if description.directory or description.anon:
                 return -ENODEV
             if description.image_file is not None:
-                info = description.image_file.stat()
-                if isinstance(info, int) or not stat.S_ISREG(info.st_mode):
-                    return -ENODEV
-                node = description.image_file.node
-                if shared:
-                    return snapshot(description.image_file.image.read(node, 0, node.size)), False
-                length = max(0, min(length, node.size - offset))
-                if length > MAP_LIMIT:
-                    return -ENOMEM
-                return description.image_file.image.read(node, offset, length)
+                if not hasattr(description.image_file, "fallocate"):
+                    return -EOPNOTSUPP
+                return description.image_file.fallocate(mode, offset, length)
             try:
                 info = os.fstat(description.host)
                 if stat.S_ISFIFO(info.st_mode):
@@ -1236,6 +1239,8 @@ class Calls:
                 return -EPERM
             if description.anon:
                 return 0
+            if description.image_file is not None and hasattr(description.image_file, "chmod"):
+                return description.image_file.chmod(mode & 0o7777)
             if (description.image_file is not None or description.host < 0) and fs is not None and description.path:
                 parts = [p for p in description.path.split("/") if p]
                 info = fs.lstat(parts)
@@ -1283,6 +1288,8 @@ class Calls:
                 return -EBADF
             if description.virtual or description.anon:
                 return 0
+            if description.image_file is not None and hasattr(description.image_file, "chown"):
+                return description.image_file.chown(uid, gid)
             if (description.image_file is not None or description.host < 0) and fs is not None and description.path:
                 return fs.chown([p for p in description.path.split("/") if p], uid, gid)
             if description.host >= 0:
@@ -1336,6 +1343,8 @@ class Calls:
                         return -EBADF
                     if description.virtual:
                         return -EPERM
+                    if description.image_file is not None and hasattr(description.image_file, "utimens"):
+                        return description.image_file.utimens(pairs)
                     if description.image_file is not None and fs is not None and description.path:
                         return fs.utimens([p for p in description.path.split("/") if p], pairs)
                     apply(description.host)
@@ -1509,6 +1518,17 @@ class Calls:
                         else:
                             os.lseek(source.host, -len(data), os.SEEK_CUR)
                     return written
+            elif target.image_file is not None:
+                if not hasattr(target.image_file, "write"):
+                    return -EBADF
+                written = target.image_file.write(data, None, append=bool(target.flags & O_APPEND))
+                if written < 0:
+                    if offset is None:
+                        if source.image_file is not None:
+                            source.image_file.lseek(-len(data), 1)
+                        else:
+                            os.lseek(source.host, -len(data), os.SEEK_CUR)
+                    return written
             else:
                 try:
                     written = os.write(target.host, data)
@@ -1629,6 +1649,16 @@ class Calls:
                 info = description.image_file.stat()
                 if isinstance(info, int) or not stat.S_ISREG(info.st_mode):
                     return -ENODEV
+                if hasattr(description.image_file, "shared_object"):
+                    if shared:
+                        obj = description.image_file.shared_object()
+                        if obj is not None:
+                            return obj, access == O_RDWR
+                        return snapshot(description.image_file.read_all(0, info.st_size)), False
+                    length = max(0, min(length, info.st_size - offset))
+                    if length > MAP_LIMIT:
+                        return -ENOMEM
+                    return description.image_file.read_all(offset, length)
                 node = description.image_file.node
                 if shared:
                     return snapshot(description.image_file.image.read(node, 0, node.size)), False
@@ -1708,7 +1738,8 @@ class Calls:
         else:
             info = fs.statfs(list(parts)) if fs is not None else None
             if info is not None:
-                values = (EXT4_SUPER_MAGIC, info.f_frsize, info.f_blocks, info.f_bfree, info.f_bavail,
+                magic = getattr(info, "f_type", EXT4_SUPER_MAGIC)
+                values = (magic, info.f_frsize, info.f_blocks, info.f_bfree, info.f_bavail,
                           info.f_files, info.f_ffree, 0, 0, NAME_MAX, info.f_frsize, ST_VALID)
             else:
                 values = (EXT4_SUPER_MAGIC, 4096, 0, 0, 0, 0, 0, 0, 0, NAME_MAX, 4096, ST_VALID)
