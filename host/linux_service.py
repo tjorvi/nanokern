@@ -2490,7 +2490,7 @@ def msync(group, addr, length, flags):
         areas = [area for area in group.space.areas if area[0] < end and area[1] > addr]
         covered = sum(min(b, end) - max(a, addr) for a, b, *_ in areas)
         for *_, shared in areas:
-            if shared and isinstance(shared[0], linux_shared.FileObject):
+            if shared and hasattr(shared[0], "flush"):
                 shared[0].flush()
     return 0 if covered == end - addr else -ENOMEM
 
@@ -2746,12 +2746,16 @@ def serve(channel):
                 continue
             pool.submit(handle, Call(request, tid, number, args, root, tgid, reserved, base))
         linux_shared.flush_all()
+        if linux_files.fs is not None:
+            linux_files.fs.close()
         linux_net.cleanup()
         os._exit(0)  # The VM has gone away, including any blocked callers.
 
 
 def terminated(signum, frame):
     linux_shared.flush_all()
+    if linux_files.fs is not None:
+        linux_files.fs.close()
     linux_net.cleanup()
     os._exit(0)
 

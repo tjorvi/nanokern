@@ -12,7 +12,7 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw]]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --disk dir:path[:ro|rw]]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
 var interactive = false
@@ -89,6 +89,8 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
         mounts.append(parseMount("overlay-image", takeValue(flag, inline), alwaysReadOnly: true))
     case "--tmpfs":
         mounts.append(parseTmpfs(takeValue(flag, inline)))
+    case "--disk":
+        mounts.append(parseMount("disk", takeValue(flag, inline), alwaysReadOnly: false))
     default:
         fail("unknown option: " + flag)
     }

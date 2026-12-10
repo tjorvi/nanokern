@@ -12,6 +12,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "host"))
 
+import linux_diskfs
 import linux_fs
 import linux_image
 
@@ -399,9 +400,108 @@ def test_tmpfs():
         table.close()
 
 
+def test_diskfs():
+    with tempfile.TemporaryDirectory() as tmp:
+        vol_dir = os.path.join(tmp, "vol")
+
+        # Phase 1: create, write, sparse, hardlink, symlink, open-unlinked, punch-hole
+        table = linux_fs.MountTable()
+        try:
+            table.apply_spec({"op": "disk", "source": vol_dir, "target": "/data", "ro": False})
+            h, is_dir = table.open(["data", "hello.txt"], linux_fs.O_RDWR | linux_fs.O_CREAT, 0o640, False)
+            assert not is_dir and isinstance(h, linux_diskfs.DiskFile)
+            assert h.write(b"hello") == 5
+            assert h.write(b"world", offset=20000) == 5
+            assert h.stat().st_size == 20005
+            assert h.read(5, offset=0) == b"hello"
+            assert h.read(5, offset=20000) == b"world"
+            assert h.read(16, offset=100) == bytes(16)
+            assert h.chmod(0o644) == 0
+            assert h.chown(1000, 1001) == 0
+            assert h.fsync() == 0
+            h.close()
+
+            # Hardlink & symlink & case-sensitive dirs
+            assert table.link(["data", "hello.txt"], ["data", "hello-link.txt"]) == 0
+            assert table.lstat(["data", "hello.txt"]).st_nlink == 2
+            assert table.mkdir(["data", "Dir"], 0o755) == 0
+            assert table.mkdir(["data", "dir"], 0o755) == 0
+            assert table.symlink("../hello.txt", ["data", "Dir", "sym"]) == 0
+            assert table.rename(["data", "Dir", "sym"], ["data", "dir", "sym"]) == 0
+
+            # Open-unlinked file stays readable while open, freed on close
+            hu, _ = table.open(["data", "ephemeral"], linux_fs.O_RDWR | linux_fs.O_CREAT, 0o600, False)
+            assert hu.write(b"Z" * (8 * linux_diskfs.PAGE)) == 8 * linux_diskfs.PAGE
+            blocks_with_big = os.stat(os.path.join(vol_dir, "data.img")).st_blocks
+            assert table.unlink(["data", "ephemeral"], False) == 0
+            assert table.lstat(["data", "ephemeral"]) is None
+            assert hu.read(4, offset=0) == b"ZZZZ"
+            hu.close()
+            blocks_after_free = os.stat(os.path.join(vol_dir, "data.img")).st_blocks
+            assert blocks_after_free < blocks_with_big, f"expected F_PUNCHHOLE to reclaim blocks: {blocks_after_free} vs {blocks_with_big}"
+
+            # Directory fsync and statfs
+            assert table.sync(["data"]) == 0
+            vfs = table.statfs(["data"])
+            assert vfs.f_frsize == linux_diskfs.PAGE and vfs.f_blocks > 0
+        finally:
+            table.close()
+
+        # Phase 2: simulate an orphan inode (nlink == 0) left from a crash and verify recovery
+        import sqlite3
+        conn = sqlite3.connect(os.path.join(vol_dir, "meta.sqlite"))
+        conn.execute(
+            "INSERT INTO inodes (ino, mode, uid, gid, nlink, size, atime_ns, mtime_ns, ctime_ns, birthtime_ns, target) "
+            "VALUES (9999, ?, 0, 0, 0, 16384, 0, 0, 0, 0, NULL)",
+            (stat.S_IFREG | 0o600,),
+        )
+        conn.commit()
+        conn.close()
+
+        # Phase 3: reopen rw, verify orphan recovered & all data persisted
+        table2 = linux_fs.MountTable()
+        try:
+            table2.apply_spec({"op": "disk", "source": vol_dir, "target": "/data", "ro": False})
+            st1 = table2.lstat(["data", "hello.txt"])
+            st2 = table2.lstat(["data", "hello-link.txt"])
+            assert st1 is not None and st2 is not None
+            assert st1.st_ino == st2.st_ino and st1.st_nlink == 2
+            assert (st1.st_mode & 0o777) == 0o644
+            assert (st1.guest_uid, st1.guest_gid) == (1000, 1001)
+            assert st1.st_size == 20005
+            h2, _ = table2.open(["data", "hello.txt"], linux_fs.O_RDONLY, 0, False)
+            assert h2.read(5, offset=0) == b"hello"
+            assert h2.read(5, offset=20000) == b"world"
+            assert h2.read(16, offset=100) == bytes(16)
+            h2.close()
+            assert table2.readlink(["data", "dir", "sym"]) == "../hello.txt"
+            assert table2.lstat(["data", "Dir"]) is not None
+        finally:
+            table2.close()
+
+        # Verify orphan was cleaned up on mount
+        conn = sqlite3.connect(os.path.join(vol_dir, "meta.sqlite"))
+        assert conn.execute("SELECT COUNT(*) FROM inodes WHERE ino = 9999").fetchone()[0] == 0
+        conn.close()
+
+        # Phase 4: reopen ro and verify reads work while writes fail with EROFS
+        table3 = linux_fs.MountTable()
+        try:
+            table3.apply_spec({"op": "disk", "source": vol_dir, "target": "/data", "ro": True})
+            h3, _ = table3.open(["data", "hello.txt"], linux_fs.O_RDONLY, 0, False)
+            assert h3.read(5, offset=0) == b"hello"
+            h3.close()
+            assert table3.open(["data", "new"], linux_fs.O_WRONLY | linux_fs.O_CREAT, 0o644, False) == -linux_fs.EROFS
+            assert table3.mkdir(["data", "sub"], 0o755) == -linux_fs.EROFS
+            assert table3.unlink(["data", "hello.txt"], False) == -linux_fs.EROFS
+        finally:
+            table3.close()
+
+
 if __name__ == "__main__":
     test_oci_layers_and_overlay()
     test_stacked_overlays_submounts_and_image_overlay()
     test_classic_docker_layout_and_tar()
     test_tmpfs()
+    test_diskfs()
     print("overlay unit tests passed")

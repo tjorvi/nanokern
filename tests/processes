@@ -251,4 +251,14 @@ perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --mount "$tmp:/run-te
 printf '%s\n' 'tmpfs checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/tmpfs-out"
 
+BUILD_DIR="$tmp" ./examples/build-linux linux-diskfs
+perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --mount "$tmp:/run-test:ro" --disk "$tmp/diskvol:/data" "$build_dir/kernel.bin" /run-test/linux-diskfs -- write \
+    > "$tmp/diskfs-write-out" 2> "$tmp/diskfs-write-trace"
+printf '%s\n' 'diskfs write phase passed' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/diskfs-write-out"
+perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --mount "$tmp:/run-test:ro" --disk "$tmp/diskvol:/data:ro" "$build_dir/kernel.bin" /run-test/linux-diskfs -- verify \
+    > "$tmp/diskfs-verify-out" 2> "$tmp/diskfs-verify-trace"
+printf '%s\n' 'diskfs verify phase passed' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/diskfs-verify-out"
+
 "$build_dir/nano-python" tests/test_overlay.py

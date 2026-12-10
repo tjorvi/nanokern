@@ -1222,6 +1222,12 @@ class Calls:
             if description is None:
                 return -EBADF
             if description.image_file is not None:
+                if hasattr(description.image_file, "fsync"):
+                    return description.image_file.fsync()
+                return 0
+            if description.host < 0:
+                if fs is not None and description.path:
+                    return fs.sync([p for p in description.path.split("/") if p])
                 return 0
             try:
                 os.fsync(description.host)

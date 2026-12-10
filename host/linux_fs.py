@@ -22,10 +22,12 @@ import struct
 import threading
 import time
 
+import linux_diskfs
 import linux_image
 import linux_proc
 import linux_tmpfs
 
+DiskFS = linux_diskfs.DiskFS
 TmpFS = linux_tmpfs.TmpFS
 
 WHITEOUT_PREFIX = linux_image.WHITEOUT_PREFIX
@@ -1562,6 +1564,8 @@ class MountTable:
             self.overlay_image(target, source)
         elif op == "tmpfs":
             self.mount(target, TmpFS(max_bytes=linux_tmpfs.parse_size(source), read_only=ro))
+        elif op == "disk":
+            self.mount(target, DiskFS(source, read_only=ro))
         else:
             raise ValueError(f"unknown mount operation: {op}")
 
@@ -1777,6 +1781,12 @@ class MountTable:
         if fs is None:
             return None
         return fs.statfs(rel)
+
+    def sync(self, parts):
+        _, fs, _ = self.resolve(parts)
+        if fs is not None and hasattr(fs, "sync"):
+            return fs.sync()
+        return 0
 
     def unix_path(self, parts, binding=False):
         _, fs, rel = self.resolve(parts)
