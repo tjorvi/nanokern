@@ -621,6 +621,115 @@ static void test_oci_runtime_primitives(void) {
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void write_text(const char *path, const char *s) {
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    CHECK(fd >= 0);
+    size_t n = strlen(s);
+    CHECK((size_t)write(fd, s, n) == n);
+    close(fd);
+}
+
+static void expect_text(const char *path, const char *expected) {
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    CHECK(n >= 0);
+    buf[n] = '\0';
+    CHECK(strcmp(buf, expected) == 0);
+}
+
+static void test_overlay_mount(void) {
+    /* /proc/filesystems must advertise overlay. */
+    int fsfd = open("/proc/filesystems", O_RDONLY);
+    CHECK(fsfd >= 0);
+    char fsbuf[512];
+    ssize_t fsn = read(fsfd, fsbuf, sizeof(fsbuf) - 1);
+    close(fsfd);
+    CHECK(fsn > 0);
+    fsbuf[fsn] = '\0';
+    CHECK(strstr(fsbuf, "\toverlay\n") != NULL);
+
+    /* Create a tmpfs workspace so lower/upper/work/merged live on TmpFS. */
+    CHECK(mkdir("/tmp/ovltest", 0755) == 0 || errno == EEXIST);
+    CHECK(mount("tmpfs", "/tmp/ovltest", "tmpfs", 0, "size=8m") == 0);
+    CHECK(mkdir("/tmp/ovltest/l1", 0755) == 0);
+    CHECK(mkdir("/tmp/ovltest/l2", 0755) == 0);
+    CHECK(mkdir("/tmp/ovltest/l1/dir", 0755) == 0);
+    CHECK(mkdir("/tmp/ovltest/upper", 0755) == 0);
+    CHECK(mkdir("/tmp/ovltest/work", 0755) == 0);
+    CHECK(mkdir("/tmp/ovltest/merged", 0755) == 0);
+
+    write_text("/tmp/ovltest/l2/shared", "from-l2");
+    write_text("/tmp/ovltest/l2/only2", "l2-only");
+    write_text("/tmp/ovltest/l1/shared", "from-l1");
+    write_text("/tmp/ovltest/l1/only1", "l1-only");
+    write_text("/tmp/ovltest/l1/dir/inside", "secret");
+
+    /* Invalid option combinations -> EINVAL. */
+    errno = 0;
+    CHECK(mount("overlay", "/tmp/ovltest/merged", "overlay", 0, "upperdir=/tmp/ovltest/upper,workdir=/tmp/ovltest/work") == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(mount("overlay", "/tmp/ovltest/merged", "overlay", 0, "lowerdir=/tmp/ovltest/l1,upperdir=/tmp/ovltest/upper") == -1 && errno == EINVAL);
+
+    /* Writable multi-lower overlay (l1 overrides l2). */
+    CHECK(mount("overlay", "/tmp/ovltest/merged", "overlay", 0,
+                "lowerdir=/tmp/ovltest/l1:/tmp/ovltest/l2,upperdir=/tmp/ovltest/upper,workdir=/tmp/ovltest/work,index=off") == 0);
+
+    struct statfs sfs;
+    CHECK(statfs("/tmp/ovltest/merged", &sfs) == 0);
+    CHECK((unsigned long)sfs.f_type == 0x794c7630UL);
+
+    expect_text("/tmp/ovltest/merged/shared", "from-l1");
+    expect_text("/tmp/ovltest/merged/only1", "l1-only");
+    expect_text("/tmp/ovltest/merged/only2", "l2-only");
+
+    /* Copy-up on write leaves lower untouched and writes to upper. */
+    write_text("/tmp/ovltest/merged/only2", "modified");
+    expect_text("/tmp/ovltest/merged/only2", "modified");
+    expect_text("/tmp/ovltest/upper/only2", "modified");
+    expect_text("/tmp/ovltest/l2/only2", "l2-only");
+
+    /* Whiteout on unlink hides lower file without removing it from lower. */
+    CHECK(unlink("/tmp/ovltest/merged/only1") == 0);
+    errno = 0;
+    CHECK(access("/tmp/ovltest/merged/only1", F_OK) == -1 && errno == ENOENT);
+    expect_text("/tmp/ovltest/l1/only1", "l1-only");
+
+    /* Recreating a removed directory makes it opaque to lower entries. */
+    CHECK(unlink("/tmp/ovltest/merged/dir/inside") == 0);
+    CHECK(rmdir("/tmp/ovltest/merged/dir") == 0);
+    CHECK(mkdir("/tmp/ovltest/merged/dir", 0755) == 0);
+    errno = 0;
+    CHECK(access("/tmp/ovltest/merged/dir/inside", F_OK) == -1 && errno == ENOENT);
+    expect_text("/tmp/ovltest/l1/dir/inside", "secret");
+
+    /* /proc/self/mounts shows overlay. */
+    int mfd = open("/proc/self/mounts", O_RDONLY);
+    CHECK(mfd >= 0);
+    char mbuf[2048];
+    ssize_t mn = read(mfd, mbuf, sizeof(mbuf) - 1);
+    close(mfd);
+    CHECK(mn > 0);
+    mbuf[mn] = '\0';
+    CHECK(strstr(mbuf, "/tmp/ovltest/merged overlay rw") != NULL);
+
+    CHECK(umount2("/tmp/ovltest/merged", 0) == 0);
+
+    /* Read-only multi-lower overlay (no upperdir/workdir). */
+    CHECK(mount("overlay", "/tmp/ovltest/merged", "overlay", 0,
+                "lowerdir=/tmp/ovltest/l1:/tmp/ovltest/l2") == 0);
+    CHECK(statfs("/tmp/ovltest/merged", &sfs) == 0);
+    CHECK((unsigned long)sfs.f_type == 0x794c7630UL);
+    expect_text("/tmp/ovltest/merged/shared", "from-l1");
+    expect_text("/tmp/ovltest/merged/only2", "l2-only");
+    errno = 0;
+    CHECK(open("/tmp/ovltest/merged/newfile", O_CREAT | O_WRONLY, 0644) == -1 && errno == EROFS);
+    CHECK(umount2("/tmp/ovltest/merged", 0) == 0);
+    CHECK(umount2("/tmp/ovltest", 0) == 0);
+}
+
 int main(void) {
     test_uts_and_setns();
     test_ipc_ns();
@@ -631,6 +740,7 @@ int main(void) {
     test_user_ns();
     test_pid_ns();
     test_oci_runtime_primitives();
+    test_overlay_mount();
     puts("namespace checks passed");
     return 0;
 }

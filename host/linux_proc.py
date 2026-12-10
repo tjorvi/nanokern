@@ -603,6 +603,23 @@ def ns_link(group, kind):
     return make
 
 
+def _mount_type_and_source(mp, fs_obj):
+    raw_fs = fs_obj.fs if hasattr(fs_obj, "fs") and fs_obj.__class__.__name__ == "ReadOnlyFS" else fs_obj
+    cls_name = raw_fs.__class__.__name__
+    if cls_name == "VfsOverlayFS":
+        return "overlay", "overlay"
+    if isinstance(raw_fs, linux_tmpfs.Cgroup2FS):
+        return "cgroup2", "cgroup2"
+    if isinstance(raw_fs, linux_tmpfs.TmpFS):
+        magic = getattr(raw_fs, "magic", linux_tmpfs.TMPFS_MAGIC)
+        if magic == linux_tmpfs.SYSFS_MAGIC:
+            return "sysfs", "sysfs"
+        if magic == linux_tmpfs.MQUEUE_MAGIC:
+            return "mqueue", "mqueue"
+        return "tmpfs", "tmpfs"
+    return "ext4", ("/dev/root" if not mp else "none")
+
+
 def format_mounts(group):
     table = group.ns.mnt if group.ns is not None else None
     if table is None or not table.mounts:
@@ -610,9 +627,7 @@ def format_mounts(group):
     lines = []
     for mp, fs_obj in sorted(table.mounts.items()):
         target = "/" + "/".join(mp)
-        raw_fs = fs_obj.fs if hasattr(fs_obj, "fs") and fs_obj.__class__.__name__ == "ReadOnlyFS" else fs_obj
-        fstype = "tmpfs" if isinstance(raw_fs, linux_tmpfs.TmpFS) else "ext4"
-        src = "tmpfs" if fstype == "tmpfs" else ("/dev/root" if not mp else "none")
+        fstype, src = _mount_type_and_source(mp, fs_obj)
         opts = "ro" if fs_obj.read_only else "rw"
         lines.append(f"{src} {target} {fstype} {opts} 0 0\n")
     lines.append("proc /proc proc rw,nosuid,nodev,noexec 0 0\n")
@@ -629,9 +644,7 @@ def format_mountinfo(group):
     for mp, fs_obj in sorted(table.mounts.items()):
         target = "/" + "/".join(mp)
         parent_id = 0 if not mp else 1
-        raw_fs = fs_obj.fs if hasattr(fs_obj, "fs") and fs_obj.__class__.__name__ == "ReadOnlyFS" else fs_obj
-        fstype = "tmpfs" if isinstance(raw_fs, linux_tmpfs.TmpFS) else "ext4"
-        src = "tmpfs" if fstype == "tmpfs" else ("/dev/root" if not mp else "none")
+        fstype, src = _mount_type_and_source(mp, fs_obj)
         opts = "ro" if fs_obj.read_only else "rw"
         lines.append(f"{mnt_id} {parent_id} 0:{mnt_id} / {target} {opts} - {fstype} {src} {opts}\n")
         mnt_id += 1
@@ -880,7 +893,7 @@ def top():
         "locks": text(linux_locks.format_proc_locks),
         "net": net_dir(),
         "version": text(lambda: f"Linux version {RELEASE} (nano@{HOSTNAME}) {VERSION}\n"),
-        "filesystems": text(lambda: "\text4\nnodev\tproc\nnodev\ttmpfs\n"), "mounts": link("self/mounts"),
+        "filesystems": text(lambda: "\text4\nnodev\tproc\nnodev\ttmpfs\nnodev\toverlay\nnodev\tsysfs\nnodev\tcgroup2\nnodev\tdevpts\nnodev\tmqueue\n"), "mounts": link("self/mounts"),
         "sys": directory({
             "kernel": directory({
                 "hostname": text(lambda: _uts_field("nodename", HOSTNAME) + "\n"),

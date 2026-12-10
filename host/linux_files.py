@@ -1336,7 +1336,110 @@ class Calls:
                             return -EINVAL
             self.fs.mount(target_parts, linux_fs.TmpFS(max_bytes=max_bytes, read_only=bool(flags & MS_RDONLY)))
             return 0
+        if fstype == "overlay":
+            return self._mount_overlay(target_parts, flags, data_addr)
         return -ENODEV
+
+    @staticmethod
+    def _split_escaped(text, sep, unescape=True):
+        parts, cur = [], []
+        i, n = 0, len(text)
+        while i < n:
+            ch = text[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = text[i + 1]
+                if unescape or nxt == sep:
+                    cur.append(nxt)
+                else:
+                    cur.append("\\")
+                    cur.append(nxt)
+                i += 2
+            elif ch == sep:
+                parts.append("".join(cur))
+                cur = []
+                i += 1
+            else:
+                cur.append(ch)
+                i += 1
+        parts.append("".join(cur))
+        return parts
+
+    def _resolve_dir_fs(self, guest_dir):
+        if not guest_dir:
+            return -EINVAL
+        found = walk(self.files.cwd, guest_dir, True, mounts=self.fs, chroot=self.files.chroot)
+        if isinstance(found, int):
+            return found
+        parts, _ = found
+        err = self._check_dir(parts)
+        if err:
+            return err
+        _, base_fs, rel = self.fs.resolve(parts)
+        if base_fs is None:
+            return -ENOENT
+        return base_fs if not rel else linux_fs.SubtreeFS(base_fs, rel)
+
+    def _mount_overlay(self, target_parts, flags, data_addr):
+        MS_RDONLY = 1
+        if not data_addr:
+            return -EINVAL
+        opts_str = self.path(data_addr)
+        if isinstance(opts_str, int):
+            return opts_str
+        lower_raw = None
+        upper_path = None
+        work_path = None
+        opt_ro = False
+        for item in self._split_escaped(opts_str, ",", unescape=False):
+            if not item:
+                continue
+            if item == "ro":
+                opt_ro = True
+            elif item == "rw":
+                opt_ro = False
+            elif item.startswith("lowerdir="):
+                lower_raw = item[9:]
+            elif item.startswith("upperdir="):
+                upper_path = self._split_escaped(item[9:], "\0", unescape=True)[0]
+            elif item.startswith("workdir="):
+                work_path = self._split_escaped(item[8:], "\0", unescape=True)[0]
+        if not lower_raw:
+            return -EINVAL
+        if (upper_path is None) != (work_path is None):
+            return -EINVAL
+        lower_paths = [p for p in self._split_escaped(lower_raw, ":") if p]
+        if not lower_paths:
+            return -EINVAL
+        lower_fss = []
+        for lp in lower_paths:
+            sub = self._resolve_dir_fs(lp)
+            if isinstance(sub, int):
+                return sub
+            lower_fss.append(sub)
+        # Linux stacks lowerdir right-to-left: leftmost is highest priority.
+        if len(lower_fss) == 1:
+            stacked = linux_fs.ReadOnlyFS(lower_fss[0]) if not isinstance(lower_fss[0], linux_fs.ReadOnlyFS) else lower_fss[0]
+        else:
+            stacked = linux_fs.ReadOnlyFS(lower_fss[-1]) if not isinstance(lower_fss[-1], linux_fs.ReadOnlyFS) else lower_fss[-1]
+            for layer in reversed(lower_fss[:-1]):
+                stacked = linux_fs.VfsOverlayFS(stacked, layer, read_only=True)
+        read_only = bool(flags & MS_RDONLY) or opt_ro
+        if upper_path is None:
+            if not isinstance(stacked, linux_fs.VfsOverlayFS):
+                stacked = linux_fs.VfsOverlayFS(linux_fs.FS(), stacked, read_only=True)
+            self.fs.mount(target_parts, stacked)
+            return 0
+        work_sub = self._resolve_dir_fs(work_path)
+        if isinstance(work_sub, int):
+            return work_sub
+        upper_sub = self._resolve_dir_fs(upper_path)
+        if isinstance(upper_sub, int):
+            return upper_sub
+        if not read_only and upper_sub.read_only:
+            return -EROFS
+        ovl = linux_fs.VfsOverlayFS(stacked, upper_sub, read_only=read_only)
+        self.fs.mount(target_parts, ovl)
+        return 0
 
     def umount2(self, target_addr, flags):
         MNT_FORCE, MNT_DETACH, MNT_EXPIRE, UMOUNT_NOFOLLOW = 1, 2, 4, 8
