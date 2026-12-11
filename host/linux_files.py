@@ -145,6 +145,20 @@ class Description:
         self.position = 0
         self.listing = threading.Lock()
         self._special = None
+        self._is_fifo = None
+
+    @property
+    def is_fifo(self):
+        """Whether this description wraps a host named FIFO (cached)."""
+        if self._is_fifo is None:
+            if self.path is None or self.host < 0 or self.image_file is not None or self.directory:
+                self._is_fifo = False
+            else:
+                try:
+                    self._is_fifo = stat.S_ISFIFO(os.fstat(self.host).st_mode)
+                except OSError:
+                    self._is_fifo = False
+        return self._is_fifo
 
     @property
     def special(self):
@@ -496,7 +510,7 @@ def poll_now(items):
             revents[i] = POLLNVAL
         elif description.anon:
             revents[i] = description.anon.ready() & (events | POLLERR | POLLHUP)
-        elif description.image_file is not None or description.host < 0:
+        elif description.virtual is not None or description.image_file is not None or description.host < 0:
             revents[i] = events & (select.POLLIN | select.POLLOUT)
         else:
             wanted.setdefault(description.host, []).append(i)
@@ -516,12 +530,8 @@ def poll_now(items):
         for host, indexes in wanted.items():
             if host < 1024 and all(not (revents[i] & (select.POLLIN | POLLHUP)) for i in indexes):
                 desc = items[indexes[0]][0]
-                if desc.path is not None and (desc.flags & O_ACCMODE) != O_WRONLY:
-                    try:
-                        if stat.S_ISFIFO(os.fstat(host).st_mode):
-                            fifo_check.append(host)
-                    except OSError:
-                        pass
+                if (desc.flags & O_ACCMODE) != O_WRONLY and desc.is_fifo:
+                    fifo_check.append(host)
         if fifo_check:
             try:
                 readable, _, _ = select.select(fifo_check, [], [], 0)
@@ -727,8 +737,16 @@ class Calls:
                             description = Description(reopened, status, source.path, source.directory,
                                                       virtual=source.virtual)
                     elif source.image_file is not None:
-                        description = Description(-1, status, source.path, source.directory,
-                                                  virtual=source.virtual, image_file=source.image_file.dup_handle())
+                        reopened = (source.image_file.reopen_fifo(flags)
+                                    if not (flags & O_PATH) and hasattr(source.image_file, "reopen_fifo") else None)
+                        if reopened is not None:
+                            if reopened < 0:
+                                return reopened
+                            description = Description(reopened, status, source.path, source.directory,
+                                                      virtual=source.virtual)
+                        else:
+                            description = Description(-1, status, source.path, source.directory,
+                                                      virtual=source.virtual, image_file=source.image_file.dup_handle())
                     else:
                         if source.virtual is not None and source.virtual.kind == "file":
                             content = source.virtual.content()
@@ -1391,6 +1409,11 @@ class Calls:
             if device(src_parts, self.fs) or (tty is not None and tty.handles(src_parts, self.fs)):
                 if self.fs.lstat(target_parts) is None:
                     return -ENOENT
+                if tty is not None:
+                    pty_num = tty.slave_number(src_parts, self.fs)
+                    if pty_num is not None:
+                        self.fs.mount(target_parts, linux_fs.PtyBindFS(pty_num, read_only=bool(flags & MS_RDONLY)))
+                        return 0
                 return self.fs.bind_mount(target_parts, target_parts,
                                           read_only=bool(flags & MS_RDONLY))
             if self.fs.lstat(src_parts) is None:
@@ -1418,12 +1441,7 @@ class Calls:
             self.fs.mount_proc(target_parts)
             return 0
         if fstype == "sysfs":
-            sysfs = linux_tmpfs.TmpFS(max_bytes=16 << 20, read_only=False, magic=linux_tmpfs.SYSFS_MAGIC)
-            for subdir in (["fs"], ["fs", "cgroup"], ["kernel"], ["devices"], ["class"]):
-                sysfs.mkdir(subdir, 0o755)
-            if flags & MS_RDONLY:
-                sysfs.read_only = True
-            self.fs.mount(target_parts, sysfs)
+            self.fs.mount(target_parts, linux_tmpfs.make_sysfs(read_only=bool(flags & MS_RDONLY)))
             return 0
         if fstype in ("cgroup2", "cgroup"):
             self.fs.mount(target_parts, linux_tmpfs.Cgroup2FS(read_only=bool(flags & MS_RDONLY)))
@@ -1434,13 +1452,19 @@ class Calls:
             return 0
         if fstype == "devpts":
             if target_parts != ["dev", "pts"]:
-                fs = linux_fs.TmpFS(max_bytes=65536, read_only=bool(flags & MS_RDONLY))
+                magic = tty.DEVPTS_SUPER_MAGIC if tty else 0x1CD1
+                fs = linux_fs.TmpFS(max_bytes=65536, read_only=bool(flags & MS_RDONLY), magic=magic)
                 fd = fs.open(["ptmx"], O_CREAT | O_RDWR, 0o666, False)
                 if isinstance(fd, int) and fd >= 0:
                     os.close(fd)
                 elif hasattr(fd, "close"):
                     fd.close()
                 self.fs.mount(target_parts, fs)
+            return 0
+        if fstype == "devtmpfs":
+            mp, _, _ = self.fs.resolve(target_parts)
+            if mp != tuple(target_parts):
+                self.fs.mount(target_parts, linux_fs.TmpFS(max_bytes=0, read_only=bool(flags & MS_RDONLY)))
             return 0
         if fstype in ("tmpfs", "ramfs"):
             max_bytes = 0
@@ -2421,13 +2445,13 @@ class Calls:
         with described(self.files, fd) as description:
             if description is None:
                 return -EBADF
-            if tty and tty.is_devpts(description):
+            parts = [p for p in (description.path or "").split("/") if p]
+            if tty and (tty.is_devpts(description) or parts[:2] == ["dev", "pts"]):
                 kind = "devpts"
             elif description.virtual is not None:
                 kind = "proc"
             else:
                 kind = None
-            parts = [p for p in (description.path or "").split("/") if p]
             return self.put_statfs(buffer, kind, parts, readonly=description.mount_readonly)
 
     def put_statfs(self, buffer, kind, parts=(), readonly=False):

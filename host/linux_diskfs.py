@@ -12,11 +12,14 @@ MAP_SHARED mappings use DiskObject(linux_shared.Object) backed by 16 KiB pages
 in linux_shared.pool, staying coherent with read/write/ftruncate and flushing
 back to data.img on fsync, msync, unmap, and clean VM shutdown.
 """
+import atexit
 import fcntl
 import os
+import shutil
 import sqlite3
 import stat
 import struct
+import tempfile
 import threading
 import time
 
@@ -32,13 +35,14 @@ PUNCHHOLE_STRUCT = struct.Struct("<IIqq")  # fp_flags, reserved, fp_offset, fp_l
 
 EPERM, ENOENT, EIO, EACCES, EBUSY, EEXIST, EXDEV = 1, 2, 5, 13, 16, 17, 18
 ENOTDIR, EISDIR, EINVAL, ENOSPC, EROFS, ENOTEMPTY, EOPNOTSUPP, ENOMEM = 20, 21, 22, 28, 30, 39, 95, 12
+EADDRINUSE, ECONNREFUSED = 98, 111
 
 O_ACCMODE, O_RDONLY, O_WRONLY, O_RDWR = 3, 0, 1, 2
-O_CREAT, O_EXCL, O_TRUNC, O_APPEND = 0o100, 0o200, 0o1000, 0o2000
+O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_NONBLOCK = 0o100, 0o200, 0o1000, 0o2000, 0o4000
 O_DIRECTORY, O_NOFOLLOW, O_PATH = 0o40000, 0o100000, 0o10000000
 
 UTIME_NOW, UTIME_OMIT = (1 << 30) - 1, (1 << 30) - 2
-S_IFMT, S_IFIFO, S_IFREG, S_IFDIR, S_IFLNK = 0o170000, 0o010000, 0o100000, 0o040000, 0o120000
+S_IFMT, S_IFIFO, S_IFREG, S_IFDIR, S_IFLNK, S_IFSOCK = 0o170000, 0o010000, 0o100000, 0o040000, 0o120000, 0o140000
 
 _dev_lock = threading.Lock()
 _next_dev = 0x7E000001
@@ -446,6 +450,12 @@ class DiskFile:
     def dup_handle(self):
         return DiskFile(self.fs, self.node, path=self.path)
 
+    def reopen_fifo(self, flags):
+        if not stat.S_ISFIFO(self.node.mode):
+            return None
+        path = self.fs._ensure_fifo_path(self.node.ino)
+        return _open_host_fifo(path, flags)
+
     def close(self):
         with self._lock:
             if self._closed:
@@ -456,6 +466,18 @@ class DiskFile:
                 return
             self.node.open_refs -= 1
             self.node.maybe_dispose_locked()
+
+
+def _open_host_fifo(path, flags):
+    acc = flags & O_ACCMODE
+    hflags = (os.O_RDONLY if acc == O_RDONLY else os.O_WRONLY if acc == O_WRONLY else os.O_RDWR)
+    if flags & O_NONBLOCK:
+        hflags |= os.O_NONBLOCK
+    hflags |= getattr(os, "O_CLOEXEC", 0)
+    try:
+        return os.open(path, hflags)
+    except OSError as e:
+        return -(e.errno or EIO)
 
 
 class DiskFS:
@@ -477,6 +499,9 @@ class DiskFS:
         self._next_ino = 2
         self._next_page = 0
         self._used_pages = 0
+        self._sock_dir = None
+        self._sock_paths = {}     # ino -> host socket path
+        self._fifo_paths = {}     # ino -> host fifo path
 
         self._db_path = os.path.join(self.vol_dir, "meta.sqlite")
         self._data_path = os.path.join(self.vol_dir, "data.img")
@@ -762,6 +787,13 @@ class DiskFS:
             self._used_pages = max(0, self._next_page - len(self._free_set))
             _punch_pages(self._data_fd, freed)
         self._nodes.pop(node.ino, None)
+        for d in (self._sock_paths, self._fifo_paths):
+            p = d.pop(node.ino, None)
+            if p is not None:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
 
     def _stat_node_locked(self, node):
         if stat.S_ISREG(node.mode):
@@ -1017,11 +1049,24 @@ class DiskFS:
                 return (None, True)
             if must_dir or (flags & O_DIRECTORY):
                 return -ENOTDIR
-            if writing and not (flags & O_PATH) and self.read_only:
-                return -EROFS
-            if (flags & O_TRUNC) and not (flags & O_PATH):
-                self._truncate_node_locked(node, 0)
-            return (DiskFile(self, node, path="/" + "/".join(parts)), False)
+            if stat.S_ISFIFO(node.mode):
+                if flags & O_PATH:
+                    return (DiskFile(self, node, path="/" + "/".join(parts)), False)
+                fifo_path = self._ensure_fifo_path(node.ino)
+            else:
+                if writing and not (flags & O_PATH) and self.read_only:
+                    return -EROFS
+                if (flags & O_TRUNC) and not (flags & O_PATH):
+                    self._truncate_node_locked(node, 0)
+                return (DiskFile(self, node, path="/" + "/".join(parts)), False)
+        fd = _open_host_fifo(fifo_path, flags)
+        return fd if fd < 0 else (fd, False)
+
+    def listing(self, parts):
+        res = self.listdir(parts)
+        if isinstance(res, int):
+            return res
+        return {name: (ino, dtype) for ino, dtype, name in res}
 
     def listdir(self, parts):
         with self._lock:
@@ -1050,7 +1095,7 @@ class DiskFS:
                 return -EROFS
             return 0
 
-    def read_program(self, parts):
+    def read_program(self, parts, limit=None):
         with linux_shared.LOCK, self._lock:
             node, err = self._walk_locked(parts)
             if err:
@@ -1059,6 +1104,8 @@ class DiskFS:
                 return -EISDIR
             if not stat.S_ISREG(node.mode):
                 return -EACCES
+            if limit is not None and node.size > limit:
+                return -ENOMEM
             return self._read_range_locked(node, 0, node.size)
 
     def mkdir(self, parts, mode):
@@ -1381,8 +1428,60 @@ class DiskFS:
         max_inodes = max(1 << 20, inodes + 65536)
         return DiskStatVFS(total, free, max_inodes, max(0, max_inodes - inodes))
 
+    def _ensure_sock_dir(self):
+        if self._sock_dir is None:
+            d = tempfile.mkdtemp(prefix="nano-dsock-")
+            self._sock_dir = d
+            atexit.register(shutil.rmtree, d, True)
+        return self._sock_dir
+
+    def _ensure_fifo_path(self, ino):
+        with self._lock:
+            p = self._fifo_paths.get(ino)
+            if p is None:
+                p = os.path.join(self._ensure_sock_dir(), f"f{ino}")
+                os.mkfifo(p, 0o600)
+                self._fifo_paths[ino] = p
+            return p
+
     def unix_path(self, parts, binding=False):
-        return -EOPNOTSUPP if binding else -ENOENT
+        with self._lock:
+            if binding:
+                if self.read_only:
+                    return -EROFS
+                parent, name, err = self._parent_locked(parts)
+                if err:
+                    return err
+                if self._lookup_child_locked(parent.ino, name) is not None:
+                    return -EADDRINUSE
+                self._begin()
+                try:
+                    node = self._create_inode_locked(S_IFSOCK | 0o777)
+                    self._cur.execute(
+                        "INSERT INTO dirents (parent, name, ino) VALUES (?, ?, ?)",
+                        (parent.ino, os.fsencode(name), node.ino),
+                    )
+                    now = time.time_ns()
+                    parent.mtime_ns = now
+                    parent.ctime_ns = now
+                    self._persist_inode_locked(parent)
+                    self._persist_alloc_state_locked()
+                    self._commit()
+                except Exception:
+                    self._rollback()
+                    raise
+                path = os.path.join(self._ensure_sock_dir(), f"s{node.ino}")
+                self._sock_paths[node.ino] = path
+                return path
+            node, err = self._walk_locked(parts)
+            if err:
+                return err
+            if not stat.S_ISSOCK(node.mode):
+                return -ECONNREFUSED
+            path = self._sock_paths.get(node.ino)
+            if not path:
+                return -ECONNREFUSED
+            return path
 
     def host_root(self):
         return None

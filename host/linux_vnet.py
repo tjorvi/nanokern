@@ -11,6 +11,8 @@ import socket
 import struct
 import threading
 
+import linux_netfilter
+
 AF_UNSPEC, AF_INET, AF_INET6 = 0, 2, 10
 IPPROTO_TCP, IPPROTO_UDP = 6, 17
 
@@ -818,6 +820,48 @@ def lookup_peer_addr(proto, host_port):
 
 
 def resolve_connect(src_netns, proto, family, dst_ip_str, dst_port, _visited=None):
+    """_resolve_connect after the nat table of src_netns: its OUTPUT chain
+    for the namespace a connection starts in, PREROUTING for one forwarding
+    it. A translated connection still reports the address it asked for."""
+    translated = _translate(src_netns, proto, family, dst_ip_str, dst_port,
+                            linux_netfilter.LOCAL_OUT if _visited is None else linux_netfilter.PRE_ROUTING)
+    if translated is None:
+        return _resolve_connect(src_netns, proto, family, dst_ip_str, dst_port, _visited)
+    routed = _resolve_connect(src_netns, proto, family, *translated, _visited)
+    if isinstance(routed, int):
+        return routed
+    mode, host_addr, _, _, src_ip = routed
+    return (mode, host_addr, dst_ip_str, dst_port, src_ip)
+
+
+def translated(family, host_addr, ip_str, port):
+    """Whether a direct connection goes elsewhere than the address asked for,
+    after DNAT."""
+    return (_canonical_ip(family, host_addr[0])[0], host_addr[1]) != (_canonical_ip(family, ip_str)[0], port)
+
+
+def _translate(netns, proto, family, ip_str, port, hook):
+    """(ip_str, port) from nat DNAT, or None."""
+    if family not in (AF_INET, AF_INET6) or not getattr(netns, "xtables", None):
+        return None
+    try:
+        address = socket.inet_pton(socket.AF_INET if family == AF_INET else socket.AF_INET6, ip_str)
+    except (OSError, ValueError):
+        return None
+
+    def is_local(candidate):
+        with VNET_LOCK:
+            return _is_loopback_bytes(family, candidate) or \
+                _netns_owns_ip(netns, family, candidate, require_up=True) is not None
+
+    level = linux_netfilter.SOL_IP if family == AF_INET else linux_netfilter.SOL_IPV6
+    result = linux_netfilter.dnat(netns, level, proto, None, address, port, hook, is_local)
+    if result is None or result == (address, port):
+        return None
+    return socket.inet_ntop(socket.AF_INET if family == AF_INET else socket.AF_INET6, result[0]), result[1]
+
+
+def _resolve_connect(src_netns, proto, family, dst_ip_str, dst_port, _visited=None):
     """Routes a connect() or sendto() from src_netns to (dst_ip_str, dst_port).
 
     Returns either a negative errno, or a tuple:

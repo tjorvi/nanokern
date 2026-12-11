@@ -2348,6 +2348,24 @@ class NsFileFS(FS):
         })()
 
 
+class PtyBindFS(FS):
+    """Single-file filesystem representing a bind-mounted /dev/pts/<N> (e.g. /dev/console)."""
+
+    def __init__(self, pty_number, read_only=False):
+        self.pty_number = pty_number
+        self.read_only = bool(read_only)
+
+    def lstat(self, parts):
+        return None
+
+    def access(self, parts, mode, must_dir):
+        if parts:
+            return -ENOENT
+        if must_dir:
+            return -ENOTDIR
+        return 0
+
+
 class MountTable:
     """Routes guest paths to mounted FS instances via longest-prefix matching.
 

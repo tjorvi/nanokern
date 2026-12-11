@@ -185,6 +185,17 @@ var report: UnsafeMutablePointer<hv_vcpu_exit_t>?
 check(hv_vcpu_create(&cpu, &report, nil), "create CPU")
 check(hv_vcpu_set_reg(cpu, HV_REG_PC, ramBase), "set entry")
 check(hv_vcpu_set_reg(cpu, HV_REG_CPSR, 0x3c5), "enter EL1h with interrupts masked")
+var initialVtimerOffset: UInt64 = 0
+check(hv_vcpu_get_vtimer_offset(cpu, &initialVtimerOffset), "read initial virtual timer offset")
+var initialTimebase = mach_timebase_info_data_t()
+mach_timebase_info(&initialTimebase)
+let initialMonoFull = mach_absolute_time().multipliedFullWidth(by: UInt64(initialTimebase.numer))
+let initialMonoNs = UInt64(initialTimebase.denom).dividingFullWidth(initialMonoFull).quotient
+var initialWall = timespec()
+clock_gettime(CLOCK_REALTIME, &initialWall)
+let initialWallNs = UInt64(initialWall.tv_sec) * 1_000_000_000 + UInt64(initialWall.tv_nsec)
+check(hv_vcpu_set_reg(cpu, HV_REG_X0, initialVtimerOffset), "set initial virtual timer offset")
+check(hv_vcpu_set_reg(cpu, HV_REG_X1, initialWallNs &- initialMonoNs), "set initial realtime offset")
 
 func readRegister(_ register: hv_reg_t) -> UInt64 {
     var value: UInt64 = 0
@@ -208,6 +219,7 @@ var incoming = [UInt8](repeating: 0, count: maxPacket + 1)
 var incomingCount = 0
 
 signal(SIGPIPE, SIG_IGN)
+watchProfileSignal(ram: ram)
 // A Linux reply raises the IRQ at once. The kernel takes any IRQ as a tick,
 // which polls for completions, so a woken thread need not wait 10 ms.
 let wake = DispatchSemaphore(value: 0)
@@ -264,6 +276,7 @@ while true {
         var byte = UInt8(value & 0xff)
         guard writeKernelLog(&byte, count: 1) else { fail("write to stdout failed") }
     case (0x1000_0001, 1):
+        if profilePath != nil { writeProfile(ram: ram) }
         linuxService?.stop()
         restoreTerminal()
         exit(Int32(value & 0xff))

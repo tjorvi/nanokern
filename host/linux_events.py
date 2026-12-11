@@ -250,7 +250,7 @@ class Epoll(Anon):
         if op == EPOLL_CTL_ADD:
             if target.anon is self or (isinstance(target.anon, Epoll) and target.anon.contains(self)):
                 return -ELOOP if target.anon is not self else -EINVAL
-            if not target.anon and not target.special:
+            if not target.anon and not target.special and target.virtual is None:
                 return -EPERM  # Regular files and directories are always ready.
         with self.lock:
             present = key in self.interests and not target.closed
@@ -290,7 +290,7 @@ class Epoll(Anon):
             if isinstance(description.anon, Epoll):
                 description.anon.collect_watches(host_events, watch, seen)
                 continue
-            if description.anon:
+            if description.anon or description.virtual is not None or description.image_file is not None:
                 continue
             if interest.reported & (POLLERR | POLLHUP):
                 continue  # Still hung up, and already reported.
@@ -311,13 +311,9 @@ class Epoll(Anon):
             for host_fd, events in host_events.items():
                 poller.register(host_fd, events)
             for desc in watch:
-                if desc.path is not None and desc.host >= 0 and (desc.flags & 3) != 1:
-                    try:
-                        if stat.S_ISFIFO(os.fstat(desc.host).st_mode):
-                            has_fifo = True
-                            break
-                    except OSError:
-                        pass
+                if (desc.flags & 3) != 1 and desc.is_fifo:
+                    has_fifo = True
+                    break
             slice_ms = remaining if not has_fifo else (10 if remaining is None else min(remaining, 10))
             if linux_files.block(calls.call, poller, slice_ms, watch,
                                  lambda: bool(self.collect(1, False))) is None:

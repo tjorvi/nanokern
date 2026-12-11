@@ -4,10 +4,14 @@
 use core::arch::{asm, global_asm};
 use core::ptr::write_volatile;
 
+mod calls;
 mod linux;
-mod messages;
-mod pipes;
 mod memory;
+mod messages;
+mod native;
+mod pipes;
+mod profile;
+mod supervisor;
 use memory::{CATALOG, PAGE};
 
 global_asm!(include_str!("entry.S"));
@@ -83,11 +87,16 @@ fn read_u64(address: usize) -> usize {
     unsafe { (address as *const u64).read_unaligned() as usize }
 }
 
-// A catalog record: whether the app runs Linux code, its name, and a native
-// app's page-aligned regions, each a header followed by its file bytes. The
-// Linux service builds a Linux app's image itself.
+// A catalog record: the app's personality (an index into
+// calls::PERSONALITIES), its name, and an unsupervised app's page-aligned
+// regions, each a header followed by its file bytes. A supervisor builds a
+// supervised app's image itself.
 #[derive(Clone, Copy)]
-struct Image { linux: bool, name: usize, name_len: usize, regions: usize, count: usize }
+struct Image { personality: u8, name: usize, name_len: usize, regions: usize, count: usize }
+
+impl Image {
+    fn supervised(&self) -> bool { calls::PERSONALITIES[self.personality as usize].supervised.is_some() }
+}
 
 // The trusted runner packs the catalog before boot. EL0 has no mapping for it.
 fn find_image(matches: impl Fn(&[u8]) -> bool) -> Option<Image> {
@@ -95,18 +104,18 @@ fn find_image(matches: impl Fn(&[u8]) -> bool) -> Option<Image> {
     while cursor < catalog_end() {
         let name_len = read_u32(cursor);
         let count = read_u32(cursor + 4);
-        let linux = read_u32(cursor + 8) != 0;
+        let personality = read_u32(cursor + 8);
         let name = cursor + 12;
         cursor = name + name_len;
-        let image = Image { linux, name, name_len, regions: cursor, count };
+        let image = Image { personality: personality as u8, name, name_len, regions: cursor, count };
         for _ in 0..count { cursor += 20 + read_u32(cursor + 16); }
-        if matches(unsafe { core::slice::from_raw_parts(name as *const u8, name_len) }) { return Some(image) }
+        if personality < calls::PERSONALITIES.len() && matches(unsafe { core::slice::from_raw_parts(name as *const u8, name_len) }) { return Some(image) }
     }
     None
 }
 
-// Builds a fresh address space holding the image's regions and, for a native
-// app, a zeroed stack page. A Linux app's space starts empty.
+// Builds a fresh address space holding the image's regions and, for an
+// unsupervised app, a zeroed stack page. A supervised app's space starts empty.
 fn load_image(image: Image) -> Option<usize> {
     let root = memory::new_space()?;
     let map_all = || -> Option<()> {
@@ -128,7 +137,7 @@ fn load_image(image: Image) -> Option<usize> {
             }
             cursor += length;
         }
-        if !image.linux { memory::map(root, memory::NATIVE_STACK_TOP - PAGE, memory::WRITE)?; }
+        if !image.supervised() { memory::map(root, memory::NATIVE_STACK_TOP - PAGE, memory::WRITE)?; }
         Some(())
     };
     if map_all().is_none() {
@@ -182,7 +191,7 @@ struct FpState {
 const _: () = assert!(core::mem::offset_of!(FpState, control) == 512);
 const _: () = assert!(core::mem::offset_of!(FpState, status) == 520);
 
-// The Linux service reads and writes frame and fp of a thread blocked in a
+// The supervisor reads and writes frame and fp of a thread blocked in a
 // call, at offsets 0 and 288 of this page, so the layout is fixed.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -198,17 +207,18 @@ struct Process {
     inbox_head: usize,
     inbox_len: usize,
     receiving: bool,
-    linux: bool,
+    personality: u8, // Index into calls::PERSONALITIES; children inherit it.
     request: usize,
     root: usize,     // Translation tables, or zero once the process has exited.
     link: usize,     // Next process in Scheduler.processes.
-    // Linux thread group ID: the leader's ID, shared by every thread on the
-    // same translation tables. Native processes are their own group.
+    // Thread group ID: the leader's ID, shared by every thread on the same
+    // translation tables. A single-threaded process is its own group.
     group: usize,
     reserved: usize, // ID set aside for the thread a pending clone creates.
-    zombie: bool,    // A Linux leader that exited while its threads run on.
-    call: usize,     // Linux call number of the pending request.
-    signal: bool,    // The service asked to check this thread's signals.
+    zombie: bool,    // A group leader that exited while its threads run on.
+    call: usize,     // Call number of the pending request.
+    check: bool,     // The supervisor asked to see this thread before it returns to EL0.
+    hooks: [usize; calls::HOOK_WORDS], // Per-call data of the personality's handlers.
 }
 const _: () = assert!(core::mem::offset_of!(Process, fp) == 288);
 
@@ -317,12 +327,13 @@ impl Scheduler {
         };
         self.last_id = id;
         let mut frame = Frame::initial();
-        // A Linux app first asks the service to start it: the pending check
-        // carries its catalog name in x0 and x1, and the reply execs it.
-        if image.linux { [frame.regs[0], frame.regs[1]] = [image.name, image.name_len]; }
+        // A supervised app first asks its supervisor to start it: the pending
+        // check carries its catalog name in x0 and x1, and the reply execs it.
+        let supervised = image.supervised();
+        if supervised { [frame.regs[0], frame.regs[1]] = [image.name, image.name_len]; }
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         unsafe {
-            process(base).write(Process { frame, fp, linux: image.linux, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false, root, link: self.processes, group: id, reserved: 0, zombie: false, call: 0, signal: image.linux });
+            process(base).write(Process { frame, fp, personality: image.personality, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false, root, link: self.processes, group: id, reserved: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
         }
         self.processes = base;
         self.enqueue(base);
@@ -414,7 +425,7 @@ impl Scheduler {
     }
 
     fn timer_elapsed(&mut self) {
-        self.poll_linux();
+        self.poll_supervisor();
         self.poll_host();
         let time = now();
         unsafe {
@@ -442,27 +453,26 @@ impl Scheduler {
 
     fn finish(&mut self, frame: &mut Frame, status: usize) {
         let current = self.current;
-        // A fault in any Linux thread ends its whole thread group.
-        if unsafe { (*process(current)).linux } { self.exit_linux(current, status, true) }
-        else { self.retire(current, status) }
+        // A fault in any thread ends its whole thread group.
+        self.exit_thread(current, status, true);
         self.resume_next(frame);
     }
 
-    // Live threads of a Linux thread group, the leader included unless it
-    // has already exited.
+    // Live threads of a thread group, the leader included unless it has
+    // already exited.
     fn members(&self, group: usize) -> impl Iterator<Item = usize> + use<> {
         self.processes().filter(move |&base| unsafe {
             let p = &*process(base);
-            p.linux && p.id != 0 && p.root != 0 && p.group == group && !p.zombie
+            p.id != 0 && p.root != 0 && p.group == group && !p.zombie
         })
     }
 
-    // Ends one Linux thread, or with whole set, its entire thread group.
-    // The group's status goes to the leader's owner once no thread is left.
-    fn exit_linux(&mut self, base: usize, status: usize, whole: bool) {
+    // Ends one thread, or with whole set, its entire thread group. The
+    // group's status goes to the leader's owner once no thread is left.
+    fn exit_thread(&mut self, base: usize, status: usize, whole: bool) {
         let group = unsafe { (*process(base)).group };
         let leader = self.processes()
-            .find(|&b| unsafe { let p = &*process(b); p.linux && p.id == group && p.root != 0 })
+            .find(|&b| unsafe { let p = &*process(b); p.id == group && p.root != 0 })
             .unwrap_or(base);
         if whole {
             for member in self.members(group) {
@@ -505,7 +515,7 @@ impl Scheduler {
             let mut child = *process(parent);
             child.frame.regs[0] = 0;
             if stack != 0 { child.frame.sp = stack; }
-            if flags & linux::SET_TLS != 0 { child.frame.thread_pointer = tls; }
+            if flags & supervisor::SET_TLS != 0 { child.frame.thread_pointer = tls; }
             child.id = id;
             child.owner = 0;
             child.waiter = 0;
@@ -514,7 +524,7 @@ impl Scheduler {
             child.inbox_len = 0;
             child.receiving = false;
             child.request = 0;
-            child.signal = false;
+            child.check = false;
             child.link = self.processes;
             process(base).write(child);
         }
@@ -535,16 +545,16 @@ impl Scheduler {
         let root = base.and_then(|_| memory::copy_space(source));
         let (Some(base), Some(root)) = (base, root) else {
             if let Some(base) = base { memory::free_page(base); }
-            linux::released(id, linux::NOT_STARTED);
+            supervisor::released(id, supervisor::NOT_STARTED);
             return None;
         };
         unsafe {
-            linux::inherit((*process(parent)).group, id);
+            supervisor::inherit((*process(parent)).group, id);
             if parent == self.current { save_fp(&raw mut (*process(parent)).fp); }
             let mut child = *process(parent);
             child.frame.regs[0] = 0;
             if stack != 0 { child.frame.sp = stack; }
-            if flags & linux::SET_TLS != 0 { child.frame.thread_pointer = tls; }
+            if flags & supervisor::SET_TLS != 0 { child.frame.thread_pointer = tls; }
             child.id = id;
             child.group = id;
             child.root = root;
@@ -555,18 +565,18 @@ impl Scheduler {
             child.inbox_len = 0;
             child.receiving = false;
             child.request = 0;
-            child.signal = false;
+            child.check = false;
             child.zombie = false;
             child.link = self.processes;
             process(base).write(child);
-            if flags & linux::VFORK_WAIT != 0 { (*process(parent)).signal = true; }
+            if flags & supervisor::VFORK_WAIT != 0 { (*process(parent)).check = true; }
         }
         self.processes = base;
         self.enqueue(base);
         Some(())
     }
 
-    // Gives a Linux process an empty address space for a completed execve.
+    // Gives a supervised process an empty address space for a completed exec.
     // Its other threads end. It restarts at entry with SP at stack, zeroed
     // registers, FP state, and thread pointer.
     fn exec(&mut self, caller: usize, entry: usize, stack: usize) -> Option<()> {
@@ -628,7 +638,7 @@ impl Scheduler {
             // No current process means a thread of this group was running.
             if exiting_base == self.current || self.current == 0 { memory::kernel_space(); }
             memory::destroy(core::mem::take(&mut (*exiting).root));
-            if (*exiting).linux { linux::released((*exiting).id, status); }
+            if calls::lifecycle(&*exiting).is_some() { supervisor::released((*exiting).id, status); }
             // Orphan live children and release uncollected completions
             // before this parent's page can be reused.
             for base in self.processes() {
@@ -652,10 +662,20 @@ impl Scheduler {
     }
 }
 
+static mut VTIMER_OFFSET: u64 = 0;
+static mut REALTIME_OFFSET_NS: i64 = 0;
+
 fn now() -> usize {
     let ticks;
     unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) ticks, options(nostack)); }
     ticks
+}
+
+fn clock_ns(realtime: bool) -> i64 {
+    let ticks = (now() as u64).wrapping_add(unsafe { VTIMER_OFFSET });
+    let hz = frequency() as u64;
+    let mono_ns = ((ticks as u128 * 1_000_000_000) / hz as u128) as i64;
+    if realtime { mono_ns.wrapping_add(unsafe { REALTIME_OFFSET_NS }) } else { mono_ns }
 }
 
 fn frequency() -> usize {
@@ -678,11 +698,12 @@ extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
     check_flagged(scheduler, frame);
 }
 
-// Before a flagged Linux thread returns to EL0, hand it to the service,
-// which may deliver a signal or, for a new app, exec it.
+// Before a flagged thread returns to EL0, hand it to its supervisor, which
+// may deliver a signal or, for a new app, exec it.
 fn check_flagged(scheduler: &mut Scheduler, frame: &mut Frame) {
-    while scheduler.current != 0 && unsafe { core::mem::take(&mut (*process(scheduler.current)).signal) } {
-        scheduler.forward_linux(frame, linux::CHECK, [frame.regs[0], frame.regs[1]]);
+    while scheduler.current != 0 && unsafe { core::mem::take(&mut (*process(scheduler.current)).check) } {
+        let call = calls::Call { number: calls::CHECK, args: [frame.regs[0], frame.regs[1]], caller: scheduler.current };
+        calls::handle(scheduler, frame, call);
     }
 }
 
@@ -691,90 +712,17 @@ fn handle(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
         scheduler.tick(frame);
         return;
     }
-    let base = scheduler.current;
-    if unsafe { (*process(base)).linux } {
-        let number = frame.regs[8] as u32 as usize;
-        if syndrome >> 26 == 0x15 && syndrome & 0xffff == 0 {
-            scheduler.forward_linux(frame, number, [frame.regs[0], frame.regs[1]]);
-        } else {
-            // The service turns a fault into a signal, which a handler may catch.
-            let address: usize;
-            unsafe { asm!("mrs {}, far_el1", out(reg) address, options(nostack)); }
-            // Lower-EL data abort, write, L3 permission fault. Retry the store.
-            if syndrome >> 26 == 0x24 && syndrome & 0x7f == 0x4f {
-                let p = unsafe { &*process(base) };
-                if memory::make_writable(p.root, p.group, address) { return }
-            }
-            scheduler.forward_linux(frame, linux::FAULTED, [syndrome, address]);
-        }
-        return;
-    }
-    if syndrome >> 26 != 0x15 {
-        scheduler.finish(frame, FAULT);
-        return;
-    }
-    match syndrome & 0xffff {
-        0 => {
-            frame.regs[0] = match memory::user_chunks(frame.regs[0], frame.regs[1], false) {
-                Some(chunks) => { chunks.for_each(|chunk| log(chunk)); 0 }
-                None => 1,
-            };
-        }
-        1 => scheduler.finish(frame, frame.regs[0] as u8 as usize),
-        call @ (2 | 3 | 5 | 8) => {
-            let [address, length, ..] = frame.regs;
-            let image = memory::user_chunks(address, length, false)
-                .and_then(|_| find_image(|name| user_equals(address, length, name)));
-            let waiter = if call == 2 { base } else { 0 };
-            let owner = if matches!(call, 5 | 8) { base } else { 0 };
-            let writer = frame.regs[2];
-            let pipe_index = if call == 8 {
-                let Some(index) = scheduler.pipes.lookup(writer, pipes::End::Write, base) else {
-                    frame.regs[0] = LAUNCH_ERROR;
-                    return;
-                };
-                Some(index)
-            } else { None };
-            let Some(child) = image.and_then(|image| scheduler.create(image, owner, waiter)) else {
-                frame.regs[0] = LAUNCH_ERROR;
-                return;
-            };
-            if let Some(index) = pipe_index {
-                scheduler.pipes.slots[index].writer = child;
-                unsafe { (*process(child)).frame.regs[0] = writer; }
-            }
-            if call == 2 {
-                unsafe { (*process(base)).frame = *frame; }
-                scheduler.resume_next(frame);
-            } else {
-                frame.regs[0] = if owner != 0 { unsafe { (*process(child)).id } } else { 0 };
-            }
-        }
-        4 => scheduler.sleep(frame),
-        6 => scheduler.wait_child(frame),
-        7 => frame.regs[0] = scheduler.pipes.create(base).unwrap_or(LAUNCH_ERROR),
-        9 => scheduler.pipe_io(frame, pipes::End::Read),
-        10 => scheduler.pipe_io(frame, pipes::End::Write),
-        11 => {
-            let handle = frame.regs[0];
-            let end = pipes::End::from_handle(handle);
-            frame.regs[0] = LAUNCH_ERROR;
-            if let Some(index) = scheduler.pipes.lookup(handle, end, base) {
-                let wake = scheduler.pipes.slots[index].close(end);
-                if wake != 0 { scheduler.enqueue(wake); }
-                frame.regs[0] = 0;
-            }
-        }
-        12 => frame.regs[0] = scheduler.send_message(frame),
-        13 => scheduler.receive_message(frame),
-        14 => frame.regs[0] = unsafe { (*process(base)).id },
-        _ => scheduler.finish(frame, FAULT),
-    }
+    calls::trap(scheduler, frame, syndrome);
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn kernel() -> ! {
+extern "C" fn kernel(vtimer_offset: u64, realtime_offset_ns: i64) -> ! {
+    unsafe {
+        VTIMER_OFFSET = vtimer_offset;
+        REALTIME_OFFSET_NS = realtime_offset_ns;
+    }
     memory::enable(catalog_end().next_multiple_of(PAGE));
+    profile::init();
     let image = find_image(|_| true).unwrap();
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     assert!(scheduler.create(image, 0, 0).is_some());

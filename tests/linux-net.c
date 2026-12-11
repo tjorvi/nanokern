@@ -1,6 +1,6 @@
 // Socket calls under musl: TCP over IPv4 and IPv6 loopback, UDP, Unix
 // sockets on paths and abstract names, socket options and timeouts, and
-// descriptors passed with SCM_RIGHTS.
+// descriptors passed with SCM_RIGHTS, and the iptables-legacy socket options.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -415,6 +415,131 @@ static int peercred_and_netlink(void) {
     return 0;
 }
 
+// The ip_tables and ip6_tables socket options iptables-legacy uses, with
+// the structures from linux/netfilter_ipv4/ip_tables.h spelled out.
+struct ipt_getinfo {
+    char name[32];
+    unsigned valid_hooks, hook_entry[5], underflow[5], num_entries, size;
+};
+struct ipt_get_entries {
+    char name[32];
+    unsigned size;
+    uint64_t entries[128];
+};
+struct ipt_replace {
+    char name[32];
+    unsigned valid_hooks, num_entries, size, hook_entry[5], underflow[5], num_counters;
+    void *counters;
+    unsigned char entries[1024];
+};
+
+static int netfilter(void) {
+    int fd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+    CHECK(fd >= 0);
+    struct ipt_getinfo info = {.name = "nope"};
+    socklen_t length = sizeof info;
+    CHECK(getsockopt(fd, IPPROTO_IP, 64, &info, &length) < 0 && errno == ENOENT);
+    strcpy(info.name, "filter");
+    CHECK(getsockopt(fd, IPPROTO_IP, 64, &info, &length) == 0);
+    // INPUT, FORWARD and OUTPUT each ACCEPT (112-byte entry, 40-byte
+    // standard target), then the ERROR entry that ends the table.
+    CHECK(info.valid_hooks == 0x0e && info.num_entries == 4 && info.size == 3 * 152 + 176);
+    CHECK(info.hook_entry[1] == 0 && info.hook_entry[2] == 152 && info.underflow[3] == 304);
+    struct ipt_get_entries get = {.name = "filter", .size = info.size};
+    length = offsetof(struct ipt_get_entries, entries) + get.size;
+    CHECK(getsockopt(fd, IPPROTO_IP, 65, &get, &length) == 0);
+    unsigned char *blob = (unsigned char *)get.entries;
+    int verdict;
+    memcpy(&verdict, blob + 152 + 112 + 32, 4);
+    CHECK(verdict == -2 && !strcmp((char *)blob + 3 * 152 + 112 + 2, "ERROR"));
+    struct xt_counters { uint64_t packets, bytes; } counters[4];
+    memset(counters, 0xff, sizeof counters);
+    struct ipt_replace replace = {.name = "filter", .valid_hooks = 0x0e, .num_entries = 4, .size = info.size,
+                                  .num_counters = 3, .counters = counters};
+    memcpy(replace.hook_entry, info.hook_entry, sizeof info.hook_entry);
+    memcpy(replace.underflow, info.underflow, sizeof info.underflow);
+    memcpy(replace.entries, blob, info.size);
+    verdict = -1;  // FORWARD drops.
+    memcpy(replace.entries + 152 + 112 + 32, &verdict, 4);
+    length = offsetof(struct ipt_replace, entries) + info.size;
+    CHECK(setsockopt(fd, IPPROTO_IP, 64, &replace, length) < 0 && errno == EAGAIN);
+    replace.num_counters = 4;
+    CHECK(setsockopt(fd, IPPROTO_IP, 64, &replace, length) == 0 && counters[3].bytes == 0);
+    length = offsetof(struct ipt_get_entries, entries) + get.size;
+    CHECK(getsockopt(fd, IPPROTO_IP, 65, &get, &length) == 0);
+    memcpy(&verdict, blob + 152 + 112 + 32, 4);
+    CHECK(verdict == -1);
+    replace.size = 100;  // Entries that run past the end.
+    CHECK(setsockopt(fd, IPPROTO_IP, 64, &replace, offsetof(struct ipt_replace, entries) + 100) < 0 &&
+          errno == EINVAL);
+    CHECK(send(fd, "x", 1, 0) < 0);
+
+    // nat OUTPUT: -d 10.96.0.1/32 -p tcp -m tcp --dport 443 -j DNAT to a
+    // loopback listener, applied when a socket connects.
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in where = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof where;
+    CHECK(bind(listener, (struct sockaddr *)&where, size) == 0 && listen(listener, 1) == 0);
+    CHECK(getsockname(listener, (struct sockaddr *)&where, &size) == 0);
+    strcpy(info.name, "nat");
+    length = sizeof info;
+    CHECK(getsockopt(fd, IPPROTO_IP, 64, &info, &length) == 0 && info.num_entries == 5);
+    memset(&replace, 0, sizeof replace);
+    strcpy(replace.name, "nat");
+    replace.valid_hooks = 0x1b;
+    replace.num_entries = 6;
+    replace.size = 1000;
+    replace.num_counters = 5;
+    replace.counters = counters;
+    unsigned hooks[5] = {0, 152, 0, 304, 672}, underflows[5] = {0, 152, 0, 520, 672};
+    memcpy(replace.hook_entry, hooks, sizeof hooks);
+    memcpy(replace.underflow, underflows, sizeof underflows);
+    unsigned char *e = replace.entries;
+    unsigned accepts[4] = {0, 152, 520, 672};
+    for (int i = 0; i < 4; i++) {
+        unsigned char *a = e + accepts[i];
+        *(uint16_t *)(a + 88) = 112, *(uint16_t *)(a + 90) = 152, *(uint16_t *)(a + 112) = 40;
+        *(int *)(a + 144) = -2;
+    }
+    unsigned char *rule = e + 304;
+    *(uint32_t *)(rule + 4) = htonl(0x0a600001), *(uint32_t *)(rule + 12) = 0xffffffff;
+    *(uint16_t *)(rule + 80) = IPPROTO_TCP;
+    *(uint16_t *)(rule + 88) = 160, *(uint16_t *)(rule + 90) = 216;
+    *(uint16_t *)(rule + 112) = 48;
+    strcpy((char *)rule + 114, "tcp");
+    uint16_t ports[4] = {0, 65535, 443, 443};
+    memcpy(rule + 144, ports, sizeof ports);
+    *(uint16_t *)(rule + 160) = 56;
+    strcpy((char *)rule + 162, "DNAT");
+    uint32_t range[5] = {1, 3, htonl(INADDR_LOOPBACK), htonl(INADDR_LOOPBACK), where.sin_port | where.sin_port << 16};
+    memcpy(rule + 192, range, sizeof range);
+    unsigned char *error = e + 824;
+    *(uint16_t *)(error + 88) = 112, *(uint16_t *)(error + 90) = 176, *(uint16_t *)(error + 112) = 64;
+    strcpy((char *)error + 114, "ERROR");
+    strcpy((char *)error + 144, "ERROR");
+    CHECK(setsockopt(fd, IPPROTO_IP, 64, &replace, offsetof(struct ipt_replace, entries) + 1000) == 0);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in service = {.sin_family = AF_INET, .sin_port = htons(443),
+                                  .sin_addr.s_addr = htonl(0x0a600001)}, peer;
+    CHECK(connect(client, (struct sockaddr *)&service, sizeof service) == 0);
+    int served = accept(listener, NULL, NULL);
+    CHECK(served >= 0 && write(client, "k", 1) == 1 && read(served, &verdict, 1) == 1);
+    size = sizeof peer;
+    CHECK(getpeername(client, (struct sockaddr *)&peer, &size) == 0);
+    CHECK(peer.sin_addr.s_addr == service.sin_addr.s_addr && peer.sin_port == htons(443));
+    close(served), close(client), close(listener);
+    close(fd);
+    fd = socket(AF_INET6, SOCK_RAW, IPPROTO_RAW);
+    CHECK(fd >= 0);
+    strcpy(info.name, "nat");
+    length = sizeof info;
+    CHECK(getsockopt(fd, IPPROTO_IP, 64, &info, &length) < 0 && errno == ENOPROTOOPT);
+    CHECK(getsockopt(fd, IPPROTO_IPV6, 64, &info, &length) == 0);
+    CHECK(info.valid_hooks == 0x1b && info.num_entries == 5 && info.size == 4 * 208 + 232);
+    close(fd);
+    return 0;
+}
+
 int main(void) {
     int line = creation();
     if (!line) line = tcp(AF_INET);
@@ -423,6 +548,7 @@ int main(void) {
     if (!line) line = unix_sockets();
     if (!line) line = rights();
     if (!line) line = peercred_and_netlink();
+    if (!line) line = netfilter();
     if (line) {
         printf("net check failed at line %d\n", line);
         return 1;

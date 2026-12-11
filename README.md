@@ -30,7 +30,7 @@ Supply your own flat binaries linked with `guest/app.ld` as a list of `name=path
 build/nano build/kernel.bin init=my-init.bin worker=my-worker.bin helper=my-helper.bin
 ```
 
-The boot script builds the example apps and kernel with mise, compiles the runner with Apple's Swift compiler, and signs it with the hypervisor entitlement. Set `BUILD_DIR` to choose a build directory. Run `./tests/processes` on Apple silicon to check nested launches, memory isolation, child fault handling, progress alongside a worker that spins forever, idle wakeup, child completion waits, blocking pipe I/O, host messages, Linux executables at their requested load addresses, Linux file syscalls inside a `NANO_ROOT` tree, Linux `fork`, `execve`, `wait4`, `/proc`, eventfd, epoll, and sockets. [Machine layout and syscall ABI](SPEC.md) · [Known gaps](TODO.md)
+The boot script builds the example apps and kernel with mise, compiles the runner with Apple's Swift compiler, and signs it with the hypervisor entitlement. Set `BUILD_DIR` to choose a build directory. Run `./tests/processes` on Apple silicon to check nested launches, memory isolation, child fault handling, progress alongside a worker that spins forever, idle wakeup, child completion waits, blocking pipe I/O, host messages, Linux executables at their requested load addresses, Linux file syscalls inside a `NANO_ROOT` tree, Linux `fork`, `execve`, `wait4`, `/proc`, eventfd, epoll, and sockets. [Machine layout and syscall ABI](SPEC.md) · [Known gaps](TODO.md) · [Architecture and direction](ARCHITECTURE.md)
 
 ## Interactive Alpine shell
 

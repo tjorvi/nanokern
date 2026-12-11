@@ -19,6 +19,7 @@ import zlib
 
 import linux_files
 import linux_locks
+import linux_netfilter
 import linux_ns
 import linux_tmpfs
 import linux_vnet
@@ -233,6 +234,7 @@ class Memory:
             perms = ("r" if prot & 1 else "-") + ("w" if prot & 2 else "-") + ("x" if prot & 4 else "-")
             perms += "s" if kind in (service.FILE_SHARED, service.SHARED) else "p"
             size = end - start
+            backed = backed is True  # A LAZY area's pages are not counted.
             rss = size if backed else 0
             is_anon = kind == service.ANONYMOUS
             offset = shared[1] * page if shared else file_offsets.get(start, 0)
@@ -476,7 +478,12 @@ def fdinfo(group, fd):
         with group.files.lock:
             cloexec = group.files.table.get(fd, [None, False])[1]
         flags = description.flags | (0o2000000 if cloexec else 0)
-        return f"pos:\t{position}\nflags:\t{flags:07o}\nmnt_id:\t1\n"
+        out = f"pos:\t{position}\nflags:\t{flags:07o}\nmnt_id:\t1\n"
+        if description.anon is not None and hasattr(description.anon, "interests"):
+            with description.anon.lock:
+                for (tfd, _), interest in description.anon.interests.items():
+                    out += f"tfd:\t{tfd} events:\t{interest.events:x} data:\t{interest.data:x}\n"
+        return out
     return text(contents)
 
 
@@ -628,7 +635,7 @@ def _mount_type_and_source(mp, fs_obj):
         if magic == linux_tmpfs.MQUEUE_MAGIC:
             return "mqueue", "mqueue"
         return "tmpfs", "tmpfs"
-    return "ext4", ("/dev/root" if not mp else "none")
+    return "ext4", "/dev/root"
 
 
 def format_mounts(group):
@@ -657,12 +664,28 @@ def format_mountinfo(group):
         parent_id = 0 if not mp else 1
         fstype, src = _mount_type_and_source(mp, fs_obj)
         opts = "ro" if fs_obj.read_only else "rw"
-        lines.append(f"{mnt_id} {parent_id} 0:{mnt_id} / {target} {opts} - {fstype} {src} {opts}\n")
+        maj, minor = 0, mnt_id
+        try:
+            st = fs_obj.lstat([])
+            if st is not None and getattr(st, "st_dev", None) is not None:
+                maj, minor = linux_files.linux_major_minor(st.st_dev)
+        except Exception:
+            pass
+        lines.append(f"{mnt_id} {parent_id} {maj}:{minor} / {target} {opts} - {fstype} {src} {opts}\n")
         mnt_id += 1
     lines.append(f"{mnt_id} 1 0:22 / /proc rw,nosuid,nodev,noexec - proc proc rw\n")
     mnt_id += 1
     lines.append(f"{mnt_id} 1 0:14 / /dev/pts rw,nosuid,noexec - devpts devpts rw,mode=620,ptmxmode=000\n")
     return "".join(lines)
+
+
+def _wchan(tid):
+    with service.records_lock:
+        t = service.threads.get(tid)
+        c = t.call if t is not None else None
+    if c is None:
+        return "0"
+    return service.NAMES.get(c.number, f"sys_{c.number}")
 
 
 def thread_files(group, tid):
@@ -678,6 +701,7 @@ def thread_files(group, tid):
             "gid_map": id_map_node(group, is_gid=True),
             "setgroups": setgroups_node(group),
             "comm": text(lambda: comm(group, tid) + "\n"), "stat": text(lambda: stat_line(group, tid)),
+            "wchan": text(lambda: _wchan(tid)),
             "statm": text(lambda: statm(group)), "status": text(lambda: status(group, tid)),
             "limits": text(lambda: limits(group)), "maps": text(lambda: Memory(group).maps()),
             "smaps": text(lambda: Memory(group).smaps()),
@@ -889,6 +913,9 @@ def net_dir():
         "tcp6": text(lambda: net_inet(service.linux_net.AF_INET6, service.linux_net.SOCK_STREAM)),
         "udp": text(lambda: net_inet(service.linux_net.AF_INET, service.linux_net.SOCK_DGRAM)),
         "udp6": text(lambda: net_inet(service.linux_net.AF_INET6, service.linux_net.SOCK_DGRAM)),
+        # iptables-save and ip6tables-save list what to dump from these.
+        "ip_tables_names": text(lambda: "".join(f"{name}\n" for name in linux_netfilter.TABLES)),
+        "ip6_tables_names": text(lambda: "".join(f"{name}\n" for name in linux_netfilter.TABLES)),
     })
 
 
@@ -1018,6 +1045,22 @@ def top():
         "locks": text(linux_locks.format_proc_locks),
         "net": net_dir(),
         "version": text(lambda: f"Linux version {RELEASE} (nano@{HOSTNAME}) {VERSION}\n"),
+        "devices": text(lambda: (
+            "Character devices:\n"
+            "  1 mem\n"
+            "  4 /dev/vc/0\n"
+            "  4 tty\n"
+            "  5 /dev/tty\n"
+            "  5 /dev/console\n"
+            "  5 /dev/ptmx\n"
+            " 10 misc\n"
+            "128 ptm\n"
+            "136 pts\n\n"
+            "Block devices:\n"
+            "  1 ramdisk\n"
+            "  7 loop\n"
+            "  8 sd\n"
+        )),
         "filesystems": text(lambda: "\text4\nnodev\tproc\nnodev\ttmpfs\nnodev\toverlay\nnodev\tsysfs\nnodev\tcgroup2\nnodev\tdevpts\nnodev\tmqueue\n"), "mounts": link("self/mounts"),
         "sys": directory({
             "kernel": directory({

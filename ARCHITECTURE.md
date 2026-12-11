@@ -1,0 +1,78 @@
+# Architecture
+
+Where nano is heading, and the principles that decide where code belongs. [SPEC.md](SPEC.md) describes what exists today, and [TODO.md](TODO.md) lists known gaps.
+
+## Philosophy
+
+**The EL1 kernel has no Linux personality.** It provides mechanism: scheduling, address spaces and page tables, traps, time, and communication between processes. It does not know what a Linux system call means. Linux is something a process runs *under*. It is not something the kernel *is*.
+
+**A personality attaches to a process through hooks.** Each process has a chain of syscall handlers, which fork, clone, and spawn pass to children, and the chain can keep per-process data. A trap passes through the chain like a request through an HTTP server's ingress chain:
+- Some handlers are middleware, such as profiling or tracing. They look at the call and pass it on.
+- Others are endpoints that answer the calls they recognise and pass on the rest.
+
+"Linux mode" just means a process runs with a chain that ends in the Linux personality. Syscall handling can then be split into independent modules. Each hooks into the chain and handles only the calls it owns.
+
+**Linux belongs in EL0.** The intended Linux personality is a separate EL0 process, written in Rust, that implements Linux for its client processes. The Python service on the host was a shortcut to get started. It has gone unexpectedly far, but it is the bootstrap, not the destination.
+
+**Python moves to Rust in EL0 piece by piece.** Three things set the order:
+- the performance need, as measured;
+- a sensible breakdown into modules, each owning its own state behind explicit interfaces;
+- what is core to Linux, which should move early.
+
+**Nothing moves into EL1 for speed without a measurement.** The kernel's profiler (`NANO_PROFILE`, `SIGUSR1`; see [SPEC.md](SPEC.md#processes)) provides the numbers. Prefer a fix that keeps Linux out of EL1 altogether, such as a vDSO, to an EL1 shortcut. If a Linux handler does need to run at EL1 for speed, it stays part of the Linux personality: it is a module in the Linux chain, never part of the kernel core.
+
+## Where things stand
+
+Step 1 of the plan has landed. The kernel core has no Linux personality: every process has a personality (`kernel/calls.rs`), chosen by its catalog record and inherited by its threads and children. The personality decodes the process's traps into calls and gives the handler chain they pass through.
+
+- The native personality (`kernel/native.rs`) runs nano's own apps.
+- The Linux personality (`kernel/linux.rs`) decodes Linux's ABI. Its chain is the profiler (middleware), EL1 endpoints for clock_gettime, gettimeofday, and sched_yield, the generic copy-on-write endpoint, and the supervisor endpoint.
+- The supervisor endpoint (`kernel/supervisor.rs`) forwards every remaining call to a supervisor, today the Python service on the host. It knows only which of the personality's calls create threads or end them.
+- Thread groups are plain kernel mechanism: threads sharing one address space.
+- Handlers keep per-call data in hook words on each process.
+
+What the old `linux` flag did, and where each job went:
+
+| What the flag did | Where it went |
+| --- | --- |
+| Picked the syscall ABI: `svc #imm` for native apps, `svc #0` with the number in x8 for Linux | Each personality's decoder |
+| Decided what a fault does: kill a native app, or send FAULTED to the service, which raises a signal | The chain: a fault is the pseudo call FAULTED, which each personality handles |
+| Tied the process to an outside service: `released` and `inherit` notifications, copyout and nudge matching, starting a Linux image with a CHECK, and the address-space operations that come back (install, fork, exec, kill) | A *supervised* personality and the generic supervisor protocol |
+| Thread groups: `group`, `zombie`, `exit_linux` | `exit_thread` and friends, for every process |
+
+What remains:
+- The profiler's report names slots by Linux call number, so it only suits the Linux chain.
+- The runner's catalog and the supervisor protocol still assume a single supervisor: the Linux service.
+
+The clock_gettime and gettimeofday endpoints are a measured, temporary exception. In a `kind` node run, clock_gettime made 3.8M of 6.0M calls at 0.14 µs each. Sending them to the Python service, which was already saturated, would have hurt badly. They stay at EL1 until a vDSO replaces them. Copy-on-write fault handling is page-table mechanism rather than Linux, so it stays in the kernel.
+
+## Plan
+
+In order:
+
+1. **Generic EL1, no change in behaviour.** *(Done.)*
+   - Every process gets its own chain, inherited by fork, clone, and spawn, with storage for per-process hook data such as the profiler's start time, the pending request, and the call number.
+   - `linux::Service` becomes a generic supervisor endpoint.
+   - Thread groups lose their Linux names.
+   - The `linux` flag goes. A catalog entry chooses which chain a process launches with.
+   - The time endpoints move into a Linux chain module, out of the kernel core.
+   - The existing tests cover this step.
+2. **vDSO.**
+   - The Linux personality maps a small vDSO into each process and points to it in the auxiliary vector (`AT_SYSINFO_EHDR`).
+   - The kernel only allows EL0 to read the virtual counter (CNTKCTL_EL1).
+   - clock_gettime and gettimeofday then never trap. glibc, musl, and Go all use a vDSO when one is offered.
+   - The EL1 time endpoints are removed.
+3. **An EL0 Linux supervisor in Rust.** It sits in the chain before the Python endpoint, answers the calls it implements, and passes the rest on, so Python keeps working while pieces move across. The kernel needs three new mechanisms:
+   - delivering a forwarded call to an EL0 server and getting its reply back;
+   - letting that server reach its client's memory;
+   - letting it send the address-space operations Python sends today.
+4. **Move the core first:**
+   - memory (mmap, brk, mprotect, munmap);
+   - threads and futex (456k calls in the `kind` run);
+   - sleeps (614k nanosleep calls, mostly from Go's runtime);
+   - signals;
+   - process lifecycle and credentials.
+
+   These carry most of the call volume and are central to Linux. File and network backends stay on the host longest, because they need host access anyway. The EL0 core will eventually reach them through an interface narrower than whole system calls.
+
+While both halves run, state they share is the main risk. Signals touch threads, futex, sleeps, and process exit. A unit of migration should be a module that owns its state outright, with explicit interfaces wherever calls cross between modules.

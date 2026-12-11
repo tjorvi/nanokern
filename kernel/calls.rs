@@ -1,0 +1,112 @@
+// A trap from a process, whether a call, a fault, or a supervisor's check,
+// passes through the handler chain of the process's personality, like a
+// request through an HTTP server's middleware. Middleware looks at the call
+// and passes it on. An endpoint answers it at EL1, or, for a supervisor,
+// sends it off and answers later. When a call completes, every handler's
+// exit hook runs in reverse order: at once for an EL1 answer, or when the
+// supervisor's completion is applied. Children inherit their parent's
+// personality, and handlers keep per-call state in the caller's hook words.
+// The kernel core knows no personality's call numbers.
+use super::*;
+
+pub enum Verdict {
+    Next,    // Middleware, or an endpoint declining this call.
+    Done,    // Answered at EL1; x0 holds the result.
+    Pending, // Sent to the supervisor.
+}
+
+pub struct Call {
+    pub number: usize,
+    pub args: [usize; 2], // Replace x0 and x1 when the call is forwarded.
+    pub caller: usize,    // Bookkeeping page of the calling thread.
+}
+
+pub trait Handler: Sync {
+    fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict;
+    // number is the call as answered, which an endpoint may have refined.
+    fn exit(&self, _caller: usize, _number: usize) {}
+}
+
+// Pseudo calls, numbered above any personality's own. The supervisor
+// protocol uses CHECK and FAULTED too.
+pub const CHECK: usize = 0x1000; // The supervisor asked to see a thread before it returns to EL0.
+pub const FAULTED: usize = 0x1001; // A synchronous exception, with ESR and FAR as the arguments.
+pub const WRITE_FAULT: usize = 0x1002; // A fault resolved at EL1 by copying a page.
+
+// The call numbers a supervisor's completions act on: clone learns the
+// new thread's ID before it exists, and exit and exit_group end the caller
+// or its whole thread group once applied.
+pub struct Lifecycle { pub clone: usize, pub exit: usize, pub exit_group: usize }
+
+pub struct Personality {
+    // The call number and arguments of a trap that is not a fault: the ESR
+    // of an SVC, and the caller's registers.
+    pub decode: fn(syndrome: usize, frame: &Frame) -> Option<(usize, [usize; 2])>,
+    pub handlers: &'static [&'static dyn Handler],
+    // Some for a supervised personality: its images start with an empty
+    // address space and a CHECK, and its supervisor hears of exits.
+    pub supervised: Option<Lifecycle>,
+}
+
+pub static PERSONALITIES: [&Personality; 2] = [&native::NATIVE, &linux::LINUX];
+
+// Words of per-process data handlers may keep, assigned here.
+pub const HOOK_WORDS: usize = 1;
+pub const PROFILE_STARTED: usize = 0;
+
+pub fn personality(p: &Process) -> &'static Personality { PERSONALITIES[p.personality as usize] }
+
+pub fn lifecycle(p: &Process) -> Option<&'static Lifecycle> { personality(p).supervised.as_ref() }
+
+// Decodes a trap from the current process and runs it through its chain.
+pub fn trap(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
+    let caller = scheduler.current;
+    let personality = personality(unsafe { &*process(caller) });
+    let call = match (syndrome >> 26 == 0x15).then(|| (personality.decode)(syndrome, frame)).flatten() {
+        Some((number, args)) => Call { number, args, caller },
+        None => {
+            let address: usize;
+            unsafe { asm!("mrs {}, far_el1", out(reg) address, options(nostack)); }
+            Call { number: FAULTED, args: [syndrome, address], caller }
+        }
+    };
+    handle(scheduler, frame, call);
+}
+
+pub fn handle(scheduler: &mut Scheduler, frame: &mut Frame, mut call: Call) {
+    let handlers = personality(unsafe { &*process(call.caller) }).handlers;
+    for (i, handler) in handlers.iter().enumerate() {
+        match handler.enter(scheduler, frame, &mut call) {
+            Verdict::Next => {}
+            Verdict::Done => {
+                handlers.iter().take(i + 1).rev().for_each(|h| h.exit(call.caller, call.number));
+                return;
+            }
+            Verdict::Pending => return,
+        }
+    }
+    // A chain that answers nothing ends the caller.
+    scheduler.finish(frame, FAULT);
+}
+
+// The supervisor answered a forwarded call.
+pub fn complete(caller: usize, number: usize) {
+    let handlers = personality(unsafe { &*process(caller) }).handlers;
+    handlers.iter().rev().for_each(|h| h.exit(caller, number));
+}
+
+// A store to a page shared copy-on-write since fork: a lower-EL data abort
+// for a write with an L3 permission fault. Copy the page and retry it.
+pub struct CopyOnWrite;
+impl Handler for CopyOnWrite {
+    fn enter(&self, _: &mut Scheduler, _: &mut Frame, call: &mut Call) -> Verdict {
+        let [syndrome, address] = call.args;
+        if call.number != FAULTED || syndrome >> 26 != 0x24 || syndrome & 0x7f != 0x4f {
+            return Verdict::Next;
+        }
+        let p = unsafe { &*process(call.caller) };
+        if !memory::make_writable(p.root, p.group, address) { return Verdict::Next }
+        call.number = WRITE_FAULT;
+        Verdict::Done
+    }
+}

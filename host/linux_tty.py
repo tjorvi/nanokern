@@ -912,16 +912,41 @@ def _strip_old_root(parts, mounts=None):
     return parts
 
 
+def _devpts_rel(parts, mounts=None):
+    rel = _strip_old_root(parts, mounts)
+    if rel in (["dev", "ptmx"], ["dev", "tty"], ["dev", "pts"]) or (len(rel) == 3 and rel[:2] == ["dev", "pts"]):
+        return rel
+    if mounts is not None:
+        _, fs, sub = mounts.resolve(parts)
+        if fs is not None:
+            pty_num = getattr(fs, "pty_number", None)
+            if pty_num is not None and not sub:
+                return ["dev", "pts", str(pty_num)]
+            if getattr(fs, "magic", None) == DEVPTS_SUPER_MAGIC:
+                if not sub:
+                    return ["dev", "pts"]
+                if len(sub) == 1:
+                    return ["dev", "pts", sub[0]]
+    return None
+
+
+def slave_number(parts, mounts=None):
+    """If parts refers to a PTY slave (/dev/pts/<N> or bind-mounted slave), returns N."""
+    rel = _devpts_rel(parts, mounts)
+    if rel is not None and len(rel) == 3 and rel[:2] == ["dev", "pts"] and rel[2].isdigit():
+        return int(rel[2])
+    return None
+
+
 def handles(parts, mounts=None):
     """Whether path components belong to the virtual PTY device layer."""
-    rel = _strip_old_root(parts, mounts)
-    if rel in (["dev", "ptmx"], ["dev", "tty"], ["dev", "pts"]):
-        return True
-    return len(rel) == 3 and rel[:2] == ["dev", "pts"]
+    return _devpts_rel(parts, mounts) is not None
 
 
 def stat_path(parts, must_dir, mounts=None):
-    rel = _strip_old_root(parts, mounts)
+    rel = _devpts_rel(parts, mounts)
+    if rel is None:
+        return -ENOENT
     if rel == ["dev", "pts"]:
         return PTS_DIR.stat()
     if must_dir:
@@ -937,8 +962,24 @@ def stat_path(parts, must_dir, mounts=None):
     return -ENOENT
 
 
+class _StaticStat:
+    """Minimal virtual stat holder for O_PATH handles on /dev/pts/ptmx and /dev/tty."""
+
+    def __init__(self, ino, rdev):
+        self._stat = _stat(S_IFCHR | 0o666, ino, rdev)
+
+    def stat(self):
+        return self._stat
+
+
+PTMX_PATH = _StaticStat(2, os.makedev(TTYAUX_MAJOR, 2))
+TTY_PATH = _StaticStat(3, os.makedev(TTYAUX_MAJOR, 0))
+
+
 def open_path(calls, parts, flags, must_dir):
-    rel = _strip_old_root(parts, calls.fs)
+    rel = _devpts_rel(parts, calls.fs)
+    if rel is None:
+        return -ENOENT
     full_path = "/" + "/".join(parts)
     if rel == ["dev", "pts"]:
         if flags & linux_files.O_ACCMODE != linux_files.O_RDONLY and not flags & O_PATH:
@@ -951,7 +992,7 @@ def open_path(calls, parts, flags, must_dir):
     if rel in (["dev", "ptmx"], ["dev", "pts", "ptmx"]):
         if flags & O_PATH:
             host = os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
-            description = Description(host, flags & linux_files.STATUS_FLAGS, full_path, False)
+            description = Description(host, flags & linux_files.STATUS_FLAGS, full_path, False, virtual=PTMX_PATH)
             return calls.files.install(description, bool(flags & O_CLOEXEC))
         pty = _allocate(locked=True)
         master = Master(pty)
@@ -964,7 +1005,7 @@ def open_path(calls, parts, flags, must_dir):
     if rel == ["dev", "tty"]:
         if flags & O_PATH:
             host = os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
-            description = Description(host, flags & linux_files.STATUS_FLAGS, full_path, False)
+            description = Description(host, flags & linux_files.STATUS_FLAGS, full_path, False, virtual=TTY_PATH)
             return calls.files.install(description, bool(flags & O_CLOEXEC))
         with service.records_lock:
             group = service.groups.get(calls.call.tgid)
@@ -987,4 +1028,4 @@ def open_path(calls, parts, flags, must_dir):
 
 
 def is_devpts(description):
-    return description.virtual is PTS_DIR or isinstance(description.anon, Slave)
+    return description.virtual in (PTS_DIR, PTMX_PATH) or isinstance(description.anon, (Slave, Master))

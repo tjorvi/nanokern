@@ -1,6 +1,7 @@
-// Freestanding Linux/arm64 checks for anonymous mmap, munmap, mprotect, and
-// madvise. Exits 0 after printing from mapped memory, unless told to touch
-// an unmapped page, which must fault.
+// Freestanding Linux/arm64 checks for anonymous mmap, munmap, mprotect,
+// madvise, and mremap, including demand-paged large mappings. Exits 0 after
+// printing from mapped memory, unless told to touch an unmapped page, which
+// must fault.
 static long call(long number, long a, long b, long c, long d, long e, long f) {
     register long x8 asm("x8") = number;
     register long x0 asm("x0") = a;
@@ -58,6 +59,50 @@ static int check(void) {
     big[(256L << 20) - 1] = 2;
     if (call(215, (long)big, 256L << 20, 0, 0, 0, 0) != 0) return 15;
     if (call(215, (long)hinted, PAGE, 0, 0, 0, 0) != 0) return 16;
+    // Address space reserved read-only, as Starlark does, reads as zero
+    // and takes pages only where touched, so more than the 6 GiB window fits.
+    char *huge = map(0, 4L << 30, 1, ANON), *huge2 = map(0, 4L << 30, 1, ANON);
+    if ((long)huge < 0 || (long)huge2 < 0) return 18;
+    if (huge[0] || huge[3L << 30] || huge[(4L << 30) - 1] || huge2[1L << 30]) return 19;
+    // Calls copy from and into pages the process never touched.
+    char *lazy = map(0, 128L << 20, RW, ANON);
+    if ((long)lazy < 0) return 20;
+    int fds[2];
+    if (call(59, (long)fds, 0, 0, 0, 0, 0) != 0) return 21;
+    if (call(64, fds[1], (long)(lazy + (64L << 20)), 5, 0, 0, 0) != 5) return 22;
+    lazy[100L << 20] = 'x';
+    if (call(64, fds[1], (long)(lazy + (100L << 20)), 1, 0, 0, 0) != 1) return 23;
+    if (call(63, fds[0], (long)(lazy + (32L << 20) + 7), 6, 0, 0, 0) != 6) return 24;
+    for (long i = 0; i < 5; ++i) if (lazy[(32L << 20) + 7 + i]) return 25;
+    if (lazy[(32L << 20) + 12] != 'x') return 26;
+    // A forked child sees touched pages, gets its own copies, and fills
+    // untouched pages for itself.
+    long child = call(220, 17, 0, 0, 0, 0, 0);
+    if (child == 0) {
+        long bad = lazy[(32L << 20) + 12] != 'x' || lazy[50L << 20] != 0;
+        lazy[(32L << 20) + 12] = 'y';
+        lazy[50L << 20] = 'z';
+        call(93, bad, 0, 0, 0, 0, 0);
+    }
+    int waited = -1;
+    if (child < 0 || call(260, child, (long)&waited, 0, 0, 0, 0) != child || waited != 0) return 27;
+    if (lazy[(32L << 20) + 12] != 'x' || lazy[50L << 20] != 0) return 28;
+    // mremap moves touched pages and leaves the rest untouched.
+    char *dest = map(0, 192L << 20, 0, ANON);
+    char *moved = (char *)call(216, (long)lazy, 128L << 20, 192L << 20, 3, (long)dest, 0);
+    if (moved != dest) return 30;
+    if (moved[(32L << 20) + 12] != 'x' || moved[100L << 20] != 'x' || moved[50L << 20] || moved[150L << 20]) return 31;
+    moved[150L << 20] = 1;
+    // MADV_DONTNEED returns a touched page to zero.
+    if (call(233, (long)(moved + (100L << 20)), PAGE, 4, 0, 0, 0) != 0 || moved[100L << 20]) return 29;
+    // mprotect grants a large reservation the same way.
+    char *reserve = map(0, 512L << 20, 0, ANON);
+    if ((long)reserve < 0 || call(226, (long)reserve, 512L << 20, RW, 0, 0, 0) != 0) return 32;
+    reserve[300L << 20] = 5;
+    if (reserve[300L << 20] != 5 || reserve[400L << 20]) return 33;
+    if (call(215, (long)huge, 4L << 30, 0, 0, 0, 0) || call(215, (long)huge2, 4L << 30, 0, 0, 0, 0)
+        || call(215, (long)moved, 192L << 20, 0, 0, 0, 0)
+        || call(215, (long)reserve, 512L << 20, 0, 0, 0, 0)) return 34;
     // The kernel copies write() bytes out of host-backed memory.
     const char message[] = "mmap checks passed\n";
     for (unsigned i = 0; i < sizeof message - 1; ++i) a[2 * PAGE + 100 + i] = message[i];

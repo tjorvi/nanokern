@@ -80,6 +80,7 @@ final class HostMemory {
     private func coalesce() {
         guard !recycled.isEmpty else { return }
         recycled.sort()
+        freeRuns.sort { $0.first < $1.first }
         var added: [(first: Int, count: Int)] = []
         for page in recycled {
             if let last = added.last, last.first + last.count == page {
@@ -105,6 +106,8 @@ final class HostMemory {
         }
         while i < freeRuns.count { appendRun(freeRuns[i]); i += 1 }
         while j < added.count { appendRun(added[j]); j += 1 }
+        // Keep largest contiguous runs at the back so allocate() uses the fewest runs.
+        merged.sort { $0.count < $1.count }
         freeRuns = merged
         freeRunPages = merged.reduce(0) { $0 + $1.count }
     }
@@ -160,6 +163,7 @@ final class HostMemory {
     // space; nothing runs in the guest between here and the kernel applying it.
     func translate(_ pid: UInt64, _ ops: [ServiceOp]) -> [KernelOp]? {
         if dead.contains(pid) { return [] }
+        if memoryLog { logUsage() }
         let needed = ops.filter { $0.kind == MemoryOp.map.rawValue || $0.kind == MemoryOp.load.rawValue }
             .reduce(0) { $0 + Int($1.pages) }
         guard needed <= availablePages else { return nil }
@@ -219,8 +223,16 @@ final class HostMemory {
     }
 
     // A sole owner can recover write access without allocating or copying.
+    // Source zero instead fills a demand-paged page: a zeroed page, or the
+    // one the process already owns there. Zero means the window is full.
     func split(_ pid: UInt64, _ va: UInt64, _ source: UInt64) -> UInt64 {
         let key = va / UInt64(pageSize)
+        if source == 0 {
+            if let page = owners[pid]?[key] { return physical(page) }
+            guard !dead.contains(pid), let run = allocate(1)?.first else { return 0 }
+            owners[pid, default: [:]][key] = run.first
+            return physical(run.first)
+        }
         guard let old = owners[pid]?[key], physical(old) == source else { return 0 }
         if extra[old] == 0 { return source }
         guard let run = allocate(1)?.first else { return 0 }
@@ -230,6 +242,25 @@ final class HostMemory {
         extra[old] -= 1
         owners[pid]?[key] = run.first
         return physical(run.first)
+    }
+
+    // NANO_MEMLOG=1 prints window use to stderr at most every ten seconds.
+    private let memoryLog = ProcessInfo.processInfo.environment["NANO_MEMLOG"] != nil
+    private var lastLog = Date.distantPast
+
+    private func logUsage() {
+        let now = Date()
+        guard now.timeIntervalSince(lastLog) >= 10 else { return }
+        lastLog = now
+        let kib = pageSize >> 10
+        let owned = owners.mapValues { $0.count }
+        let shared = extra.reduce(0, +)
+        let top = owned.sorted { $0.value > $1.value }.prefix(12)
+            .map { "\($0.key):\(($0.value * kib) >> 10)M" }.joined(separator: " ")
+        let line = "nano memlog: free \((availablePages * kib) >> 10) MiB of \((pages * kib) >> 10), "
+            + "\(owned.count) pids own \((owned.values.reduce(0, +) * kib) >> 10) MiB (\((shared * kib) >> 10) MiB extra refs), "
+            + "dead \(dead.count); top \(top)\n"
+        FileHandle.standardError.write(line.data(using: .utf8)!)
     }
 
     private func dropAll(_ pid: UInt64) {

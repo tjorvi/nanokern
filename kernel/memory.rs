@@ -10,7 +10,7 @@ pub const RAM_BASE: usize = 0x4000_0000;
 pub const RAM_END: usize = 0x4200_0000;
 pub const NATIVE_ENTRY: usize = 0x4000_8000;
 pub const NATIVE_STACK_TOP: usize = 0x4001_4000;
-// Linux anonymous memory the runner maps into the guest physical address
+// Supervised processes' memory the runner maps into the guest physical address
 // space. The kernel identity maps it for EL1 copies; EL0 sees it only
 // through pages the runner asks the kernel to install.
 pub const HOST_MEMORY: usize = 0x1_0000_0000;
@@ -260,7 +260,7 @@ pub fn make_writable(root: usize, pid: usize, va: usize) -> bool {
     let Some((l3, index)) = slot(root, va, false) else { return false };
     let old = unsafe { table(l3).add(index).read() };
     if old & COW_WRITE == 0 { return old & (OWNED | USER | READ_ONLY) == OWNED | USER }
-    let page = super::linux::split(pid, va & !(PAGE - 1), old & ADDRESS);
+    let page = super::supervisor::split(pid, va & !(PAGE - 1), old & ADDRESS);
     if !(HOST_MEMORY..SHARED_MEMORY).contains(&page) || page % PAGE != 0 { return false }
     let new = (old & !(ADDRESS | READ_ONLY | COW | COW_WRITE)) | page;
     if page != (old & ADDRESS) {
@@ -274,7 +274,22 @@ pub fn make_writable(root: usize, pid: usize, va: usize) -> bool {
     true
 }
 
-// Linux images, stacks and private mappings live in the runner's window.
+// Backs one empty page of a demand-paged mapping with a zeroed runner page,
+// for a service copyout or a guest fault. A page already present (a sibling
+// filled it first) counts as done.
+pub fn fill(root: usize, pid: usize, va: usize, flags: u32) -> bool {
+    if va % PAGE != 0 || flags & (READ | WRITE | EXECUTE) == 0 { return false }
+    let Some((l3, index)) = slot(root, va, true) else { return false };
+    let old = unsafe { table(l3).add(index).read() };
+    if old != 0 { return old & OWNED != 0 }
+    let page = super::supervisor::split(pid, va, 0);
+    if !(HOST_MEMORY..SHARED_MEMORY).contains(&page) || page % PAGE != 0 { return false }
+    entry(l3, index, leaf(page, flags));
+    flush();
+    true
+}
+
+// Supervised images, stacks and private mappings live in the runner's window.
 // Copy the tables and downgrade both sides before either can resume.
 // The caller flushes even on failure; leftover COW leaves upgrade in place.
 pub fn copy_space(source: usize) -> Option<usize> {

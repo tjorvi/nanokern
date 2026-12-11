@@ -9,10 +9,14 @@ pages directly to the pool.
 Outside the VM (e.g. unit tests where linux_shared.window is None), regular
 files fall back to sparse 16 KiB bytearrays with identical semantics.
 """
+import atexit
 import os
+import shutil
 import stat
+import tempfile
 import threading
 import time
+import weakref
 
 import linux_shared
 
@@ -25,13 +29,14 @@ MQUEUE_MAGIC = 0x19800202
 
 EPERM, ENOENT, EIO, EACCES, EBUSY, EEXIST, EXDEV = 1, 2, 5, 13, 16, 17, 18
 ENOTDIR, EISDIR, EINVAL, ENOSPC, EROFS, ENOTEMPTY, EOPNOTSUPP, ENOMEM = 20, 21, 22, 28, 30, 39, 95, 12
+EADDRINUSE, ECONNREFUSED = 98, 111
 
 O_ACCMODE, O_RDONLY, O_WRONLY, O_RDWR = 3, 0, 1, 2
-O_CREAT, O_EXCL, O_TRUNC, O_APPEND = 0o100, 0o200, 0o1000, 0o2000
+O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_NONBLOCK = 0o100, 0o200, 0o1000, 0o2000, 0o4000
 O_DIRECTORY, O_NOFOLLOW, O_PATH = 0o40000, 0o100000, 0o10000000
 
 UTIME_NOW, UTIME_OMIT = (1 << 30) - 1, (1 << 30) - 2
-S_IFMT, S_IFIFO, S_IFREG, S_IFDIR, S_IFLNK = 0o170000, 0o010000, 0o100000, 0o040000, 0o120000
+S_IFMT, S_IFIFO, S_IFREG, S_IFDIR, S_IFLNK, S_IFSOCK = 0o170000, 0o010000, 0o100000, 0o040000, 0o120000, 0o140000
 
 _dev_lock = threading.Lock()
 _next_dev = 0x7F000001
@@ -46,7 +51,7 @@ def _alloc_dev():
 
 
 def parse_size(spec):
-    """Parses a size string like '', '64M', '1G', '512K', '1048576' into bytes."""
+    """Parses a size string like '', '64M', '1G', '512K', '20%', '1048576' into bytes."""
     if not spec:
         return DEFAULT_MAX_BYTES
     s = spec.strip()
@@ -54,6 +59,11 @@ def parse_size(spec):
         s = s[5:]
     if not s:
         return DEFAULT_MAX_BYTES
+    if s.endswith("%"):
+        pct = int(s[:-1])
+        if pct < 0 or pct > 100:
+            raise ValueError(f"invalid tmpfs percentage: {spec}")
+        return max(PAGE, (DEFAULT_MAX_BYTES * 2 * pct) // 100) if pct else 0
     suffixes = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
     mult = 1
     if s[-1].lower() in suffixes:
@@ -271,7 +281,7 @@ class TmpNode:
     __slots__ = (
         "fs", "ino", "mode", "uid", "gid", "nlink", "size",
         "atime_ns", "mtime_ns", "ctime_ns", "birthtime_ns",
-        "entries", "target", "obj", "open_refs", "seals", "rdev",
+        "entries", "target", "obj", "open_refs", "seals", "rdev", "sock_path", "fifo_path",
     )
 
     def __init__(self, fs, ino, mode, uid=0, gid=0, target=None, name="", seals=None, rdev=0):
@@ -293,6 +303,8 @@ class TmpNode:
         self.open_refs = 0
         self.seals = seals
         self.rdev = rdev
+        self.sock_path = None
+        self.fifo_path = None
 
     def allocated_pages(self):
         return self.obj.page_count() if self.obj is not None else 0
@@ -305,6 +317,14 @@ class TmpNode:
             if self.obj is not None:
                 self.obj.release_inode()
                 self.obj = None
+            for p in (self.sock_path, self.fifo_path):
+                if p is not None:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+            self.sock_path = None
+            self.fifo_path = None
             self.fs._inode_disposed()
 
 
@@ -474,6 +494,11 @@ class TmpFile:
     def dup_handle(self):
         return TmpFile(self.fs, self.node)
 
+    def reopen_fifo(self, flags):
+        if self.node.fifo_path is None:
+            return None
+        return _open_host_fifo(self.node.fifo_path, flags)
+
     def close(self):
         with self._lock:
             if self._closed:
@@ -482,6 +507,18 @@ class TmpFile:
         with self.fs._lock:
             self.node.open_refs -= 1
             self.node.maybe_dispose()
+
+
+def _open_host_fifo(path, flags):
+    acc = flags & O_ACCMODE
+    hflags = (os.O_RDONLY if acc == O_RDONLY else os.O_WRONLY if acc == O_WRONLY else os.O_RDWR)
+    if flags & O_NONBLOCK:
+        hflags |= os.O_NONBLOCK
+    hflags |= getattr(os, "O_CLOEXEC", 0)
+    try:
+        return os.open(path, hflags)
+    except OSError as e:
+        return -(e.errno or EIO)
 
 
 class TmpFS:
@@ -498,7 +535,15 @@ class TmpFS:
         self._used_pages = 0
         self._next_ino = 1
         self._inode_count = 0
+        self._sock_dir = None
         self.root = self._new_node(S_IFDIR | 0o1777)
+
+    def _ensure_sock_dir(self):
+        if self._sock_dir is None:
+            d = tempfile.mkdtemp(prefix="nano-sock-")
+            self._sock_dir = d
+            atexit.register(shutil.rmtree, d, True)
+        return self._sock_dir
 
     def _new_node(self, mode, uid=0, gid=0, target=None, name=""):
         ino = self._next_ino
@@ -611,22 +656,34 @@ class TmpFS:
                     node.ctime_ns = now
                 if flags & O_PATH:
                     return (TmpFile(self, node), False)
-                if not stat.S_ISREG(node.mode):
+                if stat.S_ISFIFO(node.mode):
+                    if node.fifo_path is None:
+                        node.fifo_path = os.path.join(self._ensure_sock_dir(), f"f{node.ino}")
+                        os.mkfifo(node.fifo_path, 0o600)
+                    fifo_path = node.fifo_path
+                elif not stat.S_ISREG(node.mode):
                     return -EOPNOTSUPP
+                else:
+                    return (TmpFile(self, node), False)
+            else:
+                fifo_path = None
+            if fifo_path is None:
+                # File does not exist yet
+                if must_dir or (flags & O_DIRECTORY):
+                    return -EISDIR if (flags & O_CREAT) and not (flags & O_PATH) else -ENOENT
+                if not (flags & O_CREAT) or (flags & O_PATH):
+                    return -ENOENT
+                if self.read_only:
+                    return -EROFS
+                node = self._new_node(S_IFREG | (mode & 0o7777), name="/" + "/".join(parts))
+                parent.entries[name] = node
+                now = time.time_ns()
+                parent.mtime_ns = now
+                parent.ctime_ns = now
                 return (TmpFile(self, node), False)
-            # File does not exist yet
-            if must_dir or (flags & O_DIRECTORY):
-                return -EISDIR if (flags & O_CREAT) and not (flags & O_PATH) else -ENOENT
-            if not (flags & O_CREAT) or (flags & O_PATH):
-                return -ENOENT
-            if self.read_only:
-                return -EROFS
-            node = self._new_node(S_IFREG | (mode & 0o7777), name="/" + "/".join(parts))
-            parent.entries[name] = node
-            now = time.time_ns()
-            parent.mtime_ns = now
-            parent.ctime_ns = now
-            return (TmpFile(self, node), False)
+        # Open host FIFO outside self._lock so blocking opens don't stall TmpFS.
+        fd = _open_host_fifo(fifo_path, flags)
+        return fd if fd < 0 else (fd, False)
 
     def copy_to_fd(self, parts, dst_fd):
         with self._lock:
@@ -752,6 +809,9 @@ class TmpFS:
             file_type = S_IFREG if kind in (0, S_IFREG) else kind
             child = self._new_node(file_type | (permissions & 0o7777), name="/" + "/".join(parts))
             child.rdev = rdev
+            if file_type == S_IFIFO:
+                child.fifo_path = os.path.join(self._ensure_sock_dir(), f"f{child.ino}")
+                os.mkfifo(child.fifo_path, 0o600)
             parent.entries[name] = child
             now = time.time_ns()
             parent.mtime_ns = now
@@ -905,14 +965,99 @@ class TmpFS:
         return TmpStatVFS(self.max_pages, free, max_inodes, max(0, max_inodes - inodes), magic=self.magic)
 
     def unix_path(self, parts, binding=False):
-        return -EOPNOTSUPP if binding else -ENOENT
+        with self._lock:
+            if binding:
+                if self.read_only:
+                    return -EROFS
+                parent, name, err = self._parent(parts)
+                if err:
+                    return err
+                if name in parent.entries:
+                    return -EADDRINUSE
+                node = self._new_node(S_IFSOCK | 0o777)
+                node.sock_path = os.path.join(self._ensure_sock_dir(), f"s{node.ino}")
+                parent.entries[name] = node
+                now = time.time_ns()
+                parent.mtime_ns = now
+                parent.ctime_ns = now
+                return node.sock_path
+            node, err = self._walk(parts)
+            if err:
+                return err
+            if not stat.S_ISSOCK(node.mode) or not node.sock_path:
+                return -ECONNREFUSED
+            return node.sock_path
 
     def host_root(self):
         return None
 
 
+_cg2_lock = threading.Lock()
+_cg2_mounts = weakref.WeakSet()
+cgroup2_resolve_pid = None  # callback(val: int) -> (global_tgid, pid_ns) or (None, None)
+cgroup2_notify = None       # callback(path_str: str, mask: int)
+
+
+def cgroup2_process_fork(parent_tgid, child_tgid):
+    with _cg2_lock:
+        mounts = list(_cg2_mounts)
+    for cg in mounts:
+        cg._on_fork(parent_tgid, child_tgid)
+
+
+def cgroup2_process_exit(tgid):
+    with _cg2_lock:
+        mounts = list(_cg2_mounts)
+    for cg in mounts:
+        cg._on_exit(tgid)
+
+
+class _CgroupProcsFile(TmpFile):
+    """TmpFile wrapper for cgroup.procs / cgroup.threads that tracks live PIDs."""
+
+    def __init__(self, fs, node, dir_ino):
+        super().__init__(fs, node)
+        self._dir_ino = dir_ino
+
+    def dup_handle(self):
+        return _CgroupProcsFile(self.fs, self.node, self._dir_ino)
+
+    def write(self, data, offset=None, append=False):
+        if self.fs.read_only:
+            return -EROFS
+        text = data.decode("ascii", errors="ignore").strip()
+        if text:
+            for tok in text.split():
+                try:
+                    val = int(tok)
+                except ValueError:
+                    continue
+                if cgroup2_resolve_pid is not None:
+                    tgid, pid_ns = cgroup2_resolve_pid(val)
+                    if tgid is not None:
+                        self.fs._move_tgid(tgid, self._dir_ino, pid_ns)
+                        continue
+                # Fallback if callback not wired (e.g. unit tests)
+                return super().write(data, offset, append=append)
+        return len(data)
+
+
+class _CgroupControlFile(TmpFile):
+    """TmpFile wrapper for cgroup v2 control files (kernfs replaces value on write)."""
+
+    def dup_handle(self):
+        return _CgroupControlFile(self.fs, self.node)
+
+    def write(self, data, offset=None, append=False):
+        if self.fs.read_only:
+            return -EROFS
+        with self.fs._lock:
+            Cgroup2FS._set_file_bytes(self.node, bytes(data))
+        return len(data)
+
+
 class Cgroup2FS(TmpFS):
-    """Minimal synthetic cgroup v2 filesystem for container runtimes."""
+    """Synthetic cgroup v2 filesystem with live PID tracking and cgroup.events inotify."""
 
     CONTROL_FILES = {
         "cgroup.controllers": b"cpuset cpu io memory pids\n",
@@ -954,7 +1099,20 @@ class Cgroup2FS(TmpFS):
 
     def __init__(self, read_only=False):
         super().__init__(max_bytes=16 << 20, read_only=read_only, magic=CGROUP2_SUPER_MAGIC)
+        self._dir_pids = {}       # dir_ino -> set[global_tgid]
+        self._dir_meta = {}       # dir_ino -> (dir_node, rel_parts_tuple, parent_ino_or_None)
+        self._dir_populated = {}  # dir_ino -> int (0 or 1)
+        self._tgid_dir = {}       # global_tgid -> dir_ino
+        self._pid_ns = None
+        self._register_dir(self.root, (), None)
         self._populate_dir(self.root, [])
+        with _cg2_lock:
+            _cg2_mounts.add(self)
+
+    def _register_dir(self, node, rel_parts, parent_ino):
+        self._dir_pids[node.ino] = set()
+        self._dir_meta[node.ino] = (node, tuple(rel_parts), parent_ino)
+        self._dir_populated[node.ino] = 0
 
     def _populate_dir(self, node, parts):
         for fname, content in self.CONTROL_FILES.items():
@@ -966,12 +1124,141 @@ class Cgroup2FS(TmpFS):
                 child.size = len(content)
             node.entries[fname] = child
 
+    @staticmethod
+    def _set_file_bytes(node, data):
+        node.obj.truncate(0)
+        if data:
+            node.obj.write_range(0, data)
+        node.size = len(data)
+        now = time.time_ns()
+        node.mtime_ns = now
+        node.ctime_ns = now
+
+    def _subtree_has_pids_locked(self, dir_ino):
+        if self._dir_pids.get(dir_ino):
+            return True
+        meta = self._dir_meta.get(dir_ino)
+        if meta is None:
+            return False
+        dnode = meta[0]
+        for child in dnode.entries.values():
+            if stat.S_ISDIR(child.mode) and self._subtree_has_pids_locked(child.ino):
+                return True
+        return False
+
+    def _refresh_dir_locked(self, dir_ino, events_to_notify):
+        meta = self._dir_meta.get(dir_ino)
+        if meta is None:
+            return
+        dnode, rel_parts, _ = meta
+        pids = self._dir_pids.get(dir_ino, set())
+        pns = self._pid_ns
+        local_pids = []
+        for tgid in sorted(pids):
+            lp = pns.to_local(tgid) if pns is not None else tgid
+            if lp is not None and lp > 0:
+                local_pids.append(lp)
+        procs_bytes = ("\n".join(str(p) for p in local_pids) + "\n").encode() if local_pids else b""
+        procs_node = dnode.entries.get("cgroup.procs")
+        if procs_node is not None:
+            self._set_file_bytes(procs_node, procs_bytes)
+        threads_node = dnode.entries.get("cgroup.threads")
+        if threads_node is not None:
+            self._set_file_bytes(threads_node, procs_bytes)
+        pids_cur = dnode.entries.get("pids.current")
+        if pids_cur is not None:
+            self._set_file_bytes(pids_cur, f"{len(local_pids)}\n".encode())
+        # Refresh populated state for this dir and all ancestors
+        cur_ino = dir_ino
+        while cur_ino is not None:
+            cmeta = self._dir_meta.get(cur_ino)
+            if cmeta is None:
+                break
+            cdnode, crel, parent_ino = cmeta
+            pop = 1 if self._subtree_has_pids_locked(cur_ino) else 0
+            old_pop = self._dir_populated.get(cur_ino, 0)
+            if pop != old_pop:
+                self._dir_populated[cur_ino] = pop
+                ev_node = cdnode.entries.get("cgroup.events")
+                if ev_node is not None:
+                    self._set_file_bytes(ev_node, f"populated {pop}\nfrozen 0\n".encode())
+                ev_path = "/sys/fs/cgroup" + ("/" + "/".join(crel) if crel else "") + "/cgroup.events"
+                events_to_notify.append(ev_path)
+            cur_ino = parent_ino
+
+    def _move_tgid(self, tgid, new_dir_ino, pid_ns=None):
+        notify = []
+        with self._lock:
+            if pid_ns is not None:
+                self._pid_ns = pid_ns
+            if new_dir_ino not in self._dir_meta:
+                return
+            old_dir_ino = self._tgid_dir.get(tgid)
+            if old_dir_ino == new_dir_ino:
+                return
+            if old_dir_ino is not None and old_dir_ino in self._dir_pids:
+                self._dir_pids[old_dir_ino].discard(tgid)
+            self._dir_pids.setdefault(new_dir_ino, set()).add(tgid)
+            self._tgid_dir[tgid] = new_dir_ino
+            if old_dir_ino is not None:
+                self._refresh_dir_locked(old_dir_ino, notify)
+            self._refresh_dir_locked(new_dir_ino, notify)
+        if cgroup2_notify is not None:
+            for ev_path in notify:
+                cgroup2_notify(ev_path, 0x2)  # IN_MODIFY
+
+    def _on_fork(self, parent_tgid, child_tgid):
+        notify = []
+        with self._lock:
+            dir_ino = self._tgid_dir.get(parent_tgid)
+            if dir_ino is None or dir_ino not in self._dir_meta:
+                return
+            self._dir_pids.setdefault(dir_ino, set()).add(child_tgid)
+            self._tgid_dir[child_tgid] = dir_ino
+            self._refresh_dir_locked(dir_ino, notify)
+        if cgroup2_notify is not None:
+            for ev_path in notify:
+                cgroup2_notify(ev_path, 0x2)
+
+    def _on_exit(self, tgid):
+        notify = []
+        with self._lock:
+            dir_ino = self._tgid_dir.pop(tgid, None)
+            if dir_ino is None:
+                return
+            if dir_ino in self._dir_pids:
+                self._dir_pids[dir_ino].discard(tgid)
+            self._refresh_dir_locked(dir_ino, notify)
+        if cgroup2_notify is not None:
+            for ev_path in notify:
+                cgroup2_notify(ev_path, 0x2)
+
+    def open(self, parts, flags, mode, must_dir):
+        res = super().open(parts, flags, mode, must_dir)
+        if isinstance(res, tuple) and isinstance(res[0], TmpFile) and parts:
+            tf = res[0]
+            if parts[-1] in ("cgroup.procs", "cgroup.threads"):
+                with self._lock:
+                    parent, _, err = self._parent(parts)
+                    if not err and parent is not None and parent.ino in self._dir_meta:
+                        cf = _CgroupProcsFile(self, tf.node, parent.ino)
+                        tf.close()
+                        return (cf, False)
+            elif parts[-1] in self.CONTROL_FILES:
+                cf = _CgroupControlFile(self, tf.node)
+                tf.close()
+                return (cf, False)
+        return res
+
     def mkdir(self, parts, mode):
         res = super().mkdir(parts, mode)
         if res == 0:
             with self._lock:
                 node, err = self._walk(parts)
                 if not err and node is not None and stat.S_ISDIR(node.mode):
+                    parent, _, perr = self._parent(parts)
+                    p_ino = parent.ino if (not perr and parent is not None) else None
+                    self._register_dir(node, parts, p_ino)
                     self._populate_dir(node, parts)
         return res
 
@@ -990,18 +1277,55 @@ class Cgroup2FS(TmpFS):
                     return -ENOENT
                 if not stat.S_ISDIR(node.mode):
                     return -ENOTDIR
-                # Only reject rmdir if there are child cgroup subdirectories.
+                # Reject rmdir if there are child cgroup subdirectories or live PIDs.
                 for child in node.entries.values():
                     if stat.S_ISDIR(child.mode):
                         return -EBUSY
+                if self._dir_pids.get(node.ino):
+                    return -EBUSY
+                self._dir_pids.pop(node.ino, None)
+                self._dir_meta.pop(node.ino, None)
+                self._dir_populated.pop(node.ino, None)
                 for cname, child in list(node.entries.items()):
                     child.nlink = 0
                     child.maybe_dispose()
                     del node.entries[cname]
         return super().unlink(parts, rmdir)
 
-    def unix_path(self, parts, binding=False):
-        return -EOPNOTSUPP if binding else -ENOENT
-
     def host_root(self):
         return None
+
+
+def make_sysfs(read_only=False):
+    """Creates a synthetic sysfs populated with /sys/devices/system/cpu and node topology."""
+    sysfs = TmpFS(max_bytes=16 << 20, read_only=False, magic=SYSFS_MAGIC)
+    for subdir in (
+        ["fs"], ["fs", "cgroup"], ["kernel"], ["class"], ["class", "net"], ["block"],
+        ["devices"], ["devices", "system"], ["devices", "system", "cpu"],
+        ["devices", "system", "cpu", "cpu0"],
+        ["devices", "system", "cpu", "cpu0", "topology"],
+        ["devices", "system", "node"], ["devices", "system", "node", "node0"],
+    ):
+        sysfs.mkdir(subdir, 0o755)
+    sysfs.symlink("../../cpu/cpu0", ["devices", "system", "node", "node0", "cpu0"])
+    files = {
+        ("devices", "system", "cpu", "online"): b"0\n",
+        ("devices", "system", "cpu", "possible"): b"0\n",
+        ("devices", "system", "cpu", "present"): b"0\n",
+        ("devices", "system", "cpu", "cpu0", "online"): b"1\n",
+        ("devices", "system", "cpu", "cpu0", "topology", "physical_package_id"): b"0\n",
+        ("devices", "system", "cpu", "cpu0", "topology", "core_id"): b"0\n",
+        ("devices", "system", "cpu", "cpu0", "topology", "core_siblings_list"): b"0\n",
+        ("devices", "system", "cpu", "cpu0", "topology", "thread_siblings_list"): b"0\n",
+        ("devices", "system", "node", "online"): b"0\n",
+        ("devices", "system", "node", "possible"): b"0\n",
+        ("devices", "system", "node", "node0", "cpulist"): b"0\n",
+    }
+    for path_tuple, data in files.items():
+        res = sysfs.open(list(path_tuple), O_CREAT | O_WRONLY, 0o444, False)
+        if isinstance(res, tuple) and hasattr(res[0], "write"):
+            res[0].write(data)
+            res[0].close()
+    if read_only:
+        sysfs.read_only = True
+    return sysfs

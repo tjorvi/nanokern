@@ -8,6 +8,7 @@ import array
 import collections
 import contextlib
 import ctypes
+import errno
 import hashlib
 import os
 import secrets
@@ -21,6 +22,7 @@ import threading
 import time
 
 import linux_files
+import linux_netfilter
 import linux_ns
 import linux_proc
 import linux_vnet
@@ -36,7 +38,7 @@ LINUX_FAMILIES = {host: linux for linux, host in HOST_FAMILIES.items()}
 SOCK_STREAM, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET = 1, 2, 3, 5
 HOST_TYPES = {SOCK_STREAM: socket.SOCK_STREAM, SOCK_DGRAM: socket.SOCK_DGRAM, SOCK_SEQPACKET: socket.SOCK_SEQPACKET}
 SOCK_NONBLOCK, SOCK_CLOEXEC = O_NONBLOCK, O_CLOEXEC
-IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IPPROTO_IPV6 = 0, 6, 17, 41
+IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IPPROTO_IPV6, IPPROTO_RAW = 0, 6, 17, 41, 255
 NETLINK_ROUTE = 0
 NLMSG_ERROR, NLMSG_DONE, NLM_F_MULTI, NLM_F_ACK, NLM_F_DUMP = 2, 3, 2, 4, 0x300
 NLM_F_REPLACE, NLM_F_EXCL, NLM_F_CREATE = 0x100, 0x200, 0x400
@@ -245,6 +247,7 @@ class Socket:
         self.name = None  # The Linux address a Unix socket was bound to.
         self.peer = None  # The Linux address a Unix socket connected to.
         self.bound_host = None  # Host path a Unix socket was bound to.
+        self.peer_host = None   # Host path a Unix SOCK_DGRAM socket connected to.
         self.peercred = None  # (pid, uid, gid) for AF_UNIX SO_PEERCRED.
         self.abstract = None  # Host path behind an abstract name, removed on close.
         self.timeouts = {select.POLLIN: None, select.POLLOUT: None}  # Seconds, from SO_RCVTIMEO and SO_SNDTIMEO.
@@ -712,6 +715,7 @@ class SeqPacket:
             self.peer.queue.append((bytes(data), passed))
             peer_desc = self.peer.description
         if peer_desc is not None:
+            peer_desc.rearm()
             peer_desc.notify()
         return len(data)
 
@@ -733,6 +737,7 @@ class SeqPacket:
                 if self.peer.closed or self.peer.shut_wr or self.shut_rd:
                     return b"", 0, 0, []
             if nonblock:
+                description.rearm()
                 return -EAGAIN
             revents = linux_files.wait_ready(calls.call, [(description, select.POLLIN)], timeout_ms)
             if revents is None:
@@ -760,8 +765,10 @@ class SeqPacket:
                 self.shut_wr = True
             mine, peer_desc = self.description, self.peer.description
         if mine is not None:
+            mine.rearm()
             mine.notify()
         if peer_desc is not None:
+            peer_desc.rearm()
             peer_desc.notify()
 
     def close(self):
@@ -774,6 +781,7 @@ class SeqPacket:
             for d in rights:
                 d.put()
         if peer_desc is not None:
+            peer_desc.rearm()
             peer_desc.notify()
 
 
@@ -793,11 +801,14 @@ def info(description):
     return description.net
 
 
-def checked(description):
-    """(Socket, 0), or (None, negative errno)."""
+def checked(description, raw=False):
+    """(Socket, 0), or (None, negative errno). Raw IP sockets only pass
+    when the caller handles them (raw)."""
     if description is None:
         return None, -EBADF
     net = info(description)
+    if net and not raw and isinstance(description.anon, linux_netfilter.RawIP):
+        return None, -EOPNOTSUPP
     return (net, 0) if net else (None, -ENOTSOCK)
 
 
@@ -1039,6 +1050,11 @@ def socket_call(calls, domain, kind, protocol):
         return calls.files.install(description, bool(flags & SOCK_CLOEXEC))
     if domain not in HOST_FAMILIES:
         return -EAFNOSUPPORT
+    if kind == SOCK_RAW and domain != AF_UNIX and protocol == IPPROTO_RAW:
+        # Raw IP sockets carry only the netfilter socket options iptables uses.
+        description = Description(-1, O_RDWR | flags & SOCK_NONBLOCK, None, False, anon=linux_netfilter.RawIP())
+        description.net = Socket(domain, kind, protocol, netns=calls.ns.net)
+        return calls.files.install(description, bool(flags & SOCK_CLOEXEC))
     if kind not in HOST_TYPES or domain != AF_UNIX and kind == SOCK_SEQPACKET:
         return -ESOCKTNOSUPPORT
     allowed = {AF_UNIX: (0, AF_UNIX)}.get(domain) or {SOCK_STREAM: (0, IPPROTO_TCP), SOCK_DGRAM: (0, IPPROTO_UDP)}[kind]
@@ -1186,6 +1202,9 @@ def bind(calls, fd, address, length):
         if net.domain == AF_UNIX:
             net.name = raw[2:UNIX_PATH_MAX + 2].split(b"\0", 1)[0]
             net.bound_host = where
+            if net.kind == SOCK_DGRAM:
+                with net.netns.unix_peers_lock:
+                    net.netns.unix_pending.setdefault(where, collections.deque())
         return 0
 
 
@@ -1263,20 +1282,26 @@ def accept4(calls, fd, address, length_address, flags=0):
                 queue = netns.unix_pending.get(net.bound_host)
                 child.peercred = queue.popleft() if queue else (0, 0, 0)
         elif net.domain in (AF_INET, AF_INET6):
-            peer_ip = peer[0].split("%", 1)[0]
             if net.virt_local is not None:
                 child.virt_local = net.virt_local
-            if peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
-                vpeer = linux_vnet.lookup_peer_addr(net.protocol, peer[1])
-                if vpeer is not None:
-                    child.virt_peer = vpeer
-                    peer_out = _virt_linux_address(net.domain, vpeer)
+            if peer:
+                peer_ip = peer[0].split("%", 1)[0]
+                if peer_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                    vpeer = linux_vnet.lookup_peer_addr(net.protocol, peer[1])
+                    if vpeer is not None:
+                        child.virt_peer = vpeer
+                        peer_out = _virt_linux_address(net.domain, vpeer)
         family = HOST_FAMILIES[net.domain]
         fd = new_socket(calls, socket.socket(family, HOST_TYPES[net.kind], 0, host), child, flags)
         if fd < 0:
             return fd
     if address and length_address:
-        addr_bytes = peer_out if peer_out is not None else linux_address(family, peer, netns=netns, fs=calls.fs)
+        if peer_out is not None:
+            addr_bytes = peer_out
+        elif peer is None:
+            addr_bytes = b""
+        else:
+            addr_bytes = linux_address(family, peer, netns=netns, fs=calls.fs)
         if put_address(calls, address, length_address, addr_bytes):
             calls.files.close(fd)
             return -EFAULT
@@ -1315,7 +1340,7 @@ def connect(calls, fd, address, length):
             elif mode == "nat" and net.domain == AF_INET6:
                 target_addr = (target_addr[0], target_addr[1], flow, scope)
             where, abstract = target_addr, None
-            if mode in ("virtual", "nat"):
+            if mode in ("virtual", "nat") or linux_vnet.translated(net.domain, target_addr, vdst_ip, vdst_port):
                 net.virt_peer = (vdst_ip, vdst_port)
         else:
             target = host_address(calls, net, raw)
@@ -1360,6 +1385,7 @@ def connect(calls, fd, address, length):
             with netns.unix_peers_lock:
                 net.peercred = netns.unix_listeners.get(where, (0, 0, 0))
             net.peer = raw[2:UNIX_PATH_MAX + 2]
+            net.peer_host = where
             if net.peer[:1] != b"\0":
                 net.peer = net.peer.split(b"\0", 1)[0]
         elif mode == "nat" and net.virt_local is None and src_virt_ip:
@@ -1463,6 +1489,19 @@ def send(calls, fd, pieces, flags, address=0, address_length=0, rights=()):
         ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", tokens))] if tokens else []
         host_flags = host_send_flags(flags)
 
+        dgram_dest = None
+        dgram_cred = None
+        if net.domain == AF_UNIX and net.kind == SOCK_DGRAM:
+            dgram_dest = where if where is not None else net.peer_host
+            if dgram_dest is not None:
+                dgram_cred = caller_cred(calls)
+                with net.netns.unix_peers_lock:
+                    q = net.netns.unix_pending.get(dgram_dest)
+                    if q is not None:
+                        q.append(dgram_cred)
+                    else:
+                        dgram_dest = None
+
         def operation():
             with short_unix_path(net.netns, where) as target_path:
                 return on_socket(description.host, lambda s: s.sendmsg([data], ancillary, host_flags, target_path)
@@ -1472,8 +1511,17 @@ def send(calls, fd, pieces, flags, address=0, address_length=0, rights=()):
         finally:
             for token in tokens:
                 os.close(token)
-        if isinstance(result, int) and result < 0 and tokens:
-            discard_tokens(tokens)
+        if isinstance(result, int) and result < 0:
+            if tokens:
+                discard_tokens(tokens)
+            if dgram_dest is not None:
+                with net.netns.unix_peers_lock:
+                    q = net.netns.unix_pending.get(dgram_dest)
+                    if q:
+                        try:
+                            q.remove(dgram_cred)
+                        except ValueError:
+                            pass
         return result
 
 
@@ -1739,8 +1787,22 @@ def recvmsg(calls, fd, header, flags):
         out_flags |= MSG_TRUNC
     control_chunks = []
     if net.domain == AF_UNIX and net.kept.get((SOL_SOCKET, 16), 0):
-        cred = net.peercred or caller_cred(calls)
-        cmsg = CMSGHDR.pack(CMSGHDR.size + UCRED.size, SOL_SOCKET, SCM_CREDENTIALS) + UCRED.pack(*cred)
+        cred = None
+        if net.kind == SOCK_DGRAM and net.bound_host and net.netns is not None:
+            with net.netns.unix_peers_lock:
+                q = net.netns.unix_pending.get(net.bound_host)
+                if q:
+                    cred = q.popleft()
+        if cred is None:
+            cred = net.peercred or caller_cred(calls)
+        ppid, puid, pgid = cred
+        if calls.ns is not None:
+            if ppid > 0:
+                lp = calls.ns.pid.to_local(ppid)
+                ppid = lp if lp is not None else 0
+            puid = calls.ns.user.view_uid(puid)
+            pgid = calls.ns.user.view_gid(pgid)
+        cmsg = CMSGHDR.pack(CMSGHDR.size + UCRED.size, SOL_SOCKET, SCM_CREDENTIALS) + UCRED.pack(ppid, puid, pgid)
         control_chunks.append(cmsg)
     if received:
         used_so_far = sum((len(c) + 7) & ~7 for c in control_chunks)
@@ -1765,14 +1827,14 @@ def recvmsg(calls, fd, header, flags):
     control_bytes = b""
     if control_chunks:
         out = bytearray()
-        for i, chunk in enumerate(control_chunks):
-            if i:
-                while len(out) % 8:
-                    out.append(0)
+        for chunk in control_chunks:
             if not control or len(out) + len(chunk) > control_length:
                 out_flags |= MSG_CTRUNC
                 break
             out.extend(chunk)
+            pad = (-len(out)) & 7
+            if pad and len(out) + pad <= control_length:
+                out.extend(b"\x00" * pad)
         control_bytes = bytes(out)
     if scatter(calls, pieces, data):
         return -EFAULT
@@ -1807,6 +1869,11 @@ def shutdown(calls, fd, how):
         try:
             on_socket(description.host, lambda s: s.shutdown(how))
         except OSError as error:
+            # On macOS, shutdown() on a connected AF_UNIX socketpair whose peer
+            # has already closed returns ENOTCONN; Linux returns 0.
+            if net.domain == AF_UNIX and error.errno == errno.ENOTCONN and (net.peercred is not None or net.peer is not None):
+                description.notify()
+                return 0
             return failed(error)
         description.notify()
         return 0
@@ -1866,11 +1933,14 @@ def option_length(calls, length_address):
 def setsockopt(calls, fd, level, option, address, length):
     level, option = linux_files.signed(level, 32), linux_files.signed(option, 32)
     with described(calls.files, fd) as description:
-        net, denied = checked(description)
+        net, denied = checked(description, raw=True)
         if denied:
             return denied
         if net.domain == AF_NETLINK:
             return 0
+        if isinstance(description.anon, linux_netfilter.RawIP) and level != SOL_SOCKET:
+            return linux_netfilter.setsockopt(linux_files.memory, calls.root, net.netns, net.domain,
+                                              level, option, address, length)
         key = (level, option)
         if key in ((SOL_SOCKET, SO_RCVTIMEO), (SOL_SOCKET, SO_SNDTIMEO)):
             if length < TIMEVAL.size:
@@ -1890,7 +1960,7 @@ def setsockopt(calls, fd, level, option, address, length):
             raw = linux_files.memory.read(calls.root, address, LINGER.size)
             if raw is None:
                 return -EFAULT
-            if isinstance(description.anon, SeqPacket):
+            if isinstance(description.anon, (SeqPacket, linux_netfilter.RawIP)):
                 return 0
             try:
                 on_socket(description.host, lambda s: s.setsockopt(socket.SOL_SOCKET, HOST_SO_LINGER_SEC, raw))
@@ -1905,7 +1975,7 @@ def setsockopt(calls, fd, level, option, address, length):
         if raw is None:
             return -EFAULT
         value = struct.unpack("<i", raw)[0]
-        if key in KEPT_OPTIONS or isinstance(description.anon, SeqPacket):
+        if key in KEPT_OPTIONS or isinstance(description.anon, (SeqPacket, linux_netfilter.RawIP)):
             net.kept[key] = value
             return 0
         if option in (SO_SNDBUF, SO_RCVBUF, SO_SNDBUFFORCE, SO_RCVBUFFORCE) and level == SOL_SOCKET:
@@ -1926,10 +1996,21 @@ def setsockopt(calls, fd, level, option, address, length):
 def getsockopt(calls, fd, level, option, address, length_address):
     level, option = linux_files.signed(level, 32), linux_files.signed(option, 32)
     with described(calls.files, fd) as description:
-        net, denied = checked(description)
+        net, denied = checked(description, raw=True)
         if denied:
             return denied
         if net.domain == AF_NETLINK:
+            return 0
+        if isinstance(description.anon, linux_netfilter.RawIP) and level != SOL_SOCKET:
+            raw = linux_files.memory.read(calls.root, length_address, 4)
+            if raw is None:
+                return -EFAULT
+            value = linux_netfilter.getsockopt(linux_files.memory, calls.root, net.netns, net.domain,
+                                               level, option, address, struct.unpack("<i", raw)[0])
+            if isinstance(value, int):
+                return value
+            if value and not linux_files.memory.write(calls.root, address, value):
+                return -EFAULT
             return 0
         key = (level, option)
         try:
@@ -1942,7 +2023,7 @@ def getsockopt(calls, fd, level, option, address, length_address):
             elif key == (SOL_SOCKET, SO_PROTOCOL):
                 value = struct.pack("<i", net.protocol)
             elif key == (SOL_SOCKET, SO_ERROR):
-                if isinstance(description.anon, SeqPacket):
+                if isinstance(description.anon, (SeqPacket, linux_netfilter.RawIP)):
                     value = struct.pack("<i", 0)
                 else:
                     error = on_socket(description.host, lambda s: s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
@@ -1951,7 +2032,7 @@ def getsockopt(calls, fd, level, option, address, length_address):
                 seconds = net.timeouts[select.POLLIN if option == SO_RCVTIMEO else select.POLLOUT] or 0
                 value = TIMEVAL.pack(int(seconds), round(seconds % 1 * 1_000_000))
             elif key == (SOL_SOCKET, SO_LINGER):
-                if isinstance(description.anon, SeqPacket):
+                if isinstance(description.anon, (SeqPacket, linux_netfilter.RawIP)):
                     value = LINGER.pack(0, 0)
                 else:
                     value = on_socket(description.host,
@@ -1966,7 +2047,7 @@ def getsockopt(calls, fd, level, option, address, length_address):
                                        calls.ns.user.view_gid(pgid))
                 else:
                     value = UCRED.pack(*(net.peercred or (0, 0xFFFFFFFF, 0xFFFFFFFF)))
-            elif key in KEPT_OPTIONS or (isinstance(description.anon, SeqPacket) and key in HOST_OPTIONS):
+            elif key in KEPT_OPTIONS or (isinstance(description.anon, (SeqPacket, linux_netfilter.RawIP)) and key in HOST_OPTIONS):
                 value = struct.pack("<i", net.kept.get(key, 0))
             elif key in HOST_OPTIONS:
                 number = on_socket(description.host, lambda s: s.getsockopt(*HOST_OPTIONS[key]))

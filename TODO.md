@@ -1,6 +1,6 @@
 # TODO
 
-Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes what exists. Remove an item here when it lands, and update its SPEC.md wording.
+Known gaps, roughly in the order worth tackling. [SPEC.md](SPEC.md) describes what exists, and [ARCHITECTURE.md](ARCHITECTURE.md) the direction and the agreed plan for moving Linux out of EL1 and the host. Remove an item here when it lands, and update its SPEC.md wording.
 
 ## Next
 
@@ -23,27 +23,31 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 ## Files and memory
 
 - **Shared file mappings and the host.** A `MAP_SHARED` file mapping meets the file only when the service writes pages back or rereads them around guest calls, so a host process changing the file is not seen, and writes past the end of the file never reach it where Linux would raise SIGBUS.
-- **Lazy file mappings.** Every file mapping is read in full when it is made, up to 256 MiB, and `MADV_DONTNEED` keeps its pages rather than rereading the file.
+- **Lazy file mappings and small anonymous mappings.** Private file mappings and small `MAP_SHARED` mappings (≤ 4 MiB) are read in full when made. Large `MAP_SHARED` mappings (> 4 MiB, such as `bbolt`/`etcd`) and private anonymous mappings of 64 MiB or more are demand-paged, but smaller anonymous mappings (such as Go's 4 MiB heap steps) still get every page when made. `MADV_DONTNEED` keeps file pages rather than rereading the file.
+- **mremap needs one area.** Moving or growing a range that `mprotect` or `madvise` split into several areas returns -EFAULT.
 - **`io_uring_setup`** returns `-ENOSYS`; libuv and Python's asyncio fall back without it.
 - **epoll edges.** Edge-triggered interests on host descriptors rearm on `EAGAIN`, not on new data, so a guest that stops reading early gets no new edge.
 - **Resource limits and usage.** Limits are stored but not enforced, and `getrusage` and `/proc` report zero CPU time.
-- **`/proc` gaps.** Most of `/proc` is read-only (writable entries are `/proc/<pid>/oom_score_adj`, `uid_map`, `gid_map`, `setgroups`, and selected `/proc/sys/{net,kernel,vm,fs}` tunables). There is no `pagemap` or dynamic `/sys/class/net` / `/sys/devices/system/cpu`.
+- **`/proc` gaps.** Most of `/proc` is read-only (writable entries are `/proc/<pid>/oom_score_adj`, `uid_map`, `gid_map`, `setgroups`, and selected `/proc/sys/{net,kernel,vm,fs}` tunables). There is no `pagemap` or dynamic `/sys/class/net`.
 
 ## Networking
 
 - **Netlink lacks multicast notifications.** `AF_NETLINK` (`NETLINK_ROUTE`) handles link/address/route creation, modification, deletion, and queries (`veth`, `bridge`, `dummy`, `IFLA_NET_NS_FD`/`PID`), but does not broadcast multicast change notifications to subscribed listeners.
+- **Netfilter is mostly not enforced.** `iptables-legacy` and `ip6tables-legacy` store and list rules (`host/linux_netfilter.py`), but only nat DNAT is applied, once per connect or send, from a subset of matches. There is no filtering, SNAT/MASQUERADE, REDIRECT, marking, or conntrack, counters stay zero, and replies to a translated UDP send come from the real backend. nftables (`NETLINK_NETFILTER`) and `iptables-nft` still fail with `Protocol not supported`, as do `nfacct` and conntrack netlink.
 - **Missing socket calls and options.** There is no IP_PKTINFO control message, multicast membership, or IP raw/ICMP socket.
 - **Unix socket paths bind by absolute host path.** macOS's `bindat` and `connectat` are not reachable from Python, so a resolved path is used whole: it must fit in 103 bytes, and a symlink swapped into it between resolution and bind is followed. Binding through a parent descriptor, as other path calls do, would close that gap.
 - **Blocking connect** ends with `-EINTR` on any signal, where Linux restarts it under SA_RESTART.
 
 ## Service internals
 
-- **Blocking reads, writes, and polls hold a Python worker thread** until they return or a signal ends them. The pool has 64 workers, so long pipelines or many blocked readers could exhaust it.
+- **Blocking reads, writes, and polls hold a Python worker thread** until they return or a signal ends them. The pool has 512 workers (spawned lazily), so extreme concurrency could still exhaust it.
+- **Slow image unpacking.** containerd unpacks layers into `DiskFS` at roughly 400 KB/s, so a first `CreateContainer` for a large image outlives kubelet's CRI timeout and every retry starts over; unpacking ahead with `ctr run` works around it.
+- **The service saturates under load.** With a `kind` node running, the kernel profile shows getpid at a p50 of about 0.7 ms against 65 µs when idle, so calls mostly wait in the service's queue. In about five minutes the node made 614k nanosleep calls (Go's runtime spinning), 456k futex, 266k epoll_pwait, and 162k read. clock_gettime, answered at EL1, made 3.8M calls in the same run, which the service could not absorb; a vDSO would answer it in the caller's EL0 instead.
 - **Memory replies apply asynchronously.** A thread's `munmap` can free pages while Python is still copying for a sibling thread's call on the same range.
 
 ## Machine
 
 - **CPU features are fixed, not probed.** `AT_HWCAP` is a constant list that every Apple silicon guest supports, so newer features go unreported. EL0 reads of ID registers trap and raise SIGILL, where Linux emulates them and sets `HWCAP_CPUID`.
-- **No real vDSO.** Only the signal return trampoline page exists, with no `AT_SYSINFO_EHDR`. `clock_gettime` always takes a full trip to the Python service.
+- **No real vDSO.** Only the signal return trampoline page exists, with no `AT_SYSINFO_EHDR`. `clock_gettime` (standard clocks), `gettimeofday`, and `sched_yield` fast-path directly in EL1 using `CNTVCT_EL0` without a VM exit, though callers still execute `svc #0`.
 - **One vCPU and 32 MiB of guest RAM.** RAM holds the catalog, page tables, bookkeeping, and native apps. Linux images and anonymous memory use the 8 GiB host window.
 - **Native app limits:** 16 kernel pipes of 256 bytes each, and eight 256-byte messages per inbox.

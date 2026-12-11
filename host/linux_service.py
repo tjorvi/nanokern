@@ -13,6 +13,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 
 import linux_exec
 import linux_events
@@ -111,6 +112,10 @@ ANONYMOUS, FILE_PRIVATE, FILE_SHARED, SHARED = 0, 1, 2, 3
 # the operation carries their physical address after the page count.
 SHARE = 9
 MAX_SHARE_RUNS = 256  # A reply carries at most 511 operations in all.
+# Private anonymous areas this large get pages only when touched, as Linux
+# does: kubectl's Starlark reserves 4 GiB of PROT_READ address space.
+LAZY = 2  # The backed value of such an area.
+LAZY_MIN = 64 << 20
 
 
 RAM_BASE, RAM_SIZE = 0x40000000, 32 << 20
@@ -137,7 +142,8 @@ class GuestMemory:
 
     def __init__(self, ram_fd, host_fd, ack_fd):
         self.ack = ack_fd
-        self.copyout = threading.Lock()
+        self.copyout = threading.RLock()
+        self.lazy = None  # (root, va, write) -> page flags of an untouched demand-paged page, or None
         self.ram = mmap.mmap(ram_fd, RAM_SIZE)
         self.host = mmap.mmap(host_fd, HOST_SIZE)
 
@@ -164,8 +170,23 @@ class GuestMemory:
         Call.send(REPLY.pack(COPYOUT, root, va, 0))
         return os.read(self.ack, 1) == b"\x01"
 
+    def populate(self, root, va, flags):
+        """Has the vCPU back the empty page at va with a zeroed one."""
+        with self.copyout:
+            Call.send(REPLY.pack(COPYOUT, root, (va & ~(PAGE - 1)) | 1 | flags << 1, 0))
+            return os.read(self.ack, 1) == b"\x01"
+
     def _page(self, root, va, write, resolve=False):
-        """(buffer, offset) for the page holding va, or None."""
+        """(buffer, offset) for the page holding va, or None. An untouched
+        page of a demand-paged area is filled first, as a fault would."""
+        page = self._walk(root, va, write, resolve)
+        if page is None and self.lazy and self.leaf(root, va) == 0:
+            flags = self.lazy(root, va, write)
+            if flags and self.populate(root, va, flags):
+                page = self._walk(root, va, write, resolve)
+        return page
+
+    def _walk(self, root, va, write, resolve=False):
         if va >> 47:
             return None
         table = root
@@ -297,7 +318,10 @@ class AddressSpace:
     the area may become writable) for pages from linux_shared.
 
     An unbacked area (private, anonymous, and PROT_NONE since creation) has
-    no pages; the first mprotect that grants access maps fresh ones. A
+    no pages; the first mprotect that grants access maps fresh ones. A LAZY
+    area (private, anonymous, at least LAZY_MIN, not executable) gets each
+    page when first touched. Readers may walk areas without the lock, so
+    the list is replaced rather than changed in place. A
     private file mapping is backed from the start with a copy of the file;
     shared areas map their object's pages from the start. Executable images
     are not listed here: they live below MMAP_BASE and the kernel owns their
@@ -332,6 +356,35 @@ class AddressSpace:
         self.emit(MAP, low, self.stack_low, PROT_READ | PROT_WRITE)
         self.stack_low = low
         return True
+
+    def fault_shared(self, address, is_write):
+        """Demand-maps a 16 KiB page of a lazy MAP_SHARED area on translation fault."""
+        page_va = address & ~(PAGE - 1)
+        for a, b, prot, backed, _, _, shared in self.areas:
+            if a <= page_va < b:
+                if not shared or backed:
+                    return False
+                if is_write and not (prot & PROT_WRITE):
+                    return False
+                if not (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)):
+                    return False
+                obj, base_idx, may_write = shared
+                idx = base_idx + (page_va - a) // PAGE
+                if not obj.ensure(idx, 1):
+                    return False
+                self.share(page_va, page_va + PAGE, prot, (obj, idx, may_write))
+                return True
+        return False
+
+    def lazy_flags(self, address, write, execute=False):
+        """Page flags for filling address if it lies in a LAZY area that
+        allows the access, else None."""
+        for a, b, prot, backed, *_ in self.areas:
+            if a <= address < b:
+                if backed != LAZY or execute or not prot & (PROT_WRITE if write else PROT_READ):
+                    return None
+                return page_flags(prot)
+        return None
 
     def brk(self, addr):
         """Moves the break to addr if it can; returns the break either way."""
@@ -383,7 +436,9 @@ class AddressSpace:
             shared[0].adjust((end - start) // PAGE)
         if file_offset or kind in (FILE_PRIVATE, FILE_SHARED):
             self.file_offsets[start] = file_offset
-        bisect.insort(self.areas, [start, end, prot, backed, kind, name, shared], key=lambda area: area[0])
+        areas = list(self.areas)
+        bisect.insort(areas, [start, end, prot, backed, kind, name, shared], key=lambda area: area[0])
+        self.areas = areas
 
     def release(self):
         """Drops every area, as exec and exit do."""
@@ -424,10 +479,12 @@ class AddressSpace:
         if data is None and shared is None and flags & 3 == MAP_SHARED:
             shared = (linux_shared.anonymous(), 0, True)
             name = shared[0].name
-        if shared and not shared[0].ensure(shared[1], length // PAGE):
-            return -ENOMEM
-        if shared and len(shared[0].runs(shared[1], length // PAGE)) > MAX_SHARE_RUNS:
-            return -ENOMEM  # Too scattered for one reply's operations.
+        lazy_shared = bool(shared and length // PAGE > MAX_SHARE_RUNS)
+        if shared and not lazy_shared:
+            if not shared[0].ensure(shared[1], length // PAGE):
+                return -ENOMEM
+            if len(shared[0].runs(shared[1], length // PAGE)) > MAX_SHARE_RUNS:
+                lazy_shared = True
         if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE):
             if addr % PAGE:
                 return -EINVAL
@@ -445,15 +502,18 @@ class AddressSpace:
                 return -ENOMEM
         if shared:
             kind = FILE_SHARED if isinstance(shared[0], linux_shared.FileObject) else SHARED
-            self.insert(addr, addr + length, prot, True, kind, name, shared, file_offset=file_offset)
-            self.share(addr, addr + length, prot, shared)
+            self.insert(addr, addr + length, prot, not lazy_shared, kind, name, shared, file_offset=file_offset)
+            if not lazy_shared:
+                self.share(addr, addr + length, prot, shared)
             return addr
         backed = prot != 0 or data is not None
         kind = ANONYMOUS if data is None else FILE_PRIVATE
+        if backed and data is None and length >= LAZY_MIN and not prot & PROT_EXEC:
+            backed = LAZY
         self.insert(addr, addr + length, prot, backed, kind, name, file_offset=file_offset)
         if data is not None:
             self.ops.append((LOAD, page_flags(prot), addr, length // PAGE, 0, data[:length]))
-        elif backed:
+        elif backed is True:
             self.emit(MAP, addr, addr + length, prot)
         return addr
 
@@ -505,7 +565,7 @@ class AddressSpace:
                     area[1] = grow_end
                 else:
                     self.insert(grow_start, grow_end, prot, backed, kind, name)
-                if backed:
+                if backed is True:
                     self.emit(MAP, grow_start, grow_end, prot)
                 return old_addr
         if not (flags & MREMAP_MAYMOVE):
@@ -538,6 +598,30 @@ class AddressSpace:
             self.share(dest, dest + new_len, prot, new_shared)
             return dest
         copy_len = min(old_len, new_len)
+        if backed == LAZY:
+            # Move only the pages that were touched; the rest stay untouched.
+            runs = []
+            for offset in range(0, copy_len, PAGE):
+                if not memory.leaf(root, old_addr + offset) & 1:
+                    continue
+                page = memory.read(root, old_addr + offset, PAGE)
+                if page is None:
+                    return -EFAULT
+                if runs and runs[-1][0] + len(runs[-1][1]) == offset:
+                    runs[-1][1].extend(page)
+                else:
+                    runs.append((offset, bytearray(page)))
+            if len(runs) > MAX_SHARE_RUNS:
+                return -ENOMEM
+            if flags & MREMAP_FIXED:
+                self.carve(dest, dest + new_len)
+                self.emit(UNMAP, dest, dest + new_len)
+            self.carve(old_addr, old_addr + old_len)
+            self.emit(UNMAP, old_addr, old_addr + old_len)
+            self.insert(dest, dest + new_len, prot, LAZY, kind, name)
+            for offset, data in runs:
+                self.ops.append((LOAD, page_flags(prot), dest + offset, len(data) // PAGE, 0, bytes(data)))
+            return dest
         data = memory.read(root, old_addr, copy_len) if backed and copy_len else None
         if backed and copy_len and data is None:
             return -EFAULT
@@ -567,6 +651,10 @@ class AddressSpace:
             covered += b - a
             if backed:
                 self.emit(PROTECT, a, b, prot)
+            elif shared:
+                self.emit(PROTECT, a, b, prot)
+            elif prot and kind == ANONYMOUS and b - a >= LAZY_MIN and not prot & PROT_EXEC:
+                backed = LAZY
             elif prot:
                 self.emit(MAP, a, b, prot)
                 backed = True
@@ -587,7 +675,9 @@ class AddressSpace:
             for a, b, prot, backed, kind, name, shared in self.carve(addr, end):
                 if backed and kind == ANONYMOUS:
                     self.emit(UNMAP, a, b)
-                    if prot:
+                    if backed == LAZY:
+                        pass  # Untouched again: the next access fills a zeroed page.
+                    elif prot:
                         self.emit(MAP, a, b, prot)
                     else:
                         backed = False
@@ -1395,22 +1485,38 @@ def sigreturn(call, thread):
     return linux_files.signed(values[0])
 
 
+def lazy_flags(root, va, write):
+    """Page flags for filling va on behalf of the call this worker handles,
+    if va is an untouched page of a demand-paged area of its own process."""
+    call = getattr(linux_proc.caller, "call", None)
+    if call is None or call.root != root:
+        return None
+    group = groups.get(call.tgid)
+    return group.space.lazy_flags(va, write) if group is not None else None
+
+
 def fault(call, thread):
     """A synchronous exception: queues the matching signal, which a handler
     may catch. Like Linux, a blocked or ignored one takes its default action."""
     esr, address = call.args[0], call.args[1]
     frame = memory.frame(call.base)
     kind = esr >> 26
-    if kind == 0x24 and esr & 0x3C == 0x04:
-        # A translation fault below the mapped stack grows it, and the
-        # instruction runs again.
+    if kind in (0x20, 0x24) and esr & 0x3C == 0x04:
+        # A translation fault below the mapped stack grows it, or demand-maps
+        # a page of a lazy MAP_SHARED area, and the instruction runs again.
         group = thread.group
-        with group.lock:
+        is_write = bool(kind == 0x24 and (esr & (1 << 6)))
+        with group.lock, linux_shared.LOCK:
             space = group.space
             space.ops = []
-            if space.grow_stack(address):
+            if (kind == 0x24 and space.grow_stack(address)) or space.fault_shared(address, is_write):
                 call.reply(linux_files.signed(frame[0]), space.ops)
                 return None
+            flags = space.lazy_flags(address, is_write, execute=kind == 0x20)
+        # Fill outside the locks: the vCPU answers while others may wait on them.
+        if flags and memory.populate(call.root, address, flags):
+            call.reply(linux_files.signed(frame[0]), [])
+            return None
     if kind in (0x20, 0x21, 0x24, 0x25):
         sig, code = SIGSEGV, 2 if esr & 0x3C == 0x0C else 1  # SEGV_ACCERR or SEGV_MAPERR
     elif kind in (0x22, 0x26):
@@ -1741,6 +1847,7 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
         if flags & CLONE_VFORK:
             child.vfork_parent = thread.tid
             thread.vfork_child = pid
+    linux_tmpfs.cgroup2_process_fork(parent.tgid, pid)
     op_flags = (SET_TLS if flags & CLONE_SETTLS else 0) | (VFORK_WAIT if flags & CLONE_VFORK else 0)
     call.reply(ret_pid, [(FORK, op_flags, stack, tls)])
     return None
@@ -2281,6 +2388,7 @@ def exited(tgid, status):
     linux_locks.forget(tgid)
     if group:
         linux_sysv.forget(group.ns.ipc, tgid)
+        linux_tmpfs.cgroup2_process_exit(tgid)
         with group.lock, linux_shared.LOCK:
             group.space.release()
             linux_shared.settle()
@@ -2611,6 +2719,7 @@ BOOT = time.monotonic_ns()
 
 class BpfProgHandle:
     """Stub fd for cgroup2 device BPF programs (BPF_PROG_TYPE_CGROUP_DEVICE)."""
+    kind = "bpf-prog"
 
     def ready(self):
         return 0
@@ -2630,7 +2739,7 @@ def bpf_call(call, thread):
     """Minimal bpf(2) stub for cgroup v2 device filters used by crun/runc."""
     cmd, attr_addr, size = call.args[0] & 0xFFFFFFFF, call.args[1], call.args[2] & 0xFFFFFFFF
     BPF_PROG_LOAD, BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_PROG_QUERY = 5, 8, 9, 16
-    BPF_PROG_TYPE_CGROUP_DEVICE = 15
+    BPF_PROG_TYPE_CGROUP_SKB, BPF_PROG_TYPE_CGROUP_DEVICE = 8, 15
     BPF_CGROUP_DEVICE = 6
     if cmd == BPF_PROG_LOAD:
         if size < 4:
@@ -2639,7 +2748,7 @@ def bpf_call(call, thread):
         if head is None:
             return -EFAULT
         (prog_type,) = struct.unpack("<I", head)
-        if prog_type != BPF_PROG_TYPE_CGROUP_DEVICE:
+        if prog_type not in (BPF_PROG_TYPE_CGROUP_SKB, BPF_PROG_TYPE_CGROUP_DEVICE):
             return -ENOSYS
         desc = linux_files.Description(-1, linux_files.O_RDWR, None, False, anon=BpfProgHandle())
         return thread.group.files.install(desc, True)
@@ -2649,9 +2758,18 @@ def bpf_call(call, thread):
         head = memory.read(call.root, attr_addr, 12)
         if head is None:
             return -EFAULT
-        _, _, attach_type = struct.unpack("<III", head)
+        target_fd, prog_fd, attach_type = struct.unpack("<iiI", head)
+        t_desc = thread.group.files.get(target_fd) if target_fd >= 0 else None
+        p_desc = thread.group.files.get(prog_fd) if prog_fd >= 0 else None
+        ok = (t_desc is not None and p_desc is not None and isinstance(p_desc.anon, BpfProgHandle))
+        if t_desc is not None:
+            t_desc.put()
+        if p_desc is not None:
+            p_desc.put()
+        if not ok:
+            return -EBADF
         if attach_type != BPF_CGROUP_DEVICE:
-            return -ENOSYS
+            return -EINVAL
         return 0
     if cmd == BPF_PROG_QUERY:
         if size < 28:
@@ -3735,6 +3853,7 @@ def serve(channel):
     if len(fds) != 4:
         raise RuntimeError("expected guest RAM, host memory, stdin and copyout descriptors")
     memory = linux_files.memory = GuestMemory(fds[0], fds[1], fds[3])
+    memory.lazy = lazy_flags
     linux_shared.window = memory.host
     linux_proc.service = sys.modules[__name__]
     linux_tty.init(sys.modules[__name__])
@@ -3746,6 +3865,21 @@ def serve(channel):
     linux_files.net_ioctl = linux_net.socket_ioctl
     linux_files.inotify_notify = linux_events.inotify_notify
     linux_files.inotify_cookie = linux_events.inotify_cookie
+    def _cg2_resolve_pid(val):
+        call = getattr(linux_proc.caller, "call", None)
+        if call is None:
+            return (None, None)
+        with records_lock:
+            group = groups.get(call.tgid)
+            if group is None:
+                return (None, None)
+            pns = group.ns.pid
+            if val == 0:
+                return (group.tgid, pns)
+            tgid = pns.to_global(val)
+            return (tgid, pns) if tgid is not None else (None, None)
+    linux_tmpfs.cgroup2_resolve_pid = _cg2_resolve_pid
+    linux_tmpfs.cgroup2_notify = linux_events.inotify_notify
     linux_locks.block = block
     standard.extend(linux_files.standard_descriptions(fds[2]))
     timers = Timers()
@@ -3773,10 +3907,11 @@ def serve(channel):
             if result is not None:
                 call.reply(result)
         except Exception:
+            traceback.print_exc(file=sys.stderr)
             linux_net.cleanup()
             os._exit(1)  # Disconnect the runner instead of stranding a pending call.
 
-    with channel.makefile("rb") as stream, concurrent.futures.ThreadPoolExecutor(64) as pool:
+    with channel.makefile("rb") as stream, concurrent.futures.ThreadPoolExecutor(512) as pool:
         while header := stream.read(HEADER.size):
             if len(header) != HEADER.size:
                 raise EOFError("truncated syscall request")
