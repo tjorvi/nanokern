@@ -85,6 +85,15 @@ perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bi
 printf '%s\n' 'signal checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/signals-out"
 
+# Only the two reference syscalls should reach the service.
+BUILD_DIR="$tmp" ./examples/build-linux linux-vdso
+NANO_TRACE=1 perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-vdso" \
+    > "$tmp/vdso-out" 2> "$tmp/vdso-trace"
+printf '%s\n' 'vdso checks passed' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/vdso-out"
+test "$(grep -c ' clock_gettime\[113\]' "$tmp/vdso-trace")" = 1
+test "$(grep -c ' gettimeofday\[169\]' "$tmp/vdso-trace")" = 1
+
 # musl pthreads: clone, futex waits and wakes, joins through the cleared
 # child TID, nanosleep and clock_gettime.
 BUILD_DIR="$tmp" ./examples/build-linux linux-threads

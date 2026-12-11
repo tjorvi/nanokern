@@ -194,8 +194,6 @@ let initialMonoNs = UInt64(initialTimebase.denom).dividingFullWidth(initialMonoF
 var initialWall = timespec()
 clock_gettime(CLOCK_REALTIME, &initialWall)
 let initialWallNs = UInt64(initialWall.tv_sec) * 1_000_000_000 + UInt64(initialWall.tv_nsec)
-check(hv_vcpu_set_reg(cpu, HV_REG_X0, initialVtimerOffset), "set initial virtual timer offset")
-check(hv_vcpu_set_reg(cpu, HV_REG_X1, initialWallNs &- initialMonoNs), "set initial realtime offset")
 
 func readRegister(_ register: hv_reg_t) -> UInt64 {
     var value: UInt64 = 0
@@ -223,7 +221,9 @@ watchProfileSignal(ram: ram)
 // A Linux reply raises the IRQ at once. The kernel takes any IRQ as a tick,
 // which polls for completions, so a woken thread need not wait 10 ms.
 let wake = DispatchSemaphore(value: 0)
-let linuxService = linuxApps.isEmpty ? nil : LinuxService(ram: ramFD, apps: linuxApps, mounts: mounts, interactive: interactive)
+let linuxService = linuxApps.isEmpty ? nil : LinuxService(
+    ram: ramFD, apps: linuxApps, mounts: mounts, interactive: interactive,
+    timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
 linuxService?.onReply = {
     var target = cpu
     _ = hv_vcpus_exit(&target, 1)  // Ends a running hv_vcpu_run early.

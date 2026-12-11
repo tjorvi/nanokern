@@ -42,12 +42,11 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 
 - **Blocking reads, writes, and polls hold a Python worker thread** until they return or a signal ends them. The pool has 512 workers (spawned lazily), so extreme concurrency could still exhaust it.
 - **Slow image unpacking.** containerd unpacks layers into `DiskFS` at roughly 400 KB/s, so a first `CreateContainer` for a large image outlives kubelet's CRI timeout and every retry starts over; unpacking ahead with `ctr run` works around it.
-- **The service saturates under load.** With a `kind` node running, the kernel profile shows getpid at a p50 of about 0.7 ms against 65 µs when idle, so calls mostly wait in the service's queue. In about five minutes the node made 614k nanosleep calls (Go's runtime spinning), 456k futex, 266k epoll_pwait, and 162k read. clock_gettime, answered at EL1, made 3.8M calls in the same run, which the service could not absorb; a vDSO would answer it in the caller's EL0 instead.
+- **The service saturates under load.** With a `kind` node running, the kernel profile shows getpid at a p50 of about 0.7 ms against 65 µs when idle, so calls mostly wait in the service's queue. In about five minutes the node made 614k nanosleep calls (Go's runtime spinning), 456k futex, 266k epoll_pwait, and 162k read. clock_gettime, answered at EL1, made 3.8M calls in the same run, which the service could not absorb; the vDSO now answers it in the caller's EL0.
 - **Memory replies apply asynchronously.** A thread's `munmap` can free pages while Python is still copying for a sibling thread's call on the same range.
 
 ## Machine
 
 - **CPU features are fixed, not probed.** `AT_HWCAP` is a constant list that every Apple silicon guest supports, so newer features go unreported. EL0 reads of ID registers trap and raise SIGILL, where Linux emulates them and sets `HWCAP_CPUID`.
-- **No real vDSO.** Only the signal return trampoline page exists, with no `AT_SYSINFO_EHDR`. `clock_gettime` (standard clocks), `gettimeofday`, and `sched_yield` fast-path directly in EL1 using `CNTVCT_EL0` without a VM exit, though callers still execute `svc #0`.
 - **One vCPU and 32 MiB of guest RAM.** RAM holds the catalog, page tables, bookkeeping, and native apps. Linux images and anonymous memory use the 8 GiB host window.
 - **Native app limits:** 16 kernel pipes of 256 bytes each, and eight 256-byte messages per inbox.

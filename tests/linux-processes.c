@@ -68,6 +68,8 @@ static int status_of(pid_t pid) {
 // The auxiliary vector: the program headers hold a PT_LOAD with the entry
 // point, and AT_EXECFN names the program.
 static int auxv_ok(const char *execfn) {
+    const Elf64_Ehdr *vdso = (const Elf64_Ehdr *)getauxval(AT_SYSINFO_EHDR);
+    if (!vdso || memcmp(vdso->e_ident, ELFMAG, SELFMAG) || vdso->e_type != ET_DYN) return 0;
     const Elf64_Phdr *phdr = (const Elf64_Phdr *)getauxval(AT_PHDR);
     unsigned long count = getauxval(AT_PHNUM), entry = getauxval(AT_ENTRY);
     if (!phdr || !count || getauxval(AT_PHENT) != sizeof *phdr || !entry) return 0;

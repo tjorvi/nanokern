@@ -246,7 +246,7 @@ class Memory:
                 if is_anon:
                     self.anon += size
                     self.data += size
-        rows.append((service.TRAMPOLINE, service.TRAMPOLINE + page, "r-xp", "[vdso]", page, False, 0, 0, 0))
+        rows.append((service.VDSO, service.VDSO + page, "r-xp", "[vdso]", page, False, 0, 0, 0))
         self.stack = service.STACK_TOP - stack_low
         rows.append((stack_low, service.STACK_TOP, "rw-p", "[stack]", self.stack, True, 0, 0, 0))
         self.size += page + self.stack

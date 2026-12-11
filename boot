@@ -5,6 +5,12 @@ build=${BUILD_DIR:-build}
 mkdir -p "$build"
 . ./build-rust.sh
 build_image kernel/kernel.ld kernel/kernel.rs -o "$build/kernel.bin"
+sysroot=$(mise exec rust@1.98.1 -- rustc --print sysroot)
+xcrun clang --target=aarch64-linux-gnu -Os -ffreestanding -fPIC -fno-stack-protector -mgeneral-regs-only \
+    -c vdso/time.c -o "$build/vdso.o"
+DYLD_LIBRARY_PATH="$sysroot/lib" "$sysroot/lib/rustlib/aarch64-apple-darwin/bin/rust-lld" -flavor gnu \
+    -shared -soname linux-vdso.so.1 -s --no-undefined --hash-style=sysv -z max-page-size=16384 \
+    -T vdso/vdso.ld "$build/vdso.o" -o "$build/vdso.so"
 for image in app child; do
     build_image guest/app.ld "examples/$image.rs" -o "$build/$image.bin"
 done

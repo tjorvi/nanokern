@@ -33,18 +33,18 @@ EXEC, LOAD = 6, 7
 PF_X, PF_W, PF_R = 1, 2, 4
 START_LIMIT = 64 * 1024  # Arguments, environment, and their pointers.
 FILE_LIMIT = 256 << 20
-# The signal return trampoline, mov x8, #139 (rt_sigreturn); svc #0, on the
-# page below the stack's reservation. Linux keeps it in the vDSO; a handler installed
-# without SA_RESTORER returns through it.
-TRAMPOLINE = STACK_TOP - STACK_LIMIT - PAGE
-TRAMPOLINE_CODE = bytes.fromhex("681180d2010000d4")
+# One read-execute page below the stack reservation. vdso/vdso.ld fixes
+# the signal restorer and clock data offsets within the ELF image.
+VDSO = STACK_TOP - STACK_LIMIT - PAGE
+TRAMPOLINE = VDSO + 0x1000
+VDSO_CLOCK = 0x1010
 # A catalog app starts as Linux's init would after setting PATH.
 LAUNCH_ENV = [b"HOME=/", b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
 SCRIPT_DEPTH = 4
 SHEBANG_LIMIT = 256
 AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_ENTRY = 0, 3, 4, 5, 6, 7, 9
 AT_UID, AT_EUID, AT_GID, AT_EGID, AT_HWCAP, AT_CLKTCK = 11, 12, 13, 14, 16, 17
-AT_SECURE, AT_RANDOM, AT_HWCAP2, AT_EXECFN = 23, 25, 26, 31
+AT_SECURE, AT_RANDOM, AT_HWCAP2, AT_EXECFN, AT_SYSINFO_EHDR = 23, 25, 26, 31, 33
 # Features every Apple silicon guest has, which the delivery test exercises:
 # FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, FPHP, ASIMDHP,
 # ASIMDRDM, JSCVT, FCMA, LRCPC, DCPOP, SHA3, ASIMDDP, SHA512, ASIMDFHM.
@@ -239,10 +239,20 @@ def load_elf(data, base):
                  [(va, n, flags, bytes(contents.rstrip(b"\0"))) for va, n, flags, contents in regions])
 
 
+def load_vdso(path, timer_offset, realtime_offset_ns):
+    global vdso
+    with open(path, "rb") as file:
+        image = bytearray(file.read())
+    if len(image) > PAGE:
+        raise ValueError("vDSO exceeds one page")
+    struct.pack_into("<QQ", image, VDSO_CLOCK, timer_offset, realtime_offset_ns)
+    vdso = bytes(image)
+
+
 def start_block(argv, envp, execfn, image, interpreter_base):
     """(stack pointer, block) for the top of the stack: argc, argv, envp, the
     auxiliary vector, then the random bytes and strings they point to."""
-    words = 1 + len(argv) + 1 + len(envp) + 1 + 2 * 17
+    words = 1 + len(argv) + 1 + len(envp) + 1 + 2 * 18
     text = [s + b"\0" for s in argv + envp + [execfn]]
     size = (words * 8 + 16 + sum(map(len, text)) + 15) & ~15
     if size > START_LIMIT:
@@ -258,7 +268,7 @@ def start_block(argv, envp, execfn, image, interpreter_base):
     auxv = [AT_PHDR, image.phdr, AT_PHENT, PROGRAM_HEADER.size, AT_PHNUM, image.phnum, AT_PAGESZ, PAGE,
             AT_BASE, interpreter_base, AT_ENTRY, image.entry, AT_UID, 0, AT_EUID, 0, AT_GID, 0, AT_EGID, 0, AT_HWCAP, HWCAP,
             AT_HWCAP2, 0, AT_CLKTCK, 100, AT_SECURE, 0, AT_RANDOM, random,
-            AT_EXECFN, pointers[-1], AT_NULL, 0]
+            AT_EXECFN, pointers[-1], AT_SYSINFO_EHDR, VDSO, AT_NULL, 0]
     head = [len(argv), *pointers[:len(argv)], 0, *pointers[len(argv):-1], 0, *auxv]
     assert len(head) == words
     block = struct.pack(f"<{len(head)}Q", *head) + os.urandom(16) + b"".join(text)
@@ -347,6 +357,6 @@ def image_ops(cwd, data, path, argv, envp, exe, depth=0, mounts=None, chroot=())
     sp, block, auxv_bytes = start
     ops = [(EXEC, 0, entry, sp)]
     ops += [(LOAD, flags, va, count, 0, contents) for va, count, flags, contents in regions]
-    ops.append((LOAD, PF_R | PF_X, TRAMPOLINE, 1, 0, TRAMPOLINE_CODE))
+    ops.append((LOAD, PF_R | PF_X, VDSO, 1, 0, vdso))
     ops.append((LOAD, PF_R | PF_W, STACK_TOP - STACK_SIZE, STACK_SIZE // PAGE, STACK_SIZE - len(block), block))
     return Program(ops, exe, argv, envp, images, auxv_bytes)

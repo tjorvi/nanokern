@@ -26,7 +26,7 @@ Where nano is heading, and the principles that decide where code belongs. [SPEC.
 Step 1 of the plan has landed. The kernel core has no Linux personality: every process has a personality (`kernel/calls.rs`), chosen by its catalog record and inherited by its threads and children. The personality decodes the process's traps into calls and gives the handler chain they pass through.
 
 - The native personality (`kernel/native.rs`) runs nano's own apps.
-- The Linux personality (`kernel/linux.rs`) decodes Linux's ABI. Its chain is the profiler (middleware), EL1 endpoints for clock_gettime, gettimeofday, and sched_yield, the generic copy-on-write endpoint, and the supervisor endpoint.
+- The Linux personality (`kernel/linux.rs`) decodes Linux's ABI. Its chain is the profiler (middleware), an EL1 endpoint for sched_yield, the generic copy-on-write endpoint, and the supervisor endpoint.
 - The supervisor endpoint (`kernel/supervisor.rs`) forwards every remaining call to a supervisor, today the Python service on the host. It knows only which of the personality's calls create threads or end them.
 - Thread groups are plain kernel mechanism: threads sharing one address space.
 - Handlers keep per-call data in hook words on each process.
@@ -44,7 +44,7 @@ What remains:
 - The profiler's report names slots by Linux call number, so it only suits the Linux chain.
 - The runner's catalog and the supervisor protocol still assume a single supervisor: the Linux service.
 
-The clock_gettime and gettimeofday endpoints are a measured, temporary exception. In a `kind` node run, clock_gettime made 3.8M of 6.0M calls at 0.14 µs each. Sending them to the Python service, which was already saturated, would have hurt badly. They stay at EL1 until a vDSO replaces them. Copy-on-write fault handling is page-table mechanism rather than Linux, so it stays in the kernel.
+In a `kind` node run, clock_gettime made 3.8M of 6.0M calls. The Linux loader now maps a vDSO (`vdso/`) that answers clock_gettime and gettimeofday at EL0 using the virtual counter. Explicit syscalls still go to the supervisor. Copy-on-write fault handling is page-table mechanism rather than Linux, so it stays in the kernel.
 
 ## Plan
 
@@ -57,7 +57,7 @@ In order:
    - The `linux` flag goes. A catalog entry chooses which chain a process launches with.
    - The time endpoints move into a Linux chain module, out of the kernel core.
    - The existing tests cover this step.
-2. **vDSO.**
+2. **vDSO.** *(Done.)*
    - The Linux personality maps a small vDSO into each process and points to it in the auxiliary vector (`AT_SYSINFO_EHDR`).
    - The kernel only allows EL0 to read the virtual counter (CNTKCTL_EL1).
    - clock_gettime and gettimeofday then never trap. glibc, musl, and Go all use a vDSO when one is offered.

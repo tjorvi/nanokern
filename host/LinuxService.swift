@@ -46,7 +46,8 @@ final class LinuxService: @unchecked Sendable {
         var ops: [ServiceOp]
     }
 
-    init(ram: Int32, apps: [LinuxApp], mounts: [MountSpec] = [], interactive: Bool = false) {
+    init(ram: Int32, apps: [LinuxApp], mounts: [MountSpec] = [], interactive: Bool = false,
+         timerOffset: UInt64, realtimeOffsetNs: UInt64) {
         var pair = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { fail("Linux service socketpair failed") }
         channel = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
@@ -70,7 +71,8 @@ final class LinuxService: @unchecked Sendable {
         // checks each file and answers with a u32 length and an error message,
         // empty if every app can start.
         let table = apps.map { ["name": $0.name, "path": $0.path, "argv": $0.arguments, "guest": $0.guest] as [String: Any] }
-        var payload: [String: Any] = ["apps": table]
+        var payload: [String: Any] = ["apps": table, "timer_offset": timerOffset,
+                                      "realtime_offset_ns": realtimeOffsetNs]
         if !mounts.isEmpty { payload["mounts"] = mounts.map(\.json) }
         if interactive { payload["tty"] = true }
         let json = try! JSONSerialization.data(withJSONObject: payload)

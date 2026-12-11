@@ -9,7 +9,8 @@ _start:
     adr x9, vectors         // Compute the vector table's address relative to this instruction.
     msr vbar_el1, x9        // Tell the CPU where to branch on exceptions taken to EL1.
     isb                     // Synchronize the instruction stream so the new vector base applies.
-    msr cntkctl_el1, xzr    // Only EL1 may program the timer.
+    mov x9, #2              // EL0VCTEN: expose the virtual counter and frequency only.
+    msr cntkctl_el1, x9
     mov x9, #(3 << 20)      // FPEN: allow FP and Advanced SIMD in EL0 and EL1.
     msr cpacr_el1, x9
     isb

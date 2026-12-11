@@ -662,20 +662,10 @@ impl Scheduler {
     }
 }
 
-static mut VTIMER_OFFSET: u64 = 0;
-static mut REALTIME_OFFSET_NS: i64 = 0;
-
 fn now() -> usize {
     let ticks;
     unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) ticks, options(nostack)); }
     ticks
-}
-
-fn clock_ns(realtime: bool) -> i64 {
-    let ticks = (now() as u64).wrapping_add(unsafe { VTIMER_OFFSET });
-    let hz = frequency() as u64;
-    let mono_ns = ((ticks as u128 * 1_000_000_000) / hz as u128) as i64;
-    if realtime { mono_ns.wrapping_add(unsafe { REALTIME_OFFSET_NS }) } else { mono_ns }
 }
 
 fn frequency() -> usize {
@@ -716,11 +706,7 @@ fn handle(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn kernel(vtimer_offset: u64, realtime_offset_ns: i64) -> ! {
-    unsafe {
-        VTIMER_OFFSET = vtimer_offset;
-        REALTIME_OFFSET_NS = realtime_offset_ns;
-    }
+extern "C" fn kernel() -> ! {
     memory::enable(catalog_end().next_multiple_of(PAGE));
     profile::init();
     let image = find_image(|_| true).unwrap();

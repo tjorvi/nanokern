@@ -92,9 +92,9 @@ KILL = 8
 
 PAGE = 16384
 STACK_TOP = 1 << 47
-TRAMPOLINE = linux_exec.TRAMPOLINE  # One page below the stack's reservation.
+VDSO = linux_exec.VDSO  # One page below the stack's reservation.
 STACK_GUARD_GAP = 1 << 20  # 1 MiB unmapped guard gap below the stack/trampoline.
-AREA_TOP = TRAMPOLINE - STACK_GUARD_GAP  # mmap areas and the program break stay below it.
+AREA_TOP = VDSO - STACK_GUARD_GAP  # mmap areas and the program break stay below it.
 MMAP_BASE = 1 << 36  # Executables load below; mmap without MAP_FIXED stays above.
 BRK_BASE = MMAP_BASE  # The program break grows up from here.
 # Virtual ranges a process cannot map (see SPEC.md).
@@ -1416,7 +1416,7 @@ def deliver(call, thread, result, sig, info, saved_mask):
     if not memory.write(call.root, base, info + bytes(uc) + record):
         return result, [(KILL, 0, SIGSEGV, 0)]  # No room for the frame.
     regs[0], regs[1], regs[2] = sig, base, base + 128
-    regs[29], regs[30] = base + SIGFRAME_SIZE, restorer if flags & SA_RESTORER else TRAMPOLINE
+    regs[29], regs[30] = base + SIGFRAME_SIZE, restorer if flags & SA_RESTORER else linux_exec.TRAMPOLINE
     memory.set_frame(call.base, regs + [base, handler, pstate, frame[34]])
     s.mask = (s.mask | action_mask | (0 if flags & SA_NODEFER else bit(sig))) & ~UNBLOCKABLE
     if flags & SA_RESETHAND:
@@ -3754,12 +3754,11 @@ def load_catalog(channel, stdin_fd):
         return data
     length = struct.unpack("<I", exactly(4))[0]
     payload = json.loads(exactly(length))
-    if isinstance(payload, list):
-        apps, mount_specs, interactive = payload, [], False
-    else:
-        apps = payload.get("apps", [])
-        mount_specs = payload.get("mounts", [])
-        interactive = bool(payload.get("tty", False))
+    apps = payload["apps"]
+    mount_specs = payload.get("mounts", [])
+    interactive = bool(payload.get("tty", False))
+    linux_exec.load_vdso(os.path.join(os.path.dirname(sys.argv[0]), "vdso.so"),
+                         payload["timer_offset"], payload["realtime_offset_ns"])
     if interactive or os.environ.get("NANO_TTY") == "1":
         console = linux_tty.attach_console(stdin_fd, 1)
         tty_desc = linux_tty.make_slave_description(console, linux_files.O_RDWR, refs=2)
