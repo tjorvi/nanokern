@@ -1,12 +1,14 @@
 // The Linux personality: how a Linux process's traps become calls, and the
-// handler chain they pass through. Linux itself lives in the supervisor
-// (today the Python service on the host). See ARCHITECTURE.md.
+// handler chain they pass through. Linux itself lives in the EL0 and host supervisors. See ARCHITECTURE.md.
+#[path = "../supervisor/routes.rs"]
+mod routes;
+
 use super::*;
 use calls::{Call, Handler, Lifecycle, Personality, Verdict};
 
 pub static LINUX: Personality = Personality {
     decode,
-    handlers: &[&profile::Profile, &Yield, &calls::CopyOnWrite, &supervisor::Supervisor],
+    handlers: &[&profile::Profile, &Yield, &calls::CopyOnWrite, &server::Forward(routes::ROUTES), &supervisor::Supervisor],
     supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94 }),
 };
 

@@ -48,11 +48,16 @@ pub struct Personality {
     pub supervised: Option<Lifecycle>,
 }
 
-pub static PERSONALITIES: [&Personality; 2] = [&native::NATIVE, &linux::LINUX];
+pub static PERSONALITIES: [&Personality; 3] = [&native::NATIVE, &linux::LINUX, &server::SERVER];
 
 // Words of per-process data handlers may keep, assigned here.
-pub const HOOK_WORDS: usize = 1;
+pub const HOOK_WORDS: usize = 6;
 pub const PROFILE_STARTED: usize = 0;
+const CONTINUATION: usize = 1;
+pub const CONTEXT: usize = 2;
+pub const TICKET: usize = 3;
+pub const ARG0: usize = 4;
+pub const ARG1: usize = 5;
 
 pub fn personality(p: &Process) -> &'static Personality { PERSONALITIES[p.personality as usize] }
 
@@ -73,9 +78,17 @@ pub fn trap(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
     handle(scheduler, frame, call);
 }
 
-pub fn handle(scheduler: &mut Scheduler, frame: &mut Frame, mut call: Call) {
-    let handlers = personality(unsafe { &*process(call.caller) }).handlers;
-    for (i, handler) in handlers.iter().enumerate() {
+pub fn handle(scheduler: &mut Scheduler, frame: &mut Frame, call: Call) {
+    unsafe { (*process(call.caller)).hooks[CONTINUATION] = 0; }
+    resume(scheduler, frame, call);
+}
+
+pub fn resume(scheduler: &mut Scheduler, frame: &mut Frame, mut call: Call) {
+    let p = unsafe { &*process(call.caller) };
+    let handlers = personality(p).handlers;
+    let start = p.hooks[CONTINUATION];
+    for (i, handler) in handlers.iter().enumerate().skip(start) {
+        unsafe { (*process(call.caller)).hooks[CONTINUATION] = i + 1; }
         match handler.enter(scheduler, frame, &mut call) {
             Verdict::Next => {}
             Verdict::Done => {
@@ -92,7 +105,8 @@ pub fn handle(scheduler: &mut Scheduler, frame: &mut Frame, mut call: Call) {
 // The supervisor answered a forwarded call.
 pub fn complete(caller: usize, number: usize) {
     let handlers = personality(unsafe { &*process(caller) }).handlers;
-    handlers.iter().rev().for_each(|h| h.exit(caller, number));
+    let end = unsafe { (*process(caller)).hooks[CONTINUATION] };
+    handlers[..end].iter().rev().for_each(|h| h.exit(caller, number));
 }
 
 // A store to a page shared copy-on-write since fork: a lower-EL data abort

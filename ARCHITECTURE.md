@@ -4,6 +4,8 @@ Where nano is heading, and the principles that decide where code belongs. [SPEC.
 
 ## Philosophy
 
+**Optional functionality is opt-in.** Anything we might want to make optional belongs in a self-contained module. Include it by registering its handlers in the syscall chain or attaching it to the relevant hooks elsewhere. Leave it out by omitting the module. Keep its state and policy inside the module, with no disable flags or checks scattered through the kernel.
+
 **The EL1 kernel has no Linux personality.** It provides mechanism: scheduling, address spaces and page tables, traps, time, and communication between processes. It does not know what a Linux system call means. Linux is something a process runs *under*. It is not something the kernel *is*.
 
 **A personality attaches to a process through hooks.** Each process has a chain of syscall handlers, which fork, clone, and spawn pass to children, and the chain can keep per-process data. A trap passes through the chain like a request through an HTTP server's ingress chain:
@@ -23,11 +25,12 @@ Where nano is heading, and the principles that decide where code belongs. [SPEC.
 
 ## Where things stand
 
-Step 1 of the plan has landed. The kernel core has no Linux personality: every process has a personality (`kernel/calls.rs`), chosen by its catalog record and inherited by its threads and children. The personality decodes the process's traps into calls and gives the handler chain they pass through.
+Steps 1–3 have landed. The kernel core has no Linux personality: every process has a personality (`kernel/calls.rs`), chosen by its catalog record and inherited by its threads and children. The personality decodes the process's traps into calls and gives the handler chain they pass through.
 
 - The native personality (`kernel/native.rs`) runs nano's own apps.
-- The Linux personality (`kernel/linux.rs`) decodes Linux's ABI. Its chain is the profiler (middleware), an EL1 endpoint for sched_yield, the generic copy-on-write endpoint, and the supervisor endpoint.
-- The supervisor endpoint (`kernel/supervisor.rs`) forwards every remaining call to a supervisor, today the Python service on the host. It knows only which of the personality's calls create threads or end them.
+- The Linux personality (`kernel/linux.rs`) decodes Linux's ABI. Its chain is the profiler (middleware), an EL1 endpoint for sched_yield, the generic copy-on-write endpoint, the EL0 server endpoint, and the host supervisor endpoint.
+- The EL0 endpoint (`kernel/server.rs`) switches to the private Rust server only for calls registered in `supervisor/routes.rs`. The server (`supervisor/linux.rs`) answers getpid using the namespace-local PID supplied by Python. When Python owns a seccomp filter for the group, the server passes the call on.
+- The host endpoint (`kernel/supervisor.rs`) forwards remaining calls to Python. Both endpoints use the same completion machinery. Python still owns address-space policy, PID namespaces, seccomp, and signals.
 - Thread groups are plain kernel mechanism: threads sharing one address space.
 - Handlers keep per-call data in hook words on each process.
 
@@ -42,7 +45,7 @@ What the old `linux` flag did, and where each job went:
 
 What remains:
 - The profiler's report names slots by Linux call number, so it only suits the Linux chain.
-- The runner's catalog and the supervisor protocol still assume a single supervisor: the Linux service.
+- The runner supports one private EL0 server and one host service. Rust handles one request at a time. Python still owns the backing pages and tracks their lifetimes.
 
 In a `kind` node run, clock_gettime made 3.8M of 6.0M calls. The Linux loader now maps a vDSO (`vdso/`) that answers clock_gettime and gettimeofday at EL0 using the virtual counter. Explicit syscalls still go to the supervisor. Copy-on-write fault handling is page-table mechanism rather than Linux, so it stays in the kernel.
 
@@ -62,7 +65,7 @@ In order:
    - The kernel only allows EL0 to read the virtual counter (CNTKCTL_EL1).
    - clock_gettime and gettimeofday then never trap. glibc, musl, and Go all use a vDSO when one is offered.
    - The EL1 time endpoints are removed.
-3. **An EL0 Linux supervisor in Rust.** It sits in the chain before the Python endpoint, answers the calls it implements, and passes the rest on, so Python keeps working while pieces move across. The kernel needs three new mechanisms:
+3. **An EL0 Linux supervisor in Rust.** *(Done, with getpid as the first call.)* It sits in the chain before the Python endpoint, answers the calls it implements, and passes the rest on, so Python keeps working while pieces move across. The kernel needs three new mechanisms:
    - delivering a forwarded call to an EL0 server and getting its reply back;
    - letting that server reach its client's memory;
    - letting it send the address-space operations Python sends today.

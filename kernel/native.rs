@@ -24,7 +24,7 @@ impl Handler for Native {
             call @ (2 | 3 | 5 | 8) => {
                 let [address, length, ..] = frame.regs;
                 let image = memory::user_chunks(address, length, false)
-                    .and_then(|_| find_image(|name| user_equals(address, length, name)));
+                    .and_then(|_| find_image(|_, name| !name.is_empty() && user_equals(address, length, name)));
                 let waiter = if call == 2 { base } else { 0 };
                 let owner = if matches!(call, 5 | 8) { base } else { 0 };
                 let writer = frame.regs[2];

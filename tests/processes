@@ -94,13 +94,28 @@ diff -u "$tmp/expected" "$tmp/vdso-out"
 test "$(grep -c ' clock_gettime\[113\]' "$tmp/vdso-trace")" = 1
 test "$(grep -c ' gettimeofday\[169\]' "$tmp/vdso-trace")" = 1
 
+# Exercise a private server with its own image, without changing the build.
+BUILD_DIR="$tmp" ./examples/build-linux linux-server
+build_image guest/app.ld tests/server.rs -o "$tmp/linux.bin"
+for file in nano nano-python linux_service.py vdso.so; do
+    ln -s "$(cd "$build_dir" && pwd)/$file" "$tmp/$file"
+done
+NANO_TRACE=1 perl -e 'alarm 10; exec @ARGV or die $!' "$tmp/nano" "$build_dir/kernel.bin" "$tmp/linux-server" \
+    > "$tmp/server-out" 2> "$tmp/server-trace"
+printf '%s\n' 'server checks passed' > "$tmp/expected"
+diff -u "$tmp/expected" "$tmp/server-out"
+test "$(grep -c ' getpid\[172\]' "$tmp/server-trace")" = 1
+
 # musl pthreads: clone, futex waits and wakes, joins through the cleared
 # child TID, nanosleep and clock_gettime.
 BUILD_DIR="$tmp" ./examples/build-linux linux-threads
-perl -e 'alarm 20; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-threads" \
+NANO_TRACE=1 perl -e 'alarm 20; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-threads" \
     > "$tmp/threads-out" 2> "$tmp/threads-trace"
 printf '%s\n' 'threads 4 counter 80000' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/threads-out"
+# getpid completes in EL0 while gettid still passes through to Python.
+grep -q ' gettid\[178\]' "$tmp/threads-trace"
+if grep ' getpid\[172\]' "$tmp/threads-trace"; then exit 1; fi
 
 # File syscalls in a NANO_ROOT tree, with arguments and piped stdin. The
 # symlinks must resolve inside the root.

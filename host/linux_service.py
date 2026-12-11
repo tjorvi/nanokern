@@ -89,6 +89,9 @@ SPAWN, SET_TLS, FORK, VFORK_WAIT = 4, 1, 5, 2
 LOAD, EXEC = linux_exec.LOAD, linux_exec.EXEC
 # Ends the thread group as killed by the signal in the address word.
 KILL = 8
+# The EL0 identity handler receives the PID visible in the group's namespace.
+# With no binding it passes the call on, including for seccomp evaluation.
+CONTEXT = 10
 
 PAGE = 16384
 STACK_TOP = 1 << 47
@@ -1849,7 +1852,8 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
             thread.vfork_child = pid
     linux_tmpfs.cgroup2_process_fork(parent.tgid, pid)
     op_flags = (SET_TLS if flags & CLONE_SETTLS else 0) | (VFORK_WAIT if flags & CLONE_VFORK else 0)
-    call.reply(ret_pid, [(FORK, op_flags, stack, tls)])
+    local_pid = child_ns.pid.to_local(pid) if not leader.seccomp_mode else 0
+    call.reply(ret_pid, [(FORK, op_flags, stack, tls), (CONTEXT, 0, pid, local_pid)])
     return None
 
 
@@ -2485,7 +2489,8 @@ def seccomp_op(call, thread, op, flags, args_addr):
             if thread.seccomp_mode != linux_seccomp.SECCOMP_MODE_DISABLED:
                 return -EINVAL
             thread.seccomp_mode = linux_seccomp.SECCOMP_MODE_STRICT
-        return 0
+        call.reply(0, [(CONTEXT, 0, call.tgid, 0)])
+        return None
     if op == linux_seccomp.SECCOMP_SET_MODE_FILTER:
         if flags & ~linux_seccomp.SECCOMP_KNOWN_FLAGS:
             return -EINVAL
@@ -2516,7 +2521,10 @@ def seccomp_op(call, thread, op, flags, args_addr):
                     if sibling is not thread:
                         sibling.seccomp_mode = linux_seccomp.SECCOMP_MODE_FILTER
                         sibling.seccomp_filters = list(thread.seccomp_filters)
-        return 0
+        # Route the whole group through the filter owner, including TSYNC
+        # siblings and any threads concurrently being cloned.
+        call.reply(0, [(CONTEXT, 0, call.tgid, 0)])
+        return None
     if op == linux_seccomp.SECCOMP_GET_ACTION_AVAIL:
         if flags != 0:
             return -EINVAL
@@ -3819,7 +3827,8 @@ def start(call):
         call.reply(0, [(KILL, 0, SIGKILL, 0)], trace=False)
     else:
         record(thread.group, program)
-        call.reply(0, program.ops, trace=False)
+        pid = thread.group.ns.pid.to_local(call.tgid)
+        call.reply(0, [*program.ops, (CONTEXT, 0, call.tgid, pid)], trace=False)
 
 
 def grow_for_call(call, thread):

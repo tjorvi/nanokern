@@ -4,7 +4,8 @@ cd "$(dirname "$0")"
 build=${BUILD_DIR:-build}
 mkdir -p "$build"
 . ./build-rust.sh
-build_image kernel/kernel.ld kernel/kernel.rs -o "$build/kernel.bin"
+build_image guest/app.ld supervisor/linux.rs -o "$build/linux.bin"
+build_image kernel/kernel.ld kernel/kernel.rs -C codegen-units=1 -o "$build/kernel.bin"
 sysroot=$(mise exec rust@1.98.1 -- rustc --print sysroot)
 xcrun clang --target=aarch64-linux-gnu -Os -ffreestanding -fPIC -fno-stack-protector -mgeneral-regs-only \
     -c vdso/time.c -o "$build/vdso.o"

@@ -33,6 +33,8 @@ const EXEC: usize = 6;
 // Ends the caller's thread group, as killed by a signal: FAULT plus the
 // signal number in the VA word.
 const KILL: usize = 8;
+// Opaque context supplied by the host to a group's EL0 handler.
+const CONTEXT: usize = 10;
 // Request ID of a reply that only asks to check the thread in its result.
 const NUDGE: usize = usize::MAX;
 // Release status for a forked child that never ran.
@@ -74,8 +76,8 @@ pub fn split(pid: usize, va: usize, source: usize) -> usize {
 pub struct Supervisor;
 impl calls::Handler for Supervisor {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut calls::Call) -> calls::Verdict {
-        let clone = lifecycle(unsafe { &*process(call.caller) }).is_some_and(|l| l.clone == call.number);
-        scheduler.forward(frame, call.number, call.args, clone);
+        scheduler.reserve_child(call.number);
+        scheduler.forward(frame, call.number, call.args);
         calls::Verdict::Pending
     }
 }
@@ -102,6 +104,11 @@ impl Scheduler {
                 SPAWN => spawned &= self.spawn(caller, va, pages, flags).is_some(),
                 FORK => spawned &= self.fork(caller, va, pages, flags).is_some(),
                 EXEC => self.exec(caller, va, pages)?,
+                CONTEXT => {
+                    for member in self.members(va) {
+                        unsafe { (*process(member)).hooks[calls::CONTEXT] = pages; }
+                    }
+                }
                 KILL => return Some(Err(FAULT + (va & 127))),
                 _ => return None,
             }
@@ -109,26 +116,28 @@ impl Scheduler {
         Some(Ok(spawned))
     }
 
+    pub fn reserve_child(&mut self, number: usize) {
+        let p = unsafe { &mut *process(self.current) };
+        if p.reserved != 0 || !lifecycle(p).is_some_and(|l| l.clone == number) { return }
+        // A clone learns its new thread's ID before the thread exists, so the
+        // supervisor can store it in the caller's memory.
+        if let Some(id) = self.last_id.checked_add(1).filter(|&id| id != LAUNCH_ERROR) {
+            self.last_id = id;
+            p.reserved = id;
+        }
+    }
+
     // Sends a call to the supervisor and blocks the current thread until its
     // reply. args replace the first two argument registers.
-    pub fn forward(&mut self, frame: &mut Frame, number: usize, args: [usize; 2], clone: bool) {
+    pub fn forward(&mut self, frame: &mut Frame, number: usize, args: [usize; 2]) {
         let Some(request) = self.last_request.checked_add(1) else {
             frame.regs[0] = (-11isize) as usize;
             return;
         };
         self.last_request = request;
-        // A clone learns its new thread's ID before the thread exists, so the
-        // supervisor can store it in the caller's memory.
-        let mut reserved = 0;
-        if clone {
-            if let Some(id) = self.last_id.checked_add(1).filter(|&id| id != LAUNCH_ERROR) {
-                self.last_id = id;
-                reserved = id;
-            }
-        }
         unsafe {
             let p = &mut *process(self.current);
-            p.reserved = reserved;
+            let reserved = p.reserved;
             p.frame = *frame;
             p.request = request;
             p.call = number;
@@ -153,6 +162,37 @@ impl Scheduler {
         self.resume_next(frame);
     }
 
+    // Both transports supply the same completion format. The EL0
+    // supervisor may also reply with just a result (no operations).
+    pub unsafe fn complete_request(&mut self, base: usize, mut result: usize, page: *const usize) {
+        unsafe {
+            let p = &mut *process(base);
+            p.request = 0;
+            calls::complete(base, p.call);
+            let applied = if page.is_null() { Some(Ok(true)) } else {
+                let outcome = self.apply(base, page);
+                memory::flush();
+                outcome
+            };
+            let p = &mut *process(base);
+            p.reserved = 0;
+            match applied {
+                None => self.exit_thread(base, FAULT, true),
+                Some(Err(status)) => self.exit_thread(base, status, true),
+                Some(Ok(_)) if lifecycle(p).is_some_and(|l| p.call == l.exit || p.call == l.exit_group) => {
+                    let status = p.frame.regs[0] as u8 as usize;
+                    let whole = lifecycle(p).is_some_and(|l| p.call == l.exit_group);
+                    self.exit_thread(base, status, whole);
+                }
+                Some(Ok(spawned)) => {
+                    if !spawned { result = EAGAIN; }
+                    p.frame.regs[0] = result;
+                    self.enqueue(base);
+                }
+            }
+        }
+    }
+
     pub fn poll_supervisor(&mut self) {
         // Poll even with nothing outstanding: replies to threads that an
         // exit_group ended still have to be drained, or the runner would keep
@@ -163,7 +203,7 @@ impl Scheduler {
                 let page = (&raw mut __log_buffer).cast::<usize>();
                 let request = page.read_volatile();
                 if request == 0 { return }
-                let mut result = page.add(1).read_volatile();
+                let result = page.add(1).read_volatile();
                 if request == COPYOUT {
                     // Root zero is a barrier after fork. Otherwise the third
                     // word is the VA, saved before split reuses the scratch page.
@@ -196,26 +236,7 @@ impl Scheduler {
                 for base in self.processes() {
                     let p = &mut *process(base);
                     if p.id == 0 || p.request != request { continue }
-                    p.request = 0;
-                    calls::complete(base, p.call);
-                    let applied = self.apply(base, page);
-                    memory::flush();
-                    let p = &mut *process(base);
-                    p.reserved = 0;
-                    match applied {
-                        None => self.exit_thread(base, FAULT, true),
-                        Some(Err(status)) => self.exit_thread(base, status, true),
-                        Some(Ok(_)) if lifecycle(p).is_some_and(|l| p.call == l.exit || p.call == l.exit_group) => {
-                            let status = p.frame.regs[0] as u8 as usize;
-                            let whole = lifecycle(p).is_some_and(|l| p.call == l.exit_group);
-                            self.exit_thread(base, status, whole);
-                        }
-                        Some(Ok(spawned)) => {
-                            if !spawned { result = EAGAIN; }
-                            p.frame.regs[0] = result;
-                            self.enqueue(base);
-                        }
-                    }
+                    self.complete_request(base, result, page);
                     break;
                 }
             }

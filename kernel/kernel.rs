@@ -6,6 +6,7 @@ use core::ptr::write_volatile;
 
 mod calls;
 mod linux;
+mod server;
 mod memory;
 mod messages;
 mod native;
@@ -99,7 +100,7 @@ impl Image {
 }
 
 // The trusted runner packs the catalog before boot. EL0 has no mapping for it.
-fn find_image(matches: impl Fn(&[u8]) -> bool) -> Option<Image> {
+fn find_image(matches: impl Fn(u8, &[u8]) -> bool) -> Option<Image> {
     let mut cursor = CATALOG + 8;
     while cursor < catalog_end() {
         let name_len = read_u32(cursor);
@@ -109,7 +110,7 @@ fn find_image(matches: impl Fn(&[u8]) -> bool) -> Option<Image> {
         cursor = name + name_len;
         let image = Image { personality: personality as u8, name, name_len, regions: cursor, count };
         for _ in 0..count { cursor += 20 + read_u32(cursor + 16); }
-        if personality < calls::PERSONALITIES.len() && matches(unsafe { core::slice::from_raw_parts(name as *const u8, name_len) }) { return Some(image) }
+        if personality < calls::PERSONALITIES.len() && matches(personality as u8, unsafe { core::slice::from_raw_parts(name as *const u8, name_len) }) { return Some(image) }
     }
     None
 }
@@ -320,12 +321,20 @@ impl Scheduler {
 
     fn create(&mut self, image: Image, owner: usize, waiter: usize) -> Option<usize> {
         let id = self.last_id.checked_add(1).filter(|&id| id != LAUNCH_ERROR)?;
+        let base = Self::allocate_process(image, id, owner, waiter)?;
+        self.last_id = id;
+        unsafe { (*process(base)).link = self.processes; }
+        self.processes = base;
+        self.enqueue(base);
+        Some(base)
+    }
+
+    fn allocate_process(image: Image, id: usize, owner: usize, waiter: usize) -> Option<usize> {
         let base = memory::alloc_page()?;
         let Some(root) = load_image(image) else {
             memory::free_page(base);
             return None;
         };
-        self.last_id = id;
         let mut frame = Frame::initial();
         // A supervised app first asks its supervisor to start it: the pending
         // check carries its catalog name in x0 and x1, and the reply execs it.
@@ -333,10 +342,8 @@ impl Scheduler {
         if supervised { [frame.regs[0], frame.regs[1]] = [image.name, image.name_len]; }
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         unsafe {
-            process(base).write(Process { frame, fp, personality: image.personality, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false, root, link: self.processes, group: id, reserved: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
+            process(base).write(Process { frame, fp, personality: image.personality, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false, root, link: 0, group: id, reserved: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
         }
-        self.processes = base;
-        self.enqueue(base);
         Some(base)
     }
 
@@ -709,7 +716,7 @@ fn handle(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
 extern "C" fn kernel() -> ! {
     memory::enable(catalog_end().next_multiple_of(PAGE));
     profile::init();
-    let image = find_image(|_| true).unwrap();
+    let image = find_image(|_, name| !name.is_empty()).unwrap();
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     assert!(scheduler.create(image, 0, 0).is_some());
     let mut frame = Frame::initial();

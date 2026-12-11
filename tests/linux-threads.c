@@ -13,11 +13,12 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static long counter;
 static int arrived, released;
-static pid_t tids[THREADS];
+static pid_t tids[THREADS], pids[THREADS];
 
 static void *work(void *arg) {
     long index = (long)arg;
     tids[index] = syscall(SYS_gettid);
+    pids[index] = syscall(SYS_getpid);
     for (int i = 0; i < ROUNDS; i++) {
         pthread_mutex_lock(&lock);
         counter++;
@@ -60,6 +61,7 @@ int main(void) {
     }
     pid_t pid = getpid();
     for (int i = 0; i < THREADS; i++) {
+        if (pids[i] != pid) { puts("thread group PID mismatch"); return 5; }
         if (tids[i] == pid || (i && tids[i] == tids[i - 1])) { puts("thread IDs not distinct"); return 4; }
     }
     printf("threads %d counter %ld\n", THREADS, counter);

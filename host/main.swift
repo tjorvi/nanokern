@@ -153,6 +153,21 @@ for (argument, extra) in specs {
         guard app.linux || extra.isEmpty else { fail("arguments are only for Linux apps: " + argument) }
         if app.linux { linuxApps.append(LinuxApp(name: label, path: url.path, arguments: [label] + extra)) }
     }
+    appendImage(name, app, kind: app.linux ? 1 : 0)
+}
+
+// Anonymous records are private to kernel endpoints. They cannot be
+// selected by a native app's launch-by-name calls.
+if !linuxApps.isEmpty {
+    let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+    let server = try Data(contentsOf: directory.appendingPathComponent("linux.bin"))
+    guard !server.isEmpty && server.count <= pageSize else { fail("invalid Linux supervisor") }
+    let code = Region(address: nativeBase, pages: 1, flags: 5, bytes: server)
+    let replies = Region(address: nativeBase + UInt64(pageSize), pages: 1, flags: 6, bytes: Data())
+    appendImage(Data(), App(linux: false, regions: [code, replies]), kind: 2)
+}
+
+func appendImage(_ name: Data, _ app: App, kind: UInt32) {
     func put<T: FixedWidthInteger>(_ value: T) {
         withUnsafeBytes(of: value.littleEndian) { ram.advanced(by: cursor).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         cursor += MemoryLayout<T>.size
@@ -167,7 +182,7 @@ for (argument, extra) in specs {
     guard name.count <= UInt32.max, size + firstProcess <= ramSize - pageSize - cursor else { fail("app catalog exceeds RAM") }
     put(UInt32(name.count))
     put(UInt32(app.regions.count))
-    put(UInt32(app.linux ? 1 : 0))
+    put(kind)
     put(name)
     for region in app.regions {
         put(region.address)
