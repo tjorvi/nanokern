@@ -23,6 +23,8 @@ pub struct Call {
 
 pub trait Handler: Sync {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict;
+    // Release outstanding work before the caller's page can be reused.
+    fn cancel(&self, _scheduler: &mut Scheduler, _caller: usize) {}
     // number is the call as answered, which an endpoint may have refined.
     fn exit(&self, _caller: usize, _number: usize) {}
 }
@@ -51,13 +53,14 @@ pub struct Personality {
 pub static PERSONALITIES: [&Personality; 3] = [&native::NATIVE, &linux::LINUX, &server::SERVER];
 
 // Words of per-process data handlers may keep, assigned here.
-pub const HOOK_WORDS: usize = 6;
+pub const HOOK_WORDS: usize = 7;
 pub const PROFILE_STARTED: usize = 0;
 const CONTINUATION: usize = 1;
 pub const CONTEXT: usize = 2;
 pub const TICKET: usize = 3;
 pub const ARG0: usize = 4;
 pub const ARG1: usize = 5;
+pub const DELIVERED: usize = 6;
 
 pub fn personality(p: &Process) -> &'static Personality { PERSONALITIES[p.personality as usize] }
 
@@ -100,6 +103,13 @@ pub fn resume(scheduler: &mut Scheduler, frame: &mut Frame, mut call: Call) {
     }
     // A chain that answers nothing ends the caller.
     scheduler.finish(frame, FAULT);
+}
+
+pub fn cancel(scheduler: &mut Scheduler, caller: usize) {
+    let p = unsafe { &*process(caller) };
+    for handler in personality(p).handlers {
+        handler.cancel(scheduler, caller);
+    }
 }
 
 // The supervisor answered a forwarded call.

@@ -164,7 +164,9 @@ impl Scheduler {
 
     // Both transports supply the same completion format. The EL0
     // supervisor may also reply with just a result (no operations).
-    pub unsafe fn complete_request(&mut self, base: usize, mut result: usize, page: *const usize) {
+    // Return the runnable caller, if any. The transport can either hand
+    // off to it directly or enqueue it alongside other ready processes.
+    pub unsafe fn complete_request(&mut self, base: usize, mut result: usize, page: *const usize) -> Option<usize> {
         unsafe {
             let p = &mut *process(base);
             p.request = 0;
@@ -187,9 +189,10 @@ impl Scheduler {
                 Some(Ok(spawned)) => {
                     if !spawned { result = EAGAIN; }
                     p.frame.regs[0] = result;
-                    self.enqueue(base);
+                    return Some(base);
                 }
             }
+            None
         }
     }
 
@@ -236,7 +239,7 @@ impl Scheduler {
                 for base in self.processes() {
                     let p = &mut *process(base);
                     if p.id == 0 || p.request != request { continue }
-                    self.complete_request(base, result, page);
+                    if let Some(ready) = self.complete_request(base, result, page) { self.enqueue(ready); }
                     break;
                 }
             }

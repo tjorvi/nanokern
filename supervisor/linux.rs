@@ -12,9 +12,16 @@ fn identity(number: usize, pid: usize) -> Option<usize> {
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.boot")]
-extern "C" fn _start(number: usize, context: usize) -> ! {
-    match identity(number, context) {
-        Some(result) => abi::reply(result, &[]),
-        None => abi::next(),
+extern "C" fn _start() -> ! {
+    let mut message = abi::receive();
+    loop {
+        message = match message {
+            abi::Message::Request(req) => match identity(req.number, req.context) {
+                Some(result) => req.token.reply_and_receive(result, &[]),
+                None => req.token.forward_and_receive(),
+            },
+            // No module retains tokens yet.
+            abi::Message::Revoked => abi::receive(),
+        };
     }
 }

@@ -57,7 +57,7 @@ extern "C" fn stop_guest(status: u8) -> ! {
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Only the idle assembly routine unmasks IRQs in EL1.
-static mut SCHEDULER: Scheduler = Scheduler { current: 0, processes: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, last_request: 0, last_id: 0, pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler { current: 0, processes: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, last_request: 0, last_id: 0, server: server::Endpoint::new(), pipes: pipes::Table::new() };
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -252,6 +252,7 @@ struct Scheduler {
     retry_host: bool,
     last_request: usize,
     last_id: usize,
+    server: server::Endpoint,
     pipes: pipes::Table,
 }
 
@@ -302,6 +303,14 @@ impl Scheduler {
             self.timer_elapsed();
         }
         let next = self.head;
+        self.head = unsafe { (*process(next)).next };
+        if self.head == 0 { self.tail = 0; }
+        self.switch_to(next, frame);
+    }
+
+    // Select a process that is off the run queue. The caller has already
+    // saved the outgoing frame, whether scheduling or handing off directly.
+    fn switch_to(&mut self, next: usize, frame: &mut Frame) {
         unsafe {
             // EL1 Rust uses the soft-float target, so hardware retains the
             // outgoing process's FP state until we select a different one.
@@ -311,10 +320,8 @@ impl Scheduler {
                 }
                 restore_fp(&raw const (*process(next)).fp);
             }
-            self.head = (*process(next)).next;
             *frame = (*process(next)).frame;
         }
-        if self.head == 0 { self.tail = 0; }
         self.current = next;
         memory::activate(unsafe { (*process(next)).root });
     }
@@ -496,6 +503,7 @@ impl Scheduler {
     // Stops a thread whose translation tables other threads still use.
     // A leader stays behind as a zombie so its owner can collect the status.
     fn drop_thread(&mut self, base: usize) {
+        calls::cancel(self, base);
         unsafe {
             let p = &mut *process(base);
             p.request = 0;
@@ -623,6 +631,7 @@ impl Scheduler {
     }
 
     fn retire(&mut self, exiting_base: usize, status: usize) {
+        calls::cancel(self, exiting_base);
         if unsafe { (*process(exiting_base)).id } == 1 {
             // A death by signal (FAULT plus its number) exits as 128 plus it.
             stop_guest(match status { FAULT => 1, s if s > FAULT => (128 + s - FAULT) as u8, s => s as u8 });

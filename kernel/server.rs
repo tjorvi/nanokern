@@ -1,33 +1,80 @@
-// A private EL0 endpoint. The server has its own tables, stack, FP state
-// and scheduler slot, outside the public PID space. Each request enters
-// at its entry point. A timer may preempt it like any other process.
+// Private EL0 request endpoint. Each blocked caller owns its message until
+// the server replies, forwards it or loses the caller. Only the server
+// personality can exercise a reply token.
 use super::*;
-use calls::{Call, Handler, Personality, Verdict, ARG0, ARG1, CONTEXT, TICKET};
+#[path = "../supervisor/ipc.rs"]
+mod ipc;
+use calls::{Call, Handler, Personality, Verdict, ARG0, ARG1, CONTEXT, DELIVERED, TICKET};
 
 pub static SERVER: Personality = Personality {
     decode: |syndrome, frame| Some((syndrome & 0xffff, [frame.regs[0], frame.regs[1]])),
-    handlers: &[&Reply],
+    handlers: &[&Mailbox],
     supervised: None,
 };
 
-// One server on the single vCPU. Waiting calls live on their callers'
-// bookkeeping pages. Never retain a client pointer across an EL0 return:
-// another thread can exec or exit the group while the server is preempted.
-static mut SERVER_BASE: usize = 0;
-static mut LAST_TICKET: usize = 0;
+pub struct Endpoint {
+    base: usize,
+    serial: usize,
+    receiving: bool,
+    queued: usize,
+    revoked: bool,
+    // Immediate replies need no process search. Both completion and
+    // cancellation invalidate this hint before the page can be recycled.
+    recent: Option<(usize, usize)>,
+}
 
-fn start(scheduler: &mut Scheduler, server: usize, caller: usize) {
-    unsafe {
-        let p = &*process(caller);
-        let s = &mut *process(server);
-        s.hooks[TICKET] = p.hooks[TICKET];
-        s.frame = Frame::initial();
-        s.frame.regs[..6].copy_from_slice(&[p.call, p.hooks[CONTEXT], p.id, p.group,
-                                            p.hooks[ARG0], p.hooks[ARG1]]);
-        s.frame.regs[6..10].copy_from_slice(&p.frame.regs[2..6]);
-        s.frame.regs[10] = p.reserved;
+impl Endpoint {
+    pub const fn new() -> Self {
+        Self { base: 0, serial: 0, receiving: false, queued: 0, revoked: false, recent: None }
     }
-    scheduler.enqueue(server);
+
+    fn deliver(&mut self, caller: usize) {
+        let p = unsafe { &mut *process(caller) };
+        let regs = unsafe { &mut (*process(self.base)).frame.regs };
+        regs[..7].copy_from_slice(&[p.hooks[TICKET], p.call, p.hooks[CONTEXT], p.id, p.group,
+                                    p.hooks[ARG0], p.hooks[ARG1]]);
+        regs[7..11].copy_from_slice(&p.frame.regs[2..6]);
+        regs[11] = p.reserved;
+        p.hooks[DELIVERED] = 1;
+        self.recent = Some((p.hooks[TICKET], caller));
+        self.receiving = false;
+    }
+
+    fn client(&self, token: usize, mut processes: Processes) -> Option<usize> {
+        if token == 0 { return None }
+        if let Some((ticket, base)) = self.recent {
+            if ticket == token { return Some(base) }
+        }
+        processes.find(|&base| {
+            let p = unsafe { &*process(base) };
+            p.hooks[TICKET] == token && p.hooks[DELIVERED] != 0
+        })
+    }
+
+    fn forget(&mut self, caller: usize) {
+        let p = unsafe { &mut *process(caller) };
+        if self.recent == Some((p.hooks[TICKET], caller)) { self.recent = None; }
+        p.hooks[TICKET] = 0;
+        p.hooks[DELIVERED] = 0;
+    }
+
+    // Park at the instruction after receive. Only a contended mailbox
+    // needs to find the oldest undelivered request.
+    fn receive(&mut self, frame: &Frame, processes: Processes) {
+        unsafe { (*process(self.base)).frame = *frame; }
+        if core::mem::take(&mut self.revoked) {
+            unsafe { (*process(self.base)).frame.regs[0] = 0; }
+        } else if self.queued != 0 {
+            let caller = processes.filter(|&base| {
+                let p = unsafe { &*process(base) };
+                p.hooks[TICKET] != 0 && p.hooks[DELIVERED] == 0
+            }).min_by_key(|&base| unsafe { (*process(base)).hooks[TICKET] }).unwrap();
+            self.queued -= 1;
+            self.deliver(caller);
+        } else {
+            self.receiving = true;
+        }
+    }
 }
 
 pub struct Forward(pub &'static [usize]);
@@ -35,38 +82,55 @@ impl Handler for Forward {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
         if !self.0.contains(&call.number) { return Verdict::Next }
         scheduler.reserve_child(call.number);
-        unsafe {
-            if SERVER_BASE == 0 {
-                let image = find_image(|kind, name| kind == 2 && name.is_empty()).unwrap();
-                SERVER_BASE = Scheduler::allocate_process(image, usize::MAX, 0, 0).unwrap();
-            }
-            let p = &mut *process(call.caller);
-            LAST_TICKET = LAST_TICKET.checked_add(1).unwrap();
-            p.hooks[TICKET] = LAST_TICKET;
-            [p.hooks[ARG0], p.hooks[ARG1]] = call.args;
-            p.frame = *frame;
-            p.call = call.number;
-            if (*process(SERVER_BASE)).hooks[TICKET] == 0 {
-                start(scheduler, SERVER_BASE, call.caller);
-            }
+        let server = &mut scheduler.server;
+        let launch = server.base == 0;
+        if launch {
+            let image = find_image(|kind, name| kind == 2 && name.is_empty()).unwrap();
+            server.base = Scheduler::allocate_process(image, usize::MAX, 0, 0).unwrap();
         }
-        scheduler.resume_next(frame);
+        let p = unsafe { &mut *process(call.caller) };
+        server.serial = server.serial.checked_add(1).unwrap();
+        p.hooks[TICKET] = server.serial;
+        [p.hooks[ARG0], p.hooks[ARG1]] = call.args;
+        p.frame = *frame;
+        p.call = call.number;
+        let dest = server.base;
+        if server.receiving {
+            server.deliver(call.caller);
+            scheduler.switch_to(dest, frame);
+        } else {
+            server.queued += 1;
+            if launch { scheduler.enqueue(dest); }
+            scheduler.resume_next(frame);
+        }
         Verdict::Pending
     }
-}
 
-fn waiting(scheduler: &Scheduler) -> impl Iterator<Item = usize> + use<> {
-    scheduler.processes().filter(|&base| unsafe {
-        let p = &*process(base);
-        p.root != 0 && !p.zombie && p.hooks[TICKET] != 0
-    })
+    fn cancel(&self, scheduler: &mut Scheduler, caller: usize) {
+        let p = unsafe { &*process(caller) };
+        if p.hooks[TICKET] == 0 { return }
+        let server = &mut scheduler.server;
+        if p.hooks[DELIVERED] == 0 {
+            server.queued -= 1;
+        } else if server.receiving {
+            // Token zero asks the server to discard revoked work. Multiple
+            // cancellations can share a single notification.
+            let dest = server.base;
+            unsafe { (*process(dest)).frame.regs[0] = 0; }
+            server.receiving = false;
+            scheduler.enqueue(dest);
+        } else {
+            server.revoked = true;
+        }
+        scheduler.server.forget(caller);
+    }
 }
 
 // Copy through a bounded buffer, checking each side with its own EL0
 // permissions. A missing page is left to the mapping owner. Writes to
 // inherited pages use the same private split as client stores.
 fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> bool {
-    let [address, buffer, len, ..] = frame.regs;
+    let [_, address, buffer, len, ..] = frame.regs;
     let mut bytes = [0; 1024];
     let Some(data) = bytes.get_mut(..len) else { return false };
     if write && !copy_from_user(data, buffer) { return false }
@@ -85,50 +149,56 @@ fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> bool {
     ok && (write || copy_to_user(buffer, data))
 }
 
-struct Reply;
-impl Handler for Reply {
+fn completion(address: usize) -> *const usize {
+    if address == 0 { return core::ptr::null() }
+    if address % PAGE != 0 { stop_guest(1) }
+    memory::user_chunks(address, PAGE, false).unwrap().next().unwrap().as_ptr().cast()
+}
+
+struct Mailbox;
+impl Handler for Mailbox {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
-        let server = call.caller;
-        let ticket = unsafe { (*process(server)).hooks[TICKET] };
-        let client = waiting(scheduler).find(|&b| unsafe { (*process(b)).hooks[TICKET] == ticket });
-        if matches!(call.number, 2 | 3) {
-            let ok = client.is_some_and(|b| transfer(b, server, frame, call.number == 3));
-            frame.regs[0] = if ok { 0 } else { usize::MAX };
+        let [token, result, address, ..] = frame.regs;
+        let client = scheduler.server.client(token, scheduler.processes());
+        match call.number {
+            ipc::READ | ipc::WRITE => {
+                let ok = client.is_some_and(|b| transfer(b, call.caller, frame, call.number == ipc::WRITE));
+                frame.regs[0] = if ok { 0 } else { usize::MAX };
+                return Verdict::Done;
+            }
+            ipc::LIVE => {
+                frame.regs[0] = client.is_some() as usize;
+                return Verdict::Done;
+            }
+            ipc::REPLY_RECEIVE | ipc::FORWARD_RECEIVE | ipc::REPLY => {}
+            _ => stop_guest(1),
+        }
+
+        let forward = call.number == ipc::FORWARD_RECEIVE;
+        let ready = client.and_then(|base| {
+            scheduler.server.forget(base);
+            if forward { return Some(base) }
+            unsafe { scheduler.complete_request(base, result, completion(address)) }
+        });
+        if call.number == ipc::REPLY {
+            // Standalone reply leaves the server running.
+            if let Some(base) = ready { scheduler.enqueue(base); }
+            frame.regs[0] = client.is_some() as usize;
             return Verdict::Done;
         }
-        // A fault in the trusted supervisor cannot safely be retried.
-        if call.number > 1 { stop_guest(1) }
-        unsafe {
-            (*process(server)).hooks[TICKET] = 0;
-            if let Some(b) = client { (*process(b)).hooks[TICKET] = 0; }
-            if let Some(next) = waiting(scheduler).min_by_key(|&b| (*process(b)).hooks[TICKET]) {
-                start(scheduler, server, next);
+
+        scheduler.server.receive(frame, scheduler.processes());
+        if !scheduler.server.receiving { scheduler.enqueue(call.caller); }
+        if let Some(base) = ready {
+            scheduler.switch_to(base, frame);
+            if forward {
+                let p = unsafe { &*process(base) };
+                let args = [p.hooks[ARG0], p.hooks[ARG1]];
+                calls::resume(scheduler, frame, Call { caller: base, number: p.call, args });
             }
-            if let Some(base) = client {
-                let p = &*process(base);
-                if call.number == 0 {
-                    // Continue after Forward with the original frame, including
-                    // the FP registers the host will snapshot on submission.
-                    save_fp(&raw mut (*process(server)).fp);
-                    restore_fp(&raw const p.fp);
-                    scheduler.current = base;
-                    memory::activate(p.root);
-                    *frame = p.frame;
-                    let args = [p.hooks[ARG0], p.hooks[ARG1]];
-                    calls::resume(scheduler, frame, Call { caller: base, number: p.call, args });
-                    return Verdict::Pending;
-                }
-                // x1 optionally points at one aligned completion page. Use
-                // its physical alias so address-space changes cannot move it.
-                let [result, address] = call.args;
-                let page = if address == 0 { core::ptr::null() } else {
-                    if address % PAGE != 0 { stop_guest(1) }
-                    memory::user_chunks(address, PAGE, false).unwrap().next().unwrap().as_ptr().cast()
-                };
-                scheduler.complete_request(base, result, page);
-            }
+        } else {
+            scheduler.resume_next(frame);
         }
-        scheduler.resume_next(frame);
         Verdict::Pending
     }
 }

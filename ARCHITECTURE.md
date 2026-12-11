@@ -8,6 +8,10 @@ Where nano is heading, and the principles that decide where code belongs. [SPEC.
 
 **The EL1 kernel has no Linux personality.** It provides mechanism: scheduling, address spaces and page tables, traps, time, and communication between processes. It does not know what a Linux system call means. Linux is something a process runs *under*. It is not something the kernel *is*.
 
+**Communication is asynchronous by default.** A sender that needs a result can wait for a reply. The receiver gets a single-use token and can keep processing messages, reply in any order, or pass the request along its chain. One-way notifications need no reply. Linux presents a synchronous syscall to the calling thread while the supervisor remains free to serve other threads.
+
+**Keep immediate replies cheap.** When a receiver is ready, hand execution directly to it and deliver the request in registers. A combined reply and receive can hand execution straight back. The common path needs no message allocation, run queue insertion or search for the next runnable process.
+
 **A personality attaches to a process through hooks.** Each process has a chain of syscall handlers, which fork, clone, and spawn pass to children, and the chain can keep per-process data. A trap passes through the chain like a request through an HTTP server's ingress chain:
 - Some handlers are middleware, such as profiling or tracing. They look at the call and pass it on.
 - Others are endpoints that answer the calls they recognise and pass on the rest.
@@ -15,6 +19,8 @@ Where nano is heading, and the principles that decide where code belongs. [SPEC.
 "Linux mode" just means a process runs with a chain that ends in the Linux personality. Syscall handling can then be split into independent modules. Each hooks into the chain and handles only the calls it owns.
 
 **Linux belongs in EL0.** The intended Linux personality is a separate EL0 process, written in Rust, that implements Linux for its client processes. The Python service on the host was a shortcut to get started. It has gone unexpectedly far, but it is the bootstrap, not the destination.
+
+**We deliberately delegate backing memory allocation to the host runner.** The Linux personality decides which virtual ranges a process can use, their permissions, and which mappings share memory. The runner supplies the backing memory on demand and returns unused memory to macOS. EL1 installs and protects mappings and keeps its own page pool for kernel bookkeeping, page tables, and native apps. This division lets Linux workloads grow beyond the guest RAM pool. Moving Linux memory policy to Rust at EL0 preserves the runner's role as allocator.
 
 **Python moves to Rust in EL0 piece by piece.** Three things set the order:
 - the performance need, as measured;
@@ -45,7 +51,8 @@ What the old `linux` flag did, and where each job went:
 
 What remains:
 - The profiler's report names slots by Linux call number, so it only suits the Linux chain.
-- The runner supports one private EL0 server and one host service. Rust handles one request at a time. Python still owns the backing pages and tracks their lifetimes.
+- The runner supports one private EL0 server and one host service. The Rust server is a persistent event loop. It can retain multiple requests and receives a notification when a caller disappears. Host readiness events still go through Python.
+- The runner (`host/HostMemory.swift`) reserves the host memory window and allocates and reclaims private pages. Today Python (`host/linux_shared.py`) manages a dedicated part of that window for shared mappings and System V segments.
 
 In a `kind` node run, clock_gettime made 3.8M of 6.0M calls. The Linux loader now maps a vDSO (`vdso/`) that answers clock_gettime and gettimeofday at EL0 using the virtual counter. Explicit syscalls still go to the supervisor. Copy-on-write fault handling is page-table mechanism rather than Linux, so it stays in the kernel.
 
@@ -69,8 +76,9 @@ In order:
    - delivering a forwarded call to an EL0 server and getting its reply back;
    - letting that server reach its client's memory;
    - letting it send the address-space operations Python sends today.
-4. **Move the core first:**
-   - memory (mmap, brk, mprotect, munmap);
+4. **Asynchronous EL0 supervision.** *(Done.)* The server can defer replies, copy data using a live token, and resume a caller directly. Pending requests live on the callers’ bookkeeping pages. The syscall chain owns forwarding and cancellation.
+5. **Move the core first:**
+   - virtual memory policy (mmap, brk, mprotect, munmap), requesting backing pages from the runner;
    - threads and futex (456k calls in the `kind` run);
    - sleeps (614k nanosleep calls, mostly from Go's runtime);
    - signals;
