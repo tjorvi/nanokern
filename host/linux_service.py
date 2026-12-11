@@ -48,7 +48,8 @@ CHECK, FAULTED = 0x1000, 0x1001
 NUDGE = 0xFFFFFFFFFFFFFFFF  # Reply request ID that asks the kernel for a CHECK.
 FAULT_STATUS = 256  # Kernel exit statuses from here up are deaths by signal.
 NAMES = {number: name for number, (name, _) in linux_files.SYSCALLS.items()}
-NAMES.update({39: "umount2", 40: "mount", 41: "pivot_root", 51: "chroot", 93: "exit", 94: "exit_group", 96: "set_tid_address", 97: "unshare", 268: "setns",
+NAMES.update({26: "inotify_init1", 27: "inotify_add_watch", 28: "inotify_rm_watch",
+         39: "umount2", 40: "mount", 41: "pivot_root", 51: "chroot", 93: "exit", 94: "exit_group", 96: "set_tid_address", 97: "unshare", 268: "setns",
          98: "futex", 101: "nanosleep", 102: "getitimer", 103: "setitimer", 107: "timer_create", 108: "timer_gettime",
          109: "timer_getoverrun", 110: "timer_settime", 111: "timer_delete", 113: "clock_gettime", 115: "clock_nanosleep",
          123: "sched_getaffinity", 124: "sched_yield", 132: "sigaltstack",
@@ -2981,7 +2982,11 @@ def _adjust_caps_on_uid_change(group, user, old_euid_zero):
     suid_z = user.view_uid(group.suid) == 0
     if not (ruid_z or euid_z or suid_z):
         for t in members(group):
-            t.caps = (0, 0, t.caps[2])
+            if t.keepcaps or (t.securebits & 0x10):
+                t.caps = (0, t.caps[1], t.caps[2])
+            else:
+                t.caps = (0, 0, t.caps[2])
+                t.cap_ambient = 0
     elif old_euid_zero and not euid_z:
         for t in members(group):
             t.caps = (0, t.caps[1], t.caps[2])
@@ -3585,7 +3590,8 @@ class Call:
             self.done = True
         result, ops = on_return(self, result, ops)
         run(self.actions)
-        if trace and (not linux_tty.console or os.environ.get("NANO_TRACE")):
+        trace_env = os.environ.get("NANO_TRACE")
+        if trace and ((not linux_tty.console and trace_env != "0") or (trace_env and trace_env != "0")):
             name = NAMES.get(self.number, "unknown")
             values = ",".join(map(str, self.args))
             shown = hex(result) if self.number in (216, 222) and result > 0 else result
@@ -3738,6 +3744,8 @@ def serve(channel):
     linux_files.block = block_poll
     linux_files.creds = current_creds
     linux_files.net_ioctl = linux_net.socket_ioctl
+    linux_files.inotify_notify = linux_events.inotify_notify
+    linux_files.inotify_cookie = linux_events.inotify_cookie
     linux_locks.block = block
     standard.extend(linux_files.standard_descriptions(fds[2]))
     timers = Timers()

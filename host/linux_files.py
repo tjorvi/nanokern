@@ -21,6 +21,7 @@ import tempfile
 import termios
 import threading
 import time
+import types
 
 import linux_fs
 import linux_locks
@@ -103,7 +104,9 @@ S_IFMT, S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG = 0o170000, 0o010000, 0o020000, 0o060
 memory = None  # GuestMemory, set by the service
 fs = None      # linux_fs.MountTable, or None
 creds = None   # callable(call) -> (fsuid, fsgid), set by the service
-net_ioctl = None  # callable(calls, description, request, argument), set by the service
+net_ioctl = None
+inotify_notify = None
+inotify_cookie = None  # callable(calls, description, request, argument), set by the service
 # The service's interruptible poll: block(call, poller, milliseconds) returns
 # poll results, or None once a signal should end the call.
 block = None
@@ -389,8 +392,42 @@ def walk(base, path, follow, mounts=None, chroot=()):
 
 # Character devices every guest sees in /dev, whatever the root holds: the
 # host's own, and their Linux device numbers.
-DEVICES = {"null": (1, 3), "zero": (1, 5), "full": (1, 7), "random": (1, 8), "urandom": (1, 9)}
-HOST_DEVICES = {name: os.stat("/dev/" + ("zero" if name == "full" else name)).st_rdev for name in DEVICES}
+DEVICES = {"null": (1, 3), "zero": (1, 5), "full": (1, 7), "random": (1, 8), "urandom": (1, 9), "kmsg": (1, 11)}
+HOST_DEVICES = {name: os.stat("/dev/" + ("zero" if name == "full" else name)).st_rdev
+                for name in DEVICES if name != "kmsg"}
+
+
+class KmsgFd:
+    """Synthetic /dev/kmsg for kubelet/cadvisor OOM watchers: accepts writes,
+    seeks to 0, returns EAGAIN when nonblocking, and sleeps cleanly on blocking read."""
+    kind = "/dev/kmsg"
+
+    def __init__(self):
+        self.description = None
+
+    def ready(self):
+        return 0
+
+    def read(self, calls, description, count):
+        if description.flags & O_NONBLOCK:
+            return -EAGAIN
+        while True:
+            if block(calls.call, select.poll(), None, [description], lambda: False) is None:
+                return -ERESTARTSYS
+
+    def write(self, calls, description, data):
+        return len(data)
+
+    def close(self):
+        pass
+
+    @staticmethod
+    def stat():
+        now = time.time_ns()
+        return types.SimpleNamespace(
+            st_dev=0, st_ino=11, st_mode=stat.S_IFCHR | 0o644, st_nlink=1,
+            st_uid=0, st_gid=0, st_rdev=os.makedev(1, 11), st_size=0,
+            st_blksize=4096, st_blocks=0, st_atime_ns=now, st_mtime_ns=now, st_ctime_ns=now)
 
 
 def device(parts, mounts=None):
@@ -621,6 +658,13 @@ class Calls:
             return self.open_proc(parts, flags, must_dir)
         status, cloexec = flags & STATUS_FLAGS, bool(flags & O_CLOEXEC)
         dev = device(parts, self.fs)
+        if dev == "kmsg":
+            if must_dir or (flags & O_DIRECTORY):
+                return -ENOTDIR
+            kmsg = KmsgFd()
+            desc = Description(os.open("/dev/null", os.O_RDONLY), status, guest_path(parts), False, anon=kmsg)
+            kmsg.description = desc
+            return self.files.install(desc, cloexec)
         if dev:
             fd = open_device(dev, flags, must_dir)
             if fd < 0:
@@ -633,6 +677,8 @@ class Calls:
         handle, is_dir = res
         if (flags & O_CREAT) and not (flags & O_PATH) and not existed:
             self._stamp_owner(parts, handle if isinstance(handle, int) else None)
+            if inotify_notify is not None:
+                inotify_notify(guest_path(parts), 0x100, is_dir=is_dir, mnt_ns=self.ns.mnt if self.ns else None)
         if is_dir:
             description = Description(-1, status, guest_path(parts), True,
                                       image_file=linux_fs.DirHandle(self.fs, parts))
@@ -735,7 +781,20 @@ class Calls:
         return node
 
     def close(self, fd):
-        return self.files.close(fd)
+        path = None
+        writable = False
+        if inotify_notify is not None:
+            with self.files.lock:
+                entry = self.files.table.get(signed(fd, 32))
+                if entry is not None:
+                    d = entry[0]
+                    if d.path and not d.anon and not d.net and not d.directory and (d.flags & O_ACCMODE) in (O_WRONLY, O_RDWR):
+                        path = d.path
+                        writable = True
+        res = self.files.close(fd)
+        if res == 0 and writable and path and inotify_notify is not None:
+            inotify_notify(path, 0x8, mnt_ns=self.ns.mnt if self.ns else None)
+        return res
 
     def readable(self, description):
         if description is None or description.flags & O_PATH:
@@ -791,13 +850,20 @@ class Calls:
             if description.image_file is not None:
                 if not hasattr(description.image_file, "write"):
                     return -EBADF
-                return description.image_file.write(data, offset, append=bool(description.flags & O_APPEND))
+                res = description.image_file.write(data, offset, append=bool(description.flags & O_APPEND))
+                if res > 0 and description.path and inotify_notify is not None:
+                    inotify_notify(description.path, 0x2, mnt_ns=self.ns.mnt if self.ns else None)
+                return res
             if offset is None:
-                return self.transfer(description, select.POLLOUT, lambda: os.write(description.host, data))
-            try:
-                return os.pwrite(description.host, data, offset)
-            except OSError as error:
-                return -linux_errno(error)
+                res = self.transfer(description, select.POLLOUT, lambda: os.write(description.host, data))
+            else:
+                try:
+                    res = os.pwrite(description.host, data, offset)
+                except OSError as error:
+                    return -linux_errno(error)
+            if res > 0 and description.path and not description.net and inotify_notify is not None:
+                inotify_notify(description.path, 0x2, mnt_ns=self.ns.mnt if self.ns else None)
+            return res
 
     def transfer(self, description, events, operation, nonblocking=False):
         """Runs a read or write, waiting for the descriptor while the guest's
@@ -932,6 +998,8 @@ class Calls:
             if description is None or description.flags & O_PATH:
                 return -EBADF
             if description.anon:
+                if isinstance(description.anon, KmsgFd):
+                    return 0
                 return -ESPIPE
             if description.directory:
                 if whence != os.SEEK_SET or offset < 0:
@@ -1037,7 +1105,9 @@ class Calls:
                     return self.description_stat(node)
                 return node if isinstance(node, int) else node.stat()
             dev = device(parts, self.fs)
-            if dev:
+            if dev == "kmsg":
+                info = KmsgFd.stat()
+            elif dev:
                 info = os.lstat("/dev/" + ("zero" if dev == "full" else dev))
             else:
                 info = self.fs.lstat(parts)
@@ -1152,6 +1222,10 @@ class Calls:
             permitted = 6 if isinstance(node, Description) else 5 if node.kind == "dir" else 4
             return -EACCES if mode & ~permitted else 0
         dev = device(parts, self.fs)
+        if dev == "kmsg":
+            if must_dir:
+                return -ENOTDIR
+            return -EACCES if (mode & 1) else 0
         if dev:
             if must_dir:
                 return -ENOTDIR
@@ -1542,6 +1616,8 @@ class Calls:
         res = self.fs.mkdir(found[0], mode & 0o7777 & ~self.files.umask)
         if res == 0:
             self._stamp_owner(found[0])
+            if inotify_notify is not None:
+                inotify_notify("/" + "/".join(found[0]), 0x100, is_dir=True, mnt_ns=self.ns.mnt if self.ns else None)
         return res
 
     def symlinkat(self, target, newdirfd, address):
@@ -1566,6 +1642,8 @@ class Calls:
         res = self.fs.symlink(os.fsdecode(text), found[0])
         if res == 0:
             self._stamp_owner(found[0])
+            if inotify_notify is not None:
+                inotify_notify("/" + "/".join(found[0]), 0x100, mnt_ns=self.ns.mnt if self.ns else None)
         return res
 
     def linkat(self, olddirfd, old, newdirfd, new, flags):
@@ -1601,7 +1679,10 @@ class Calls:
             return -EACCES
         if device(source[0]) or device(target[0]):
             return -EPERM
-        return self.fs.link(source[0], target[0])
+        res = self.fs.link(source[0], target[0])
+        if res == 0 and inotify_notify is not None:
+            inotify_notify("/" + "/".join(target[0]), 0x100, mnt_ns=self.ns.mnt if self.ns else None)
+        return res
 
     def mknodat(self, dirfd, address, mode, dev):
         """Regular files, FIFOs, and char devices on tmpfs in the root userns."""
@@ -1649,7 +1730,13 @@ class Calls:
             return -EACCES
         if device(parts):
             return -EPERM
-        return self.fs.unlink(parts, bool(flags & AT_REMOVEDIR))
+        res = self.fs.unlink(parts, bool(flags & AT_REMOVEDIR))
+        if res == 0 and inotify_notify is not None:
+            p = "/" + "/".join(parts)
+            is_d = bool(flags & AT_REMOVEDIR)
+            mns = self.ns.mnt if self.ns else None
+            inotify_notify(p, 0x200 | 0x400, is_dir=is_d, mnt_ns=mns)
+        return res
 
     def renameat2(self, olddirfd, old, newdirfd, new, flags=0):
         if flags:
@@ -1670,7 +1757,13 @@ class Calls:
             return -EACCES
         if device(source[0]) or device(target[0]):
             return -EPERM
-        return self.fs.rename(source[0], target[0])
+        res = self.fs.rename(source[0], target[0])
+        if res == 0 and inotify_notify is not None:
+            ck = inotify_cookie() if inotify_cookie is not None else 0
+            mns = self.ns.mnt if self.ns else None
+            inotify_notify("/" + "/".join(source[0]), 0x40 | 0x800, cookie=ck, mnt_ns=mns)
+            inotify_notify("/" + "/".join(target[0]), 0x80, cookie=ck, mnt_ns=mns)
+        return res
 
     def renameat(self, olddirfd, old, newdirfd, new):
         return self.renameat2(olddirfd, old, newdirfd, new)

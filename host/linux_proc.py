@@ -788,7 +788,14 @@ def net_route():
             flags = 0x0003 if r.gateway else 0x0001  # RTF_UP | (RTF_GATEWAY)
             lines.append(f"{ifname}\t{dst_le:08X}\t{gw_le:08X}\t{flags:04X}\t0\t0\t{r.priority}\t{mask_le:08X}\t{mtu}\t0\t0\n")
     if netns is None or linux_vnet.is_root_netns(netns):
-        for index, name, addrs in service.linux_net.host_interfaces():
+        host_ifaces = service.linux_net.host_interfaces()
+        default_route = service.linux_net.host_default_route(host_ifaces)
+        if default_route is not None:
+            _, d_name, d_gw, _ = default_route
+            d_ifname = d_name.decode("ascii", errors="replace")
+            gw_le = struct.unpack("<I", d_gw)[0]
+            lines.append(f"{d_ifname}\t00000000\t{gw_le:08X}\t0003\t0\t0\t0\t00000000\t1500\t0\t0\n")
+        for index, name, addrs in host_ifaces:
             ifname = name.decode("ascii", errors="replace")
             for fam, ip4, prefix in addrs:
                 if fam != linux_vnet.AF_INET:
@@ -885,6 +892,24 @@ def net_dir():
     })
 
 
+_global_sysctls = {}
+
+
+def _global_sysctl(key, default="0"):
+    def make(parts):
+        def read_val():
+            return (_global_sysctls.get(key, default) + "\n").encode()
+
+        def write_val(data):
+            try:
+                _global_sysctls[key] = data.decode("ascii").strip()
+            except UnicodeDecodeError:
+                return -22
+            return len(data)
+        return Node(parts, WRITABLE_FILE, content=read_val, writer=write_val)
+    return make
+
+
 def _sysctl_file(key, default="0"):
     def make(parts):
         def read_val():
@@ -952,6 +977,11 @@ def _sys_net_dir():
             "bridge-nf-call-iptables": _sysctl_file("bridge/bridge-nf-call-iptables", "1"),
             "bridge-nf-call-ip6tables": _sysctl_file("bridge/bridge-nf-call-ip6tables", "1"),
         }),
+        "netfilter": directory({
+            "nf_conntrack_max": _sysctl_file("netfilter/nf_conntrack_max", "131072"),
+            "nf_conntrack_tcp_timeout_established": _sysctl_file("netfilter/nf_conntrack_tcp_timeout_established", "86400"),
+            "nf_conntrack_tcp_timeout_close_wait": _sysctl_file("netfilter/nf_conntrack_tcp_timeout_close_wait", "3600"),
+        }),
     })
 
 
@@ -999,12 +1029,28 @@ def top():
                 "cap_last_cap": text(lambda: "40\n"),
                 "overflowuid": text(lambda: f"{linux_ns.OVERFLOW_ID}\n"),
                 "overflowgid": text(lambda: f"{linux_ns.OVERFLOW_ID}\n"),
+                "panic": _global_sysctl("kernel/panic", "10"),
+                "panic_on_oops": _global_sysctl("kernel/panic_on_oops", "1"),
+                "keys": directory({
+                    "root_maxkeys": _global_sysctl("kernel/keys/root_maxkeys", "1000000"),
+                    "root_maxbytes": _global_sysctl("kernel/keys/root_maxbytes", "25000000"),
+                }),
                 "random": directory({"boot_id": text(lambda: BOOT_ID + "\n"),
                                      "uuid": text(lambda: str(uuid.uuid4()) + "\n")}),
             }),
+            "fs": directory({
+                "file-max": _global_sysctl("fs/file-max", "1048576"),
+                "inotify": directory({
+                    "max_user_instances": _global_sysctl("fs/inotify/max_user_instances", "8192"),
+                    "max_user_watches": _global_sysctl("fs/inotify/max_user_watches", "524288"),
+                }),
+            }),
             "user": directory({"max_user_namespaces": text(lambda: "65536\n")}),
             "net": _sys_net_dir(),
-            "vm": directory({"overcommit_memory": text(lambda: "1\n")}),
+            "vm": directory({
+                "overcommit_memory": _global_sysctl("vm/overcommit_memory", "1"),
+                "panic_on_oom": _global_sysctl("vm/panic_on_oom", "0"),
+            }),
         }),
     })
 

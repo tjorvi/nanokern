@@ -17,6 +17,7 @@ import time
 import types
 
 import linux_files
+import linux_proc
 from linux_files import (EBADF, EAGAIN, EEXIST, EFAULT, EINVAL, ENOENT, EPERM, ERESTARTSYS,
                          O_CLOEXEC, O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, Description, signed)
 
@@ -30,6 +31,9 @@ signalfds_lock = threading.Lock()
 signalfds = set()
 pidfds_lock = threading.Lock()
 pidfds = set()
+inotify_lock = threading.Lock()
+inotify_fds = set()
+_inotify_cookies = itertools.count(1)
 SIGNALFD_UNBLOCKABLE = (1 << 8) | (1 << 18)  # SIGKILL, SIGSTOP
 
 
@@ -942,11 +946,221 @@ def mq_getsetattr(calls, mqdes, newattr_addr, oldattr_addr):
     return 0
 
 
+INOTIFY_EVENT = struct.Struct("<iIII")
+IN_ACCESS = 0x00000001
+IN_MODIFY = 0x00000002
+IN_ATTRIB = 0x00000004
+IN_CLOSE_WRITE = 0x00000008
+IN_CLOSE_NOWRITE = 0x00000010
+IN_OPEN = 0x00000020
+IN_MOVED_FROM = 0x00000040
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+IN_DELETE = 0x00000200
+IN_DELETE_SELF = 0x00000400
+IN_MOVE_SELF = 0x00000800
+IN_UNMOUNT = 0x00002000
+IN_Q_OVERFLOW = 0x00004000
+IN_IGNORED = 0x00008000
+IN_ONLYDIR = 0x01000000
+IN_DONT_FOLLOW = 0x02000000
+IN_EXCL_UNLINK = 0x04000000
+IN_MASK_CREATE = 0x10000000
+IN_MASK_ADD = 0x20000000
+IN_ISDIR = 0x40000000
+IN_ONESHOT = 0x80000000
+IN_ALL_EVENTS = 0x00000FFF
+INOTIFY_MAX_QUEUE = 16384
+
+
+def _pack_inotify_event(wd, mask, cookie, name_bytes):
+    if name_bytes:
+        raw = name_bytes + b"\0"
+        pad = (-len(raw)) & 3
+        if pad:
+            raw += b"\0" * pad
+    else:
+        raw = b""
+    return INOTIFY_EVENT.pack(wd, mask, cookie, len(raw)) + raw
+
+
+class InotifyFd(Anon):
+    kind = "anon_inode:inotify"
+
+    def __init__(self, mnt_ns=None):
+        super().__init__()
+        self.mnt_ns = mnt_ns
+        self._next_wd = 1
+        self.watches = {}       # wd -> [path_str, mask, is_dir]
+        self.by_path = {}       # path_str -> wd
+        self.events = []        # list of packed bytes
+
+    def ready(self):
+        with self.lock:
+            return EPOLLIN if self.events else 0
+
+    def enqueue(self, wd, mask, cookie=0, name_bytes=b""):
+        pkt = _pack_inotify_event(wd, mask, cookie, name_bytes)
+        with self.lock:
+            if len(self.events) >= INOTIFY_MAX_QUEUE:
+                if not self.events or INOTIFY_EVENT.unpack_from(self.events[-1])[1] != IN_Q_OVERFLOW:
+                    self.events.append(_pack_inotify_event(-1, IN_Q_OVERFLOW, 0, b""))
+            else:
+                self.events.append(pkt)
+            desc = self.description
+        if desc is not None:
+            desc.rearm()
+
+    def read(self, calls, description, count):
+        while True:
+            with self.lock:
+                if self.events:
+                    if len(self.events[0]) > count:
+                        return -EINVAL
+                    out = bytearray()
+                    while self.events and len(out) + len(self.events[0]) <= count:
+                        out.extend(self.events.pop(0))
+                    return bytes(out)
+            if description.flags & O_NONBLOCK:
+                return -EAGAIN
+            if not wait_for(calls, description, lambda: bool(self.events)):
+                return -ERESTARTSYS
+
+    def close(self):
+        with inotify_lock:
+            inotify_fds.discard(self)
+
+
+def inotify_init1(calls, flags):
+    if flags & ~(O_NONBLOCK | O_CLOEXEC):
+        return -EINVAL
+    mnt_ns = calls.ns.mnt if calls.ns is not None else None
+    ino = InotifyFd(mnt_ns=mnt_ns)
+    fd = install(calls, ino, bool(flags & O_NONBLOCK), bool(flags & O_CLOEXEC))
+    if fd < 0:
+        return fd
+    with inotify_lock:
+        inotify_fds.add(ino)
+    return fd
+
+
+def inotify_add_watch(calls, fd, pathname, mask):
+    if not (mask & IN_ALL_EVENTS):
+        return -EINVAL
+    if (mask & IN_MASK_ADD) and (mask & IN_MASK_CREATE):
+        return -EINVAL
+    follow = not bool(mask & IN_DONT_FOLLOW)
+    found = calls.resolve(linux_files.AT_FDCWD, pathname, follow)
+    if isinstance(found, int):
+        return found
+    parts, must_dir = found
+    st = calls.fs.lstat(parts)
+    if st is None:
+        if linux_proc.inside(parts, calls.fs):
+            node = linux_proc.lookup(parts)
+            if node is None:
+                return -ENOENT
+            is_dir = bool(stat.S_ISDIR(node.stat().st_mode))
+        else:
+            return -ENOENT
+    else:
+        is_dir = bool(stat.S_ISDIR(st.st_mode))
+    if (must_dir or (mask & IN_ONLYDIR)) and not is_dir:
+        return -20  # ENOTDIR
+    path_str = "/" + "/".join(parts)
+    with linux_files.described(calls.files, fd) as desc:
+        if desc is None:
+            return -EBADF
+        if not isinstance(desc.anon, InotifyFd):
+            return -EINVAL
+        ino = desc.anon
+        with ino.lock:
+            existing = ino.by_path.get(path_str)
+            if existing is not None:
+                if mask & IN_MASK_CREATE:
+                    return -EEXIST
+                if mask & IN_MASK_ADD:
+                    ino.watches[existing][1] |= (mask & (IN_ALL_EVENTS | IN_ONESHOT))
+                else:
+                    ino.watches[existing][1] = mask & (IN_ALL_EVENTS | IN_ONESHOT)
+                return existing
+            wd = ino._next_wd
+            ino._next_wd += 1
+            ino.watches[wd] = [path_str, mask & (IN_ALL_EVENTS | IN_ONESHOT), is_dir]
+            ino.by_path[path_str] = wd
+            return wd
+
+
+def inotify_rm_watch(calls, fd, wd):
+    with linux_files.described(calls.files, fd) as desc:
+        if desc is None:
+            return -EBADF
+        if not isinstance(desc.anon, InotifyFd):
+            return -EINVAL
+        ino = desc.anon
+        with ino.lock:
+            entry = ino.watches.pop(wd, None)
+            if entry is None:
+                return -EINVAL
+            ino.by_path.pop(entry[0], None)
+        ino.enqueue(wd, IN_IGNORED)
+        return 0
+
+
+def inotify_notify(path_str, mask, is_dir=False, cookie=0, mnt_ns=None):
+    """Deliver an inotify event to any watcher on path_str or its parent dir."""
+    if not inotify_fds or not path_str:
+        return
+    with inotify_lock:
+        targets = list(inotify_fds)
+    if not targets:
+        return
+    clean = "/" + path_str.strip("/") if path_str != "/" else "/"
+    if clean == "/":
+        parent_str, name_bytes = None, b""
+    else:
+        idx = clean.rfind("/")
+        parent_str = clean[:idx] if idx > 0 else "/"
+        name_bytes = os.fsencode(clean[idx + 1:])
+    dir_bit = IN_ISDIR if is_dir else 0
+    for ino in targets:
+        if mnt_ns is not None and ino.mnt_ns is not None and ino.mnt_ns is not mnt_ns:
+            continue
+        to_fire = []
+        with ino.lock:
+            wd = ino.by_path.get(clean)
+            if wd is not None:
+                w = ino.watches.get(wd)
+                if w is not None and (w[1] & mask):
+                    to_fire.append((wd, (mask & w[1]) | dir_bit, cookie, b"", bool(w[1] & IN_ONESHOT)))
+                    if w[1] & IN_ONESHOT:
+                        ino.watches.pop(wd, None)
+                        ino.by_path.pop(clean, None)
+            if parent_str is not None:
+                pwd = ino.by_path.get(parent_str)
+                if pwd is not None:
+                    pw = ino.watches.get(pwd)
+                    if pw is not None and (pw[1] & mask):
+                        to_fire.append((pwd, (mask & pw[1]) | dir_bit, cookie, name_bytes, bool(pw[1] & IN_ONESHOT)))
+                        if pw[1] & IN_ONESHOT:
+                            ino.watches.pop(pwd, None)
+                            ino.by_path.pop(parent_str, None)
+        for wd_i, ev_mask, ck, nb, oneshot in to_fire:
+            ino.enqueue(wd_i, ev_mask, ck, nb)
+            if oneshot:
+                ino.enqueue(wd_i, IN_IGNORED)
+
+
+def inotify_cookie():
+    return next(_inotify_cookies) & 0xFFFFFFFF
+
+
 # Syscall number -> (function, argument count). epoll_pwait and epoll_pwait2
 # take a signal mask in their fifth argument, which the service applies.
 SYSCALLS = {
     19: (eventfd2, 2), 20: (epoll_create1, 1), 21: (epoll_ctl, 4),
-    22: (epoll_pwait, 4), 74: (signalfd4, 4), 85: (timerfd_create, 2),
+    22: (epoll_pwait, 4), 26: (inotify_init1, 1), 27: (inotify_add_watch, 3),
+    28: (inotify_rm_watch, 2), 74: (signalfd4, 4), 85: (timerfd_create, 2),
     86: (timerfd_settime, 4), 87: (timerfd_gettime, 2), 180: (mq_open, 4),
     181: (mq_unlink, 1), 182: (mq_timedsend, 5), 183: (mq_timedreceive, 5),
     185: (mq_getsetattr, 3), 424: (pidfd_send_signal, 4),

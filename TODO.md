@@ -27,7 +27,7 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 - **`io_uring_setup`** returns `-ENOSYS`; libuv and Python's asyncio fall back without it.
 - **epoll edges.** Edge-triggered interests on host descriptors rearm on `EAGAIN`, not on new data, so a guest that stops reading early gets no new edge.
 - **Resource limits and usage.** Limits are stored but not enforced, and `getrusage` and `/proc` report zero CPU time.
-- **`/proc` gaps.** Most of `/proc` is read-only (only `/proc/<pid>/oom_score_adj`, `uid_map`, `gid_map`, and `setgroups` are writable), so writes under `/proc/sys` fail. There is no `pagemap` or `/sys`.
+- **`/proc` gaps.** Most of `/proc` is read-only (writable entries are `/proc/<pid>/oom_score_adj`, `uid_map`, `gid_map`, `setgroups`, and selected `/proc/sys/{net,kernel,vm,fs}` tunables). There is no `pagemap` or dynamic `/sys/class/net` / `/sys/devices/system/cpu`.
 
 ## Networking
 

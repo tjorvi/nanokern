@@ -13,10 +13,13 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -332,6 +335,66 @@ static int others(void) {
     CHECK(clock_getres(CLOCK_MONOTONIC, &resolution) == 0);
     CHECK(resolution.tv_sec == 0 && resolution.tv_nsec == 1);
     CHECK(clock_getres(99, &resolution) < 0 && errno == EINVAL);
+
+    // inotify: watch directory for create/modify/close_write/delete + epoll + rm_watch.
+    mkdir("/tmp", 0777);
+    mkdir("/tmp/ino-test", 0755);
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    CHECK(ifd >= 0);
+    int wd = inotify_add_watch(ifd, "/tmp/ino-test", IN_CREATE | IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE);
+    CHECK(wd > 0);
+    int f = open("/tmp/ino-test/hello.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    CHECK(f >= 0);
+    CHECK(write(f, "hi", 2) == 2);
+    close(f);
+    CHECK(unlink("/tmp/ino-test/hello.txt") == 0);
+    struct pollfd ipfd = {ifd, POLLIN, 0};
+    CHECK(poll(&ipfd, 1, 0) == 1 && (ipfd.revents & POLLIN));
+    char ibuf[512];
+    ssize_t n = read(ifd, ibuf, sizeof ibuf);
+    CHECK(n > 0);
+    uint32_t seen_mask = 0;
+    for (ssize_t off = 0; off < n; ) {
+        struct inotify_event *ev = (struct inotify_event *)(ibuf + off);
+        CHECK(ev->wd == wd);
+        if (ev->len > 0 && strcmp(ev->name, "hello.txt") == 0)
+            seen_mask |= ev->mask;
+        off += (ssize_t)sizeof(*ev) + ev->len;
+    }
+    CHECK((seen_mask & (IN_CREATE | IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE)) ==
+          (IN_CREATE | IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE));
+    CHECK(inotify_rm_watch(ifd, wd) == 0);
+    n = read(ifd, ibuf, sizeof ibuf);
+    CHECK(n >= (ssize_t)sizeof(struct inotify_event));
+    CHECK((((struct inotify_event *)ibuf)->mask & IN_IGNORED) != 0);
+    close(ifd);
+    rmdir("/tmp/ino-test");
+
+    // /dev/kmsg: open, lseek, nonblocking read -> EAGAIN, write succeeds.
+    int kfd = open("/dev/kmsg", O_RDWR | O_NONBLOCK);
+    CHECK(kfd >= 0);
+    CHECK(lseek(kfd, 0, SEEK_END) == 0);
+    CHECK(read(kfd, buffer, sizeof buffer) < 0 && errno == EAGAIN);
+    CHECK(write(kfd, "test\n", 5) == 5);
+    close(kfd);
+
+    // PR_SET_KEEPCAPS preserves permitted caps across setresuid to non-zero UID.
+    pid_t cp = fork();
+    CHECK(cp >= 0);
+    if (cp == 0) {
+        if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0) _exit(10);
+        if (setresuid(65534, 65534, 65534) != 0) _exit(11);
+        struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
+        struct __user_cap_data_struct d[2];
+        if (syscall(SYS_capget, &h, d) != 0) _exit(12);
+        if (d[0].effective != 0 || d[0].permitted == 0) _exit(13);
+        d[0].effective = 1; d[0].permitted = 1; d[0].inheritable = 0;
+        d[1].effective = 0; d[1].permitted = 0; d[1].inheritable = 0;
+        if (syscall(SYS_capset, &h, d) != 0) _exit(14);
+        _exit(0);
+    }
+    int wstatus = 0;
+    CHECK(waitpid(cp, &wstatus, 0) == cp && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
     return 0;
 }
 

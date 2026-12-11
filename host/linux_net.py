@@ -127,6 +127,41 @@ def host_interfaces():
         if index > 1:  # 1 is lo.
             result.append((index, name, addresses))
     return result
+
+
+def host_default_route(ifaces=None):
+    """Best-effort (index, name, gateway_bytes, src_bytes) for the host's
+    primary IPv4 default route, or None if no IPv4 interface is up."""
+    if ifaces is None:
+        ifaces = host_interfaces()
+    pref_ip = None
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.setblocking(False)
+            probe.connect(("8.8.8.8", 80))
+            pref_ip = socket.inet_aton(probe.getsockname()[0])
+        finally:
+            probe.close()
+    except OSError:
+        pref_ip = None
+    fallback = None
+    for index, name, addresses in ifaces:
+        for afam, ip4, prefix in addresses:
+            if afam != AF_INET:
+                continue
+            ip_int = struct.unpack("!I", ip4)[0]
+            mask = ((0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF) if prefix else 0
+            gw_int = (ip_int & mask) | 1
+            if gw_int == ip_int:
+                gw_int = (ip_int & mask) | 2
+            gw = struct.pack("!I", gw_int)
+            entry = (index, name, gw, ip4)
+            if pref_ip is not None and ip4 == pref_ip:
+                return entry
+            if fallback is None and not (ip4[0] == 169 and ip4[1] == 254):
+                fallback = entry
+    return fallback
 NLMSGHDR = struct.Struct("<IHHII")
 IFINFOMSG = struct.Struct("<BxHIII")
 IFADDRMSG = struct.Struct("<BBBBI")
@@ -308,7 +343,7 @@ class Netlink:
             body += self._nla(IFLA_LINK, struct.pack("<I", link.peer.index))
         if link.kind in ("bridge", "veth", "dummy"):
             linfo = self._nla(IFLA_INFO_KIND, link.kind.encode("ascii") + b"\0")
-            body += self._nla(IFLA_LINKINFO | 0x8000, linfo)
+            body += self._nla(IFLA_LINKINFO, linfo)
         return self._msg(RTM_NEWLINK, msg_flags, seq, reply_pid, body)
 
     def _host_link_msg(self, index, name, msg_flags, seq, reply_pid):
@@ -561,7 +596,7 @@ class Netlink:
                     if r.priority:
                         body += self._nla(RTA_PRIORITY, struct.pack("<I", r.priority))
                     replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
-                default_emitted = False
+                default_route = host_default_route(extra_ifaces) if family in (AF_UNSPEC, AF_INET) else None
                 for index, _, addresses in extra_ifaces:
                     for addr_fam, address, prefix in addresses:
                         if family not in (AF_UNSPEC, addr_fam):
@@ -573,15 +608,15 @@ class Netlink:
                             body = RTMSG.pack(AF_INET, prefix, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_LINK, RTN_UNICAST, 0)
                             body += self._nla(RTA_DST, dst) + self._nla(RTA_PREFSRC, address) + self._nla(RTA_OIF, struct.pack("<I", index))
                             replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
-                            if not default_emitted:
-                                default_emitted = True
-                                dbody = RTMSG.pack(AF_INET, 0, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_UNIVERSE, RTN_UNICAST, 0)
-                                dbody += self._nla(RTA_OIF, struct.pack("<I", index)) + self._nla(RTA_PREFSRC, address)
-                                replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, dbody))
                         elif addr_fam == AF_INET6:
                             body = RTMSG.pack(AF_INET6, prefix, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_LINK, RTN_UNICAST, 0)
                             body += self._nla(RTA_DST, address) + self._nla(RTA_OIF, struct.pack("<I", index))
                             replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, body))
+                if default_route is not None:
+                    d_idx, _, d_gw, d_src = default_route
+                    dbody = RTMSG.pack(AF_INET, 0, 0, 0, RT_TABLE_MAIN, RTPROT_KERNEL, RT_SCOPE_UNIVERSE, RTN_UNICAST, 0)
+                    dbody += self._nla(RTA_GATEWAY, d_gw) + self._nla(RTA_OIF, struct.pack("<I", d_idx)) + self._nla(RTA_PREFSRC, d_src)
+                    replies.append(self._msg(RTM_NEWROUTE, NLM_F_MULTI, seq, reply_pid, dbody))
                 replies.append(self._msg(NLMSG_DONE, NLM_F_MULTI, seq, reply_pid, struct.pack("<i", 0)))
 
         elif kind in (RTM_NEWROUTE, RTM_DELROUTE):
