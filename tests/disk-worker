@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+. ./build-rust.sh
+build_image guest/app.ld tests/disk-worker.rs -o build/disk-client.bin
+./diskfs/build
+exec build/nano-python tests/disk-worker.py

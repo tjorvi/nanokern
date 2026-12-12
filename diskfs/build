@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+out=build/disk-el0
+mkdir -p "$out"
+src="$out/sqlite-amalgamation-3500400"
+if [ ! -f "$out/sqlite.zip" ]; then
+    curl -fsSL https://www.sqlite.org/2025/sqlite-amalgamation-3500400.zip -o "$out/sqlite.zip.tmp"
+    mv "$out/sqlite.zip.tmp" "$out/sqlite.zip"
+fi
+echo "1d3049dd0f830a025a53105fc79fd2ab9431aea99e137809d064d8ee8356b032  $out/sqlite.zip" | shasum -a 256 -c -
+compile() {
+    mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -Oz -ffreestanding -fno-stack-protector \
+        -fno-pic -fno-unwind-tables -ffunction-sections -fdata-sections -I"$src" -c "$@"
+}
+if [ ! -f "$src/sqlite3.h" ] || [ ! -f "$out/sqlite.o" ] || [ "$out/sqlite.zip" -nt "$out/sqlite.o" ] || [ "$0" -nt "$out/sqlite.o" ]; then
+    unzip -oq "$out/sqlite.zip" -d "$out"
+    compile -DSQLITE_OS_OTHER=1 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION \
+        -DSQLITE_OMIT_LOCALTIME -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_AUTOINIT \
+        -DSQLITE_TEMP_STORE=3 -DSQLITE_ENABLE_MEMSYS5 -DSQLITE_DEFAULT_MEMSTATUS=0 \
+        -DSQLITE_ZERO_MALLOC -DSQLITE_OMIT_BUILTIN_TEST -DSQLITE_OMIT_UTF16 \
+        "$src/sqlite3.c" -o "$out/sqlite.o"
+fi
+compile diskfs/runtime.c -o "$out/runtime.o"
+compile diskfs/sqlite.c -o "$out/vfs.o"
+mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
+    -C opt-level=s -C panic=abort -C link-arg=-Tdiskfs/worker.ld \
+    -C link-arg="$out/runtime.o" -C link-arg="$out/vfs.o" -C link-arg="$out/sqlite.o" \
+    diskfs/worker.rs -o "$out/disk.nano"

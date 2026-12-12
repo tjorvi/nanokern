@@ -1,0 +1,23 @@
+ENTRY(worker_start)
+PHDRS {
+    entry PT_LOAD FLAGS(5);
+    text PT_LOAD FLAGS(5);
+    data PT_LOAD FLAGS(6);
+}
+SECTIONS {
+    . = 0x20000000;
+    .entry : { KEEP(*(.worker_start)) } :entry
+    /* Leave the native stack alone. SQLite gets its own deeper stack. */
+    . = 0x20010000;
+    .text : { *(.text .text.*) } :text
+    .rodata : { *(.rodata .rodata.*) } :text
+    . = ALIGN(16384);
+    .data : { *(.data .data.* .got .got.*) } :data
+    .bss (NOLOAD) : {
+        *(.bss .bss.* COMMON)
+        . = ALIGN(16);
+        . += 131072;
+        stack_top = .;
+    } :data
+    /DISCARD/ : { *(.eh_frame*) }
+}

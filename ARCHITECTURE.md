@@ -86,7 +86,15 @@ In order:
    - signals;
    - process lifecycle and credentials.
 
-   These carry most of the call volume and are central to Linux. File and network backends stay on the host longest, because they need host access anyway. The EL0 core will eventually reach them through an interface narrower than whole system calls.
+   These carry most of the call volume and are central to Linux. Backends that need host access will eventually reach the host through interfaces narrower than whole system calls.
+
+### Pluggable filesystems
+
+Filesystem implementations opt in by registering with the Linux VFS. Mounts select an implementation. The VFS resolves paths one component at a time, follows symlinks and crosses mounts. Each filesystem looks up a name relative to a directory and returns a handle that subsequent operations can reuse. The interface leaves execution placement and message transport to the implementation.
+
+Start DiskFS in a separate EL0 worker that owns SQLite and the volume. SQLite can make synchronous calls while the worker waits for storage completions from the runner. The Linux supervisor remains free to serve unrelated requests. The read-only prototype in `diskfs/` reads checkpointed `meta.sqlite` and `data.img` files. It runs separately from the Linux syscall chain. Existing `--disk` mounts still use the Python service.
+
+Revisit placement once we can measure the cost of the extra handoff against the benefit of keeping the supervisor responsive during I/O. Compare cached lookups and reads, image unpacking and unrelated syscall latency under load. DiskFS can move into the supervisor if that works better without changing the filesystem interface.
 
 ### Threads and futex
 

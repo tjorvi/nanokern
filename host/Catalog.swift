@@ -31,3 +31,45 @@ func loadApp(_ file: Data) -> App {
     guard !file.isEmpty && file.count <= nativeCapacity else { fail("invalid flat app size") }
     return App(linux: false, regions: [Region(address: nativeBase, pages: nativeCapacity / pageSize, flags: 7, bytes: file)])
 }
+
+// A .nano ELF is a freestanding native image. Translate its load segments to
+// ordinary catalog regions. No dynamic loader, relocation or Linux service.
+func nativeELF(_ file: Data) -> App {
+    func read<T: FixedWidthInteger>(_ offset: Int) -> T {
+        file.withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: T.self)) }
+    }
+    guard file.count >= 64, file.starts(with: [0x7f, 69, 76, 70, 2, 1, 1]),
+          read(16) == UInt16(2), read(18) == UInt16(183), read(24) == nativeBase,
+          read(54) == UInt16(56) else { fail("invalid native ELF header") }
+    let start: UInt64 = read(32)
+    let count = Int(read(56) as UInt16)
+    guard start <= file.count, count <= (file.count - Int(start)) / 56 else {
+        fail("invalid native program headers")
+    }
+    var regions = [Region]()
+    var end = nativeBase
+    for i in 0..<count {
+        let p = Int(start) + 56 * i
+        let type: UInt32 = read(p)
+        if type == 2 || type == 3 { fail("dynamic native ELF") }
+        if type != 1 { continue }
+        let flags: UInt32 = read(p + 4)
+        let offset: UInt64 = read(p + 8)
+        let address: UInt64 = read(p + 16)
+        let size: UInt64 = read(p + 32)
+        let memory: UInt64 = read(p + 40)
+        let stack = nativeBase + 0x8000
+        guard address >= end, address < ramBase, address % UInt64(pageSize) == 0,
+              memory > 0, memory <= ramBase - address, size <= memory,
+              offset <= file.count, size <= file.count - Int(offset),
+              address >= stack + UInt64(pageSize) || address + memory <= stack,
+              [4, 5, 6].contains(flags) else { fail("invalid native load segment") }
+        let pages = (Int(memory) + pageSize - 1) / pageSize
+        end = address + UInt64(pages * pageSize)
+        regions.append(Region(address: address, pages: pages, flags: flags,
+                              bytes: file.subdata(in: Int(offset)..<Int(offset + size))))
+    }
+    guard let first = regions.first, first.address == nativeBase, first.flags == 5,
+          !first.bytes.isEmpty else { fail("missing native entry") }
+    return App(linux: false, regions: regions)
+}

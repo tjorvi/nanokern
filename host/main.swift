@@ -149,7 +149,8 @@ for (argument, extra) in specs {
         app = App(linux: true, regions: [])
         linuxApps.append(LinuxApp(name: label, path: rawPath, arguments: [label] + extra, guest: true))
     } else {
-        app = loadApp(try Data(contentsOf: url, options: .mappedIfSafe))
+        let file = try Data(contentsOf: url, options: .mappedIfSafe)
+        app = url.pathExtension == "nano" ? nativeELF(file) : loadApp(file)
         guard app.linux || extra.isEmpty else { fail("arguments are only for Linux apps: " + argument) }
         if app.linux { linuxApps.append(LinuxApp(name: label, path: url.path, arguments: [label] + extra)) }
     }
