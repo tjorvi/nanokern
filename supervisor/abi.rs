@@ -9,6 +9,10 @@ pub mod events;
 pub enum Message {
     Request(Request),
     Revoked, // Recheck retained tokens. Notifications may coalesce.
+    // A supervisor's one-way notice: the group it concerns, then three
+    // words of its own. It needs no reply.
+    Notice([usize; 4]),
+    Lost, // Notices overflowed: assume any of them might have arrived.
 }
 
 pub struct Request {
@@ -23,8 +27,12 @@ pub struct Request {
     pub deadline: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Token(usize);
+
+impl Token {
+    pub const NONE: Token = Token(0); // Never names a caller.
+}
 
 pub fn receive() -> Message {
     exchange::<{ ipc::REPLY_RECEIVE }>(0, 0, 0)
@@ -93,7 +101,16 @@ fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Messag
              lateout("x9") e, lateout("x10") f, lateout("x11") reserved,
              lateout("x12") event, lateout("x13") deadline, options(nostack));
     }
-    if id == 0 { return Message::Revoked }
+    if id == 0 {
+        return match number {
+            ipc::NOTICE => Message::Notice([a, b, c, d]),
+            ipc::LOST => Message::Lost,
+            _ => {
+                debug_assert_eq!(number, ipc::REVOKED);
+                Message::Revoked
+            }
+        }
+    }
     Message::Request(Request { token: Token(id), number, context, tid, group,
                                args: [a, b, c, d, e, f], reserved, event, deadline })
 }

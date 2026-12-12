@@ -16,7 +16,14 @@ extern "C" fn _start() -> ! {
     let mut message = abi::receive();
     loop {
         let mut bytes = [0; 4];
-        let abi::Message::Request(req) = message else {
+        let req = match message {
+            abi::Message::Request(req) => req,
+            // Python's futex notices do not concern this stand-in.
+            abi::Message::Notice(_) | abi::Message::Lost => {
+                message = abi::receive();
+                continue;
+            }
+            abi::Message::Revoked => {
             let (token, address) = pending.take().unwrap();
             assert!(!token.live());
             assert!(!token.read(address, &mut bytes));
@@ -25,6 +32,7 @@ extern "C" fn _start() -> ! {
             cancelled = true;
             message = abi::receive();
             continue;
+            }
         };
         if req.number != routes::GETPID {
             message = req.token.forward_and_receive();

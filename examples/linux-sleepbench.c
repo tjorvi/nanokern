@@ -3,6 +3,9 @@
 // Go's sysmon does). Prints the slowdown and the sleeps' real length. Then
 // times calls the host service answers (gettid), alone and next to the
 // spinner, which shows how promptly a reply interrupts a busy vCPU.
+// Last, two threads hand a turn back and forth through a private futex,
+// as Go's notes and musl's locks do, and it prints each round trip.
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -31,6 +34,27 @@ static void *sleeper(void *arg) {
     (void)arg;
     struct timespec nap = {0, 20000};
     while (!atomic_load(&stop)) { nanosleep(&nap, 0); sleeps++; }
+    return 0;
+}
+
+static atomic_int turn;
+static long trips;
+
+static void futex(atomic_int *word, int op, int value) {
+    syscall(SYS_futex, word, op | FUTEX_PRIVATE_FLAG, value, 0, 0, 0);
+}
+
+// Waits for its turn, then passes it on. Thread 0 counts round trips.
+static void *player(void *arg) {
+    int me = (int)(long)arg;
+    while (!atomic_load(&stop)) {
+        int seen;
+        while ((seen = atomic_load(&turn)) != me && !atomic_load(&stop)) futex(&turn, FUTEX_WAIT, seen);
+        if (me == 0) trips++;
+        atomic_store(&turn, !me);
+        futex(&turn, FUTEX_WAKE, 1);
+    }
+    futex(&turn, FUTEX_WAKE, 1);
     return 0;
 }
 
@@ -68,5 +92,21 @@ int main(void) {
     elapsed = seconds() - start;
     printf("host calls: %.1f us each alone, %.1f us next to the spinner, which keeps %.1f%%\n",
            1e6 / quiet, 1e6 * elapsed / calls, 100 * shared / alone);
+
+    atomic_store(&stop, 0);
+    pthread_t players[2];
+    for (long i = 0; i < 2; i++) pthread_create(&players[i], 0, player, (void *)i);
+    start = seconds();
+    while (seconds() - start < 2) {
+        struct timespec nap = {0, 10000000};
+        nanosleep(&nap, 0);
+    }
+    atomic_store(&stop, 1);
+    // Wake both, whichever holds the turn.
+    atomic_store(&turn, 2);
+    futex(&turn, FUTEX_WAKE, 2);
+    for (int i = 0; i < 2; i++) pthread_join(players[i], 0);
+    elapsed = seconds() - start;
+    printf("futex ping-pong: %.0f round trips/s, %.1f us each\n", trips / elapsed, 1e6 * elapsed / trips);
     return 0;
 }

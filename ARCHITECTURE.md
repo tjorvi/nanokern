@@ -35,7 +35,7 @@ Steps 1–3 have landed. The kernel core has no Linux personality: every process
 
 - The native personality (`kernel/native.rs`) runs nano's own apps.
 - The Linux personality (`kernel/linux.rs`) decodes Linux's ABI. Its chain is the profiler (middleware), an EL1 endpoint for sched_yield, the generic copy-on-write endpoint, the EL0 server endpoint, and the host supervisor endpoint.
-- The EL0 endpoint (`kernel/server.rs`) switches to the private Rust server only for calls registered in `supervisor/routes.rs`. The server (`supervisor/linux.rs`) answers getpid using the namespace-local PID supplied by Python. When Python owns a seccomp filter for the group, the server passes the call on. The sleep module handles nanosleep through a selective wait on the caller’s token.
+- The EL0 endpoint (`kernel/server.rs`) switches to the private Rust server only for calls registered in `supervisor/routes.rs`. The server (`supervisor/linux.rs`) answers getpid using the namespace-local PID supplied by Python. When Python owns a seccomp filter for the group, the server passes the call on. The sleep module handles nanosleep through a selective wait on the caller’s token. The futex module holds private futex waiters (see [Threads and futex](#threads-and-futex)).
 - The host endpoint (`kernel/supervisor.rs`) forwards remaining calls to Python. Both endpoints use the same completion machinery. Python still owns address-space policy, PID namespaces, seccomp, and signals.
 - Thread groups are plain kernel mechanism: threads sharing one address space.
 - Handlers keep per-call data in hook words on each process.
@@ -77,16 +77,27 @@ In order:
    - letting that server reach its client's memory;
    - letting it send the address-space operations Python sends today.
 4. **Asynchronous EL0 supervision.** *(Done.)* The server can defer replies, copy data using a live token, and resume a caller directly. Pending requests live on the callers’ bookkeeping pages. The syscall chain owns forwarding and cancellation.
-   - The scheduler supports one selective wait per blocked thread (`kernel/waits.rs`). A handler chooses a set of notification kinds and a wake function. TIMER is an edge at the deadline; CHECK and MESSAGE are conditions, so a wait registered while one holds wakes at once. The first matching notification removes the wait, and exit always removes it. A server wait delivers the original request with the notification and deadline, so the server can keep receiving other calls. Native sleep and native message receive, with or without a timeout, are waits too. Futex and readiness waits should join as further kinds when they move to EL0, not before.
+   - The scheduler supports one selective wait per blocked thread (`kernel/waits.rs`). A handler chooses a set of notification kinds and a wake function. TIMER is an edge at the deadline; CHECK and MESSAGE are conditions, so a wait registered while one holds wakes at once. The first matching notification removes the wait, and exit always removes it. A server wait delivers the original request with the notification and deadline, so the server can keep receiving other calls. Native sleep and native message receive, with or without a timeout, are waits too. Private futex waits are server waits on TIMER and CHECK and needed no new kind. Readiness waits should join as further kinds when they move to EL0, not before.
    - A timer and a supervisor check are separate message kinds. Python still owns pending signals, masks and dispositions. When a check wakes nanosleep, EL0 forwards the remaining duration to Python for a decision. Normal expiry stays in the guest.
 5. **Move the core first:**
    - virtual memory policy (mmap, brk, mprotect, munmap), requesting backing pages from the runner;
-   - threads and futex (456k calls in the `kind` run);
+   - threads and futex (456k calls in the `kind` run; private waits and wakes run in EL0, the rest still reaches Python);
    - sleeps (nanosleep runs in EL0, clock_nanosleep still reaches Python);
    - signals;
    - process lifecycle and credentials.
 
    These carry most of the call volume and are central to Linux. File and network backends stay on the host longest, because they need host access anyway. The EL0 core will eventually reach them through an interface narrower than whole system calls.
+
+### Threads and futex
+
+The first part of "threads and futex" moves private futex waits and wakes into the EL0 server (`supervisor/futex.rs`). In the `kind` profile futex is the most frequent call, at a p50 of 171 µs through Python.
+
+- **What moves.** FUTEX_WAIT, FUTEX_WAKE and their bitset forms with FUTEX_PRIVATE_FLAG, from groups the server is bound to. Non-private ops, requeue, CLOCK_REALTIME deadlines, unreadable words and seccomp groups (context zero, as for getpid) go to Python. Python keeps its own queue for those.
+- **Wait queues.** The server keys a waiter by thread group and user address, and keeps the caller's token, the bitset and an arrival number in a fixed table in its own data region. It reads the futex word with the token READ, compares, queues the token and registers a selective wait. The server handles one message at a time, so the check and the queueing are atomic against every wake that reaches it. A full table sends the wait to Python.
+- **Timeouts and signals.** A waiter waits for TIMER|CHECK, or CHECK alone without a timeout. TIMER drops it and returns ETIMEDOUT. CHECK drops it and forwards the call with continuation 1. Python then answers the restart code if a signal is deliverable and zero otherwise. Futex callers must tolerate spurious wakes anyway, so Python never queues a checked wait again. A caller that dies is revoked, and the server drops tokens that are no longer live.
+- **Wakes that start in Python.** Python wakes private-key waiters for thread exit's clear_child_tid, non-private wakes of private memory, requeue and seccomp groups. Waiters in EL0 are invisible to it. Python therefore attaches a *notice* to the reply it is sending anyway: a completion operation the kernel posts, one-way, to the EL0 server's mailbox. It names a group, an address, a count and a bitset, and the server wakes that many of its waiters there. Requeue asks for all of them, which makes the requeued waiters wake spuriously instead. The kernel keeps a small ring of notices. If it overflows, the server wakes every waiter. That is legal because the wakes are spurious. A notice needs nothing back, so the server still never blocks on Python. It is the mailbox path that the views below need too. Python's wake result counts only its own waiters.
+- **Wakes that start in EL0.** Python can hold waiters on a private key for a bound group only because the server sent it the wait: a non-private wait, a failed read, a full table, or a requeue moving such waiters. The server records each such (group, address) before forwarding. A private wake there that finds too few waiters of its own forwards to Python with continuation 1 + the number it woke. Python wakes the rest and returns the sum. The record is conservative and is never cleared. If its table fills, every short private wake goes to Python.
+- **Shared futexes.** MAP_SHARED and System V words stay in Python, keyed by physical address. A private waiter in EL0 is keyed by its group even on shared memory, as on Linux, where a private and a shared futex on the same word are different futexes.
 
 While both halves run, state they share is the main risk. Signals touch threads, futex, sleeps, and process exit. A unit of migration should be a module that owns its state outright, with explicit interfaces wherever calls cross between modules.
 
@@ -94,7 +105,7 @@ While both halves run, state they share is the main risk. Signals touch threads,
 
 `/proc` reports state that several modules own. Where it reads another module's state, it should ask that module rather than read its internals. Once a module moves to EL0, Python's `/proc` code can query the EL0 server. When `/proc` itself moves to EL0, those queries become local calls. `/proc` reads come from tools and monitoring, such as `ps`, kubelet and container runtimes, and are rare next to futex or nanosleep. An extra hop per read is acceptable. A loop that would cost one hop per thread should use a batched query instead.
 
-- A query needs a path from Python into the EL0 server's mailbox. Today calls only flow from EL0 to Python.
+- A query needs a path from Python into the EL0 server's mailbox. Today Python can only post one-way notices there, attached to a reply (see [Threads and futex](#threads-and-futex)). A query also needs an answer back.
 - **The server never blocks on Python.** It must not wait for a forwarded call while Python waits for its answer. Replies stay asynchronous, so a query can't deadlock against a forwarded call.
 - A view assembled from several owners is not an atomic snapshot. Linux `/proc` isn't either.
 

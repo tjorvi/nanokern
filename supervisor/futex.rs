@@ -1,0 +1,213 @@
+// Private futex waits and wakes for groups bound to this server. Python
+// keeps everything else: shared futexes, requeue, CLOCK_REALTIME and
+// absolute deadlines, and seccomp groups. See ARCHITECTURE.md, "Threads and
+// futex", for how wakes reach waiters held on the other side.
+use crate::abi::{Message, Request, Token, events::{CHECK, TIMER}};
+use core::arch::asm;
+
+const WAIT: usize = 0;
+const WAKE: usize = 1;
+const REQUEUE: usize = 3;
+const CMP_REQUEUE: usize = 4;
+const WAIT_BITSET: usize = 9;
+const WAKE_BITSET: usize = 10;
+const PRIVATE: usize = 128;
+const CLOCK_REALTIME: usize = 256;
+
+const SECOND: usize = 1_000_000_000;
+const EAGAIN: usize = (-11isize) as usize;
+const EINVAL: usize = (-22isize) as usize;
+const ETIMEDOUT: usize = (-110isize) as usize;
+
+const WAITERS: usize = 3072;
+const FORWARDED: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct Waiter {
+    token: Token,
+    group: usize,
+    address: usize,
+    bitset: u32,
+}
+
+pub struct Futexes {
+    // In arrival order, so a wake takes the oldest matching waiters.
+    waiters: [Waiter; WAITERS],
+    len: usize,
+    // (group, address) pairs where Python may hold a waiter because this
+    // server sent it a wait. Conservative: never cleared.
+    forwarded: [(usize, usize); FORWARDED],
+    forwarded_len: usize,
+    forwarded_all: bool, // The record overflowed: Python may hold any key.
+}
+
+// Zero-initialized, so it lives in the server's state region.
+pub static mut FUTEXES: Futexes = Futexes {
+    waiters: [Waiter { token: Token::NONE, group: 0, address: 0, bitset: 0 }; WAITERS],
+    len: 0,
+    forwarded: [(0, 0); FORWARDED],
+    forwarded_len: 0,
+    forwarded_all: false,
+};
+
+fn now() -> usize {
+    let ticks;
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) ticks, options(nostack)); }
+    ticks
+}
+
+impl Futexes {
+    pub fn handle(&mut self, req: Request) -> Message {
+        let token = req.token;
+        match req.event {
+            TIMER => {
+                self.remove(token);
+                return token.reply_and_receive(ETIMEDOUT, &[])
+            }
+            CHECK => {
+                // Python owns signals. Continuation 1 asks it to answer the
+                // restart code for a deliverable signal and zero otherwise.
+                self.remove(token);
+                return token.forward_with(1)
+            }
+            _ => {}
+        }
+        let [address, op, value, timeout, target, value3] = req.args;
+        let op = op as u32 as usize;
+        let command = op & !(PRIVATE | CLOCK_REALTIME);
+        if op & PRIVATE == 0 || op & CLOCK_REALTIME != 0 {
+            if matches!(command, WAIT | WAIT_BITSET) { self.record(req.group, address); }
+            return token.forward_and_receive()
+        }
+        match command {
+            WAIT => self.wait(req, value as u32, timeout, u32::MAX),
+            // Absolute deadlines need the host's clock offset.
+            WAIT_BITSET if timeout == 0 => self.wait(req, value as u32, 0, value3 as u32),
+            WAKE | WAKE_BITSET => {
+                let bitset = if command == WAKE { u32::MAX } else { value3 as u32 };
+                if address % 4 != 0 || bitset == 0 { return token.reply_and_receive(EINVAL, &[]) }
+                let count = value as u32 as usize; // As Python reads it.
+                let woken = self.wake(req.group, address, count, bitset);
+                if woken < count && self.recorded(req.group, address) {
+                    // Python wakes the rest of the count and adds ours.
+                    return token.forward_with(woken + 1)
+                }
+                token.reply_and_receive(woken, &[])
+            }
+            REQUEUE | CMP_REQUEUE => {
+                // Python moves its own waiters and wakes ours by notice.
+                if self.recorded(req.group, address) { self.record(req.group, target); }
+                token.forward_and_receive()
+            }
+            _ => {
+                if command == WAIT_BITSET { self.record(req.group, address); }
+                token.forward_and_receive()
+            }
+        }
+    }
+
+    fn wait(&mut self, req: Request, expected: u32, timeout: usize, bitset: u32) -> Message {
+        let (token, group, address) = (req.token, req.group, req.args[0]);
+        if address % 4 != 0 || bitset == 0 { return token.reply_and_receive(EINVAL, &[]) }
+        let hz: usize;
+        unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nostack)); }
+        let mut ticks = None;
+        if timeout != 0 {
+            let mut bytes = [0; 16];
+            if !token.read(timeout, &mut bytes) { return self.forward(req) }
+            let seconds = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+            let nanos = i64::from_le_bytes(bytes[8..].try_into().unwrap());
+            if seconds < 0 || !(0..SECOND as i64).contains(&nanos) {
+                return token.reply_and_receive(EINVAL, &[])
+            }
+            let total = seconds as u128 * hz as u128 + (nanos as usize * hz).div_ceil(SECOND) as u128;
+            ticks = Some(total);
+        }
+        let mut word = [0; 4];
+        // The mapping owner can populate a missing page or return EFAULT.
+        if !token.read(address, &mut word) { return self.forward(req) }
+        if u32::from_le_bytes(word) != expected { return token.reply_and_receive(EAGAIN, &[]) }
+        let deadline = match ticks {
+            None => 0,
+            Some(0) => return token.reply_and_receive(ETIMEDOUT, &[]),
+            Some(t) => match usize::try_from(t).ok().and_then(|t| now().checked_add(t)) {
+                Some(deadline) => deadline,
+                None => return self.forward(req),
+            },
+        };
+        if self.len == WAITERS { return self.forward(req) }
+        self.waiters[self.len] = Waiter { token, group, address, bitset };
+        self.len += 1;
+        // Nothing else runs in the server between the read and here, so
+        // any wake for this word that reaches it later finds this waiter.
+        let mask = if deadline == 0 { CHECK } else { TIMER | CHECK };
+        token.wait_and_receive(mask, deadline)
+    }
+
+    fn forward(&mut self, req: Request) -> Message {
+        self.record(req.group, req.args[0]);
+        req.token.forward_and_receive()
+    }
+
+    // Wakes up to count waiters on the word, oldest first. A waiter whose
+    // caller has gone is dropped without counting.
+    pub fn wake(&mut self, group: usize, address: usize, count: usize, bitset: u32) -> usize {
+        let mut woken = 0;
+        let mut kept = 0;
+        for i in 0..self.len {
+            let w = self.waiters[i];
+            if woken < count && w.group == group && w.address == address && w.bitset & bitset != 0 {
+                if w.token.reply(0, &[]) { woken += 1; }
+                continue;
+            }
+            self.waiters[kept] = w;
+            kept += 1;
+        }
+        self.len = kept;
+        woken
+    }
+
+    // A notice from Python: wake up to count waiters with these bits.
+    pub fn notice(&mut self, [group, address, count, bitset]: [usize; 4]) {
+        self.wake(group, address, count, bitset as u32);
+    }
+
+    // Lost notices: every waiter might have been meant, and futex callers
+    // must tolerate spurious wakes.
+    pub fn wake_all(&mut self) {
+        for w in &self.waiters[..self.len] { w.token.reply(0, &[]); }
+        self.len = 0;
+    }
+
+    pub fn revoke(&mut self) {
+        let mut kept = 0;
+        for i in 0..self.len {
+            if self.waiters[i].token.live() {
+                self.waiters[kept] = self.waiters[i];
+                kept += 1;
+            }
+        }
+        self.len = kept;
+    }
+
+    fn remove(&mut self, token: Token) {
+        if let Some(i) = self.waiters[..self.len].iter().position(|w| w.token == token) {
+            self.waiters.copy_within(i + 1..self.len, i);
+            self.len -= 1;
+        }
+    }
+
+    fn record(&mut self, group: usize, address: usize) {
+        if self.recorded(group, address) { return }
+        if self.forwarded_len == FORWARDED {
+            self.forwarded_all = true;
+            return;
+        }
+        self.forwarded[self.forwarded_len] = (group, address);
+        self.forwarded_len += 1;
+    }
+
+    fn recorded(&self, group: usize, address: usize) -> bool {
+        self.forwarded_all || self.forwarded[..self.forwarded_len].contains(&(group, address))
+    }
+}

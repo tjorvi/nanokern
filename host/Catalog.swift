@@ -2,6 +2,9 @@ import Foundation
 
 let pageSize = 16 * 1024
 let nativeBase: UInt64 = 0x2000_0000
+// The private EL0 server's zero-initialized data (supervisor/server.ld).
+let serverStateBase: UInt64 = 0x2001_0000
+let serverStatePages = 8
 let nativeCapacity = 32 * 1024
 
 // One page-aligned run of a native app. Flags use the ELF PF_X (1), PF_W (2),

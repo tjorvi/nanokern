@@ -116,6 +116,9 @@ diff -u "$tmp/expected" "$tmp/threads-out"
 # getpid and nanosleep complete in EL0 while gettid still passes through to Python.
 grep -q ' gettid\[178\]' "$tmp/threads-trace"
 if grep -E ' (getpid\[172\]|nanosleep\[101\])' "$tmp/threads-trace"; then exit 1; fi
+# So do private futex waits and wakes (ops 128, 129, 137 and 138), which
+# musl's mutexes and condition variables use.
+if grep -E ' futex\[98\]\([0-9]+,(128|129|137|138),' "$tmp/threads-trace"; then exit 1; fi
 
 # File syscalls in a NANO_ROOT tree, with arguments and piped stdin. The
 # symlinks must resolve inside the root.
@@ -145,7 +148,7 @@ NANO_ROOT="$tmp/proot" perl -e 'alarm 30; exec @ARGV or die $!' \
 printf '%s\n' 'process checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/procs-out"
 
-# Signal delivery: handlers, faults, EINTR and restarts, and signals that
+# Signal delivery: handlers, faults, EINTR and restarts, futex waits, and signals that
 # end other processes.
 BUILD_DIR="$tmp" ./examples/build-linux linux-delivery
 perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-delivery" \

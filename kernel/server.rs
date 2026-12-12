@@ -12,12 +12,20 @@ pub static SERVER: Personality = Personality {
     supervised: None,
 };
 
+// One-way notices from a supervisor wait here until the server receives.
+// They carry no token. A full ring drops the rest and reports the loss.
+const NOTICES: usize = 32;
+
 pub struct Endpoint {
     base: usize,
     serial: usize,
     receiving: bool,
     queued: usize,
     revoked: bool,
+    notices: [[usize; 4]; NOTICES],
+    first_notice: usize,
+    pending_notices: usize,
+    lost: bool,
     // Immediate replies need no process search. Both completion and
     // cancellation invalidate this hint before the page can be recycled.
     recent: Option<(usize, usize)>,
@@ -25,7 +33,31 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub const fn new() -> Self {
-        Self { base: 0, serial: 0, receiving: false, queued: 0, revoked: false, recent: None }
+        Self { base: 0, serial: 0, receiving: false, queued: 0, revoked: false,
+               notices: [[0; 4]; NOTICES], first_notice: 0, pending_notices: 0, lost: false, recent: None }
+    }
+
+    // Token zero with a kind in x1: a revocation, a notice or a loss.
+    fn deliver_tokenless(&mut self, kind: usize, words: [usize; 4]) {
+        let regs = unsafe { &mut (*process(self.base)).frame.regs };
+        regs[0] = 0;
+        regs[1] = kind;
+        regs[5..9].copy_from_slice(&words);
+        self.receiving = false;
+    }
+
+    fn deliver_notice(&mut self) -> bool {
+        if core::mem::take(&mut self.lost) {
+            self.deliver_tokenless(ipc::LOST, [0; 4]);
+        } else if self.pending_notices != 0 {
+            let words = self.notices[self.first_notice];
+            self.first_notice = (self.first_notice + 1) % NOTICES;
+            self.pending_notices -= 1;
+            self.deliver_tokenless(ipc::NOTICE, words);
+        } else {
+            return false;
+        }
+        true
     }
 
     fn deliver(&mut self, caller: usize) {
@@ -65,13 +97,16 @@ impl Endpoint {
         p.hooks[DELIVERED] = 0;
     }
 
-    // Park at the instruction after receive. Only a contended mailbox
-    // needs to find the oldest undelivered request.
+    // Park at the instruction after receive. Revocations come first, then
+    // notices. Only a contended mailbox needs to find the oldest
+    // undelivered request.
     fn receive(&mut self, frame: &Frame, processes: Processes) {
         unsafe { (*process(self.base)).frame = *frame; }
         if core::mem::take(&mut self.revoked) {
-            unsafe { (*process(self.base)).frame.regs[0] = 0; }
-        } else if self.queued != 0 {
+            return self.deliver_tokenless(ipc::REVOKED, [0; 4]);
+        }
+        if self.deliver_notice() { return }
+        if self.queued != 0 {
             let caller = processes.filter(|&base| {
                 let p = unsafe { &*process(base) };
                 p.hooks[TICKET] != 0 && (p.hooks[DELIVERED] == 0 || p.hooks[EVENT] != 0)
@@ -97,6 +132,26 @@ fn wake(scheduler: &mut Scheduler, caller: usize, event: usize, deadline: usize)
         scheduler.enqueue(dest);
     } else {
         server.queued += 1;
+    }
+}
+
+impl Scheduler {
+    // A notice for a server that has not started yet concerns nothing it
+    // holds, so it is dropped.
+    pub fn post_notice(&mut self, words: [usize; 4]) {
+        let server = &mut self.server;
+        if server.base == 0 { return }
+        if server.pending_notices == NOTICES {
+            server.lost = true;
+        } else {
+            server.notices[(server.first_notice + server.pending_notices) % NOTICES] = words;
+            server.pending_notices += 1;
+        }
+        if server.receiving {
+            server.deliver_notice();
+            let dest = server.base;
+            self.enqueue(dest);
+        }
     }
 }
 
@@ -140,9 +195,8 @@ impl Handler for Forward {
         if server.receiving {
             // Token zero asks the server to discard revoked work. Multiple
             // cancellations can share a single notification.
+            server.deliver_tokenless(ipc::REVOKED, [0; 4]);
             let dest = server.base;
-            unsafe { (*process(dest)).frame.regs[0] = 0; }
-            server.receiving = false;
             scheduler.enqueue(dest);
         } else {
             server.revoked = true;

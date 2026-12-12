@@ -35,6 +35,9 @@ const EXEC: usize = 6;
 const KILL: usize = 8;
 // Opaque context supplied by the host to a group's EL0 handler.
 const CONTEXT: usize = 10;
+// Posts a one-way notice to the private EL0 server: the caller's group, then
+// the VA word, the pages word and the flags.
+const NOTIFY: usize = 11;
 // Request ID of a reply that only asks to check the thread in its result.
 const NUDGE: usize = usize::MAX;
 // Release status for a forked child that never ran.
@@ -108,6 +111,10 @@ impl Scheduler {
                     for member in self.members(va) {
                         unsafe { (*process(member)).hooks[calls::CONTEXT] = pages; }
                     }
+                }
+                NOTIFY => {
+                    let group = unsafe { (*process(caller)).group };
+                    self.post_notice([group, va, pages, flags as usize]);
                 }
                 KILL => return Some(Err(FAULT + (va & 127))),
                 _ => return None,

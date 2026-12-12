@@ -16,7 +16,7 @@ let sharedMemoryBase: UInt64 = 0x2_8000_0000
 // Kill ends the thread group with a signal status in the address word.
 // Share maps the service's own pages, starting at a given physical address.
 enum MemoryOp: UInt32 {
-    case unmap = 1, map = 2, protect = 3, spawn = 4, fork = 5, exec = 6, load = 7, kill = 8, share = 9, context = 10
+    case unmap = 1, map = 2, protect = 3, spawn = 4, fork = 5, exec = 6, load = 7, kill = 8, share = 9, context = 10, notify = 11
 }
 
 // One operation in a service reply. A load carries the byte offset into its
@@ -174,7 +174,7 @@ final class HostMemory {
             case .unmap:
                 drop(pid, first, op.pages)
                 result.append(KernelOp(kind: op.kind, flags: 0, address: op.address, pages: op.pages, physical: 0))
-            case .protect, .spawn, .fork, .kill, .context:
+            case .protect, .spawn, .fork, .kill, .context, .notify:
                 // Spawn and fork carry the new thread's stack and thread pointer.
                 result.append(KernelOp(kind: op.kind, flags: op.flags, address: op.address, pages: op.pages, physical: 0))
             case .share:

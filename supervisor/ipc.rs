@@ -6,3 +6,7 @@ pub const WRITE: usize = 3;
 pub const REPLY: usize = 4;
 pub const LIVE: usize = 5;
 pub const WAIT_RECEIVE: usize = 6;
+// With token zero, x1 says what a receive returned instead of a request.
+pub const REVOKED: usize = 0; // Recheck retained tokens.
+pub const NOTICE: usize = 1;  // A supervisor's notice in x5-x8.
+pub const LOST: usize = 2;    // Notices overflowed and some were dropped.

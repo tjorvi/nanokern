@@ -1,8 +1,11 @@
 // Signal delivery under musl: handlers and their frames, masks, alternate
 // stacks, faults, EINTR and restarts, sigsuspend, SIGCHLD, SIGPIPE, and
-// signals that end other processes, running or blocked.
+// signals that end other processes, running or blocked, and futex waits:
+// interrupted, restarted, timed out, and woken across the EL0 server and
+// the host service.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -258,6 +261,76 @@ static void *napper(void *unused) {
     return (void *)(intptr_t)(result == -1 && errno == EINTR && handler_tid == gettid());
 }
 
+static volatile int word;
+static int waiter_op, waiter_bits;
+
+static long futex(volatile int *address, int op, int value, const struct timespec *timeout, int bits) {
+    return syscall(SYS_futex, address, op, value, timeout, 0, bits);
+}
+
+static void *futex_waiter(void *unused) {
+    (void)unused;
+    long result = futex(&word, waiter_op, 0, 0, waiter_bits);
+    return (void *)(intptr_t)(result == 0 || errno == EAGAIN);
+}
+
+// Starts a thread waiting on word with op, then gives it time to block.
+static pthread_t start_waiter(int op, int bits) {
+    pthread_t thread;
+    word = 0;
+    waiter_op = op;
+    waiter_bits = bits;
+    pthread_create(&thread, 0, futex_waiter, 0);
+    struct timespec pause = { 0, 50000000 };
+    nanosleep(&pause, 0);
+    return thread;
+}
+
+static int joined(pthread_t thread) {
+    void *ok;
+    pthread_join(thread, &ok);
+    return ok != 0;
+}
+
+static int futexes(void) {
+    // A handler without SA_RESTART ends a wait with EINTR...
+    handle(SIGUSR1, 0);
+    hits = 0;
+    word = 0;
+    pid_t pid = later(SIGUSR1, 50);
+    if (futex(&word, FUTEX_WAIT_PRIVATE, 0, 0, 0) != -1 || errno != EINTR || hits != 1) return 70;
+    status_of(pid);
+    // ...timeouts end it, and a changed word or no bits refuse it.
+    struct timespec brief = { 0, 20000000 }, none = { 0, 0 };
+    if (futex(&word, FUTEX_WAIT_PRIVATE, 0, &brief, 0) != -1 || errno != ETIMEDOUT) return 71;
+    if (futex(&word, FUTEX_WAIT_PRIVATE, 0, &none, 0) != -1 || errno != ETIMEDOUT) return 72;
+    if (futex(&word, FUTEX_WAIT_PRIVATE, 1, 0, 0) != -1 || errno != EAGAIN) return 73;
+    if (futex(&word, FUTEX_WAIT_BITSET_PRIVATE, 0, 0, 0) != -1 || errno != EINVAL) return 74;
+    // With SA_RESTART the wait restarts after the handler and a wake ends it.
+    handle(SIGUSR1, SA_RESTART);
+    pthread_t thread = start_waiter(FUTEX_WAIT_PRIVATE, 0);
+    pthread_kill(thread, SIGUSR1);
+    struct timespec pause = { 0, 50000000 };
+    nanosleep(&pause, 0);
+    word = 1;
+    if (futex(&word, FUTEX_WAKE_PRIVATE, 1, 0, 0) != 1 || !joined(thread) || hits != 2) return 75;
+    // A wake only reaches waiters with a common bit.
+    thread = start_waiter(FUTEX_WAIT_BITSET_PRIVATE, 1);
+    if (futex(&word, FUTEX_WAKE_BITSET_PRIVATE, 1, 0, 2) != 0) return 76;
+    word = 1;
+    if (futex(&word, FUTEX_WAKE_BITSET_PRIVATE, 1, 0, 1) != 1 || !joined(thread)) return 77;
+    // A shared wake finds a private waiter, and a private wake a shared one.
+    thread = start_waiter(FUTEX_WAIT_PRIVATE, 0);
+    word = 1;
+    futex(&word, FUTEX_WAKE, 1, 0, 0);
+    if (!joined(thread)) return 78;
+    thread = start_waiter(FUTEX_WAIT, 0);
+    word = 1;
+    if (futex(&word, FUTEX_WAKE_PRIVATE, 1, 0, 0) != 1 || !joined(thread)) return 79;
+    signal(SIGUSR1, SIG_DFL);
+    return 0;
+}
+
 static volatile sig_atomic_t stop_spinning;
 static void on_stop(int sig) { stop_spinning = sig; }
 
@@ -364,6 +437,7 @@ int main(void) {
     if (!status && !bare_handler_returns()) status = 60;
     if (!status) status = faults();
     if (!status) status = interruptions();
+    if (!status) status = futexes();
     if (!status) status = other_processes();
     if (status) {
         printf("delivery check %d failed\n", status);

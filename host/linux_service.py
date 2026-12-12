@@ -93,6 +93,10 @@ KILL = 8
 # The EL0 identity handler receives the PID visible in the group's namespace.
 # With no binding it passes the call on, including for seccomp evaluation.
 CONTEXT = 10
+# A one-way notice to the EL0 server for the replying group: wake up to the
+# page count of its private futex waiters at the address, with the flags as
+# the bitset. See ARCHITECTURE.md, "Threads and futex".
+NOTIFY = 11
 
 PAGE = 16384
 STACK_TOP = 1 << 47
@@ -875,6 +879,11 @@ class Futexes:
     and change happens under one lock, so a wake that follows the store
     which changed the futex word cannot miss a waiter that saw the old value.
     Private and shared futexes behave alike: the key follows the memory.
+
+    The EL0 server holds private waits of the groups it is bound to. A wake
+    here on a private key therefore also notifies the server, on the reply
+    of the call that woke, for whatever count is left. The server sends
+    its own wakes here when it has sent waits here for the same word.
     """
 
     def __init__(self):
@@ -928,12 +937,15 @@ class Futexes:
             self.waiters.pop(key, None)
         return taken
 
-    def wake(self, call, address, count, bitset=BITSET_ANY):
+    def wake(self, call, address, count, bitset=BITSET_ANY, notify=True):
         key = self.key(call.tgid, call.root, address)
         with self.lock:
             taken = self._take(key, count, bitset)
-        for call, *_ in taken:
-            call.reply(0)
+        left = max(count, 0) - len(taken)
+        if notify and key[0] is not None and left > 0:
+            call.notices.append((NOTIFY, bitset, address, left))
+        for waiter, *_ in taken:
+            waiter.reply(0)
         return len(taken)
 
     def requeue(self, call, address, count, moved, target, expected):
@@ -952,6 +964,10 @@ class Futexes:
                 waiter[2] = destination
             if shifted:
                 self.waiters.setdefault(destination, []).extend(shifted)
+        if key[0] is not None:
+            # Waiters in EL0 cannot move here: wake them all instead, which
+            # they see as spurious wakes.
+            call.notices.append((NOTIFY, BITSET_ANY, address, 1 << 63))
         for waiter, *_ in taken:
             waiter.reply(0)
         return len(taken) + len(shifted)
@@ -971,6 +987,15 @@ class Futexes:
         # unspecified.
         op, value, value3 = op & 0xFFFFFFFF, value & 0xFFFFFFFF, value3 & 0xFFFFFFFF
         command = op & ~(FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME)
+        if call.continuation and command in (FUTEX_WAIT, FUTEX_WAIT_BITSET):
+            # A wait in EL0 that a check ended. A deliverable signal ends
+            # it as Linux would, and anything else is a spurious wake.
+            with records_lock:
+                thread = threads.get(call.tid)
+                interrupted = thread is not None and deliverable(thread)
+            if not interrupted:
+                return 0
+            return -ERESTARTNOHAND if timeout else -ERESTARTSYS
         if command in (FUTEX_WAIT, FUTEX_WAIT_BITSET):
             deadline = None
             if timeout:
@@ -987,6 +1012,10 @@ class Futexes:
             bitset = BITSET_ANY if command == FUTEX_WAKE else value3
             if bitset == 0:
                 return -EINVAL
+            if call.continuation:
+                # EL0 woke this many of its own waiters first.
+                prior = call.continuation - 1
+                return prior + self.wake(call, address, value - prior, bitset, notify=False)
             return self.wake(call, address, value, bitset)
         if command in (FUTEX_REQUEUE, FUTEX_CMP_REQUEUE):
             # The timeout argument carries the requeue count here.
@@ -3714,6 +3743,7 @@ class Call:
         self.continuation = continuation
         self.done = False
         self.actions = []
+        self.notices = []  # NOTIFY operations to send with the reply.
 
     @staticmethod
     def send(packet):
@@ -3727,6 +3757,7 @@ class Call:
                 return
             self.done = True
         result, ops = on_return(self, result, ops)
+        ops = [*ops, *self.notices]
         run(self.actions)
         trace_env = os.environ.get("NANO_TRACE")
         if trace and ((not linux_tty.console and trace_env != "0") or (trace_env and trace_env != "0")):

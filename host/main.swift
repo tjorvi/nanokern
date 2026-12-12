@@ -164,7 +164,9 @@ if !linuxApps.isEmpty {
     guard !server.isEmpty && server.count <= pageSize else { fail("invalid Linux supervisor") }
     let code = Region(address: nativeBase, pages: 1, flags: 5, bytes: server)
     let replies = Region(address: nativeBase + UInt64(pageSize), pages: 1, flags: 6, bytes: Data())
-    appendImage(Data(), App(linux: false, regions: [code, replies]), kind: 2)
+    // Zeroed state the server keeps between requests, such as futex waiters.
+    let state = Region(address: serverStateBase, pages: serverStatePages, flags: 6, bytes: Data())
+    appendImage(Data(), App(linux: false, regions: [code, replies, state]), kind: 2)
 }
 
 func appendImage(_ name: Data, _ app: App, kind: UInt32) {
