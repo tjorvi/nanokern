@@ -581,10 +581,61 @@ static void overlay(void) {
     puts("guest overlay passed");
 }
 
+// Writeback. Ends with the VM gone, as after a power cut, so only what
+// fsync, fdatasync, O_DSYNC, sync and the periodic commit made durable is
+// left for recovered().
+static void put(const char *path, int flags, char fill, size_t n, int (*sync)(int)) {
+    int f=open(path,O_WRONLY|O_CREAT|O_TRUNC|flags,0644);
+    memset(copy,fill,n);
+    check(f>=0 && write(f,copy,n)==(ssize_t)n);
+    if (sync) check(!sync(f));
+    check(!close(f));
+}
+static void same(const char *path, char fill, size_t n) {
+    int f=open(path,O_RDONLY);
+    struct stat st;
+    check(f>=0 && !fstat(f,&st) && st.st_size==(off_t)n && read(f,data,n)==(ssize_t)n && !close(f));
+    for (size_t i=0;i<n;i++) check(data[i]==(unsigned char)fill);
+}
+static void crash(void) {
+    check(!mkdir("/data/c",0755));
+    put("/data/c/fsync",0,'f',20000,fsync);
+    put("/data/c/fdatasync",0,'d',20000,fdatasync);
+    put("/data/c/dsync",O_DSYNC,'s',20000,NULL);
+    put("/data/c/old",0,'A',40000,NULL);
+    sync();
+    put("/data/c/timed",0,'t',100,NULL);
+    struct timespec wait={6,0};
+    check(!nanosleep(&wait,NULL));
+    struct stat st;
+    check(!stat("/data",&st));  // The VFS commits between requests.
+    // The new file must not take the old one's pages before the unlink
+    // is durable: after the crash the old file is back intact.
+    check(!unlink("/data/c/old"));
+    put("/data/c/new",0,'B',40000,NULL);
+    put("/data/c/lost",0,'l',100,NULL);
+    puts("crash prepared");
+    // PID 1 ignores SIGKILL, but a fault ends it.
+    *(volatile int *)8 = 0;
+}
+static void recovered(void) {
+    same("/data/c/fsync",'f',20000);
+    same("/data/c/fdatasync",'d',20000);
+    same("/data/c/dsync",'s',20000);
+    same("/data/c/timed",'t',100);
+    // The unlink and the files after it were in the transaction the kill lost.
+    same("/data/c/old",'A',40000);
+    check(access("/data/c/new",F_OK)<0 && errno==ENOENT);
+    check(access("/data/c/lost",F_OK)<0 && errno==ENOENT);
+    puts("crash recovery passed");
+}
+
 int main(int argc, char **argv) {
     for (size_t i=0;i<sizeof data;i++) data[i]=(i%251)+1;
     const char *mode = argc > 1 ? argv[1] : "io";
     if (!strcmp(mode, "child")) return 42;
+    if (!strcmp(mode, "crash")) { setvbuf(stdout, NULL, _IONBF, 0); crash(); return 1; }
+    if (!strcmp(mode, "recovered")) { recovered(); return 0; }
     if (!strcmp(mode,"layers")) { mixed_overlay(); return 0; }
     if (!strcmp(mode,"host")) { host_io(); return 0; }
     if (!strcmp(mode,"overlay")) { overlay(); return 0; }

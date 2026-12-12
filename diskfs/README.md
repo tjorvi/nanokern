@@ -67,7 +67,14 @@ mapped pages. It serializes requests per volume. A request carries six
 little-endian signed 64-bit words (operation, inode or handle, three
 arguments and a timestamp in ns). A reply carries a result or negative
 errno. Names, metadata and data use a separate 128 KiB transfer window.
-Operations larger than one window use multiple requests. The worker
+Operations larger than one window use multiple requests. Changes join a
+running transaction that commits after 5 s, after 4,096 operations, or on
+a sync request, whose first argument says how much it covers: 0 commits
+and checkpoints the WAL, 1 commits, and 2 makes one inode's data durable
+(fdatasync). A commit flushes data before it commits metadata, and pages
+freed in the running transaction are not reused until it commits. Python
+sends 0 for fsync and when PID 1 ends. The guest VFS uses the same worker
+code with the policy described in the Guest VFS section of SPEC.md. The worker
 supports 1,024 simultaneous regular file descriptions, including mapping
 pins. Special nodes, Unix socket paths, fallocate and hole punching remain
 unsupported. Capacity exhaustion can surface as an I/O error.
@@ -121,8 +128,9 @@ A reply starts with a status byte (zero for success).
 | 4 sync | None | Status |
 
 An empty message closes the worker. The client supplies timestamps. The worker
-updates size, timestamps and extent allocation in a transaction. It zeroes new
-and recycled pages and flushes data before committing metadata. In-place
+updates size, timestamps and extent allocation in a transaction and commits
+each probe write durably. It zeroes new and recycled pages and flushes data
+before committing metadata. In-place
 overwrites have no data journal. The native probe uses a smaller protocol
 than the Linux mount.
 

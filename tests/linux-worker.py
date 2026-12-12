@@ -74,3 +74,25 @@ with tempfile.TemporaryDirectory() as tmp:
             assert {"fs.mkdir", "fs.open", "fs.write", "fs.read", "fs.stat", "fs.rename", "fs.remove", "fs.close"} <= set(calls), calls
             assert all(c.startswith("fs.") for c in host), host
         print(expected)
+    # A clean exit of the initial process folds the WAL into the database.
+    assert int.from_bytes(image.read_bytes()[16:24], "little") == 0
+
+# Writeback: kill the VM after a mix of synced and unsynced changes, then
+# recover the volume in the VFS.
+with tempfile.TemporaryDirectory() as tmp:
+    image, bin_dir = Path(tmp) / "volume", Path(tmp) / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "guest-io").write_bytes(Path("build/guest-io").read_bytes())
+    (bin_dir / "guest-io").chmod(0o755)
+    disk.DiskFS(image).close()
+    os.truncate(image, 64 << 20)
+    for mode, status, expected in (("crash", 128 + 11, "crash prepared"), ("recovered", 0, "crash recovery passed")):
+        result = subprocess.run(
+            ["build/nano", "--mount", f"{bin_dir}:/t:ro", "--guest-disk", f"{image}:/data:rw",
+             "build/kernel.bin", "/t/guest-io", "--", mode],
+            env=dict(os.environ, NANO_TRACE="0"), capture_output=True, timeout=30)
+        assert (result.returncode, result.stdout) == (status, f"{expected}\n".encode()), (result, result.stderr[-2000:])
+        print(expected)
+    fs = disk.DiskFS(image, read_only=True)
+    assert fs._conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    fs.close()

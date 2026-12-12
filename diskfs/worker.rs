@@ -32,8 +32,10 @@ unsafe extern "C" {
     fn unmount_db() -> i32;
     fn begin_write() -> i32;
     fn abort_write();
+    fn end_write() -> i32;
+    fn commit_changes() -> i32;
     fn allocate_page(ino: i64, index: i64) -> i64;
-    fn commit_write(ino: i64, end: i64, now: i64) -> i32;
+    fn extend_file(ino: i64, end: i64, now: i64) -> i32;
     fn sync_db_image() -> i32;
     fn lookup(parent: i64, name: *const u8, len: i32) -> i64;
     fn file_size(ino: i64) -> i64;
@@ -46,6 +48,8 @@ static mut DEVICE: Option<block::Disk> = None;
 
 const RAM_PAGES: i64 = (256 << 20) / PAGE as i64;
 static mut RAM_LIMIT: u64 = 0;
+// Whether the device has writes that no flush has covered yet.
+static mut UNFLUSHED: bool = false;
 
 fn ram(offset: u64, len: usize) -> Option<*mut u8> {
     (offset.checked_add(len as u64)? <= unsafe { RAM_LIMIT })
@@ -76,6 +80,7 @@ fn write_at(offset: u64, data: &[u8]) -> Option<()> {
         unsafe { ram(offset, data.len())?.copy_from_nonoverlapping(data.as_ptr(), data.len()) }
         return Some(())
     }
+    unsafe { UNFLUSHED = true; }
     unsafe { (*(&raw mut DEVICE)).as_mut()? }.write(offset, data)
 }
 
@@ -87,8 +92,10 @@ unsafe extern "C" fn storage_write(offset: u64, src: *const u8, n: i32) -> i32 {
 
 #[unsafe(no_mangle)]
 extern "C" fn storage_flush() -> i32 {
-    if unsafe { RAM_LIMIT } != 0 { return 1 }
-    unsafe { (*(&raw mut DEVICE)).as_mut() }.and_then(|disk| disk.flush()).is_some() as i32
+    if unsafe { RAM_LIMIT != 0 || !UNFLUSHED } { return 1 }
+    let done = unsafe { (*(&raw mut DEVICE)).as_mut() }.and_then(|disk| disk.flush()).is_some();
+    if done { unsafe { UNFLUSHED = false; } }
+    done as i32
 }
 
 const PAGE: u64 = 16384;
@@ -116,9 +123,13 @@ fn read_file(ino: i64, mut offset: u64, out: &mut [u8]) -> Option<usize> {
     Some(len)
 }
 
-fn write_file(ino: i64, mut offset: u64, now: i64, mut data: &[u8]) -> Option<()> {
+// Write within the caller's transaction. Returns whether the file's size
+// or allocation changed, which fdatasync must make durable.
+fn write_file(ino: i64, mut offset: u64, now: i64, mut data: &[u8]) -> Option<bool> {
     let end = i64::try_from(offset.checked_add(data.len() as u64)?).ok()?;
-    if unsafe { file_size(ino) } < 0 || now < 0 || data.is_empty() { return None }
+    let size = unsafe { file_size(ino) };
+    if size < 0 || now < 0 || data.is_empty() { return None }
+    let mut allocated = false;
     while !data.is_empty() {
         let index = (offset / PAGE) as i64;
         let within = (offset % PAGE) as usize;
@@ -127,6 +138,7 @@ fn write_file(ino: i64, mut offset: u64, now: i64, mut data: &[u8]) -> Option<()
         let page = unsafe { dev_page(ino, index) };
         if page == -1 {
             let fresh = u64::try_from(unsafe { allocate_page(ino, index) }).ok()?;
+            allocated = true;
             // Recycled pages may contain data from the previous inode.
             let mut zeroed = [0; PAGE as usize];
             zeroed[within..within + count].copy_from_slice(chunk);
@@ -139,8 +151,8 @@ fn write_file(ino: i64, mut offset: u64, now: i64, mut data: &[u8]) -> Option<()
         offset += count as u64;
         data = tail;
     }
-    // Order new data before publishing its extent in the WAL.
-    (storage_flush() != 0 && unsafe { commit_write(ino, end, now) } != 0).then_some(())
+    // The commit flushes this data before it publishes the extents.
+    (unsafe { extend_file(ino, end, now) } != 0).then_some(allocated || end > size)
 }
 
 // Single-client probe protocol. Lookup takes a parent and a single name.
@@ -158,8 +170,11 @@ fn handle(req: &[u8], out: &mut [u8]) -> Option<usize> {
         3 => {
             let offset = u64::from_le_bytes(req.get(9..17)?.try_into().ok()?);
             let now = i64::from_le_bytes(req.get(17..25)?.try_into().ok()?);
+            // Each probe write is durable: data, then its metadata.
             if unsafe { begin_write() } == 0 { return None }
-            let result = write_file(ino, offset, now, &req[25..]);
+            let result = write_file(ino, offset, now, &req[25..]).filter(|_| unsafe {
+                end_write() != 0 && storage_flush() != 0 && commit_changes() != 0
+            });
             if result.is_none() { unsafe { abort_write(); } }
             result.map(|_| 0)
         }

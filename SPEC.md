@@ -203,10 +203,28 @@ Reads and writes of guest files copy through the kernel's transfer calls.
 A mapping or exec of a guest file fills the VFS page cache from the file.
 Python maps those pages for MAP_SHARED, so descriptor reads and writes see
 the mapping and the reverse, and copies them for MAP_PRIVATE and exec. The
-VFS writes cached pages back on fsync, msync, sync, exit and the last
-release. Record locks, OFD locks and flock on guest files live in the VFS.
+VFS writes cached pages back on fsync, fdatasync, msync, sync, syncfs,
+exit and the last release. Record locks, OFD locks and flock on guest files live in the VFS.
 A blocking wait keeps the caller's token. A check ends it, and Python
 answers a restart. Poll and select treat guest files as always ready.
+
+A guest disk has writeback semantics like a journaling Linux filesystem.
+File data reaches the image when written, unflushed. Metadata changes join
+one running SQLite transaction, one savepoint per operation, so a failed
+operation rolls back alone. The transaction commits when it is 5 s old or
+holds 4,096 operations, checked between requests because the VFS has no
+timer, and when a caller needs durability: sync (81), syncfs (267), fsync
+(82), msync (227) with MS_SYNC, a write through an O_SYNC description and
+the initial process's exit, which also folds the WAL into the database. A
+commit flushes the device, then commits with SQLite's WAL sync, so it costs
+two device flushes and never publishes an extent before its data. fdatasync
+(83) and writes through an O_DSYNC description commit only if the running
+transaction created the file or changed its size or allocation. Otherwise
+they flush the device. Pages freed by the running transaction stay unused
+until it commits, so after a crash no file holds another's newer data. A VM
+that stops any other way, including a fault in the initial process, loses
+at most the running transaction; the next writable mount replays the WAL.
+After a failed commit the volume's writes and syncs return -EIO.
 
 inotify instances are VFS descriptors. Watches on guest files name an inode
 and their events come from the VFS; Python keeps watches on host paths and

@@ -94,7 +94,8 @@ int mount_tmp(void) {
         " UPDATE inodes SET volume=(SELECT volume FROM inodes WHERE ino=new.parent)"
         " WHERE ino=new.ino AND volume IS NULL; END;"
         "CREATE TABLE extents(ino,file_page,dev_page,PRIMARY KEY(ino,file_page)) WITHOUT ROWID;"
-        "CREATE TABLE free_pages(dev_page INTEGER PRIMARY KEY);";
+        "CREATE TABLE free_pages(dev_page INTEGER PRIMARY KEY);"
+        "CREATE TABLE freeing(dev_page INTEGER PRIMARY KEY);";
     if (!sqlite3_exec(db, schema, NULL, NULL, NULL) && prepare_mount(1)) return 1;
 fail:
     sqlite3_finalize(child);
@@ -114,7 +115,11 @@ int mount_db(int rw) {
     if (!init_db() ||
         sqlite3_open_v2("volume", &db, rw ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY, NULL)) return 0;
     if (rw && sqlite3_exec(db, "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;"
-                                "PRAGMA synchronous=FULL", NULL, NULL, NULL)) return 0;
+                                "PRAGMA synchronous=FULL;"
+                                // Pages freed by the running transaction wait here
+                                // until it commits. See commit_changes.
+                                "CREATE TEMP TABLE freeing(dev_page INTEGER PRIMARY KEY)",
+                                NULL, NULL, NULL)) return 0;
     sqlite3_stmt *check = NULL;
     if (sqlite3_prepare_v2(db, "SELECT count(*) FROM meta WHERE (key='version' AND value=1)"
                                " OR (key='page_size' AND value=16384)", -1, &check, NULL) ||
@@ -157,8 +162,18 @@ static int exec_sql(const char *sql) {
     return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
 }
 
-int begin_write(void) { return writable && exec_sql("BEGIN IMMEDIATE"); }
-void abort_write(void) { exec_sql("ROLLBACK"); }
+// A writable volume keeps one running transaction. Each operation is a
+// savepoint in it, so a failed operation rolls back alone. The caller
+// decides when the running transaction commits.
+int begin_write(void) {
+    return writable && (!sqlite3_get_autocommit(db) || exec_sql("BEGIN IMMEDIATE"))
+        && exec_sql("SAVEPOINT op");
+}
+void abort_write(void) { exec_sql("ROLLBACK TO op") && exec_sql("RELEASE op"); }
+int end_write(void) { return exec_sql("RELEASE op"); }
+int in_transaction(void) { return !sqlite3_get_autocommit(db); }
+// Only the persistent volume batches. An ephemeral one commits each operation.
+int batching(void) { return writable && !ephemeral; }
 
 // Reserve the lowest recycled page or extend the high water mark. All
 // allocator changes and the inode update commit in the same transaction.
@@ -181,18 +196,21 @@ int64_t allocate_page(int64_t ino, int64_t index) {
     return ok ? page : -1;
 }
 
-int commit_write(int64_t ino, int64_t end, int64_t now) {
+int extend_file(int64_t ino, int64_t end, int64_t now) {
     sqlite3_stmt *s = NULL;
     const char *sql = "UPDATE inodes SET size=max(size,?2),mtime_ns=?3,ctime_ns=?3 WHERE ino=?1";
     if (sqlite3_prepare_v2(db, sql, -1, &s, NULL)) return 0;
     int ok = !sqlite3_bind_int64(s, 1, ino) && !sqlite3_bind_int64(s, 2, end)
           && !sqlite3_bind_int64(s, 3, now) && sqlite3_step(s) == SQLITE_DONE && sqlite3_changes(db);
     sqlite3_finalize(s);
-    return ok && exec_sql("COMMIT");
+    return ok;
 }
 
+int commit_changes(void);
+
+// Clean the image: commit, then fold the WAL into the database.
 int sync_db_image(void) {
-    return ephemeral || !writable || (storage_flush() &&
+    return ephemeral || !writable || (storage_flush() && commit_changes() &&
         sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL) == SQLITE_OK &&
         storage_flush());
 }

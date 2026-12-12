@@ -44,6 +44,8 @@ const REG: i64 = 0o100000;
 const LINK: i64 = 0o120000;
 const TYPE: i64 = 0o170000;
 const O_PATH: usize = 0o10000000;
+const O_DSYNC: usize = 0o10000;
+const O_SYNC: usize = 0o4010000;
 const O_TMPFILE: usize = 0o20000000;
 const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: usize = 0x100;
@@ -238,6 +240,7 @@ struct Vfs {
     nsrefs:[u32;NSES],
     tns:[u16;GROUPS],     // Each table's mount namespace
     mount_id:u32,
+    init_group:usize,     // The initial process, whose exit ends the VM
     // A redirect Python left for this call's path arguments: canonical
     // base, then the rest to walk, and the mode it found.
     rbuf:[[u8;PATH];2],
@@ -352,7 +355,7 @@ impl Vfs {
             self.volumes[0].writable=rw;
             unsafe { DEVICE=Some(disk); }
             if unsafe { mount_db(rw as i32) }==0 { return false }
-            if rw && transaction(|| { check(unsafe { collect_orphans(0) })?; Ok(0) }).is_err() { return false }
+            if rw && transaction(|| { check(unsafe { collect_orphans(0) })?; Ok(0) }).and(commit()).is_err() { return false }
         }
         if !self.roots[1].is_empty() {
             self.tmp[0]=tmpfs::Instance::new(1,size,tmp_rw);
@@ -396,6 +399,21 @@ impl Vfs {
         if n<0 { Err(n) } else { Ok(n) }
     }
 
+    // Durability on a volume: SYNC_CLEAN also folds the WAL into the
+    // database, SYNC_COMMIT commits the running transaction, and
+    // SYNC_DATA does only what fdatasync on the inode needs.
+    fn sync(&mut self,fs:Backend,mode:i64,ino:i64)->Reply {
+        if fs!=Backend::Disk || self.roots[0].is_empty() { return Ok(0) }
+        self.call(fs,SYNC,0,mode,ino,0)
+    }
+
+    // A write through an O_SYNC or O_DSYNC description is durable on return.
+    fn write_through(&mut self,f:Description)->Result<(),i64> {
+        if f.flags&O_DSYNC==0 { return Ok(()) }
+        let mode=if f.flags&O_SYNC==O_SYNC {SYNC_COMMIT} else {SYNC_DATA};
+        self.sync(f.backend,mode,f.ino).map(|_|())
+    }
+
     fn size(&mut self,fs:Backend,ino:i64)->Reply {
         self.call(fs,INFO,ino,0,0,0)?;
         Ok(word(&self.buf.0,5))
@@ -404,6 +422,8 @@ impl Vfs {
     fn table(&mut self,group:usize)->usize {
         if let Some(t)=self.tables.iter().position(|t| t.group==group) { return t }
         let t=self.tables.iter().position(|t| t.group==0).expect("VFS group limit");
+        // The initial process is the only one until it forks.
+        if self.init_group==0 { self.init_group=group; }
         self.tables[t]=UNUSED;
         self.tables[t].slots[..3].fill(1);
         self.tables[t].group=group;
@@ -1492,6 +1512,8 @@ impl Vfs {
 
     fn dispatch(&mut self,r:Request)->Message {
         if self.reap { self.reap_tmpfs(); }
+        // Writeback runs between requests: the VFS has no timer of its own.
+        if due() { let _=self.sync(Backend::Disk,SYNC_COMMIT,0); }
         let t=self.table(r.group);
         if r.event!=0 { return self.woken(t,r) }
         if let Err(e)=self.take_redirect(&r) { return r.token.reply_and_receive(e as usize,&[]) }
@@ -1583,10 +1605,19 @@ impl Vfs {
             28=>self.rm_watch(t,r),
             72=>self.select(t,r),
             73=>self.poll(t,r),
+            // Exits write mappings back. The initial process's exit ends
+            // the VM, so it cleans the image as an unmount would. msync
+            // with MS_SYNC (4) and sync make everything durable.
             81|93|94|227=>{
                 self.flush_maps();
-                if !self.roots[0].is_empty() {
-                    if let Err(e)=self.call(Backend::Disk,SYNC,0,0,0,0) {
+                let mode=match n {
+                    93|94 if r.group==self.init_group=>Some(SYNC_CLEAN),
+                    81=>Some(SYNC_COMMIT),
+                    227 if c&4!=0=>Some(SYNC_COMMIT),
+                    _=>None,
+                };
+                if let Some(mode)=mode.filter(|_|!self.roots[0].is_empty()) {
+                    if let Err(e)=self.sync(Backend::Disk,mode,0) {
                         if n==81 || n==227 {return Err(e)}
                     }
                 }
@@ -1632,7 +1663,7 @@ impl Vfs {
                 if f.backend.proxy(){return Ok(Step::Proxy(f.backend,None))}
                 if f.backend==Backend::Notify { return Ok(Step::Reply(0)) }
                 self.flush_maps();
-                Ok(Step::Reply(self.call(f.backend,SYNC,0,0,0,0)?))
+                Ok(Step::Reply(self.sync(f.backend,SYNC_COMMIT,0)?))
             }
             7|10|13|16|23|24|25|29|32|44|46|47|50|52|55|57|61..=70|80|82|83|223=>{
                 let i=self.tables[t].index(a)?;
@@ -2104,6 +2135,7 @@ impl Vfs {
                 if matches!(r.number,63|64|67|68){
                     let n=self.io(f,r.token,b,c,pos,write)?;
                     if n>0 { self.fd_event(i,if write {IN_MODIFY} else {IN_ACCESS}); }
+                    if n>0 && write { self.write_through(f)?; }
                     return Ok(Step::Reply(n))
                 }
                 if c>1024{return Err(-22)}
@@ -2120,12 +2152,13 @@ impl Vfs {
                     }
                 }
                 if done>0 { self.fd_event(i,if write {IN_MODIFY} else {IN_ACCESS}); }
+                if done>0 && write { self.write_through(f)?; }
                 Ok(done)
             }
             80=>self.stat(fs,f.ino,r.token,b),
             82|83=>{
                 if let Some(e)=self.entry_for(fs,f.ino) { self.write_back(e); }
-                self.call(fs,SYNC,0,0,0,0)
+                if r.number==82 { self.sync(fs,SYNC_COMMIT,0) } else { self.sync(fs,SYNC_DATA,f.ino) }
             }
             223=>Ok(0),
             29=>Err(ENOTTY),

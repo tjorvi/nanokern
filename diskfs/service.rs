@@ -11,8 +11,9 @@ unsafe extern "C" {
     fn collect_orphans(ino: i64) -> i32;
     fn resize_inode(ino: i64, size: i64, now: i64) -> i32;
     fn attributes(ino: i64, field: i32, a: i64, b: i64, now: i64) -> i32;
-    fn commit_changes() -> i32;
-    fn collect_orphan_if_needed(ino: i64) -> i32;
+    fn in_transaction() -> i32;
+    fn batching() -> i32;
+    fn link_count(ino: i64) -> i64;
     fn move_entry(from: i64, to: i64, ino: i64, dir: i32, names: *const u8,
                   old_len: i32, new_len: i32, now: i64) -> i32;
     fn used_pages() -> i64;
@@ -31,6 +32,10 @@ const READ: i64 = 8;
 const WRITE: i64 = 9;
 const SEEK: i64 = 10;
 const SYNC: i64 = 11;
+// SYNC's first argument. See Volume::operation.
+const SYNC_CLEAN: i64 = 0;
+const SYNC_COMMIT: i64 = 1;
+const SYNC_DATA: i64 = 2;
 const USED: i64 = 12;
 const RESIZE: i64 = 13;
 const ATTR: i64 = 14;
@@ -54,17 +59,106 @@ fn check(ok: i32) -> Result<(), i64> {
     if ok != 0 { Ok(()) } else { Err(EIO) }
 }
 
+// Writeback, as a journaling filesystem does it. Operations on the
+// persistent volume join one running transaction, which commits when it
+// is 5 s old or large, or when someone asks for durability. A commit
+// flushes file data, then commits the metadata with SQLite's WAL sync, so
+// a crash never publishes an extent whose data is missing. A crash loses
+// at most the running transaction. Ephemeral volumes commit each operation.
+const INTERVAL: u64 = 5; // seconds
+const LIMIT: u32 = 4096; // operations
+const TRACKED: usize = 64;
+
+struct Batch {
+    start: u64,               // Counter value at the first change; zero when none
+    changes: u32,
+    freed: bool,              // Pages wait in the freeing table
+    files: [i64; TRACKED],    // Inodes whose size or allocation changed
+    nfiles: usize,            // Past TRACKED, every inode counts
+    failed: bool,             // A commit failed: the running transaction is gone
+}
+
+static mut BATCH: Batch = Batch { start: 0, changes: 0, freed: false, files: [0; TRACKED], nfiles: 0, failed: false };
+
+fn batch() -> &'static mut Batch { unsafe { &mut *(&raw mut BATCH) } }
+
+fn counter() -> (u64, u64) {
+    let (now, frequency): (u64, u64);
+    unsafe {
+        core::arch::asm!("isb; mrs {}, cntvct_el0", out(reg) now, options(nomem, nostack));
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nomem, nostack));
+    }
+    (now, frequency)
+}
+
+// Run one operation as a savepoint of the running transaction.
 fn transaction(f: impl FnOnce() -> Reply) -> Reply {
     unsafe {
+        if batching() != 0 && batch().failed { return Err(EIO) }
         check(begin_write())?;
-        match f() {
-            Ok(n) if commit_changes() != 0 => Ok(n),
+        let result = match f() {
+            Ok(n) if end_write() != 0 => Ok(n),
             result => {
                 abort_write();
                 Err(result.err().unwrap_or(EIO))
             }
+        };
+        if batching() == 0 {
+            if result.is_ok() { check(commit_changes())?; }
+            return result
         }
+        let b = batch();
+        if in_transaction() == 0 {
+            // SQLite rolled back everything after an error.
+            if b.start != 0 { b.failed = true; }
+            return result.and(Err(EIO))
+        }
+        if b.start == 0 { b.start = counter().0.max(1); }
+        b.changes += 1;
+        result
     }
+}
+
+// Record that fdatasync on this inode needs the running transaction.
+fn grew(ino: i64) {
+    if unsafe { batching() } == 0 { return }
+    let b = batch();
+    if b.files[..b.nfiles.min(TRACKED)].contains(&ino) { return }
+    if b.nfiles < TRACKED { b.files[b.nfiles] = ino; }
+    b.nfiles += 1;
+}
+
+pub fn due() -> bool {
+    let b = batch();
+    let (now, frequency) = counter();
+    b.start != 0 && (b.changes >= LIMIT || now.wrapping_sub(b.start) >= INTERVAL * frequency)
+}
+
+// Make every completed operation durable. The volume must be selected.
+pub fn commit() -> Result<(), i64> {
+    if unsafe { batching() } == 0 { return Ok(()) }
+    let b = batch();
+    if b.failed { return Err(EIO) }
+    check(storage_flush())?;
+    if unsafe { in_transaction() } != 0 && unsafe { commit_changes() } == 0 {
+        b.failed = true;
+        return Err(EIO)
+    }
+    *b = Batch { start: 0, changes: 0, freed: false, files: [0; TRACKED], nfiles: 0, failed: false };
+    Ok(())
+}
+
+// Pages wait in the freeing table until the running transaction commits.
+fn freed() {
+    if unsafe { batching() } != 0 { batch().freed = true; }
+}
+
+// fdatasync: the data, and the metadata needed to read it back.
+fn sync_data(ino: i64) -> Result<(), i64> {
+    let b = batch();
+    if b.nfiles > TRACKED || b.files[..b.nfiles].contains(&ino) { return commit() }
+    if b.failed { return Err(EIO) }
+    check(storage_flush())
 }
 
 fn resize(ino: i64, size: i64, now: i64) -> Reply {
@@ -78,10 +172,11 @@ fn resize(ino: i64, size: i64, now: i64) -> Reply {
             if !(0..=i64::MAX / (2 * PAGE as i64)).contains(&page) { return Err(EIO) }
             let zeros = [0; PAGE as usize];
             write_at(unsafe { data_offset(page as u64) } + within, &zeros[within as usize..]).ok_or(EIO)?;
-            check(storage_flush())?;
         }
     }
     check(unsafe { resize_inode(ino, size, now) })?;
+    grew(ino);
+    if size < old { freed(); }
     Ok(0)
 }
 
@@ -100,13 +195,26 @@ impl Volume {
             }
         }
         check(unsafe { remove_entry(parent, name.as_ptr(), name.len() as i32, ino, dir as i32, now) })?;
-        if !self.pinned(ino) { check(unsafe { collect_orphans(ino) })?; }
+        if !self.pinned(ino) {
+            check(unsafe { collect_orphans(ino) })?;
+            freed();
+        }
         Ok(0)
     }
 
     // The first argument is a stable inode for namespace operations and a
     // description slot for I/O. -1 selects the current position, -2 append.
-    fn request(&mut self, [op, id, a, b, c, now]: [i64; 6], buf: &mut [u8]) -> Reply {
+    fn request(&mut self, words: [i64; 6], buf: &mut [u8]) -> Reply {
+        let result = self.operation(words, buf);
+        if unsafe { batching() } != 0 && due() {
+            // Background writeback has no one to report to. A failure
+            // stays for the next sync.
+            let _ = commit();
+        }
+        result
+    }
+
+    fn operation(&mut self, [op, id, a, b, c, now]: [i64; 6], buf: &mut [u8]) -> Reply {
         if id < 0 || now < 0 { return Err(EINVAL) }
         let writable = self.writable;
         match op {
@@ -126,7 +234,7 @@ impl Volume {
                     if !(0..=4096).contains(&target) { return Err(EINVAL) }
                     return transaction(|| {
                         let n = unsafe { add_entry(id, buf.as_ptr(), a as i32, b as i32, target as i32, source, now) };
-                        if n > 0 { Ok(n) } else { Err(EIO) }
+                        if n > 0 { grew(n); Ok(n) } else { Err(EIO) }
                     })
                 }
                 if ino == -1 { return Err(-2) }
@@ -146,7 +254,14 @@ impl Volume {
             CLOSE => {
                 let ino = core::mem::take(self.file(id)?).ino;
                 if writable && !self.pinned(ino) {
-                    check(unsafe { collect_orphan_if_needed(ino) })?;
+                    match unsafe { link_count(ino) } {
+                        0 => {
+                            transaction(|| check(unsafe { collect_orphans(ino) }).map(|_| 0))?;
+                            freed();
+                        }
+                        n if n < 0 => return Err(EIO),
+                        _ => (),
+                    }
                 }
                 Ok(0)
             }
@@ -178,12 +293,25 @@ impl Volume {
                             }
                         }
                     }
-                    check(unsafe { begin_write() })?;
-                    if write_file(f.ino, pos as u64, now, data).is_none() {
-                        unsafe { abort_write(); }
-                        return Err(EIO)
+                    let ino = f.ino;
+                    let write = || match write_file(ino, pos as u64, now, data) {
+                        Some(true) => { grew(ino); Ok(b) }
+                        Some(false) => Ok(b),
+                        None => Err(EIO),
+                    };
+                    match transaction(write) {
+                        // Pages freed in the running transaction become
+                        // usable once it commits.
+                        Err(EIO) if unsafe { batching() } != 0 && batch().freed => {
+                            commit()?;
+                            transaction(|| match write_file(ino, pos as u64, now, data) {
+                                Some(true) => { grew(ino); Ok(b) }
+                                Some(false) => Ok(b),
+                                None => Err(EIO),
+                            })?
+                        }
+                        result => result?,
                     }
-                    b
                 };
                 if a < 0 { f.pos = pos + n; }
                 Ok(n)
@@ -196,7 +324,15 @@ impl Volume {
                 f.pos = base.checked_add(a).filter(|&n| n >= 0).ok_or(EINVAL)?;
                 Ok(f.pos)
             }
-            SYNC => { check(unsafe { sync_db_image() })?; Ok(0) }
+            // 0 cleans the image, 1 commits (fsync, syncfs and sync) and
+            // 2 makes inode b's data readable after a crash (fdatasync).
+            SYNC => match a {
+                _ if unsafe { batching() } == 0 => Ok(0),
+                SYNC_CLEAN => { commit()?; check(unsafe { sync_db_image() })?; Ok(0) }
+                SYNC_COMMIT => commit().map(|_| 0),
+                SYNC_DATA => sync_data(b).map(|_| 0),
+                _ => Err(EINVAL),
+            },
             USED => Ok(unsafe { used_pages() }),
             _ if !writable => Err(-30),
             RESIZE => transaction(|| resize(id, a, now)),
@@ -234,7 +370,7 @@ pub fn serve(mounted: bool, writable: bool) -> usize {
     let ready = mounted && (!writable || transaction(|| {
         check(unsafe { collect_orphans(0) })?;
         Ok(0)
-    }).is_ok());
+    }).and(commit()).is_ok());
     let capacity = unsafe { (*(&raw const DEVICE)).as_ref().unwrap().capacity };
     let size = if ready { capacity } else { 0 };
     if send(HOST, &size.to_le_bytes()).is_err() || !ready { return 1 }

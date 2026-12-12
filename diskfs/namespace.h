@@ -18,7 +18,17 @@ static int change(const char *sql, I64 a, I64 b, I64 c, I64 d,
 
 #define update(sql,a,b,c,d) change(sql,a,b,c,d,NULL,0)
 
-int commit_changes(void) { return exec_sql("COMMIT"); }
+// A page freed in the running transaction stays out of free_pages until
+// the free commits: reused sooner, a crash could leave the old file
+// pointing at the new file's data. On failure the whole running
+// transaction is gone.
+int commit_changes(void) {
+    if (sqlite3_get_autocommit(db)) return 1;
+    if (exec_sql("INSERT INTO free_pages SELECT dev_page FROM freeing; DELETE FROM freeing")
+        && exec_sql("COMMIT")) return 1;
+    if (!sqlite3_get_autocommit(db)) exec_sql("ROLLBACK");
+    return 0;
+}
 
 // Ten inode fields and the number of allocated pages, followed by the
 // symlink target. Return the target length, or a negative errno.
@@ -108,7 +118,7 @@ int remove_entry(I64 parent, const void *name, int len, I64 ino, int dir, I64 no
 // A zero link count is durable while descriptions still reference the node.
 // On recovery all old descriptions are gone.
 int collect_orphans(I64 ino) {
-    return update("INSERT INTO free_pages SELECT dev_page FROM extents WHERE ino IN"
+    return update("INSERT INTO freeing SELECT dev_page FROM extents WHERE ino IN"
                   " (SELECT ino FROM inodes WHERE nlink=0 AND (?1=0 OR ino=?1))",ino,0,0,0)
         && update("DELETE FROM extents WHERE ino IN"
                   " (SELECT ino FROM inodes WHERE nlink=0 AND (?1=0 OR ino=?1))",ino,0,0,0)
@@ -117,7 +127,7 @@ int collect_orphans(I64 ino) {
 
 int resize_inode(I64 ino, I64 size, I64 now) {
     I64 first = size / SUPER + !!(size % SUPER);
-    return update("INSERT INTO free_pages SELECT dev_page FROM extents WHERE ino=?1 AND file_page>=?2",ino,first,0,0)
+    return update("INSERT INTO freeing SELECT dev_page FROM extents WHERE ino=?1 AND file_page>=?2",ino,first,0,0)
         && update("DELETE FROM extents WHERE ino=?1 AND file_page>=?2",ino,first,0,0)
         && update("UPDATE inodes SET size=?2,mtime_ns=?3,ctime_ns=?3 WHERE ino=?1",ino,size,now,0);
 }
@@ -145,7 +155,7 @@ I64 tmp_root(int mode, I64 uid, I64 gid, I64 now) {
 
 int drop_tmp(I64 root) {
     return root > 1
-        && update("INSERT INTO free_pages SELECT dev_page FROM extents WHERE ino IN"
+        && update("INSERT INTO freeing SELECT dev_page FROM extents WHERE ino IN"
                   " (SELECT ino FROM inodes WHERE volume=?1)",root,0,0,0)
         && update("DELETE FROM extents WHERE ino IN (SELECT ino FROM inodes WHERE volume=?1)",root,0,0,0)
         && update("DELETE FROM dirents WHERE parent IN (SELECT ino FROM inodes WHERE volume=?1)",root,0,0,0)
@@ -169,15 +179,13 @@ I64 used_pages(void) {
     return n;
 }
 
-int collect_orphan_if_needed(I64 ino) {
+// The link count, -1 for no such inode or -2 for an error.
+I64 link_count(I64 ino) {
     sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(db,"SELECT nlink FROM inodes WHERE ino=?",-1,&s,NULL)) return 0;
+    if (sqlite3_prepare_v2(db,"SELECT nlink FROM inodes WHERE ino=?",-1,&s,NULL)) return -2;
     I64 links = scalar(s, ino, SQLITE_OK);
     sqlite3_finalize(s);
-    if (links != 0) return links > 0;
-    if (begin_write() && collect_orphans(ino) && commit_changes()) return 1;
-    abort_write();
-    return 0;
+    return links;
 }
 
 // The caller has checked for cycles and incompatible targets. If a target
