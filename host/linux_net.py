@@ -832,10 +832,10 @@ def caller_cred(calls):
 
 def cleanup():
     """Removes all abstract socket directories created by this service, and
-    the host sockets of guest volumes'."""
+    the host sockets and FIFOs of guest volumes'."""
     linux_ns.cleanup_net_namespaces()
-    if guest_sockets is not None:
-        shutil.rmtree(guest_sockets, ignore_errors=True)
+    if linux_files.guest_nodes is not None:
+        shutil.rmtree(linux_files.guest_nodes, ignore_errors=True)
 
 
 def read_address(calls, address, length):
@@ -865,19 +865,11 @@ def short_unix_path(netns, path):
             pass
 
 
-guest_sockets_lock = threading.Lock()
-guest_sockets = None
-
-
 def guest_socket(identity, binding):
     """The host path of the socket on a guest volume whose inode identity
     ("<dev>-<ino>") the VFS staged. The VFS made the inode for a bind, so an
     old host socket under that identity is a leftover."""
-    global guest_sockets
-    with guest_sockets_lock:
-        if guest_sockets is None:
-            guest_sockets = tempfile.mkdtemp(prefix=f"nk-{os.getpid()}-g", dir="/tmp")
-    host = os.path.join(guest_sockets, identity)
+    host = linux_files.guest_node("s", identity)
     if binding and os.path.lexists(host):
         os.unlink(host)
     return host

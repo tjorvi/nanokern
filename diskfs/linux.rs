@@ -37,6 +37,7 @@ const EADDRINUSE: i64 = -98;
 const ECONNREFUSED: i64 = -111;
 const SOCK: i64 = 0o140000;
 const CHR: i64 = 0o020000;
+const FIFO: i64 = 0o010000;
 const ENXIO: i64 = -6;
 // The character devices the service fakes, by Linux number. A device node
 // on a guest volume with any other number opens as ENXIO.
@@ -1858,25 +1859,36 @@ impl Vfs {
             if node.mode&TYPE!=SOCK { return Err(ECONNREFUSED) }
             node.ino
         };
-        let s=self.stage(r)?;
-        let a=area(slot_base(s)+PATH,PATH);
-        let base=b"/.nano-socket";
-        a[..base.len()].copy_from_slice(base);
-        a[base.len()]=0;
-        let mut k=base.len()+1;
-        for (i,value) in [self.dev(res.fs),ino as u64].into_iter().enumerate() {
-            if i==1 { a[k]=b'-'; k+=1; }
-            for shift in (0..16).rev() {
-                a[k]=b"0123456789abcdef"[(value>>(shift*4)&15) as usize];
-                k+=1;
+        let identity=self.identity(res.fs,ino);
+        Ok(Some(self.stage_name(r,b"/.nano-socket",&identity,SOCKET_ARG)?))
+    }
+
+    // "<dev>-<ino>" in hex: a node's identity for Python, which holds
+    // across renames, bind mounts and namespaces.
+    fn identity(&self,fs:Backend,ino:i64)->[u8;33] {
+        let mut out=[b'-';33];
+        for (i,value) in [self.dev(fs),ino as u64].into_iter().enumerate() {
+            for shift in 0..16 {
+                out[i*17+15-shift]=b"0123456789abcdef"[(value>>(shift*4)&15) as usize];
             }
         }
-        a[k]=0;
+        out
+    }
+
+    // Hands Python a call with argument `arg` staged as base and name: a
+    // node Python serves by what the VFS found, not by its path.
+    fn stage_name(&mut self,r:&Request,base:&[u8],name:&[u8],arg:usize)->Result<Step,i64> {
+        let s=self.stage(r)?;
+        let a=area(slot_base(s)+PATH,PATH);
+        a[..base.len()].copy_from_slice(base);
+        a[base.len()]=0;
+        a[base.len()+1..base.len()+1+name.len()].copy_from_slice(name);
+        a[base.len()+1+name.len()]=0;
         let h=head(s);
         h[0]|=STAGE_PATH0;
         h[1]&=!(0xff|0xff<<16);
-        h[1]|=SOCKET_ARG as i64|0xff<<16;
-        Ok(Some(Step::Proxy(Backend::Host,Some(s))))
+        h[1]|=arg as i64|0xff<<16;
+        Ok(Step::Proxy(Backend::Host,Some(s)))
     }
 
     // The Linux device number of a node whose INFO is in the buffer, given
@@ -1894,18 +1906,7 @@ impl Vfs {
         let rdev=self.rdev(length);
         let (major,minor)=((rdev>>8)&0xfff,(rdev&0xff)|((rdev>>12)&0xfff00));
         let name=DEVICES.iter().find(|d|d.0==major && d.1==minor).ok_or(ENXIO)?.2;
-        let s=self.stage(r)?;
-        let a=area(slot_base(s)+PATH,PATH);
-        let base=b"/.nano-device";
-        a[..base.len()].copy_from_slice(base);
-        a[base.len()]=0;
-        a[base.len()+1..base.len()+1+name.len()].copy_from_slice(name);
-        a[base.len()+1+name.len()]=0;
-        let h=head(s);
-        h[0]|=STAGE_PATH0;
-        h[1]&=!(0xff|0xff<<16);
-        h[1]|=1|0xff<<16;
-        Ok(Step::Proxy(Backend::Host,Some(s)))
+        self.stage_name(r,b"/.nano-device",name,1)
     }
 
     // A forward that stages path argument `arg` as path `which`.
@@ -1988,6 +1989,11 @@ impl Vfs {
             if let Some(node)=res.node {
                 if node.mode&TYPE==SOCK { return Err(ENXIO) }
                 if node.mode&TYPE==CHR { return self.guest_device(r,res.fs,node.ino) }
+                // Python opens a host FIFO kept for this node.
+                if node.mode&TYPE==FIFO {
+                    let identity=self.identity(res.fs,node.ino);
+                    return self.stage_name(r,b"/.nano-fifo",&identity,1)
+                }
             }
         }
         let name=&out[..res.len];
@@ -2019,10 +2025,11 @@ impl Vfs {
         let result=match n {
             33=>{
                 let kind=c as i64&TYPE;
-                if kind!=0 && kind!=REG && kind!=CHR { return Err(EPERM) }
+                if kind!=0 && kind!=REG && kind!=CHR && kind!=FIFO { return Err(EPERM) }
                 // A device node keeps its number as its target.
                 let rdev=(d as u32 as u64).to_le_bytes();
                 let ino=if kind==CHR { self.create(&res,name,CHR|perm(c),0,&rdev)? }
+                    else if kind==FIFO { self.create(&res,name,FIFO|perm(c),0,&[])? }
                     else { self.create(&res,name,REG|perm(c),0,&[])? };
                 self.notify(fs,ino,0,res.parent,base,IN_CREATE,0,false,false);
                 Ok(0)

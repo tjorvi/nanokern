@@ -514,6 +514,42 @@ def device_stat(name):
         st_blksize=4096, st_blocks=0, st_atime_ns=now, st_mtime_ns=now, st_ctime_ns=now)
 
 
+guest_nodes_lock = threading.Lock()
+guest_nodes = None
+
+
+def guest_node(kind, identity):
+    """The host path standing for a socket or FIFO on a guest volume, by
+    kind ("s" or "f") and the inode identity ("<dev>-<ino>") the VFS staged.
+    The VFS owns the name; the host node only carries the data."""
+    global guest_nodes
+    with guest_nodes_lock:
+        if guest_nodes is None:
+            guest_nodes = tempfile.mkdtemp(prefix=f"nk-{os.getpid()}-g", dir="/tmp")
+    return os.path.join(guest_nodes, kind + identity)
+
+
+def open_guest_fifo(identity, flags):
+    """A host descriptor on the FIFO standing for a guest volume's FIFO,
+    opened as Linux would: blocking until the other end opens, unless
+    O_NONBLOCK."""
+    host = guest_node("f", identity)
+    try:
+        os.mkfifo(host, 0o600)
+    except FileExistsError:
+        pass
+    except OSError as error:
+        return -linux_errno(error)
+    access = flags & O_ACCMODE
+    how = (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)[access if access < 3 else 0] | os.O_CLOEXEC
+    if flags & O_NONBLOCK:
+        how |= os.O_NONBLOCK
+    try:
+        return os.open(host, how)
+    except OSError as error:
+        return -linux_errno(error)
+
+
 def device(parts, mounts=None):
     """The device name if parts is one of /dev's DEVICES (or under old_root after
     pivot_root), else None."""
@@ -742,6 +778,16 @@ class Calls:
             # A device node on a guest volume, named by its number.
             path = self.path(address)
             return self.open_device(staged[1], flags, False, path if isinstance(path, str) else None)
+        if isinstance(staged, tuple) and staged[0] == "/.nano-fifo":
+            # A FIFO on a guest volume, named by its inode.
+            if flags & O_DIRECTORY:
+                return -ENOTDIR
+            fd = open_guest_fifo(staged[1], flags)
+            if fd < 0:
+                return fd
+            path = self.path(address)
+            description = Description(fd, flags & STATUS_FLAGS, path if isinstance(path, str) else None, False)
+            return self.files.install(description, bool(flags & O_CLOEXEC))
         detached = self._detached_dir(dirfd, address)
         if detached is not None:
             backed_fs, bparts, gpath, must_dir = detached

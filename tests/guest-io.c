@@ -23,6 +23,9 @@
 #include <sys/syscall.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/socket.h>
+#include <sys/sysmacros.h>
+#include <sys/un.h>
 #define check(x) do { if (!(x)) { fprintf(stderr, "line %d: ", __LINE__); perror(#x); exit(1); } } while (0)
 static unsigned char data[262161], copy[sizeof data];
 static void exercise(const char *root) {
@@ -153,6 +156,39 @@ static void thread_fs(void) {
     check(!access("/data/outer",F_OK) && !unlink("/data/outer") && !close(container_ns));
     check(!kill(child,SIGKILL) && waitpid(child,0,0)==child);
     check(!unlink("/data/tr/inner") && !rmdir("/data/tr/old") && !rmdir("/data/tr"));
+}
+
+// Sockets, FIFOs and devices on a guest volume: the VFS owns the names, and
+// the service carries the data or fakes the device.
+static void guest_nodes(void) {
+    struct sockaddr_un at={.sun_family=AF_UNIX}, moved={.sun_family=AF_UNIX};
+    strcpy(at.sun_path,"/data/sock"); strcpy(moved.sun_path,"/data/moved");
+    int listener=socket(AF_UNIX,SOCK_STREAM,0), again=socket(AF_UNIX,SOCK_STREAM,0);
+    int client=socket(AF_UNIX,SOCK_STREAM,0);
+    struct stat st;
+    check(!bind(listener,(void*)&at,sizeof at) && !listen(listener,1));
+    check(!stat("/data/sock",&st) && S_ISSOCK(st.st_mode));
+    check(bind(again,(void*)&at,sizeof at) && errno==EADDRINUSE);
+    check(open("/data/sock",O_RDONLY)<0 && errno==ENXIO);
+    check(!rename("/data/sock","/data/moved") && !connect(client,(void*)&moved,sizeof moved));
+    check(!unlink("/data/moved") && !close(listener) && !close(again) && !close(client));
+
+    check(!mkfifo("/data/fifo",0600) && !stat("/data/fifo",&st) && S_ISFIFO(st.st_mode));
+    check(open("/data/fifo",O_WRONLY|O_NONBLOCK)<0 && errno==ENXIO);
+    int reader=open("/data/fifo",O_RDONLY|O_NONBLOCK), writer=open("/data/fifo",O_WRONLY);
+    char buf[8]={0};
+    check(reader>=0 && writer>=0 && write(writer,"pipe",4)==4 && read(reader,buf,8)==4 && !memcmp(buf,"pipe",4));
+    check(!close(writer) && !close(reader) && !unlink("/data/fifo"));
+
+    check(!mknod("/data/zero",S_IFCHR|0666,makedev(1,5)) && !stat("/data/zero",&st));
+    check(S_ISCHR(st.st_mode) && st.st_rdev==makedev(1,5) && st.st_size==0);
+    int zero=open("/data/zero",O_RDWR);
+    memset(buf,1,8);
+    check(zero>=0 && read(zero,buf,8)==8 && !buf[0] && !buf[7] && !close(zero));
+    int full=open("/dev/full",O_WRONLY);
+    check(full>=0 && write(full,"x",1)<0 && errno==ENOSPC && !close(full));
+    check(!mknod("/data/disk",S_IFCHR|0600,makedev(8,0)) && open("/data/disk",O_RDONLY)<0 && errno==ENXIO);
+    check(!unlink("/data/zero") && !unlink("/data/disk"));
 }
 
 static void proc_fds(void) {
@@ -754,6 +790,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "more")) {
         paths(); puts("paths passed");
         proc_fds(); puts("proc fd links passed");
+        guest_nodes(); puts("guest sockets, fifos and devices passed");
         thread_fs(); puts("thread mount namespaces passed");
         maps(); puts("mappings passed");
         execs(); puts("exec passed");
