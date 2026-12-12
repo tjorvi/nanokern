@@ -479,12 +479,31 @@ def fd_link(group, fd):
             target = guest_fds(group).get(fd)
             if target is None:
                 return None
+            # Read and followed relative to the process's root.
+            if target.startswith("/"):
+                target = below_root(target, getattr(group.files, "chroot", ()))
             return Node(parts, LINK, target=target, path=target if target.startswith("/") else None)
         table = linux_files.mounts_of(group.files, group.ns)
         mount_gen = table.generation if table is not None else None
         target, path = fd_target(description, mount_gen=mount_gen)
+        root = getattr(group.files, "chroot", ())
+        if isinstance(target, str) and target.startswith("/"):
+            target = below_root(target, root)
+        if isinstance(path, str) and path.startswith("/"):
+            path = below_root(path, root)
         return Node(parts, LINK, target=target, path=path, description=description)
     return make
+
+
+def below_root(path, root):
+    """path as a process chrooted to root (components) names it, as Linux
+    shows /proc links to their reader."""
+    if not root:
+        return path
+    prefix = "/" + "/".join(root)
+    if path == prefix:
+        return "/"
+    return path[len(prefix):] if path.startswith(prefix + "/") else path
 
 
 def mount_id(group, path):

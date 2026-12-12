@@ -2156,7 +2156,7 @@ def execve(call, thread):
     if isinstance(envp, int):
         return envp
     call.resolved = [(call.args[0], None)]  # A redirect names the program's path.
-    named = os.fsencode(path)
+    named = own_exe(os.fsencode(path), thread)
     raw = memory.string(call.root, call.args[0], linux_files.PATH_MAX)
     how = linux_exec.resume(call.tid, raw)
     mounts = linux_files.mounts_of(files, thread.ns)
@@ -2173,6 +2173,14 @@ def execve(call, thread):
     if isinstance(program, int):
         return program
     return _finish_execve(call, thread, named, program)
+
+
+def own_exe(path, thread):
+    """A program run through /proc/self/exe keeps its name, as Linux names
+    the file the link leads to. The guest VFS stages it under the link."""
+    if path == b"/proc/self/exe" and thread.group.exe:
+        return os.fsencode(thread.group.exe)
+    return path
 
 
 def execveat(call, thread):
@@ -2195,35 +2203,57 @@ def execveat(call, thread):
     if isinstance(envp, int):
         return envp
     exe_desc = None
-    if path == "" and (flags & AT_EMPTY_PATH):
-        with linux_files.described(files, dirfd) as description:
-            if description is None:
-                return -EBADF
-            name = os.fsencode(description.path or f"/dev/fd/{dirfd}")
-            program = linux_exec.prepare_description(
-                files.cwd, description, name, argv, envp,
-                mounts=linux_files.mounts_of(files, thread.ns), chroot=files.chroot,
-            )
-            if not isinstance(program, int):
-                exe_desc = description.get()
-    else:
-        if path == "":
-            return -ENOENT
-        if path.startswith("/") or dirfd == linux_files.AT_FDCWD:
-            base_cwd = files.cwd
-        else:
+    client = linux_files.descriptor_client
+    staged = client.staged_path(call, call.args[1]) if client else None
+    # The caller's own string: path may be one the VFS staged for it.
+    raw = memory.string(call.root, call.args[1], linux_files.PATH_MAX)
+    empty = raw == b"" and bool(flags & AT_EMPTY_PATH)
+    mounts = linux_files.mounts_of(files, thread.ns)
+    # A loader or interpreter on a guest mount restarts the call, as for
+    # execve; an empty path is told apart by its descriptor.
+    if empty:
+        raw = b"\0fd%d" % dirfd
+    how = linux_exec.resume(call.tid, raw)
+    call.resolved = [(call.args[1], None)]
+    try:
+        if how is not None:
+            name = os.fsencode(staged[0] if isinstance(staged, tuple) else path)
+            program = linux_exec.continued(files.cwd, name, argv, envp, how, mounts=mounts, chroot=files.chroot)
+            if how[0] == "loader":  # The program, not its loader, is what ran.
+                name = os.fsencode(how[1][1])
+        elif empty and isinstance(staged, tuple) and getattr(call, "guest_program", None) is not None:
+            # The VFS staged its descriptor's file, named by where it was opened.
+            name = os.fsencode(staged[0])
+            program = linux_exec.prepare(files.cwd, name, argv, envp, mounts=mounts, chroot=files.chroot)
+        elif empty:
             with linux_files.described(files, dirfd) as description:
                 if description is None:
                     return -EBADF
-                if not description.directory:
-                    return -ENOTDIR
-                base_cwd = description.path
-        name = os.fsencode(path)
-        program = linux_exec.prepare(
-            base_cwd, name, argv, envp,
-            mounts=linux_files.mounts_of(files, thread.ns), chroot=files.chroot,
-            follow=not (flags & AT_SYMLINK_NOFOLLOW),
-        )
+                name = os.fsencode(description.path or f"/dev/fd/{dirfd}")
+                program = linux_exec.prepare_description(
+                    files.cwd, description, name, argv, envp, mounts=mounts, chroot=files.chroot)
+                if not isinstance(program, int):
+                    exe_desc = description.get()
+        else:
+            if path == "":
+                return -ENOENT
+            if path.startswith("/") or dirfd == linux_files.AT_FDCWD:
+                base_cwd = files.cwd
+            else:
+                with linux_files.described(files, dirfd) as description:
+                    if description is None:
+                        return -EBADF
+                    if not description.directory:
+                        return -ENOTDIR
+                    base_cwd = description.path
+            name = own_exe(os.fsencode(path), thread)
+            program = linux_exec.prepare(
+                base_cwd, name, argv, envp, mounts=mounts, chroot=files.chroot,
+                follow=not (flags & AT_SYMLINK_NOFOLLOW),
+            )
+    except Exception as error:
+        linux_exec.remember(call.tid, raw, error)
+        raise
     if isinstance(program, int):
         if exe_desc is not None:
             exe_desc.put()

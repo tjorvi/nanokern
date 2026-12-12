@@ -57,6 +57,9 @@ const REG: i64 = 0o100000;
 const LINK: i64 = 0o120000;
 const TYPE: i64 = 0o170000;
 const O_PATH: usize = 0o10000000;
+// Not an open flag: the description came through a read-only mount, which
+// fstatfs reports, as runc's check of its read-only bind-mounted copy needs.
+const VIA_RO: usize = 1<<40;
 const O_DSYNC: usize = 0o10000;
 const O_SYNC: usize = 0o4010000;
 const O_TMPFILE: usize = 0o20000000;
@@ -264,6 +267,10 @@ struct Vfs {
     nsrefs:[u32;NSES],
     tns:[u16;GROUPS],     // Each table's mount namespace
     owner:[u32;GROUPS],   // The group of a thread's own filesystem table
+    // Each process's program when it lies on a guest volume, for
+    // /proc/self/exe; and the one its pending exec staged. Inode 0: none.
+    exe:[(Backend,i64,bool);GROUPS],
+    next_exe:[(Backend,i64,bool);GROUPS],
     threads_fs:usize,     // How many threads have their own
     caller:(usize,usize), // The request's descriptor table and filesystem table
     mount_id:u32,
@@ -613,6 +620,8 @@ impl Vfs {
                 let child=self.table(arg);
                 self.tables[child]=self.tables[t];
                 self.tables[child].group=arg;
+                self.exe[child]=self.exe[t];
+                self.next_exe[child]=(Backend::Disk,0,false);
                 let here=stored(cwd(t));
                 store(cwd(child),here);
                 let root=stored(root_path(t));
@@ -624,6 +633,9 @@ impl Vfs {
                 }
             }
             2|3 => {
+                // An exec's program is the one it staged, if any.
+                self.exe[t]=if op==2 {self.next_exe[t]} else {(Backend::Disk,0,false)};
+                self.next_exe[t]=(Backend::Disk,0,false);
                 for fd in 0..FDS {
                     let slot=self.tables[t].slots[fd];
                     if slot!=0 && (op==3 || slot&CLOEXEC!=0) { let _=self.close(t,fd); }
@@ -1089,6 +1101,10 @@ impl Vfs {
         let mut raw=[0u8;PATH];
         let len=path(r.token,addr,&mut raw)?;
         if let Some(res)=self.magic_fd(t,&raw[..len],follow,out) { return res }
+        // Opening, running, inspecting or bind-mounting the program.
+        if matches!(r.number,40|48|56|79|221|281|291|439) {
+            if let Some(res)=self.magic_exe(t,&raw[..len],follow,out) { return res }
+        }
         self.resolve(t,dirfd,&raw[..len],follow,out)
     }
 
@@ -1108,7 +1124,32 @@ impl Vfs {
         let tail=&rest[end..];
         // The link itself, without following, is Python's /proc entry.
         if tail.is_empty() && !follow { return None }
-        Some(self.resolve_at(t,out,base,true,tail,follow))
+        let found=self.resolve_at(t,out,base,true,tail,follow);
+        if !tail.is_empty() { return Some(found) }
+        // The link leads to the descriptor's file even where its path no
+        // longer does, as after runc's pivot_root it reopens its exec FIFO.
+        let f=self.files[i];
+        if matches!(&found,Ok(res) if res.fs==f.backend && res.node.is_some_and(|n|n.ino==f.ino)) { return Some(found) }
+        if f.backend.proxy() || f.backend==Backend::Notify { return Some(found) }
+        let node=match self.node(f.backend,f.ino) { Ok(n)=>n, Err(_)=>return Some(found) };
+        let ns=self.tns[self.fx(t)] as usize;
+        let mount=self.mounts(ns).find(|&m| (rec(m).kind&255)<2 && kind_backend(rec(m).kind)==f.backend);
+        Some(Ok(Resolved{fs:f.backend,view:f.view,node:Some(node),mount,ro:f.flags&VIA_RO!=0,
+            len:base,trusted:base,raw:false,..NOWHERE}))
+    }
+
+    // /proc/self/exe names the program itself, even once its path is gone,
+    // as runc's cloned copy of itself relies on.
+    fn magic_exe(&mut self,t:usize,raw:&[u8],follow:bool,out:&mut [u8;PATH])->Option<Result<Resolved,i64>> {
+        if raw!=b"/proc/self/exe" || !follow { return None }
+        let (fs,ino,ro)=self.exe[t];
+        if ino==0 { return None }
+        let node=match self.node(fs,ino) { Ok(n)=>n, Err(_)=>return None };
+        out[..raw.len()].copy_from_slice(raw);
+        // A bind mount takes its backend and flags from a mount of it.
+        let ns=self.tns[self.fx(t)] as usize;
+        let mount=self.mounts(ns).find(|&m| (rec(m).kind&255)<2 && kind_backend(rec(m).kind)==fs);
+        Some(Ok(Resolved{fs,node:Some(node),mount,ro,len:raw.len(),trusted:raw.len(),raw:false,..NOWHERE}))
     }
 
     // Python's redirects for this call, if they match it.
@@ -1637,6 +1678,8 @@ impl Vfs {
     fn route(&mut self,t:usize,r:&Request)->Result<Step,i64> {
         let [a,b,c,d,e,_]=r.args;
         let n=r.number;
+        // Each exec attempt stages its own program, or none from here.
+        if matches!(n,221|281) && self.redirect_lengths==[0,0] { self.next_exe[t]=(Backend::Disk,0,false); }
         // Path calls: (dirfd argument, path argument, follow the last link).
         let spec=match n {
             33|34|35|78=>Some((Some(0),1,false)),
@@ -1667,8 +1710,10 @@ impl Vfs {
             // An empty path with AT_EMPTY_PATH, and futimens, name the
             // descriptor. readlinkat needs no flag: it reads an O_PATH
             // descriptor of a symlink, as runc does with /proc/self/fd links.
-            let flags=match n { 37|54|281=>e, 79|88=>d, 291=>c, 78=>AT_EMPTY_PATH, _=>0 };
-            if n==88 && addr==0 || flags&AT_EMPTY_PATH!=0 && {
+            let flags=match n { 37|54|281=>e, 79|88|439|452=>d, 291=>c, 78=>AT_EMPTY_PATH, _=>0 };
+            // A restarted call's redirect names a path, as for an exec's loader.
+            let redirected=(0..2).any(|k| self.rlen[k]>0 && self.rva[k]==addr);
+            if n==88 && addr==0 || flags&AT_EMPTY_PATH!=0 && !redirected && {
                 let mut probe=[0u8;1];
                 r.token.read(addr,&mut probe) && probe[0]==0
             } {
@@ -1683,12 +1728,13 @@ impl Vfs {
                 let i=self.tables[t].index(fd as usize)?;
                 let f=self.files[i];
                 if n==37 { return self.link_fd(t,r,f) }
+                if n==281 && !f.backend.proxy() && f.backend!=Backend::Notify { return self.exec_fd(t,r,i,f) }
                 if f.handle==hostfs::FILE {
                     if let Some(step)=self.host_fd(r)? {return Ok(step)}
                 }
                 if f.backend.proxy() { return Ok(Step::Proxy(f.backend,None)) }
                 let done=self.fd_meta(r,f)?;
-                if matches!(n,54|88) { self.fd_event(i,IN_ATTRIB); }
+                if matches!(n,54|88|452) { self.fd_event(i,IN_ATTRIB); }
                 return Ok(Step::Reply(done))
             }
             let mut out=[0u8;PATH];
@@ -1919,7 +1965,7 @@ impl Vfs {
     // fstat, statx, fchownat and utimensat of a descriptor itself.
     fn fd_meta(&mut self,r:&Request,f:Description)->Reply {
         let [_,_,c,d,e,_]=r.args;
-        if f.view.is_some_and(|v|v.lower()) && matches!(r.number,54|88) {return Err(EOPNOTSUPP)}
+        if f.view.is_some_and(|v|v.lower()) && matches!(r.number,54|88|452) {return Err(EOPNOTSUPP)}
         if f.backend==Backend::Notify {
             return match r.number { 79=>self.anon_stat(f,r.token,c), 78=>Err(ENOENT), _=>Err(-22) }
         }
@@ -1927,6 +1973,14 @@ impl Vfs {
             79=>self.stat(f.backend,f.ino,r.token,c),
             291=>self.statx(f.backend,f.ino,r.token,e),
             54=>self.call(f.backend,ATTR,f.ino,1,c as u32 as i64,d as u32 as i64),
+            // fchmodat2 and faccessat2 of the descriptor, as runc uses.
+            452=>self.call(f.backend,ATTR,f.ino,0,c as i64,0),
+            439=>{
+                let node=self.node(f.backend,f.ino)?;
+                if c&2!=0 && !self.writable(f.backend) { Err(EROFS) }
+                else if c&1!=0 && !node.dir() && node.mode&0o111==0 { Err(EACCES) }
+                else { Ok(0) }
+            }
             88=>self.utimes(f.backend,f.ino,r.token,c),
             78=>{
                 if !self.node(f.backend,f.ino)?.link() { return Err(ENOENT) }
@@ -2059,7 +2113,7 @@ impl Vfs {
                 self.notify(fs,ino,0,res.parent,base,IN_CREATE,0,false,false);
                 Ok(0)
             }
-            43=>self.statfs(self.backend_of(res.mount),r.token,b,overlay.is_some()),
+            43=>self.statfs(self.backend_of(res.mount),r.token,b,overlay.is_some(),res.ro),
             45=>{
                 let node=exists(&res)?;
                 if node.dir() { return Err(EISDIR) }
@@ -2101,7 +2155,7 @@ impl Vfs {
             }
             79=>self.stat(fs,exists(&res)?.ino,r.token,c),
             291=>self.statx(fs,exists(&res)?.ino,r.token,e),
-            221|281=>return self.exec(r,&res,name,arg,dirfd),
+            221|281=>return self.exec(t,r,&res,name,arg,dirfd),
             // Extended attributes are not supported on guest mounts.
             5|6|8|9|11|12|14|15=>{ exists(&res)?; Err(EOPNOTSUPP) }
             _=>Err(EOPNOTSUPP),
@@ -2189,8 +2243,10 @@ impl Vfs {
             Some(v)=>Some(v),
             None=>res.mount.and_then(|m|self.view(m)).map(|v|v.upper_file(node.ino)),
         };
-        let handle=if node.dir()||path {-1} else {
-            if flags&0o1000!=0 {
+        // An O_PATH descriptor of a file keeps it alive too, as on Linux:
+        // runc execs one after unlinking its name.
+        let handle=if node.dir() || path && node.mode&TYPE!=REG {-1} else {
+            if flags&0o1000!=0 && !path {
                 self.call(fs,RESIZE,node.ino,0,0,0)?;
                 self.truncated(fs,node.ino,0);
                 self.notify(fs,node.ino,IN_MODIFY,res.parent,last_name(name),IN_MODIFY,0,false,false);
@@ -2198,7 +2254,7 @@ impl Vfs {
             self.call(fs,OPEN,node.ino,0,0,0)?
         };
         let dir=if node.dir() { self.keep_dir(name) } else { 0 };
-        let idx=match self.describe(Description{view,backend:fs,ino:node.ino,handle,flags,refs:1,cursor:0,dir,serial:0,parent:res.parent}) {
+        let idx=match self.describe(Description{view,backend:fs,ino:node.ino,handle,flags:flags|if res.ro {VIA_RO} else {0},refs:1,cursor:0,dir,serial:0,parent:res.parent}) {
             Ok(i)=>i,
             Err(e)=>{
                 if handle>=0 { let _=self.call(fs,CLOSE,handle,0,0,0); }
@@ -2281,7 +2337,7 @@ impl Vfs {
         self.call(fs,ATTR,ino,2,times[0],times[1])
     }
 
-    fn statfs(&mut self,fs:Backend,token:Token,addr:usize,overlay:bool)->Reply{
+    fn statfs(&mut self,fs:Backend,token:Token,addr:usize,overlay:bool,ro:bool)->Reply{
         let size=match fs {
             Backend::Tmp(id)=>self.tmp[id as usize].pages as u64*PAGE,
             Backend::Disk=>self.disk_size,
@@ -2295,7 +2351,7 @@ impl Vfs {
         let magic=if overlay {0x794c7630} else {magic};
         let free=total.saturating_sub(self.call(fs,USED,0,0,0,0)? as u64);
         let mut out=[0;120];
-        for (i,n) in [magic,PAGE,total,free,free,0,0,0,255,PAGE,32+!self.writable(fs) as u64].iter().enumerate(){
+        for (i,n) in [magic,PAGE,total,free,free,0,0,0,255,PAGE,32+(ro || !self.writable(fs)) as u64].iter().enumerate(){
             out[8*i..8*i+8].copy_from_slice(&n.to_le_bytes());
         }
         put(token,addr,&out)
@@ -2328,13 +2384,13 @@ impl Vfs {
             25=>match b {
                 1=>Ok((self.tables[t].slots[fd]&CLOEXEC!=0) as i64),
                 2=>{self.tables[t].slots[fd]=i as u16 | ((c&1) as u16)*CLOEXEC;Ok(0)}
-                3=>Ok((f.flags&!0o2001700) as i64),
+                3=>Ok((f.flags&!0o2001700&!VIA_RO) as i64),
                 4=>{self.files[i].flags=(f.flags&!0o6000)|(c&0o6000);Ok(0)}
                 5|6|7|36|37|38=>return self.fcntl_lock(t,r,i),
                 _=>Err(-22)
             },
             57=>self.close(t,fd),
-            44=>self.statfs(fs,r.token,b,f.view.is_some()),
+            44=>self.statfs(fs,r.token,b,f.view.is_some(),f.flags&VIA_RO!=0),
             50=>{
                 if !self.node(fs,f.ino)?.dir() || f.dir==0 { return Err(ENOTDIR) }
                 store(cwd(self.fx(t)),stored(dir_path(f.dir)));
@@ -2784,8 +2840,24 @@ impl Vfs {
         Ok(Step::Proxy(Backend::Host,Some(s)))
     }
 
-    fn exec(&mut self,r:&Request,res:&Resolved,name:&[u8],arg:usize,dirfd:Option<usize>)->Result<Step,i64> {
+    // execveat(fd, "", AT_EMPTY_PATH), as fexecve and runc's self-clone use:
+    // the descriptor's file, named by the path it was opened at.
+    fn exec_fd(&mut self,t:usize,r:&Request,i:usize,f:Description)->Result<Step,i64> {
+        let node=self.node(f.backend,f.ino)?;
+        let mut out=[0u8;PATH];
+        let name=stored(fd_path(i));
+        let name:&[u8]=if name.first()==Some(&b'/') {name} else {b"/"};
+        out[..name.len()].copy_from_slice(name);
+        if matches!(f.backend,Backend::Remote(_)) { self.prepare_source(f.backend,f.ino)?; }
+        let res=Resolved{fs:f.backend,view:f.view,node:Some(node),ro:f.flags&VIA_RO!=0,len:name.len(),trusted:name.len(),raw:false,..NOWHERE};
+        let len=name.len();
+        self.exec(t,r,&res,&out[..len],1,Some(0))
+    }
+
+    fn exec(&mut self,t:usize,r:&Request,res:&Resolved,name:&[u8],arg:usize,dirfd:Option<usize>)->Result<Step,i64> {
         let node=res.node.ok_or(ENOENT)?;
+        // A restart for the program's loader or interpreter keeps the program.
+        if self.redirect_lengths==[0,0] { self.next_exe[t]=(res.fs,node.ino,res.ro); }
         if node.dir() || node.mode&TYPE!=REG { return Err(EACCES) }
         if self.node_mode(res.fs,node.ino)?&0o111==0 { return Err(EACCES) }
         let size=self.size(res.fs,node.ino)? as u64;

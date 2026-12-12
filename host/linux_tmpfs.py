@@ -133,7 +133,7 @@ class TmpObject(linux_shared.Object):
 
     @property
     def _use_window(self):
-        return linux_shared.window is not None
+        return linux_shared.window is not None and not self.fs.heap_pages
 
     def page_count(self):
         return len(self.pages) if self._use_window else len(self._mem_pages)
@@ -523,6 +523,10 @@ def _open_host_fifo(path, flags):
 
 class TmpFS:
     """In-memory POSIX tmpfs implementing the linux_fs.FS interface."""
+
+    # Whether files keep their pages in the service's heap rather than in
+    # the guest memory pool (linux_shared.window).
+    heap_pages = False
 
     def __init__(self, max_bytes=DEFAULT_MAX_BYTES, read_only=False, magic=TMPFS_MAGIC):
         self.dev = _alloc_dev()
@@ -1059,6 +1063,9 @@ class _CgroupControlFile(TmpFile):
 class Cgroup2FS(TmpFS):
     """Synthetic cgroup v2 filesystem with live PID tracking and cgroup.events inotify."""
 
+    # Hundreds of cgroups of ~40 small files mustn't eat guest memory.
+    heap_pages = True
+
     CONTROL_FILES = {
         "cgroup.controllers": b"cpuset cpu io memory pids\n",
         "cgroup.subtree_control": b"",
@@ -1098,7 +1105,10 @@ class Cgroup2FS(TmpFS):
     }
 
     def __init__(self, read_only=False):
-        super().__init__(max_bytes=16 << 20, read_only=read_only, magic=CGROUP2_SUPER_MAGIC)
+        # Control files take no space on Linux, and kind's node creates
+        # hundreds of cgroups of ~40 files each, a heap page apiece here. A
+        # cap would leave new cgroups' files reading as NULs.
+        super().__init__(max_bytes=1 << 40, read_only=read_only, magic=CGROUP2_SUPER_MAGIC)
         self._dir_pids = {}       # dir_ino -> set[global_tgid]
         self._dir_meta = {}       # dir_ino -> (dir_node, rel_parts_tuple, parent_ino_or_None)
         self._dir_populated = {}  # dir_ino -> int (0 or 1)
@@ -1119,17 +1129,15 @@ class Cgroup2FS(TmpFS):
             if fname in node.entries:
                 continue
             child = self._new_node(stat.S_IFREG | 0o644, name="/" + "/".join(parts + [fname]))
-            if content:
-                child.obj.write_range(0, content)
+            if content and child.obj.write_range(0, content) == len(content):
                 child.size = len(content)
             node.entries[fname] = child
 
     @staticmethod
     def _set_file_bytes(node, data):
         node.obj.truncate(0)
-        if data:
-            node.obj.write_range(0, data)
-        node.size = len(data)
+        written = node.obj.write_range(0, data) if data else 0
+        node.size = max(0, written)
         now = time.time_ns()
         node.mtime_ns = now
         node.ctime_ns = now

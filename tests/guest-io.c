@@ -178,7 +178,15 @@ static void guest_nodes(void) {
     int reader=open("/data/fifo",O_RDONLY|O_NONBLOCK), writer=open("/data/fifo",O_WRONLY);
     char buf[8]={0};
     check(reader>=0 && writer>=0 && write(writer,"pipe",4)==4 && read(reader,buf,8)==4 && !memcmp(buf,"pipe",4));
-    check(!close(writer) && !close(reader) && !unlink("/data/fifo"));
+    check(!close(writer) && !close(reader));
+    // /proc/self/fd/N leads to the FIFO itself once its name moved, as
+    // runc reopens its exec FIFO after pivot_root.
+    int held=open("/data/fifo",O_PATH|O_CLOEXEC);
+    char link[32];
+    snprintf(link,sizeof link,"/proc/self/fd/%d",held);
+    check(held>=0 && !rename("/data/fifo","/data/fifo2"));
+    reader=open(link,O_RDONLY|O_NONBLOCK);
+    check(reader>=0 && !close(reader) && !close(held) && !unlink("/data/fifo2"));
 
     check(!mknod("/data/zero",S_IFCHR|0666,makedev(1,5)) && !stat("/data/zero",&st));
     check(S_ISCHR(st.st_mode) && st.st_rdev==makedev(1,5) && st.st_size==0);
@@ -189,6 +197,21 @@ static void guest_nodes(void) {
     check(full>=0 && write(full,"x",1)<0 && errno==ENOSPC && !close(full));
     check(!mknod("/data/disk",S_IFCHR|0600,makedev(8,0)) && open("/data/disk",O_RDONLY)<0 && errno==ENXIO);
     check(!unlink("/data/zero") && !unlink("/data/disk"));
+}
+
+// cgroup control files take no space: many cgroups all read their defaults.
+static void cgroups(void) {
+    char path[64], buf[8];
+    check(!mkdir("/data/cg",0755) && !mount("cgroup2","/data/cg","cgroup2",0,0));
+    for (int i=0;i<64;i++) {
+        snprintf(path,sizeof path,"/data/cg/c%d",i);
+        check(!mkdir(path,0755));
+        snprintf(path,sizeof path,"/data/cg/c%d/pids.max",i);
+        int f=open(path,O_RDONLY);
+        check(f>=0 && read(f,buf,8)==4 && !memcmp(buf,"max\n",4) && !close(f));
+    }
+    for (int i=0;i<64;i++) { snprintf(path,sizeof path,"/data/cg/c%d",i); check(!rmdir(path)); }
+    check(!umount("/data/cg") && !rmdir("/data/cg"));
 }
 
 static void proc_fds(void) {
@@ -280,6 +303,8 @@ static void copy_file(const char *source, const char *dest) {
 }
 
 // Programs run from guest mounts, by absolute and relative path.
+extern char **environ;
+
 static void execs(void) {
     copy_file("/t/guest-io", "/data/exe");
     for (int i = 0; i < 2; i++) {
@@ -303,6 +328,19 @@ static void execs(void) {
     int status;
     check(waitpid(child, &status, 0)==child && WIFEXITED(status) && WEXITSTATUS(status)==43);
     check(!unlink("/data/run.sh"));
+    // fexecve of an O_PATH descriptor whose file is gone from its path, as
+    // runc runs its bind-mounted copy of itself.
+    copy_file("/t/guest-io", "/data/gone");
+    int exe = open("/data/gone", O_PATH|O_CLOEXEC);
+    check(exe>=0 && !unlink("/data/gone"));
+    child = fork();
+    check(child>=0);
+    if (!child) {
+        char *args[] = {"gone", "exe", 0};
+        syscall(SYS_execveat, exe, "", args, environ, AT_EMPTY_PATH);
+        _exit(99);
+    }
+    check(waitpid(child, &status, 0)==child && WIFEXITED(status) && WEXITSTATUS(status)==42 && !close(exe));
 }
 
 // Record locks, OFD locks and flock on guest files.
@@ -764,6 +802,8 @@ int main(int argc, char **argv) {
     for (size_t i=0;i<sizeof data;i++) data[i]=(i%251)+1;
     const char *mode = argc > 1 ? argv[1] : "io";
     if (!strcmp(mode, "child")) return 42;
+    // Run from a file whose name is gone: /proc/self/exe still opens it.
+    if (!strcmp(mode, "exe")) { int f = open("/proc/self/exe", O_RDONLY); return f >= 0 ? 42 : 1; }
     if (!strcmp(mode, "script"))
         return argc==4 && !strcmp(argv[0], "/data/exe") && !strcmp(argv[2], "/data/run.sh") && !strcmp(argv[3], "x") ? 43 : 1;
     if (!strcmp(mode, "crash")) { setvbuf(stdout, NULL, _IONBF, 0); crash(); return 1; }
@@ -791,6 +831,7 @@ int main(int argc, char **argv) {
         paths(); puts("paths passed");
         proc_fds(); puts("proc fd links passed");
         guest_nodes(); puts("guest sockets, fifos and devices passed");
+        cgroups(); puts("cgroups passed");
         thread_fs(); puts("thread mount namespaces passed");
         maps(); puts("mappings passed");
         execs(); puts("exec passed");

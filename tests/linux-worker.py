@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as tmp:
     host_dir.mkdir()
     disk.DiskFS(image).close()
     os.truncate(image, 64 << 20)
-    more = "paths passed\nproc fd links passed\nguest sockets, fifos and devices passed\nthread mount namespaces passed\nmappings passed\nexec passed\nlocks passed\npoll and redirection passed"
+    more = "paths passed\nproc fd links passed\nguest sockets, fifos and devices passed\ncgroups passed\nthread mount namespaces passed\nmappings passed\nexec passed\nlocks passed\npoll and redirection passed"
     spaces = "host links passed\nbind mounts passed\nprivate namespace passed\nchroot passed\npivot_root passed"
     for mode, expected in (("io", "guest io passed"), ("runtime", "runtime tmpfs passed"),
                            ("overlay", "guest overlay passed"), ("mixed", "mixed descriptors passed"),
