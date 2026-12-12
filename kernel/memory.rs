@@ -68,8 +68,10 @@ pub fn enable(first_free: usize) {
         if (mmfr0 >> 20) & 15 == 0 { super::stop_guest(1) } // No 16 KiB granule.
     }
     entry(ROOT, 0, LOW | TABLE);
-    // A 32 MiB device block covers the MMIO registers.
-    entry(LOW, 0x1000_0000 >> 25, 0x1000_0000 | ACCESS | 4 | UXN | PXN | VALID);
+    // 32 MiB device blocks cover the MMIO registers and the GIC.
+    for block in [0x1000_0000, super::gic::DISTRIBUTOR, super::gic::REDISTRIBUTOR] {
+        entry(LOW, block >> 25, block | ACCESS | 4 | UXN | PXN | VALID);
+    }
     entry(LOW, RAM_BASE >> 25, RAM | TABLE);
     for block in (HOST_MEMORY..HOST_MEMORY_END).step_by(1 << 25) {
         entry(LOW, block >> 25, block | ACCESS | SHARED | UXN | PXN | VALID);

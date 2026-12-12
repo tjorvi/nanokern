@@ -107,14 +107,18 @@ impl Scheduler {
     }
 
     pub fn poll_host(&mut self) {
-        // Bound work per tick. The runner retains the last datagram for retry
-        // if the destination filled up. Other processes still get CPU time.
+        // Bound work per interrupt. The runner retains the last datagram for
+        // retry if the destination filled up. Other processes still get CPU time.
+        self.host_pending = true;
         for _ in 0..DEPTH {
             exchange(HOST_POLL, self.retry_host as u32);
             unsafe {
                 let buf = (&raw mut __log_buffer).cast::<usize>();
                 let length = buf.read_volatile();
-                if length > LIMIT { return }
+                if length > LIMIT {
+                    self.host_pending = false;
+                    return;
+                }
                 let dest = buf.add(1).read();
                 let bytes = core::slice::from_raw_parts(buf.add(2).cast(), length);
                 self.retry_host = self.deliver(dest, 0, bytes) == FULL;

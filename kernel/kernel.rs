@@ -5,6 +5,7 @@ use core::arch::{asm, global_asm};
 use core::ptr::write_volatile;
 
 mod calls;
+mod gic;
 mod linux;
 mod server;
 mod memory;
@@ -58,7 +59,7 @@ extern "C" fn stop_guest(status: u8) -> ! {
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Only the idle assembly routine unmasks IRQs in EL1.
-static mut SCHEDULER: Scheduler = Scheduler { current: 0, processes: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, last_request: 0, last_id: 0, server: server::Endpoint::new(), pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler { current: 0, processes: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, server: server::Endpoint::new(), pipes: pipes::Table::new() };
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -252,6 +253,7 @@ struct Scheduler {
     tail: usize,
     sleeping: usize, // Sorted by deadline, using Process.next while asleep.
     retry_host: bool,
+    host_pending: bool, // The last host poll stopped before the runner ran dry.
     last_request: usize,
     last_id: usize,
     server: server::Endpoint,
@@ -439,10 +441,14 @@ impl Scheduler {
         }
         // ISTATUS: the deadline has passed, so this interrupt is (also) the timer's.
         if control & 4 != 0 { profile::record(profile::LATENESS, deadline); }
-        self.poll_supervisor();
-        self.poll_host();
+        // Only the runner's line needs exits. The line announces new host
+        // datagrams once, so a poll that stopped early (a full inbox or the
+        // per-interrupt budget) resumes on later interrupts.
+        let id = gic::acknowledge();
+        if id == gic::RUNNER { self.poll_supervisor(); }
+        if id == gic::RUNNER || self.host_pending { self.poll_host(); }
         self.expire_timers();
-        unsafe { write_volatile(0x1000_0008 as *mut u32, 1); }
+        if id != gic::SPURIOUS { gic::complete(id); }
         profile::record(profile::INTERRUPT, started);
     }
 
@@ -724,6 +730,7 @@ fn handle(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
 #[unsafe(no_mangle)]
 extern "C" fn kernel() -> ! {
     memory::enable(catalog_end().next_multiple_of(PAGE));
+    gic::init();
     profile::init();
     let image = find_image(|_, name| !name.is_empty()).unwrap();
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };

@@ -195,9 +195,13 @@ func appendImage(_ name: Data, _ app: App, kind: UInt32) {
 ram.storeBytes(of: UInt64(cursor - catalogOffset).littleEndian, toByteOffset: catalogOffset, as: UInt64.self)
 check(hv_vm_create(nil), "create VM")
 check(hv_vm_map(ram, ramBase, ramSize, UInt64(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)), "map RAM")
+createInterruptController()
 var cpu: hv_vcpu_t = 0
 var report: UnsafeMutablePointer<hv_vcpu_exit_t>?
 check(hv_vcpu_create(&cpu, &report, nil), "create CPU")
+// The GIC finds a vCPU's redistributor by the affinity in MPIDR_EL1, which
+// starts out zero; bit 31 is RES1.
+check(hv_vcpu_set_sys_reg(cpu, HV_SYS_REG_MPIDR_EL1, 0x8000_0000), "set CPU affinity")
 check(hv_vcpu_set_reg(cpu, HV_REG_PC, ramBase), "set entry")
 check(hv_vcpu_set_reg(cpu, HV_REG_CPSR, 0x3c5), "enter EL1h with interrupts masked")
 var initialVtimerOffset: UInt64 = 0
@@ -233,35 +237,36 @@ var incomingCount = 0
 
 signal(SIGPIPE, SIG_IGN)
 watchProfileSignal(ram: ram)
-// A Linux reply raises the IRQ at once. The kernel takes any IRQ as a tick,
-// which polls for completions, so a woken thread need not wait 10 ms.
+// A Linux reply or host datagram raises the runner's interrupt line at once,
+// and the kernel polls for them only then. The line stays up until a poll
+// finds nothing left.
 let wake = DispatchSemaphore(value: 0)
 let linuxService = linuxApps.isEmpty ? nil : LinuxService(
     ram: ramFD, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
+let runnerLine = RunnerLine()
+if let linuxService { runnerLine.replies = { linuxService.hasReplies } }
 linuxService?.onReply = {
-    var target = cpu
-    _ = hv_vcpus_exit(&target, 1)  // Ends a running hv_vcpu_run early.
-    wake.signal()                  // Ends an idle wait early.
+    runnerLine.refresh()
+    wake.signal()  // Ends an idle wait early.
 }
-var timerPending = false
-var replyPending = false
+let messageSource = messageFD.map { fd in
+    let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global(qos: .userInitiated))
+    source.setEventHandler { runnerLine.messagesArrived(source) }
+    source.activate()
+    return source
+}
 while true {
-    if linuxService?.hasReplies == true { replyPending = true }
-    check(hv_vcpu_set_pending_interrupt(cpu, HV_INTERRUPT_TYPE_IRQ, timerPending || replyPending), "drive IRQ")
     check(hv_vcpu_run(cpu), "run CPU")
     let event = report!.pointee
-    if event.reason == HV_EXIT_REASON_VTIMER_ACTIVATED {
-        timerPending = true
-        continue
-    }
     if event.reason == HV_EXIT_REASON_CANCELED { continue }
+    guard event.reason != HV_EXIT_REASON_VTIMER_ACTIVATED else { fail("virtual timer exit despite the GIC") }
     guard event.reason == HV_EXIT_REASON_EXCEPTION else { fail("unexpected VM exit: \(event.reason)") }
     let fault = event.exception
     let esr = fault.syndrome
     if esr >> 26 == 1 { // Trapped WFI/WFE hint.
         let kernelIdle = readRegister(HV_REG_CPSR) & 15 == 5 && esr & 1 == 0
-        if kernelIdle && !timerPending && !replyPending && linuxService?.hasReplies != true {
+        if kernelIdle && !runnerLine.raised {
             // CNTVCT = mach_absolute_time() - the vCPU's virtual timer offset.
             var deadline: UInt64 = 0
             var offset: UInt64 = 0
@@ -280,7 +285,7 @@ while true {
     // Data abort with a valid instruction syndrome for a write.
     guard esr >> 26 == 0x24, esr & (1 << 24) != 0,
           esr & (1 << 6) != 0 else {
-        fail("unexpected exception ESR=\(String(esr, radix: 16)) at PC=\(String(readRegister(HV_REG_PC), radix: 16))")
+        fail("unexpected exception ESR=\(String(esr, radix: 16)) at PC=\(String(readRegister(HV_REG_PC), radix: 16)) address=\(String(fault.physical_address, radix: 16))")
     }
     let rt = UInt32((esr >> 16) & 31)
     // Register 31 in a store supplies zero.
@@ -302,11 +307,6 @@ while true {
         guard writeKernelLog(buffer, count: count) else {
             fail("write to stdout failed")
         }
-    case (0x1000_0008, 4):
-        timerPending = false
-        // Replies left after the kernel's polls keep the line raised.
-        replyPending = linuxService?.hasReplies ?? false
-        check(hv_vcpu_set_vtimer_mask(cpu, false), "unmask virtual timer")
     case (0x1000_000c, 4):
         let buffer = ram.advanced(by: logOffset)
         var status = UInt64.max
@@ -321,10 +321,12 @@ while true {
         let buffer = ram.advanced(by: logOffset)
         buffer.storeBytes(of: UInt64.max, as: UInt64.self)
         if let fd = messageFD {
+            runnerLine.messagesPolled()
             if value == 0 {
                 incomingCount = incoming.withUnsafeMutableBytes {
                     recv(fd, $0.baseAddress!, $0.count, MSG_DONTWAIT)
                 }
+                if incomingCount < 0, let messageSource { runnerLine.messagesDrained(messageSource) }
             }
             if (8...maxPacket).contains(incomingCount) {
                 buffer.storeBytes(of: UInt64(incomingCount - 8), as: UInt64.self)
@@ -338,6 +340,7 @@ while true {
     case (0x1000_0018, 4):
         if let linuxService { linuxService.poll(ram.advanced(by: logOffset)) }
         else { ram.advanced(by: logOffset).storeBytes(of: UInt64(0), as: UInt64.self) }
+        runnerLine.refresh()
     case (0x1000_001c, 4):
         linuxService?.released(ram.advanced(by: logOffset))
     case (0x1000_0020, 4):
