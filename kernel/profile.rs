@@ -30,6 +30,8 @@ pub const FAULTED: usize = 501; // A fault the service turned into a signal.
 pub const WRITE_FAULT: usize = 502; // A copy-on-write fault resolved at EL1.
 pub const COPYOUT: usize = 503; // A page the service made writable to copy out.
 pub const FILL: usize = 504; // A demand-paged page filled for the service.
+pub const INTERRUPT: usize = 505; // The kernel's work for one interrupt: polls, timers, acknowledgement.
+pub const LATENESS: usize = 506; // From a timer deadline to the kernel handling it.
 const OTHER: usize = SLOTS - 1;
 
 #[repr(C)]

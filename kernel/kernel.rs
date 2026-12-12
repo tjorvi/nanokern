@@ -431,10 +431,19 @@ impl Scheduler {
     }
 
     fn timer_elapsed(&mut self) {
+        let started = now();
+        let (deadline, control): (usize, usize);
+        unsafe {
+            asm!("mrs {}, cntv_cval_el0", "mrs {}, cntv_ctl_el0",
+                 out(reg) deadline, out(reg) control, options(nostack));
+        }
+        // ISTATUS: the deadline has passed, so this interrupt is (also) the timer's.
+        if control & 4 != 0 { profile::record(profile::LATENESS, deadline); }
         self.poll_supervisor();
         self.poll_host();
         self.expire_timers();
         unsafe { write_volatile(0x1000_0008 as *mut u32, 1); }
+        profile::record(profile::INTERRUPT, started);
     }
 
     fn tick(&mut self, frame: &mut Frame) {

@@ -131,5 +131,6 @@ let syscallNames: [Int: String] = [
     452: "fchmodat2", 453: "map_shadow_stack", 454: "futex_wake", 455: "futex_wait", 456: "futex_requeue",
     457: "statmount", 458: "listmount", 459: "lsm_get_self_attr", 460: "lsm_set_self_attr", 461: "lsm_list_modules",
     462: "mseal", 500: "[check]", 501: "[faulted]", 502: "[write fault]", 503: "[copyout]", 504: "[fill]",
+    505: "[interrupt]", 506: "[timer lateness]",
     511: "[other]",
 ]
