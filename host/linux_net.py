@@ -831,8 +831,11 @@ def caller_cred(calls):
 
 
 def cleanup():
-    """Removes all abstract socket directories created by this service."""
+    """Removes all abstract socket directories created by this service, and
+    the host sockets of guest volumes'."""
     linux_ns.cleanup_net_namespaces()
+    if guest_sockets is not None:
+        shutil.rmtree(guest_sockets, ignore_errors=True)
 
 
 def read_address(calls, address, length):
@@ -862,11 +865,33 @@ def short_unix_path(netns, path):
             pass
 
 
+guest_sockets_lock = threading.Lock()
+guest_sockets = None
+
+
+def guest_socket(identity, binding):
+    """The host path of the socket on a guest volume whose inode identity
+    ("<dev>-<ino>") the VFS staged. The VFS made the inode for a bind, so an
+    old host socket under that identity is a leftover."""
+    global guest_sockets
+    with guest_sockets_lock:
+        if guest_sockets is None:
+            guest_sockets = tempfile.mkdtemp(prefix=f"nk-{os.getpid()}-g", dir="/tmp")
+    host = os.path.join(guest_sockets, identity)
+    if binding and os.path.lexists(host):
+        os.unlink(host)
+    return host
+
+
 def unix_target(calls, net, raw, binding):
     """(host path, abstract name or None) for a Linux sockaddr_un, or a negative errno."""
     path = raw[2:UNIX_PATH_MAX + 2]
     if path[:1] == b"\0":
         return net.netns.abstract_path(path[1:]), path[1:]
+    client = linux_files.descriptor_client
+    staged = client and client.staged_path(calls.call, "socket")
+    if isinstance(staged, tuple) and staged[0] == "/.nano-socket":
+        return guest_socket(staged[1], binding), None
     path = path.split(b"\0", 1)[0]
     if not path:
         return -EINVAL

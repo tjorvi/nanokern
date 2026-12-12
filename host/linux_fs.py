@@ -2780,6 +2780,9 @@ class MountTable:
             entries.setdefault("ptmx", (0xD002, 2))
             entries.setdefault("pts", (0xD001, 4))
             entries.setdefault("tty", (0xD003, 2))
+            # The service's fake devices (linux_files.DEVICES), by minor.
+            for name, minor in (("null", 3), ("zero", 5), ("full", 7), ("random", 8), ("urandom", 9), ("kmsg", 11)):
+                entries.setdefault(name, (minor, 2))
 
         self_info = self.lstat(parts)
         parent_info = self.lstat(parts[:-1]) if parts else self_info

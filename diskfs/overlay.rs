@@ -83,7 +83,7 @@ impl Vfs {
         }
         let kind=self.register_view(view)?;
         let flags=if view.work==0 || backend_ro {MOUNT_RO|BACKEND_RO} else if ro {MOUNT_RO} else {0};
-        let ns=self.tns[t] as usize;
+        let ns=self.tns[self.fx(t)] as usize;
         self.changing(ns);
         self.drop_under(ns,target,true);
         let result=self.add_mount(ns,target,kind,view.top().ino as u64,flags);

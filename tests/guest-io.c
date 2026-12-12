@@ -21,6 +21,8 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
+#include <pthread.h>
+#include <signal.h>
 #define check(x) do { if (!(x)) { fprintf(stderr, "line %d: ", __LINE__); perror(#x); exit(1); } } while (0)
 static unsigned char data[262161], copy[sizeof data];
 static void exercise(const char *root) {
@@ -117,6 +119,88 @@ static void paths(void) {
 
 // Shared mappings see writes through descriptors and the other way round,
 // across fork and after the mapping goes. Private mappings are copies.
+// /proc/<pid>/fd links to guest descriptors, as runc's securejoin reads
+// and reopens them.
+// runc's pattern: a thread unshares CLONE_FS and joins a container's mount
+// namespace. Only that thread moves; the rest of the process stays put.
+static int container_ns;
+static void *join_container(void *unused) {
+    (void)unused;
+    check(!unshare(CLONE_FS) && !setns(container_ns,CLONE_NEWNS));
+    check(!access("/inner",F_OK) && access("/data/outer",F_OK)<0);
+    return 0;
+}
+
+static void thread_fs(void) {
+    check(!mkdir("/data/tr",0755) && !mkdir("/data/tr/old",0755));
+    check(!close(open("/data/tr/inner",O_CREAT|O_WRONLY,0644)) && !close(open("/data/outer",O_CREAT|O_WRONLY,0644)));
+    int ready[2];
+    check(!pipe(ready));
+    pid_t child=fork();
+    if (!child) {
+        if (unshare(CLONE_NEWNS) || mount("/data/tr","/data/tr","",MS_BIND,0) || chdir("/data/tr")
+            || syscall(SYS_pivot_root,".","old") || umount2("/old",MNT_DETACH)) _exit(1);
+        write(ready[1],"x",1);
+        pause();
+        _exit(0);
+    }
+    char byte, path[64];
+    check(read(ready[0],&byte,1)==1);
+    snprintf(path,sizeof path,"/proc/%d/ns/mnt",child);
+    container_ns=open(path,O_RDONLY);
+    pthread_t thread;
+    check(container_ns>=0 && !pthread_create(&thread,0,join_container,0) && !pthread_join(thread,0));
+    check(!access("/data/outer",F_OK) && !unlink("/data/outer") && !close(container_ns));
+    check(!kill(child,SIGKILL) && waitpid(child,0,0)==child);
+    check(!unlink("/data/tr/inner") && !rmdir("/data/tr/old") && !rmdir("/data/tr"));
+}
+
+static void proc_fds(void) {
+    int dir=open("/data",O_PATH|O_DIRECTORY), file=open("/ram/fdlink",O_RDWR|O_CREAT|O_TRUNC,0644);
+    int proc=open("/proc",O_PATH|O_DIRECTORY);
+    check(dir>=0 && file>=0 && proc>=0 && write(file,"link",4)==4);
+    char link[64], target[64];
+    snprintf(link,sizeof link,"/proc/self/fd/%d",dir);
+    ssize_t n=readlink(link,target,sizeof target);
+    check(n==5 && !memcmp(target,"/data",5));
+    snprintf(link,sizeof link,"thread-self/fd/%d",file);
+    n=readlinkat(proc,link,target,sizeof target);
+    check(n==11 && !memcmp(target,"/ram/fdlink",11));
+    // A handle on the link itself, read with an empty path.
+    int handle=openat(proc,link,O_PATH|O_NOFOLLOW);
+    check(handle>=0 && readlinkat(handle,"",target,sizeof target)==11 && !memcmp(target,"/ram/fdlink",11));
+    check(!close(handle) && !symlink("fdlink","/ram/fdsym"));
+    handle=open("/ram/fdsym",O_PATH|O_NOFOLLOW);
+    check(handle>=0 && readlinkat(handle,"",target,sizeof target)==6 && !close(handle) && !unlink("/ram/fdsym"));
+    check(readlinkat(dir,"",target,sizeof target)<0 && errno==ENOENT);
+    struct stat st;
+    check(!fstat(dir,&st) && S_ISDIR(st.st_mode));
+    snprintf(link,sizeof link,"/proc/self/fd/%d",file);
+    int again=open(link,O_RDONLY);
+    check(again>=0 && read(again,target,4)==4 && !memcmp(target,"link",4) && !close(again));
+    snprintf(link,sizeof link,"/proc/%d/fd/%d",getpid(),dir);
+    again=open(link,O_RDONLY|O_DIRECTORY);
+    check(again>=0 && !close(again));
+    DIR *list=opendir("/proc/self/fd");
+    char name[16];
+    snprintf(name,sizeof name,"%d",file);
+    int seen=0;
+    for (struct dirent *e; list && (e=readdir(list));) seen|=!strcmp(e->d_name,name);
+    check(seen && !closedir(list));
+    check(!close(dir) && !close(file) && !close(proc) && !unlink("/ram/fdlink"));
+    // procfs mounted inside a guest mount, as in a container's rootfs.
+    check(!mkdir("/data/pm",0755) && !mount("proc","/data/pm","proc",0,NULL));
+    check(!lstat("/data//pm",&st) && S_ISDIR(st.st_mode));
+    check(!lstat("/data/pm/self",&st) && S_ISLNK(st.st_mode));
+    check(!umount("/data/pm"));
+    // A mount onto a descriptor's magic link, as runc mounts /dev.
+    int pm=open("/data/pm",O_PATH|O_CLOEXEC);
+    snprintf(link,sizeof link,"/proc/thread-self/fd/%d",pm);
+    check(pm>=0 && !mount("tmpfs",link,"tmpfs",0,"mode=755,size=64k"));
+    check(!mkdir("/data/pm/x",0755) && !lstat("/data/pm/x",&st) && !umount("/data/pm"));
+    check(lstat("/data/pm/x",&st)<0 && !close(pm) && !rmdir("/data/pm"));
+}
+
 static void maps(void) {
     int f = open("/data/map", O_CREAT|O_RDWR|O_TRUNC, 0644);
     check(f>=0 && !ftruncate(f, 3*16384));
@@ -173,6 +257,16 @@ static void execs(void) {
         int status;
         check(waitpid(child, &status, 0)==child && WIFEXITED(status) && WEXITSTATUS(status)==42);
     }
+    // A script whose interpreter is on the guest mount too gets the
+    // interpreter's arguments, its own path and the caller's arguments.
+    int f = open("/data/run.sh", O_CREAT|O_WRONLY|O_TRUNC, 0755);
+    check(f>=0 && dprintf(f, "#!/data/exe script\n")>0 && !close(f));
+    pid_t child = fork();
+    check(child>=0);
+    if (!child) { execl("/data/run.sh", "run.sh", "x", (char *)0); _exit(99); }
+    int status;
+    check(waitpid(child, &status, 0)==child && WIFEXITED(status) && WEXITSTATUS(status)==43);
+    check(!unlink("/data/run.sh"));
 }
 
 // Record locks, OFD locks and flock on guest files.
@@ -634,6 +728,8 @@ int main(int argc, char **argv) {
     for (size_t i=0;i<sizeof data;i++) data[i]=(i%251)+1;
     const char *mode = argc > 1 ? argv[1] : "io";
     if (!strcmp(mode, "child")) return 42;
+    if (!strcmp(mode, "script"))
+        return argc==4 && !strcmp(argv[0], "/data/exe") && !strcmp(argv[2], "/data/run.sh") && !strcmp(argv[3], "x") ? 43 : 1;
     if (!strcmp(mode, "crash")) { setvbuf(stdout, NULL, _IONBF, 0); crash(); return 1; }
     if (!strcmp(mode, "recovered")) { recovered(); return 0; }
     if (!strcmp(mode,"layers")) { mixed_overlay(); return 0; }
@@ -657,6 +753,8 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(mode, "more")) {
         paths(); puts("paths passed");
+        proc_fds(); puts("proc fd links passed");
+        thread_fs(); puts("thread mount namespaces passed");
         maps(); puts("mappings passed");
         execs(); puts("exec passed");
         locks(); puts("locks passed");

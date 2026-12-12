@@ -33,6 +33,18 @@ const EISDIR: i64 = -21;
 const ENFILE: i64 = -23;
 const ENOTTY: i64 = -25;
 const EROFS: i64 = -30;
+const EADDRINUSE: i64 = -98;
+const ECONNREFUSED: i64 = -111;
+const SOCK: i64 = 0o140000;
+const CHR: i64 = 0o020000;
+const ENXIO: i64 = -6;
+// The character devices the service fakes, by Linux number. A device node
+// on a guest volume with any other number opens as ENXIO.
+const DEVICES: [(u64,u64,&[u8]);6] = [(1,3,b"null"),(1,5,b"zero"),(1,7,b"full"),
+    (1,8,b"random"),(1,9,b"urandom"),(1,11,b"kmsg")];
+// The staged argument index naming a socket address, which may sit in a
+// msghdr rather than in an argument. Python reads it as "socket".
+const SOCKET_ARG: usize = 6;
 const EDEADLK: i64 = -35;
 const ENAMETOOLONG: i64 = -36;
 const ENOLCK: i64 = -37;
@@ -78,7 +90,13 @@ const READERS: usize = 64;
 const SLOT_OFFSET: usize = 0x1100_0000;         // A staging page per calling thread
 const SLOT_SIZE: usize = 16384;
 const SLOTS: usize = 4096;
-const CACHE_OFFSET: usize = 0x1500_0000;        // Mapped and executed file pages
+// /proc/<pid>/fd for guest descriptors. The VFS refreshes the tables before
+// it hands a call to /proc; the paths change only when a description opens.
+const FD_TABLES: usize = GRANT + 0x1500_0000;   // Per table: FDS u16 slots
+const FD_PATHS: usize = GRANT + 0x1520_0000;    // Per description: what readlink shows
+const HEAP: usize = GRANT + 0x1580_0000;        // SQLite's heap
+const HEAP_SIZE: usize = 0x200_0000;
+const CACHE_OFFSET: usize = 0x1780_0000;        // Mapped and executed file pages
 const NSES: usize = 256;
 const MOUNTS: usize = 4096;
 const MOUNT_PATH: usize = 480;
@@ -117,12 +135,17 @@ const NOTE_INIT: usize = 7;   // Python's initial mounts are in INIT
 const NOTE_NS: usize = 8;     // A group moves to Python's mount namespace `kind`
 const NOTE_MOUNT: usize = 9;  // mount(2) built backends: records in the staging page
 const NOTE_ROOT: usize = 10;  // chroot
+const NOTE_FS: usize = 12;    // A thread unshared CLONE_FS (kind 1) or exited (kind 0)
+// A thread with its own cwd, root and mount namespace keeps them in a table
+// of its own, keyed by this bit and its tid. Its descriptors stay its group's.
+const THREAD_FS: usize = 1<<40;
 const NOTE_EVENTS: usize = 11; // Python appended host events to the ring(2) to the staged canonical path
 const FD_DIR: usize = 1 << 14;
 
 unsafe extern "C" {
     fn mount_tmp() -> i32;
     fn select_db(index: i32);
+    fn use_heap(base: *mut u8, size: i32);
 }
 
 #[repr(u8)]
@@ -239,6 +262,9 @@ struct Vfs {
     nshead:[u16;NSES],
     nsrefs:[u32;NSES],
     tns:[u16;GROUPS],     // Each table's mount namespace
+    owner:[u32;GROUPS],   // The group of a thread's own filesystem table
+    threads_fs:usize,     // How many threads have their own
+    caller:(usize,usize), // The request's descriptor table and filesystem table
     mount_id:u32,
     init_group:usize,     // The initial process, whose exit ends the VM
     // A redirect Python left for this call's path arguments: canonical
@@ -300,6 +326,7 @@ fn store(addr:usize, path:&[u8]) {
 }
 
 fn cwd(t:usize)->usize { CWDS+t*PATH }
+fn fd_path(i:usize)->usize { FD_PATHS+i*PATH }
 fn dir_path(d:u16)->usize { DIR_PATHS+(d as usize-1)*PATH }
 fn slot_base(s:usize)->usize { GRANT+SLOT_OFFSET+s*SLOT_SIZE }
 fn head(s:usize)->&'static mut [i64;32] { unsafe { &mut *(slot_base(s) as *mut [i64;32]) } }
@@ -419,6 +446,36 @@ impl Vfs {
         Ok(word(&self.buf.0,5))
     }
 
+    // The filesystem table of thread tid in descriptor table t.
+    fn fs_of(&self,t:usize,tid:usize)->usize {
+        if self.threads_fs==0 { return t }
+        self.tables.iter().position(|x| x.group==THREAD_FS|tid).unwrap_or(t)
+    }
+
+    // Table t's cwd, root and namespace, or the calling thread's own.
+    fn fx(&self,t:usize)->usize { if t==self.caller.0 {self.caller.1} else {t} }
+
+    fn thread_fs(&mut self,group:usize,tid:usize,create:bool) {
+        let key=THREAD_FS|tid;
+        if let Some(c)=self.tables.iter().position(|x| x.group==key) {
+            self.release_ns(self.tns[c] as usize);
+            self.tables[c]=UNUSED;
+            self.tns[c]=0;
+            self.owner[c]=0;
+            *grec(c)=[0,0];
+            self.threads_fs-=1;
+        }
+        if !create { return }
+        let t=self.table(group);
+        let c=self.table(key);
+        self.owner[c]=group as u32;
+        self.threads_fs+=1;
+        self.tables[c].slots[..3].fill(0);
+        store(cwd(c),stored(cwd(t)));
+        store(root_path(c),stored(root_path(t)));
+        self.set_ns(c,self.tns[t] as usize);
+    }
+
     fn table(&mut self,group:usize)->usize {
         if let Some(t)=self.tables.iter().position(|t| t.group==group) { return t }
         let t=self.tables.iter().position(|t| t.group==0).expect("VFS group limit");
@@ -440,6 +497,7 @@ impl Vfs {
         let idx=(3..self.files.len()).find(|&i|self.files[i].refs==0).ok_or(ENFILE)?;
         self.serial=self.serial.wrapping_add(1);
         self.files[idx]=Description{serial:self.serial,..d};
+        store(fd_path(idx),match d.backend { Backend::Notify=>b"anon_inode:inotify" as &[u8], _=>b"" });
         Ok(idx)
     }
 
@@ -570,6 +628,12 @@ impl Vfs {
                     if slot!=0 && (op==3 || slot&CLOEXEC!=0) { let _=self.close(t,fd); }
                 }
                 if op==3 {
+                    for c in 0..GROUPS {
+                        if self.owner[c]==group as u32 && self.tables[c].group&THREAD_FS!=0 {
+                            let tid=self.tables[c].group&!THREAD_FS;
+                            self.thread_fs(group,tid,false);
+                        }
+                    }
                     self.unlock_owner(POSIX,group,None);
                     self.tables[t]=UNUSED;
                     self.release_ns(self.tns[t] as usize);
@@ -616,13 +680,15 @@ impl Vfs {
             }
             NOTE_CWD|NOTE_ROOT => {
                 if arg<SLOTS {
+                    let c=self.fs_of(t,self.slot_tids[arg] as usize);
                     let path=stored(pending(arg));
-                    if path.first()==Some(&b'/') { store(if op==NOTE_CWD {cwd(t)} else {root_path(t)},path); }
+                    if path.first()==Some(&b'/') { store(if op==NOTE_CWD {cwd(c)} else {root_path(c)},path); }
                 }
             }
+            NOTE_FS => self.thread_fs(group,arg,kind!=0),
             NOTE_INIT => self.init_mounts(),
             NOTE_EVENTS => self.host_events(),
-            NOTE_MOUNT => if arg<SLOTS { self.mounted(t,arg) },
+            NOTE_MOUNT => if arg<SLOTS { let c=self.fs_of(t,self.slot_tids[arg] as usize); self.mounted(c,arg) },
             NOTE_NS => {
                 let target=self.table(arg);
                 let id=kind as u64;
@@ -821,9 +887,9 @@ impl core::iter::FromIterator<usize> for Smallvec {
 impl Vfs {
     fn resolve(&mut self,t:usize,dirfd:usize,raw:&[u8],follow:bool,out:&mut [u8;PATH])->Result<Resolved,i64> {
         if raw.is_empty() { return Err(ENOENT) }
-        let base:&[u8]=if raw[0]==b'/' { stored(root_path(t)) } else {
+        let base:&[u8]=if raw[0]==b'/' { stored(root_path(self.fx(t))) } else {
             let fd=dirfd as u32 as i32;
-            if fd==AT_FDCWD { stored(cwd(t)) } else {
+            if fd==AT_FDCWD { stored(cwd(self.fx(t))) } else {
                 if fd<0 { return Err(EBADF) }
                 let f=self.files[self.tables[t].index(fd as usize)?];
                 if f.dir==0 {
@@ -841,7 +907,7 @@ impl Vfs {
 
     // Resolves `raw` from the canonical path in out[..len].
     fn resolve_at(&mut self,t:usize,out:&mut [u8;PATH],mut len:usize,mut touched:bool,raw:&[u8],follow:bool)->Result<Resolved,i64> {
-        let ns=self.tns[t] as usize;
+        let ns=self.tns[self.fx(t)] as usize;
         let slash=raw.ends_with(b"/");
         let mut work=[0u8;PATH];
         work[..raw.len()].copy_from_slice(raw);
@@ -869,7 +935,7 @@ impl Vfs {
             if name==b"." { continue }
             let untrusted=trusted<len;
             if name==b".." && !untrusted {
-                if &out[..len]==stored(root_path(t)) { continue }
+                if &out[..len]==stored(root_path(self.fx(t))) { continue }
                 while len>1 && out[len-1]!=b'/' { len-=1 }
                 if len>1 { len-=1 }
                 trusted=len;
@@ -946,7 +1012,7 @@ impl Vfs {
                     work=next;
                     (pos,end)=(0,size+1+rest);
                     if work[0]==b'/' {
-                        let root=stored(root_path(t));
+                        let root=stored(root_path(self.fx(t)));
                         len=root.len();
                         out[..len].copy_from_slice(root);
                         node=None;
@@ -1021,7 +1087,27 @@ impl Vfs {
         }
         let mut raw=[0u8;PATH];
         let len=path(r.token,addr,&mut raw)?;
+        if let Some(res)=self.magic_fd(t,&raw[..len],follow,out) { return res }
         self.resolve(t,dirfd,&raw[..len],follow,out)
+    }
+
+    // /proc/self/fd/N and /proc/thread-self/fd/N name the file a guest
+    // descriptor opened, as the kernel follows that magic link. runc
+    // mounts onto such paths. Python cannot follow them into guest mounts.
+    fn magic_fd(&mut self,t:usize,raw:&[u8],follow:bool,out:&mut [u8;PATH])->Option<Result<Resolved,i64>> {
+        let rest=raw.strip_prefix(b"/proc/self/fd/").or_else(|| raw.strip_prefix(b"/proc/thread-self/fd/"))?;
+        let end=rest.iter().position(|&b|b==b'/').unwrap_or(rest.len());
+        if end==0 || end>4 || !rest[..end].iter().all(u8::is_ascii_digit) { return None }
+        let fd=rest[..end].iter().fold(0usize,|n,&b|n*10+(b-b'0') as usize);
+        let i=self.guest_fd(t,fd)?;
+        let name=stored(fd_path(i));
+        if name.first()!=Some(&b'/') || name.len()>=PATH { return None }
+        let base=name.len();
+        out[..base].copy_from_slice(name);
+        let tail=&rest[end..];
+        // The link itself, without following, is Python's /proc entry.
+        if tail.is_empty() && !follow { return None }
+        Some(self.resolve_at(t,out,base,true,tail,follow))
     }
 
     // Python's redirects for this call, if they match it.
@@ -1093,7 +1179,7 @@ impl Vfs {
 
     fn umount(&mut self,t:usize,path:&[u8],flags:usize,exists:bool)->Reply {
         if flags & !15 !=0 { return Err(-22) }
-        let ns=self.tns[t] as usize;
+        let ns=self.tns[self.fx(t)] as usize;
         let detach=flags&2!=0;
         if path==b"/" {
             let f=&mut nsrec(ns).flags;
@@ -1114,7 +1200,7 @@ impl Vfs {
 
     fn mount_call(&mut self,t:usize,r:&Request)->Result<Step,i64> {
         let [source,_,fstype,flags,_,_]=r.args;
-        let ns=self.tns[t] as usize;
+        let ns=self.tns[self.fx(t)] as usize;
         let at=AT_FDCWD as usize;
         if r.number==41 {
             let (mut o1,mut o2)=([0u8;PATH],[0u8;PATH]);
@@ -1265,7 +1351,7 @@ impl Vfs {
     // pivot_root: the mount at `new` becomes the root, the old root moves
     // to `old`, and the namespace's root and working directories follow.
     fn pivot(&mut self,t:usize,new:&[u8],old:&[u8])->Reply {
-        let ns=self.tns[t] as usize;
+        let ns=self.tns[self.fx(t)] as usize;
         if new==b"/" { return Err(EBUSY) }
         if !self.mounts(ns).any(|m| rec(m).path()==new) { return Err(-22) }
         if !under(old,new) { return Err(-22) }
@@ -1310,8 +1396,8 @@ impl Vfs {
                 store(at,&out[..n]);
             }
         }
-        store(root_path(t),b"/");
-        store(cwd(t),b"/");
+        store(root_path(self.fx(t)),b"/");
+        store(cwd(self.fx(t)),b"/");
         Ok(0)
     }
 
@@ -1379,6 +1465,7 @@ pub fn run()->! {
         core::ptr::addr_of_mut!((*ptr).roots).write([&[],&[]]);
         &mut *ptr
     };
+    unsafe { use_heap(HEAP as *mut u8,HEAP_SIZE as i32); }
     let ready=fs.mount();
     send_host(if ready {0} else {-5});
     let mut msg=abi::receive();
@@ -1491,6 +1578,7 @@ impl Vfs {
             19|20|23|26|56|85|180|198|202|242|279|434|438=>(1,0),
             _=>(0,0),
         };
+        if backend==Backend::Proc { self.publish_tables(); }
         let mut handoff=0x5646usize<<48 | backend.continuation()<<44;
         let mut fds=[0usize;4];
         for fd in fds.iter_mut().take(count) {
@@ -1510,11 +1598,23 @@ impl Vfs {
         r.token.forward_with(handoff)
     }
 
+    // Python lists and follows /proc/<pid>/fd links to guest descriptors
+    // from these copies.
+    fn publish_tables(&self) {
+        for (t,table) in self.tables.iter().enumerate() {
+            if table.group==0 { continue }
+            let out=unsafe { &mut *((FD_TABLES+t*FDS*2) as *mut [u16;FDS]) };
+            *out=table.slots;
+        }
+        barrier();
+    }
+
     fn dispatch(&mut self,r:Request)->Message {
         if self.reap { self.reap_tmpfs(); }
         // Writeback runs between requests: the VFS has no timer of its own.
         if due() { let _=self.sync(Backend::Disk,SYNC_COMMIT,0); }
         let t=self.table(r.group);
+        self.caller=(t,self.fs_of(t,r.tid as usize));
         if r.event!=0 { return self.woken(t,r) }
         if let Err(e)=self.take_redirect(&r) { return r.token.reply_and_receive(e as usize,&[]) }
         let result=self.route(t,&r);
@@ -1557,16 +1657,22 @@ impl Vfs {
             _=>None,
         };
         if matches!(n,40|41) { return self.mount_call(t,r) }
+        if matches!(n,200|203|206|211) {
+            if let Some(step)=self.guest_socket(t,r)? { return Ok(step) }
+        }
         if let Some((dirfd,arg,follow))=spec {
             let dirfd_value=dirfd.map_or(AT_FDCWD as usize,|i| r.args[i]);
             let addr=r.args[arg];
-            // An empty path with AT_EMPTY_PATH, and futimens, name the descriptor.
-            let flags=match n { 37|54|281=>e, 79|88=>d, 291=>c, _=>0 };
+            // An empty path with AT_EMPTY_PATH, and futimens, name the
+            // descriptor. readlinkat needs no flag: it reads an O_PATH
+            // descriptor of a symlink, as runc does with /proc/self/fd links.
+            let flags=match n { 37|54|281=>e, 79|88=>d, 291=>c, 78=>AT_EMPTY_PATH, _=>0 };
             if n==88 && addr==0 || flags&AT_EMPTY_PATH!=0 && {
                 let mut probe=[0u8;1];
                 r.token.read(addr,&mut probe) && probe[0]==0
             } {
                 let fd=dirfd_value as u32 as i32;
+                if fd==AT_FDCWD && n==78 { return Err(ENOENT) }
                 if fd==AT_FDCWD && n!=88 {
                     // The working directory itself.
                     let mut out=[0u8;PATH];
@@ -1591,7 +1697,7 @@ impl Vfs {
         match n {
             17=>{
                 // The working directory as the root sees it.
-                let (here,root)=(stored(cwd(t)),stored(root_path(t)));
+                let (here,root)=(stored(cwd(self.fx(t))),stored(root_path(self.fx(t))));
                 let mut buf=[0u8;PATH+16];
                 let n=if root==b"/" { buf[..here.len()].copy_from_slice(here); here.len() }
                 else if here==root { buf[0]=b'/'; 1 }
@@ -1684,7 +1790,7 @@ impl Vfs {
 
     fn fchdir_host(&mut self,t:usize,r:&Request,f:Description)->Result<Step,i64> {
         // A directory Python opened keeps the canonical path it reported.
-        if f.dir!=0 { store(cwd(t),stored(dir_path(f.dir))); return Ok(Step::Reply(0)) }
+        if f.dir!=0 { store(cwd(self.fx(t)),stored(dir_path(f.dir))); return Ok(Step::Reply(0)) }
         let s=self.stage(r)?;
         head(s)[0]|=STAGE_CHDIR;
         store(pending(s),b"");
@@ -1706,6 +1812,102 @@ impl Vfs {
         Ok(Step::Reply(0))
     }
 
+    // A Unix socket path on a guest volume. Sockets are Python's host
+    // sockets, but their names live here: bind makes the socket inode and
+    // connect and send need one. Python gets the inode's identity, which
+    // holds across renames, bind mounts and namespaces, to find its host
+    // socket by. Paths elsewhere stay Python's to walk.
+    fn guest_socket(&mut self,t:usize,r:&Request)->Result<Option<Step>,i64> {
+        let n=r.number;
+        let (address,len)=match n {
+            200|203=>(r.args[1],r.args[2]),
+            206=>(r.args[4],r.args[5]),
+            _=>{
+                let mut header=[0u8;16];
+                if !r.token.read(r.args[1],&mut header) { return Ok(None) }
+                (u64::from_le_bytes(header[..8].try_into().unwrap()) as usize,
+                 u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize)
+            }
+        };
+        let mut start=[0u8;3];
+        if address==0 || len<3 || !r.token.read(address,&mut start) { return Ok(None) }
+        // AF_UNIX with a path, not an abstract name, on a socket Python holds.
+        if u16::from_le_bytes([start[0],start[1]])!=1 || start[2]==0 { return Ok(None) }
+        let python=match self.tables[t].index(r.args[0]) {
+            Ok(i)=>i<=2 || self.files[i].backend.proxy(),
+            Err(_)=>false,
+        };
+        if !python { return Ok(None) }
+        let mut raw=[0u8;PATH];
+        let length=path(r.token,address+2,&mut raw)?.min(len-2);
+        let bind=n==200;
+        let mut out=[0u8;PATH];
+        let res=self.resolve(t,AT_FDCWD as usize,&raw[..length],!bind,&mut out)?;
+        if res.fs.proxy() || res.trusted<res.len || res.view.is_some()
+            || res.mount.is_some_and(|m|self.view(m).is_some()) { return Ok(None) }
+        let ino=if bind {
+            if res.node.is_some() { return Err(EADDRINUSE) }
+            if res.ro { return Err(EROFS) }
+            let name=&out[..res.len];
+            let mode=SOCK|(0o777&!(self.tables[t].mask as i64));
+            let ino=self.create(&res,name,mode,0,&[])?;
+            self.notify(res.fs,ino,0,res.parent,last_name(name),IN_CREATE,0,false,false);
+            ino
+        } else {
+            let node=res.node.ok_or(ENOENT)?;
+            if node.mode&TYPE!=SOCK { return Err(ECONNREFUSED) }
+            node.ino
+        };
+        let s=self.stage(r)?;
+        let a=area(slot_base(s)+PATH,PATH);
+        let base=b"/.nano-socket";
+        a[..base.len()].copy_from_slice(base);
+        a[base.len()]=0;
+        let mut k=base.len()+1;
+        for (i,value) in [self.dev(res.fs),ino as u64].into_iter().enumerate() {
+            if i==1 { a[k]=b'-'; k+=1; }
+            for shift in (0..16).rev() {
+                a[k]=b"0123456789abcdef"[(value>>(shift*4)&15) as usize];
+                k+=1;
+            }
+        }
+        a[k]=0;
+        let h=head(s);
+        h[0]|=STAGE_PATH0;
+        h[1]&=!(0xff|0xff<<16);
+        h[1]|=SOCKET_ARG as i64|0xff<<16;
+        Ok(Some(Step::Proxy(Backend::Host,Some(s))))
+    }
+
+    // The Linux device number of a node whose INFO is in the buffer, given
+    // INFO's reply: the target length.
+    fn rdev(&self,length:i64)->u64 {
+        let mode=word(&self.buf.0,1);
+        if mode&TYPE!=CHR || length!=8 { return 0 }
+        u64::from_le_bytes(self.buf.0[88..96].try_into().unwrap())
+    }
+
+    // Opens a device node by handing Python the name of the fake device
+    // its number names, staged as "/.nano-device" and that name.
+    fn guest_device(&mut self,r:&Request,fs:Backend,ino:i64)->Result<Step,i64> {
+        let length=self.call(fs,INFO,ino,0,0,0)?;
+        let rdev=self.rdev(length);
+        let (major,minor)=((rdev>>8)&0xfff,(rdev&0xff)|((rdev>>12)&0xfff00));
+        let name=DEVICES.iter().find(|d|d.0==major && d.1==minor).ok_or(ENXIO)?.2;
+        let s=self.stage(r)?;
+        let a=area(slot_base(s)+PATH,PATH);
+        let base=b"/.nano-device";
+        a[..base.len()].copy_from_slice(base);
+        a[base.len()]=0;
+        a[base.len()+1..base.len()+1+name.len()].copy_from_slice(name);
+        a[base.len()+1+name.len()]=0;
+        let h=head(s);
+        h[0]|=STAGE_PATH0;
+        h[1]&=!(0xff|0xff<<16);
+        h[1]|=1|0xff<<16;
+        Ok(Step::Proxy(Backend::Host,Some(s)))
+    }
+
     // A forward that stages path argument `arg` as path `which`.
     fn forward_at(&mut self,r:&Request,res:&Resolved,out:&[u8],arg:usize,dirfd:Option<usize>,which:usize)->Result<Step,i64> {
         let s=self.stage(r)?;
@@ -1717,12 +1919,20 @@ impl Vfs {
     fn fd_meta(&mut self,r:&Request,f:Description)->Reply {
         let [_,_,c,d,e,_]=r.args;
         if f.view.is_some_and(|v|v.lower()) && matches!(r.number,54|88) {return Err(EOPNOTSUPP)}
-        if f.backend==Backend::Notify { return if r.number==79 {self.anon_stat(f,r.token,c)} else {Err(-22)} }
+        if f.backend==Backend::Notify {
+            return match r.number { 79=>self.anon_stat(f,r.token,c), 78=>Err(ENOENT), _=>Err(-22) }
+        }
         match r.number {
             79=>self.stat(f.backend,f.ino,r.token,c),
             291=>self.statx(f.backend,f.ino,r.token,e),
             54=>self.call(f.backend,ATTR,f.ino,1,c as u32 as i64,d as u32 as i64),
             88=>self.utimes(f.backend,f.ino,r.token,c),
+            78=>{
+                if !self.node(f.backend,f.ino)?.link() { return Err(ENOENT) }
+                let size=(self.call(f.backend,INFO,f.ino,0,0,0)? as usize).min(r.args[3]);
+                copy(r.token,r.args[2],&mut self.buf.0[88..88+size],true)?;
+                Ok(size as i64)
+            }
             _=>Err(EBADF),
         }
     }
@@ -1773,6 +1983,13 @@ impl Vfs {
                 _=>self.forward(r,&res,&out[..],arg,dirfd),
             }
         }
+        // Device nodes open the service's fake devices; sockets don't open.
+        if n==56 && c&O_PATH==0 {
+            if let Some(node)=res.node {
+                if node.mode&TYPE==SOCK { return Err(ENXIO) }
+                if node.mode&TYPE==CHR { return self.guest_device(r,res.fs,node.ino) }
+            }
+        }
         let name=&out[..res.len];
         let writable=!res.ro;
         // A read-only mount refuses changes; a read-only volume refuses them too.
@@ -1801,8 +2018,12 @@ impl Vfs {
         let base=last_name(name);
         let result=match n {
             33=>{
-                if c as i64&TYPE!=0 && c as i64&TYPE!=REG { return Err(EPERM) }
-                let ino=self.create(&res,name,REG|perm(c),0,&[])?;
+                let kind=c as i64&TYPE;
+                if kind!=0 && kind!=REG && kind!=CHR { return Err(EPERM) }
+                // A device node keeps its number as its target.
+                let rdev=(d as u32 as u64).to_le_bytes();
+                let ino=if kind==CHR { self.create(&res,name,CHR|perm(c),0,&rdev)? }
+                    else { self.create(&res,name,REG|perm(c),0,&[])? };
                 self.notify(fs,ino,0,res.parent,base,IN_CREATE,0,false,false);
                 Ok(0)
             }
@@ -1849,7 +2070,7 @@ impl Vfs {
             49|51=>{
                 let node=exists(&res)?;
                 if !node.dir() { return Err(ENOTDIR) }
-                store(if n==49 {cwd(t)} else {root_path(t)},name);
+                store(if n==49 {cwd(self.fx(t))} else {root_path(self.fx(t))},name);
                 Ok(0)
             }
             39=>self.umount(t,name,b,res.node.is_some()),
@@ -1979,19 +2200,23 @@ impl Vfs {
             }
         };
         self.tables[t].slots[fd]=idx as u16 | if flags&0o2000000!=0 {CLOEXEC}else{0};
+        store(fd_path(idx),name);
         self.named(idx,res.parent,last_name(name));
         if !path { self.fd_event(idx,IN_OPEN); }
         Ok(fd as i64)
     }
 
     fn stat(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply{
-        self.call(fs,INFO,ino,0,0,0)?;
+        let length=self.call(fs,INFO,ino,0,0,0)?;
+        let rdev=self.rdev(length);
         let get=|i|word(&self.buf.0,i) as u64;
         let mut out=[0u8;128];
         let mut store=|i:usize,n:u64|out[i*8..i*8+8].copy_from_slice(&n.to_le_bytes());
         store(0,self.dev(fs)); store(1,get(0));
         store(2,get(1)|(get(4)<<32)); store(3,get(2)|(get(3)<<32));
-        store(6,get(5));store(7,PAGE);store(8,get(10)*32);
+        store(4,rdev);
+        // A device node's target is its number, not its size.
+        store(6,if get(1) as i64&TYPE==CHR {0} else {get(5)});store(7,PAGE);store(8,get(10)*32);
         for i in 0..3 {
             store(9+i*2,get(6+i)/1_000_000_000);
             store(10+i*2,get(6+i)%1_000_000_000);
@@ -2000,7 +2225,8 @@ impl Vfs {
     }
 
     fn statx(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply{
-        self.call(fs,INFO,ino,0,0,0)?;
+        let length=self.call(fs,INFO,ino,0,0,0)?;
+        let rdev=self.rdev(length);
         let get=|i|word(&self.buf.0,i) as u64;
         let mut out=[0u8;256];
         let mut put32=|at:usize,n:u32|out[at..at+4].copy_from_slice(&n.to_le_bytes());
@@ -2010,11 +2236,13 @@ impl Vfs {
         put32(20,get(2) as u32);
         put32(24,get(3) as u32);
         let dev=self.dev(fs);
+        put32(128,((rdev>>8)&0xfff) as u32);
+        put32(132,((rdev&0xff)|((rdev>>12)&!0xff)) as u32);
         put32(136,((dev>>8)&0xfff) as u32);
         put32(140,((dev&0xff)|((dev>>12)&!0xff)) as u32);
         out[28..30].copy_from_slice(&(get(1) as u16).to_le_bytes());
         out[32..40].copy_from_slice(&get(0).to_le_bytes());
-        out[40..48].copy_from_slice(&get(5).to_le_bytes());
+        out[40..48].copy_from_slice(&(if get(1) as i64&TYPE==CHR {0} else {get(5)}).to_le_bytes());
         out[48..56].copy_from_slice(&(get(10)*32).to_le_bytes());
         // atime, btime (ctime stands in), ctime, mtime
         for (at,i) in [(64,6),(80,8),(96,8),(112,7)] {
@@ -2102,11 +2330,13 @@ impl Vfs {
             44=>self.statfs(fs,r.token,b,f.view.is_some()),
             50=>{
                 if !self.node(fs,f.ino)?.dir() || f.dir==0 { return Err(ENOTDIR) }
-                store(cwd(t),stored(dir_path(f.dir)));
+                store(cwd(self.fx(t)),stored(dir_path(f.dir)));
                 Ok(0)
             }
             7|10|13|16=>Err(EOPNOTSUPP),
             32=>return self.flock(t,r,i),
+            // An O_PATH descriptor still answers fstat, as on Linux.
+            80=>self.stat(fs,f.ino,r.token,b),
             _ if f.flags&O_PATH!=0=>Err(EBADF),
             46 if f.flags&3==0=>Err(-22),
             46=>{
@@ -2155,7 +2385,6 @@ impl Vfs {
                 if done>0 && write { self.write_through(f)?; }
                 Ok(done)
             }
-            80=>self.stat(fs,f.ino,r.token,b),
             82|83=>{
                 if let Some(e)=self.entry_for(fs,f.ino) { self.write_back(e); }
                 if r.number==82 { self.sync(fs,SYNC_COMMIT,0) } else { self.sync(fs,SYNC_DATA,f.ino) }

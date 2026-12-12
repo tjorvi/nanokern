@@ -29,12 +29,18 @@ import linux_tmpfs
 TAG = 0x5646
 NOTIFY_SECOND = 12
 NOTE_FD, NOTE_CWD, NOTE_RELEASE, NOTE_INIT, NOTE_NS, NOTE_MOUNT, NOTE_ROOT = 4, 5, 6, 7, 8, 9, 10
+NOTE_FS = 12
+SOCKET_ARG = 6
+# A thread that unshared CLONE_FS has its own cwd, root and mount namespace
+# in the VFS, under this key. Its descriptors stay its group's.
+THREAD_FS = 1 << 40
 NOTE_EVENTS = 11
 FD_FILE = 1 << 13
 FD_DIR = 1 << 14
 # Shared with diskfs/linux.rs.
 GROUP_INFO, NS_INFO, MOUNT_TABLE, INIT = 0x1000_0000, 0x1001_0000, 0x1002_0000, 0x1030_0000
 CWDS, ROOTS = 0x1040_0000, 0x1080_0000
+FD_TABLES, FD_PATHS, FDS, CLOEXEC = 0x1500_0000, 0x1520_0000, 1024, 1 << 15
 GROUPS, NSES, MOUNTS, MOUNT_PATH = 1024, 256, 4096, 480
 SLOT_BASE = linux_shared.SERVICE_BASE + 0x1100_0000
 SLOT_SIZE = 16384
@@ -184,7 +190,10 @@ def prepare(call):
             at = base + (1 + which) * PATH
             trusted = cstring(at)
             rest = cstring(at + len(trusted) + 1)
-            staged[call.args[head[1] >> 8 * which & 0xFF]] = (os.fsdecode(trusted), os.fsdecode(rest))
+            index = head[1] >> 8 * which & 0xFF
+            # Index 6 names a Unix socket address, which a msghdr may hold.
+            key = "socket" if index == SOCKET_ARG else call.args[index]
+            staged[key] = (os.fsdecode(trusted), os.fsdecode(rest))
     call.staged = staged
     if head[0] & (EXEC | MAP):
         key, size, count = head[6], head[7], head[8]
@@ -427,7 +436,14 @@ class GuestStub(linux_fs.FS):
     def lstat(self, parts):
         if parts:
             self.away(parts)
-        return linux_image.ImageStat(ino=self.ino, mode=stat.S_IFDIR | 0o755, nlink=2, size=0, mtime_ns=0)
+        info = linux_image.ImageStat(ino=self.ino, mode=stat.S_IFDIR | 0o755, nlink=2, size=0, mtime_ns=0)
+        # The device the VFS reports for this volume (tmpfs.rs, dev), so a
+        # root reached through /proc/<pid>/root is the same file as "/".
+        if self.kind & 255 == KIND_DISK:
+            info.st_dev = 0x7d000001
+        elif self.kind & 255 == KIND_TMP:
+            info.st_dev = 0x7d000002 + (self.kind >> 8)
+        return info
 
     def statfs(self, parts):
         magic = {KIND_TMP: linux_tmpfs.TMPFS_MAGIC, KIND_OVERLAY: 0x794C7630}.get(self.kind & 255, 0xEF53)
@@ -488,6 +504,25 @@ def root_of(group):
     return tuple(split(cstring(linux_shared.SERVICE_BASE + ROOTS + t * PATH)))
 
 
+def guest_fds(group):
+    """The guest VFS's descriptors of a thread group, as fd: what /proc shows.
+
+    The VFS refreshed the tables before it passed this call on. Slots 1 and
+    2 name Python's own descriptors.
+    """
+    t = table_of(group)
+    if t is None:
+        return {}
+    slots = struct.unpack_from(f"<{FDS}H", linux_shared.window, window_at(FD_TABLES + t * FDS * 2))
+    found = {}
+    for fd, slot in enumerate(slots):
+        if slot & ~CLOEXEC > 2:
+            target = cstring(linux_shared.SERVICE_BASE + FD_PATHS + (slot & ~CLOEXEC) * PATH)
+            if target:
+                found[fd] = os.fsdecode(target)
+    return found
+
+
 def ns_of(group):
     t = table_of(group)
     return 0 if t is None else struct.unpack_from("<Q", linux_shared.window, window_at(GROUP_INFO + 16 * t + 8))[0]
@@ -517,6 +552,8 @@ def view(ns):
             entries.append((mount_id, kind, flags, backend, tuple(split(data[512 * i + 32:512 * i + 32 + length]))))
     table = linux_fs.MountTable(registry=registry, owns_registry=False)
     table.proc_mounts = set()
+    # The VFS's mount IDs, which /proc reports as mnt_id and in mountinfo.
+    table.mount_ids = {mp: mount_id for mount_id, _, _, _, mp in entries}
     for _, kind, flags, backend, mp in sorted(entries):
         if kind == KIND_PROC:
             table.proc_mounts.add(mp)
@@ -574,9 +611,25 @@ def initialize(table, ns_id):
 
 
 def note_ns(call, group, mnt):
-    """Tells the VFS which mount namespace a group uses now."""
+    """Tells the VFS which mount namespace a group, or fs_key, uses now."""
     if mnt is not None:
         call.notices.append((NOTIFY_SECOND, mnt.id, NOTE_NS, group))
+
+
+def fs_key(files):
+    """Which VFS table holds the cwd, root and namespace paths resolve in."""
+    return getattr(files, "fs_key", None) or files.group
+
+
+def detach_fs(call, files, tid):
+    """files is now thread tid's own view: the VFS copies its group's state."""
+    files.fs_key = THREAD_FS | tid
+    call.notices.append((NOTIFY_SECOND, 1, NOTE_FS, tid))
+
+
+def drop_fs(call, files, tid):
+    if getattr(files, "fs_key", None) == THREAD_FS | tid:
+        call.notices.append((NOTIFY_SECOND, 0, NOTE_FS, tid))
 
 
 def mount(calls, source, target, fstype, flags, data):

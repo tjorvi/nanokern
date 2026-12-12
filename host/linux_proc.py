@@ -99,7 +99,12 @@ def child(node, name):
 
 
 def lookup(parts):
-    """The node at parts (which start with "proc"), or None."""
+    """The node at parts, which start with "proc" or name a proc mount elsewhere."""
+    if parts and parts[0] != "proc":
+        group = _caller_group()
+        parts = in_mount(parts, linux_files.mounts_of(group.files, group.ns) if group else None)
+        if parts is None:
+            return None
     node = Node(["proc"], DIR, children=top)
     for name in parts[1:]:
         if node.mode != DIR:
@@ -445,9 +450,6 @@ def fd_target(description, mount_gen=None):
     if stat.S_ISSOCK(info.st_mode):
         return f"socket:[{info.st_ino}]", None
     if stat.S_ISCHR(info.st_mode):
-        for name in linux_files.DEVICES:
-            if linux_files.HOST_DEVICES.get(name) == info.st_rdev:
-                return f"/dev/{name}", None
         return "/dev/console", None
     return "anon_inode:[file]", None
 
@@ -457,11 +459,27 @@ def descriptors(group):
         return {fd: description for fd, (description, _) in group.files.table.items()}
 
 
+def guest_fds(group):
+    """Descriptors the guest VFS holds for group: fd -> readlink target."""
+    client = linux_files.descriptor_client
+    if not client or not group.files.group:
+        return {}
+    return client.guest_fds(group.files.group)
+
+
+def fd_numbers(group):
+    return sorted(set(descriptors(group)) | set(guest_fds(group)))
+
+
 def fd_link(group, fd):
     def make(parts):
         description = descriptors(group).get(fd)
         if description is None:
-            return None
+            # A path follows to the file. Anonymous inodes do not.
+            target = guest_fds(group).get(fd)
+            if target is None:
+                return None
+            return Node(parts, LINK, target=target, path=target if target.startswith("/") else None)
         table = linux_files.mounts_of(group.files, group.ns)
         mount_gen = table.generation if table is not None else None
         target, path = fd_target(description, mount_gen=mount_gen)
@@ -469,11 +487,29 @@ def fd_link(group, fd):
     return make
 
 
+def mount_id(group, path):
+    """The VFS's ID of the mount path lies on, as fdinfo's mnt_id gives it.
+    systemd compares a directory's with its parent's to find mount points."""
+    table = linux_files.mounts_of(group.files, group.ns)
+    ids = getattr(table, "mount_ids", None)
+    if not ids or not path or not path.startswith("/"):
+        return 1
+    parts = tuple(p for p in path.split("/") if p)
+    for i in range(len(parts), -1, -1):
+        if parts[:i] in ids:
+            return ids[parts[:i]]
+    return 0  # Below no mount: unlike every mount's ID
+
+
 def fdinfo(group, fd):
     def contents():
         description = descriptors(group).get(fd)
         if description is None:
-            return ""
+            # A descriptor the guest VFS holds.
+            target = guest_fds(group).get(fd)
+            if target is None:
+                return ""
+            return f"pos:\t0\nflags:\t0000000\nmnt_id:\t{mount_id(group, target)}\n"
         try:
             position = os.lseek(description.host, 0, os.SEEK_CUR)
         except OSError:
@@ -481,7 +517,7 @@ def fdinfo(group, fd):
         with group.files.lock:
             cloexec = group.files.table.get(fd, [None, False])[1]
         flags = description.flags | (0o2000000 if cloexec else 0)
-        out = f"pos:\t{position}\nflags:\t{flags:07o}\nmnt_id:\t1\n"
+        out = f"pos:\t{position}\nflags:\t{flags:07o}\nmnt_id:\t{mount_id(group, description.path)}\n"
         if description.anon is not None and hasattr(description.anon, "interests"):
             with description.anon.lock:
                 for (tfd, _), interest in description.anon.interests.items():
@@ -662,6 +698,9 @@ def format_mountinfo(group):
     table = linux_files.mounts_of(group.files, group.ns)
     if table is None or not table.mounts:
         return MOUNTINFO
+    ids = getattr(table, "mount_ids", None)
+    if ids:
+        return vfs_mountinfo(table, ids)
     lines = []
     mnt_id = 1
     for mp, fs_obj in sorted(table.mounts.items()):
@@ -681,6 +720,31 @@ def format_mountinfo(group):
     lines.append(f"{mnt_id} 1 0:22 / /proc rw,nosuid,nodev,noexec - proc proc rw\n")
     mnt_id += 1
     lines.append(f"{mnt_id} 1 0:14 / /dev/pts rw,nosuid,noexec - devpts devpts rw,mode=620,ptmxmode=000\n")
+    return "".join(lines)
+
+
+def vfs_mountinfo(table, ids):
+    """mountinfo for a namespace the guest VFS owns, with its mount IDs."""
+    lines = []
+    for mp in sorted(ids, key=lambda m: (len(m), m)):
+        parent = next((ids[mp[:i]] for i in range(len(mp) - 1, -1, -1) if mp[:i] in ids), ids[mp])
+        target = "/" + "/".join(mp)
+        if mp in table.proc_mounts:
+            lines.append(f"{ids[mp]} {parent} 0:22 / {target} rw,nosuid,nodev,noexec - proc proc rw\n")
+            continue
+        fs_obj = table.mounts.get(mp)
+        if fs_obj is None:
+            continue
+        fstype, src = _mount_type_and_source(mp, fs_obj)
+        opts = "ro" if fs_obj.read_only else "rw"
+        maj, minor = 0, ids[mp]
+        try:
+            st = fs_obj.lstat([])
+            if st is not None and getattr(st, "st_dev", None) is not None:
+                maj, minor = linux_files.linux_major_minor(st.st_dev)
+        except Exception:
+            pass
+        lines.append(f"{ids[mp]} {parent} {maj}:{minor} / {target} {opts} - {fstype} {src} {opts}\n")
     return "".join(lines)
 
 
@@ -718,9 +782,9 @@ def thread_files(group, tid):
                 kind: ns_link(group, kind, tid)
                 for kind in ("mnt", "uts", "ipc", "net", "user", "pid", "pid_for_children", "cgroup")}),
             "fd": lambda parts: Node(parts, DIR, children=lambda: {
-                str(fd): fd_link(group, fd) for fd in sorted(descriptors(group))}),
+                str(fd): fd_link(group, fd) for fd in fd_numbers(group)}),
             "fdinfo": lambda parts: Node(parts, DIR, children=lambda: {
-                str(fd): fdinfo(group, fd) for fd in sorted(descriptors(group))}),
+                str(fd): fdinfo(group, fd) for fd in fd_numbers(group)}),
             "task": lambda parts: Node(parts, DIR, children=lambda: {
                 str(pns.to_local(t)): lambda p, t=t: Node(p, DIR, children=thread_files(group, t))
                 for t, _ in members(group) if pns.to_local(t) > 0}),
@@ -1122,9 +1186,23 @@ class Children(dict):
         return found if found is not None else self.extra(name) or default
 
 
+def in_mount(parts, mounts):
+    """parts as ["proc", ...] if they lie in a proc mount, else None.
+
+    A proc mount can sit anywhere, such as a container's rootfs/proc before
+    pivot_root. Descriptors keep the path the caller used.
+    """
+    for pm in sorted(getattr(mounts, "proc_mounts", ()), key=len, reverse=True):
+        if pm and pm != ("proc",) and tuple(parts[:len(pm)]) == pm:
+            return ["proc", *parts[len(pm):]]
+    return None
+
+
 def inside(parts, mounts=None):
-    if not parts or parts[0] != "proc":
+    if not parts:
         return False
+    if parts[0] != "proc":
+        return in_mount(parts, mounts) is not None
     if mounts is not None and hasattr(mounts, "has_proc"):
         return mounts.has_proc()
     return True

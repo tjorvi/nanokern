@@ -283,6 +283,43 @@ def start_block(argv, envp, execfn, image, interpreter_base):
     return base, block.ljust(size, b"\0"), auxv_bytes
 
 
+# The VFS stages one guest file per execve. When a script's interpreter or
+# an ELF program's loader lies on a guest mount too, Python redirects the
+# call to it and keeps here how the restarted call goes on:
+# tid -> (the caller's path string, the file it restarts with, what to do).
+# Symlinks may give the restarted file another name, so the caller's own
+# string, unchanged across restarts, identifies the call.
+resuming = {}
+
+
+def remember(tid, path, error):
+    """Before a redirect restarts an execve, keeps how it continues."""
+    if hasattr(error, "loader"):
+        resuming[tid] = (path, error.loader[0], ("loader", error.loader[1:]))
+    elif hasattr(error, "script"):
+        resuming[tid] = (path, error.script[0], ("script", error.script))
+
+
+def resume(tid, raw):
+    """What the restarted execve whose path argument is raw continues, or None."""
+    found = resuming.pop(tid, None)
+    return found[2] if found is not None and found[0] == raw else None
+
+
+def continued(cwd, path, argv, envp, how, mounts=None, chroot=()):
+    """The Program of a restarted execve, which `resume` described."""
+    kind, state = how
+    if kind == "script":
+        interpreter, script_argv, depth = state
+        return prepare(cwd, interpreter, script_argv, envp, depth, mounts=mounts, chroot=chroot)
+    data, program_path, program_argv, exe, depth = state
+    loader = read_program(cwd, os.fsdecode(path), mounts=mounts, chroot=chroot)
+    if isinstance(loader, int):
+        return loader
+    return image_ops(cwd, data, program_path, program_argv, envp, exe, depth,
+                     mounts=mounts, chroot=chroot, loader=loader)
+
+
 def prepare(cwd, path, argv, envp, depth=0, mounts=None, chroot=(), follow=True):
     """Reply operations that start path with argv and envp, or a negative errno."""
     found = read_program(cwd, os.fsdecode(path), mounts=mounts, chroot=chroot, follow=follow)
@@ -326,7 +363,7 @@ def launch(host_path, argv, guest=False, mounts=None):
     return image_ops("/", data, argv[0], argv, LAUNCH_ENV, exe, mounts=table)
 
 
-def image_ops(cwd, data, path, argv, envp, exe, depth=0, mounts=None, chroot=()):
+def image_ops(cwd, data, path, argv, envp, exe, depth=0, mounts=None, chroot=(), loader=None):
     if data.startswith(b"#!"):
         if depth == SCRIPT_DEPTH:
             return -ELOOP
@@ -336,7 +373,15 @@ def image_ops(cwd, data, path, argv, envp, exe, depth=0, mounts=None, chroot=())
         interpreter, _, argument = line.replace(b"\t", b" ").partition(b" ")
         argument = argument.strip()
         new_argv = [interpreter] + ([argument] if argument else []) + [path] + argv[1:]
-        return prepare(cwd, interpreter, new_argv, envp, depth + 1, mounts=mounts, chroot=chroot)
+        try:
+            return prepare(cwd, interpreter, new_argv, envp, depth + 1, mounts=mounts, chroot=chroot)
+        except Exception as error:
+            # An interpreter on a guest mount: the VFS stages it and the call
+            # runs again, which must start the interpreter with these
+            # arguments. The innermost script's rewrite wins.
+            if hasattr(error, "rest") and not hasattr(error, "script"):
+                error.script = (interpreter, new_argv, depth + 1)
+            raise
     image = load_elf(data, PROGRAM_BASE)
     if isinstance(image, int):
         return image
@@ -346,11 +391,13 @@ def image_ops(cwd, data, path, argv, envp, exe, depth=0, mounts=None, chroot=())
         # The interpreter (musl's libc.so, say) maps the program's libraries
         # with mmap and then jumps to AT_ENTRY.
         try:
-            found = read_program(cwd, os.fsdecode(image.interpreter), mounts=mounts, chroot=chroot)
+            found = loader or read_program(cwd, os.fsdecode(image.interpreter), mounts=mounts, chroot=chroot)
         except Exception as error:
-            if not hasattr(error, "rest"):
-                raise
-            found = -errno.ENOENT  # An interpreter on a guest mount, reached through a host link.
+            # A loader on a guest mount: the VFS stages it and the call runs
+            # again, which keeps this program's bytes.
+            if hasattr(error, "rest") and not hasattr(error, "loader"):
+                error.loader = (image.interpreter, data, path, argv, exe, depth)
+            raise
         if isinstance(found, int):
             return found
         loader, loader_path = found

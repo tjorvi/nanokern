@@ -33,6 +33,7 @@ import linux_tmpfs
 EPERM, ENOENT, EIO, EBADF, EAGAIN, EFAULT, EBUSY, EEXIST = 1, 2, 5, 9, 11, 14, 16, 17
 ENOTDIR, EISDIR, EINVAL, EMFILE, ENOTTY, ESPIPE, ERANGE = 20, 21, 22, 24, 25, 29, 34
 ENAMETOOLONG, ENOSYS, ELOOP, EOPNOTSUPP, ENODEV, ENOMEM, EACCES = 36, 38, 40, 95, 19, 12, 13
+ENOSPC = 28
 ENODATA = 61
 # Kernel-internal: a signal interrupted the call. The service turns these
 # into a restart or EINTR, depending on the handler.
@@ -458,25 +459,36 @@ def walk(base, path, follow, mounts=None, chroot=()):
     return parts, must_dir
 
 
-# Character devices every guest sees in /dev, whatever the root holds: the
-# host's own, and their Linux device numbers.
+# Character devices every guest sees in /dev, whatever the root holds, and
+# their Linux device numbers. The service fakes them all: no guest open
+# reaches a host device.
 DEVICES = {"null": (1, 3), "zero": (1, 5), "full": (1, 7), "random": (1, 8), "urandom": (1, 9), "kmsg": (1, 11)}
-HOST_DEVICES = {name: os.stat("/dev/" + ("zero" if name == "full" else name)).st_rdev
-                for name in DEVICES if name != "kmsg"}
+DEVICE_NAMES = {numbers: name for name, numbers in DEVICES.items()}
 
 
-class KmsgFd:
-    """Synthetic /dev/kmsg for kubelet/cadvisor OOM watchers: accepts writes,
-    seeks to 0, returns EAGAIN when nonblocking, and sleeps cleanly on blocking read."""
-    kind = "/dev/kmsg"
+class DeviceFd:
+    """An open fake device. null reads nothing and swallows writes; zero
+    reads zeros; full reads zeros and fails writes with ENOSPC; random and
+    urandom read the host's entropy (os.urandom, not its /dev). kmsg is for
+    kubelet/cadvisor OOM watchers: it swallows writes, and a read returns
+    EAGAIN when nonblocking and otherwise sleeps until a signal."""
 
-    def __init__(self):
+    def __init__(self, name):
+        self.name = name
+        self.kind = self.label = "/dev/" + name
+        self.positional = name != "kmsg"
         self.description = None
 
     def ready(self):
-        return 0
+        return 0 if self.name == "kmsg" else select.POLLIN | select.POLLOUT
 
     def read(self, calls, description, count):
+        if self.name == "null":
+            return b""
+        if self.name in ("zero", "full"):
+            return bytes(count)
+        if self.name in ("random", "urandom"):
+            return os.urandom(count)
         if description.flags & O_NONBLOCK:
             return -EAGAIN
         while True:
@@ -484,18 +496,22 @@ class KmsgFd:
                 return -ERESTARTSYS
 
     def write(self, calls, description, data):
-        return len(data)
+        return -ENOSPC if self.name == "full" else len(data)
 
     def close(self):
         pass
 
-    @staticmethod
-    def stat():
-        now = time.time_ns()
-        return types.SimpleNamespace(
-            st_dev=0, st_ino=11, st_mode=stat.S_IFCHR | 0o644, st_nlink=1,
-            st_uid=0, st_gid=0, st_rdev=os.makedev(1, 11), st_size=0,
-            st_blksize=4096, st_blocks=0, st_atime_ns=now, st_mtime_ns=now, st_ctime_ns=now)
+    def stat(self):
+        return device_stat(self.name)
+
+
+def device_stat(name):
+    now = time.time_ns()
+    major, minor = DEVICES[name]
+    return types.SimpleNamespace(
+        st_dev=0, st_ino=minor, st_mode=stat.S_IFCHR | (0o644 if name == "kmsg" else 0o666), st_nlink=1,
+        st_uid=0, st_gid=0, st_rdev=major << 8 | minor, linux_rdev=True, st_size=0,
+        st_blksize=4096, st_blocks=0, st_atime_ns=now, st_mtime_ns=now, st_ctime_ns=now)
 
 
 def device(parts, mounts=None):
@@ -510,26 +526,8 @@ def device(parts, mounts=None):
     return None
 
 
-def open_device(name, flags, must_dir):
-    if must_dir or (flags & O_DIRECTORY):
-        return -ENOTDIR
-    access = flags & O_ACCMODE
-    host = (os.O_RDONLY if flags & O_PATH else (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)[access])
-    host |= os.O_NOFOLLOW | os.O_CLOEXEC
-    if not (flags & O_PATH) and (flags & O_NONBLOCK):
-        host |= os.O_NONBLOCK
-    try:
-        return os.open("/dev/" + ("zero" if name == "full" else name), host)
-    except OSError as error:
-        return -linux_errno(error)
-
-
 def device_number(rdev):
-    """(major, minor) of a device the guest may see: Linux's numbers for the
-    DEVICES, the host's for anything else."""
-    for name, numbers in DEVICES.items():
-        if HOST_DEVICES.get(name) == rdev:
-            return numbers
+    """(major, minor) of a host device number."""
     return os.major(rdev), os.minor(rdev)
 
 
@@ -635,7 +633,7 @@ def wait_ready(call, items, milliseconds, now=False):
 def mounts_of(files, ns):
     """The mount table a thread group's paths resolve through."""
     if descriptor_client and files is not None and files.group:
-        return descriptor_client.view_for(files.group)  # The guest VFS owns it.
+        return descriptor_client.view_for(descriptor_client.fs_key(files))  # The guest VFS owns it.
     return ns.mnt if ns is not None else fs
 
 
@@ -665,6 +663,13 @@ class Calls:
         if isinstance(data, int):
             return data
         return os.fsdecode(data)
+
+    def open_device(self, name, flags, must_dir, path):
+        if must_dir or (flags & O_DIRECTORY):
+            return -ENOTDIR
+        fake = DeviceFd(name)
+        fake.description = Description(-1, flags & STATUS_FLAGS, path, False, anon=fake)
+        return self.files.install(fake.description, bool(flags & O_CLOEXEC))
 
     def resolve(self, dirfd, address, follow, empty_ok=False):
         """(components, must_dir), or a negative errno, for a *at path argument."""
@@ -732,6 +737,11 @@ class Calls:
         access = flags & O_ACCMODE
         if access == 3 and not flags & O_PATH:
             return -EINVAL
+        staged = descriptor_client and descriptor_client.staged_path(self.call, address)
+        if isinstance(staged, tuple) and staged[0] == "/.nano-device":
+            # A device node on a guest volume, named by its number.
+            path = self.path(address)
+            return self.open_device(staged[1], flags, False, path if isinstance(path, str) else None)
         detached = self._detached_dir(dirfd, address)
         if detached is not None:
             backed_fs, bparts, gpath, must_dir = detached
@@ -761,18 +771,8 @@ class Calls:
             return self.open_proc(parts, flags, must_dir)
         status, cloexec = flags & STATUS_FLAGS, bool(flags & O_CLOEXEC)
         dev = device(parts, self.fs)
-        if dev == "kmsg":
-            if must_dir or (flags & O_DIRECTORY):
-                return -ENOTDIR
-            kmsg = KmsgFd()
-            desc = Description(os.open("/dev/null", os.O_RDONLY), status, guest_path(parts), False, anon=kmsg)
-            kmsg.description = desc
-            return self.files.install(desc, cloexec)
         if dev:
-            fd = open_device(dev, flags, must_dir)
-            if fd < 0:
-                return fd
-            return self.files.install(Description(fd, status, guest_path(parts), False), cloexec)
+            return self.open_device(dev, flags, must_dir, guest_path(parts))
         existed = bool((flags & O_CREAT) and not (flags & O_PATH) and self.fs.lstat(parts) is not None)
         res = self.fs.open(parts, flags, mode & 0o7777 & ~self.files.umask, must_dir)
         if isinstance(res, int):
@@ -960,7 +960,9 @@ class Calls:
             if isinstance(data, int) or not data:
                 return data or 0
             if description.anon:
-                return -ESPIPE if offset is not None else description.anon.write(self, description, data)
+                if offset is not None and not getattr(description.anon, "positional", False):
+                    return -ESPIPE
+                return description.anon.write(self, description, data)
             if description.image_file is not None:
                 if not hasattr(description.image_file, "write"):
                     return -EBADF
@@ -1044,7 +1046,7 @@ class Calls:
             if not memory.writable(self.root, pieces, total):
                 return -EFAULT
             if description.anon:
-                if offset is not None:
+                if offset is not None and not getattr(description.anon, "positional", False):
                     return -ESPIPE
                 data = description.anon.read(self, description, total)
                 if isinstance(data, int):
@@ -1114,7 +1116,7 @@ class Calls:
             if description is None or description.flags & O_PATH:
                 return -EBADF
             if description.anon:
-                if isinstance(description.anon, KmsgFd):
+                if isinstance(description.anon, DeviceFd):
                     return 0
                 return -ESPIPE
             if description.directory:
@@ -1177,7 +1179,7 @@ class Calls:
     def listing(fd, path=""):
         """(inode, d_type, name) for ".", "..", and each entry. d_type is
         S_IFMT >> 12. The top directory lists proc whatever the root holds,
-        and /dev lists ptmx, pts, and tty."""
+        and /dev lists ptmx, pts, tty and the fake DEVICES."""
         here = os.fstat(fd)
         entries = [(here.st_ino, 4, b"."), (here.st_ino, 4, b"..")]
         names = set(os.listdir(fd))
@@ -1188,6 +1190,10 @@ class Calls:
             for name, kind, ino in (("ptmx", 2, 2), ("pts", 4, 1), ("tty", 2, 3)):
                 if name not in names:
                     entries.append((ino, kind, name.encode()))
+        if path == "/dev":
+            for name, (_, minor) in DEVICES.items():
+                if name not in names:
+                    entries.append((minor, 2, name.encode()))
         for name in sorted(names):
             if top and name == "proc":
                 entries.append((linux_proc.lookup(["proc"]).ino(), 4, b"proc"))
@@ -1221,10 +1227,8 @@ class Calls:
                     return self.description_stat(node)
                 return node if isinstance(node, int) else node.stat()
             dev = device(parts, self.fs)
-            if dev == "kmsg":
-                info = KmsgFd.stat()
-            elif dev:
-                info = os.lstat("/dev/" + ("zero" if dev == "full" else dev))
+            if dev:
+                info = device_stat(dev)
             else:
                 info = self.fs.lstat(parts)
                 if info is None:
@@ -1341,14 +1345,10 @@ class Calls:
             permitted = 6 if isinstance(node, Description) else 5 if node.kind == "dir" else 4
             return -EACCES if mode & ~permitted else 0
         dev = device(parts, self.fs)
-        if dev == "kmsg":
-            if must_dir:
-                return -ENOTDIR
-            return -EACCES if (mode & 1) else 0
         if dev:
             if must_dir:
                 return -ENOTDIR
-            return 0 if (not mode or os.access("/dev/" + ("zero" if dev == "full" else dev), mode)) else -EACCES
+            return -EACCES if (mode & 1) else 0
         return self.fs.access(parts, mode, must_dir)
 
     def faccessat(self, dirfd, address, mode):

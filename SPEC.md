@@ -124,7 +124,10 @@ SERVICE_BASE plus the same offset:
 | 0x10310000–0x103BFFFF | inotify: host event ring, per-instance state, queues, open-file names |
 | 0x10400000–0x10FFFFFF | Working directories, root directories, directory descriptor paths |
 | 0x11000000–0x14FFFFFF | 4096 staging pages of 16 KiB, one per calling thread |
-| 0x15000000–0x1FFFFFFF | Page cache and temporary buffers for cross-backend copies |
+| 0x15000000–0x151FFFFF | Per descriptor table: 1024 u16 slots, published before calls Python serves for /proc |
+| 0x15200000–0x157FFFFF | Per description: the path /proc/<pid>/fd links show for guest descriptors |
+| 0x15800000–0x177FFFFF | SQLite's 32 MiB heap; EL1 RAM is too small to hold it |
+| 0x17800000–0x1FFFFFFF | Page cache and temporary buffers for cross-backend copies |
 
 A mount record holds u32 namespace index plus one (zero when free), u32
 flags (1 mounted read-only, 2 backend read-only), u64 backend (Python's id,

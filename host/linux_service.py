@@ -1974,6 +1974,8 @@ def unshare_call(thread, flags):
         with records_lock:
             if len(members(group)) > 1 and thread.files is group.files:
                 thread.files = thread.files.detach_fs()
+                if linux_files.descriptor_client:
+                    linux_files.descriptor_client.detach_fs(linux_proc.caller.call, thread.files, thread.tid)
         return 0
     if not ns_flags:
         return 0
@@ -1985,6 +1987,8 @@ def unshare_call(thread, flags):
             return -EINVAL
         if (flags & (CLONE_FS | CLONE_NEWNS)) and len(members(group)) > 1 and thread.files is group.files:
             thread.files = thread.files.detach_fs()
+            if linux_files.descriptor_client:
+                linux_files.descriptor_client.detach_fs(linux_proc.caller.call, thread.files, thread.tid)
         new_ns = thread.ns.clone(
             new_mnt=bool(ns_flags & CLONE_NEWNS),
             new_net=bool(ns_flags & CLONE_NEWNET),
@@ -1998,7 +2002,8 @@ def unshare_call(thread, flags):
             new_cgroup=bool(ns_flags & CLONE_NEWCGROUP),
         )
         if linux_files.descriptor_client and new_ns.mnt is not thread.ns.mnt:
-            linux_files.descriptor_client.note_ns(linux_proc.caller.call, group.tgid, new_ns.mnt)
+            linux_files.descriptor_client.note_ns(linux_proc.caller.call,
+                                                  linux_files.descriptor_client.fs_key(thread.files), new_ns.mnt)
         thread.ns = new_ns
         if len(members(group)) <= 1:
             group.ns = new_ns
@@ -2049,7 +2054,8 @@ def setns_call(thread, fd, nstype):
                     return -EPERM
                 new_ns = thread.ns.with_ns(handle.kind, handle.ns)
                 if linux_files.descriptor_client and handle.kind == "mnt":
-                    linux_files.descriptor_client.note_ns(linux_proc.caller.call, group.tgid, handle.ns)
+                    linux_files.descriptor_client.note_ns(linux_proc.caller.call,
+                                                          linux_files.descriptor_client.fs_key(thread.files), handle.ns)
                 thread.ns = new_ns
                 if len(members(group)) <= 1:
                     group.ns = new_ns
@@ -2074,6 +2080,8 @@ def exit_thread(call, thread):
                                                siginfo(member.pdeathsig, SI_USER,
                                                        child.ns.pid.to_local(group.tgid), 0))
         threads.pop(call.tid, None)
+        if linux_files.descriptor_client:
+            linux_files.descriptor_client.drop_fs(call, thread.files, call.tid)
         if call.tid != group.tgid:
             group.ns.pid.unregister(call.tid)
     run(actions)
@@ -2148,11 +2156,23 @@ def execve(call, thread):
     if isinstance(envp, int):
         return envp
     call.resolved = [(call.args[0], None)]  # A redirect names the program's path.
-    program = linux_exec.prepare(files.cwd, os.fsencode(path), argv, envp,
-                                 mounts=linux_files.mounts_of(files, thread.ns), chroot=files.chroot)
+    named = os.fsencode(path)
+    raw = memory.string(call.root, call.args[0], linux_files.PATH_MAX)
+    how = linux_exec.resume(call.tid, raw)
+    mounts = linux_files.mounts_of(files, thread.ns)
+    try:
+        if how is None:
+            program = linux_exec.prepare(files.cwd, named, argv, envp, mounts=mounts, chroot=files.chroot)
+        else:
+            program = linux_exec.continued(files.cwd, named, argv, envp, how, mounts=mounts, chroot=files.chroot)
+            if how[0] == "loader":  # The program, not its loader, is what ran.
+                named = os.fsencode(how[1][1])
+    except Exception as error:
+        linux_exec.remember(call.tid, raw, error)
+        raise
     if isinstance(program, int):
         return program
-    return _finish_execve(call, thread, os.fsencode(path), program)
+    return _finish_execve(call, thread, named, program)
 
 
 def execveat(call, thread):
@@ -3678,6 +3698,13 @@ def map_call(call, space, files, args, ns=None):
         return linux_files.descriptor_client.map_guest(call, space, addr, length, prot, flags, offset)
     if length == 0 or offset % PAGE:
         return -EINVAL
+    with linux_files.described(files, fd) as description:
+        fake = description and description.anon
+    if isinstance(fake, linux_files.DeviceFd):
+        # Mapping /dev/zero is an anonymous mapping, shared or private.
+        if fake.name != "zero":
+            return -linux_files.ENODEV
+        return space.mmap(addr, length, prot, flags | MAP_ANONYMOUS)
     source = linux_files.Calls(call, files, ns=ns).map_source(
         fd, offset, (length + PAGE - 1) & ~(PAGE - 1), prot, flags & 3 == MAP_SHARED)
     if isinstance(source, int):

@@ -65,10 +65,20 @@ void select_db(int index) {
     ephemeral = index;
 }
 
+// memsys5 rounds each allocation up to a power of two, so a 16 KiB disk
+// page with its header takes 32 KiB. The block worker keeps a small static
+// heap. The file server lends a larger one from its grant before the first
+// mount, as EL1 RAM cannot hold it: the disk's page cache (cache_size below)
+// takes half, and tmpfs volumes and statements share the rest.
+static _Alignas(16) unsigned char static_heap[4 * 1024 * 1024];
+static void *heap = static_heap;
+static int heap_size = sizeof static_heap;
+
+void use_heap(void *base, int size) { heap = base; heap_size = size; }
+
 static int init_db(void) {
-    static _Alignas(16) unsigned char heap[4 * 1024 * 1024];
     static int ready;
-    if (!ready) ready = !sqlite3_config(SQLITE_CONFIG_HEAP, heap, sizeof heap, 64) && !sqlite3_initialize();
+    if (!ready) ready = !sqlite3_config(SQLITE_CONFIG_HEAP, heap, heap_size, 64) && !sqlite3_initialize();
     return ready;
 }
 
@@ -120,6 +130,12 @@ int mount_db(int rw) {
                                 // until it commits. See commit_changes.
                                 "CREATE TEMP TABLE freeing(dev_page INTEGER PRIMARY KEY)",
                                 NULL, NULL, NULL)) return 0;
+    // Half the heap at memsys5's rounding, or SQLite's default for the small one.
+    if (heap_size > (int)sizeof static_heap) {
+        char pragma[48];
+        sqlite3_snprintf(sizeof pragma, pragma, "PRAGMA cache_size=-%d", heap_size / 4096);
+        if (sqlite3_exec(db, pragma, NULL, NULL, NULL)) return 0;
+    }
     sqlite3_stmt *check = NULL;
     if (sqlite3_prepare_v2(db, "SELECT count(*) FROM meta WHERE (key='version' AND value=1)"
                                " OR (key='page_size' AND value=16384)", -1, &check, NULL) ||
