@@ -44,7 +44,7 @@ def populate(path):
     fs.close()
 
 
-def run(files):
+def run(image):
     host, runner = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     with host, runner, subprocess.Popen(
         ["build/nano", "build/kernel.bin", "build/disk-client.bin", "disk=build/disk-el0/disk.nano"],
@@ -53,7 +53,7 @@ def run(files):
     ) as vm:
         runner.close()
         host.settimeout(0.1)
-        counts = [0, 0]
+        requests = 0
         report = None
         deadline = time.monotonic() + 10
         try:
@@ -71,18 +71,16 @@ def run(files):
                     assert client == 1
                     report = (lookup, read)
                     continue
-                sender, index, offset, count = struct.unpack("<QBQH", packet)
-                assert 0 <= count <= 256
-                assert sender != 1
-                counts[index] += 1
-                fd = files[index].fileno()
-                data = os.pread(fd, count, offset) if count else struct.pack("<Q", os.fstat(fd).st_size)
+                sender, offset, count = struct.unpack("<QQH", packet)
+                assert 0 < count <= 256 and sender != 1
+                requests += 1
+                data = os.pread(image.fileno(), count, offset)
                 host.send(struct.pack("<Q", sender) + data)
             assert vm.returncode == 0, vm.returncode
             assert vm.stdout.read() == b"DiskFS EL0 passed\n"
-            assert report and all(counts)
+            assert report and requests
             print(f"Mean warm lookup {lookup / 1000:.2f} µs, 5-byte read {read / 1000:.2f} µs")
-            print(f"Storage requests including mount: metadata {counts[0]}, data {counts[1]}")
+            print(f"Storage requests including mount: {requests}")
         finally:
             if vm.poll() is None:
                 vm.kill()
@@ -91,7 +89,9 @@ def run(files):
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)
     check_loader(path)
-    populate(path)
-    with (path / "meta.sqlite").open("rb") as db, (path / "data.img").open("rb") as data:
-        run([db, data])
+    image = path / "volume.img"
+    populate(image)
+    assert list(path.iterdir()) == [image]
+    with image.open("rb") as source:
+        run(source)
 print("DiskFS EL0 passed")

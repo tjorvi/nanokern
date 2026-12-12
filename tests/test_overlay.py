@@ -405,7 +405,7 @@ def test_tmpfs():
 def test_diskfs_walk():
     with tempfile.TemporaryDirectory() as tmp:
         table = linux_fs.MountTable()
-        disk = linux_diskfs.DiskFS(tmp)
+        disk = linux_diskfs.DiskFS(os.path.join(tmp, "volume.img"))
         table.mount("/disk", disk)
         try:
             parts = list("abcdefghij")
@@ -452,7 +452,7 @@ def test_diskfs_page_reuse():
     page = linux_diskfs.PAGE
     flags = linux_fs.O_RDWR | linux_fs.O_CREAT
     with tempfile.TemporaryDirectory() as tmp:
-        fs = linux_diskfs.DiskFS(tmp, max_bytes=256 * page)
+        fs = linux_diskfs.DiskFS(os.path.join(tmp, "volume.img"), max_bytes=256 * page)
         try:
             h, _ = fs.open(["file"], flags, 0o600, False)
             assert h.fallocate(0, 0, 256 * page) == 0
@@ -467,7 +467,7 @@ def test_diskfs_page_reuse():
         finally:
             fs.close()
 
-        fs = linux_diskfs.DiskFS(tmp, max_bytes=256 * page)
+        fs = linux_diskfs.DiskFS(os.path.join(tmp, "volume.img"), max_bytes=256 * page)
         try:
             assert fs.statfs([]).f_bfree == 240
             h, _ = fs.open(["other"], flags, 0o600, False)
@@ -483,7 +483,7 @@ def test_diskfs_page_reuse():
             fs.close()
         h.close()
 
-        fs = linux_diskfs.DiskFS(tmp, max_bytes=256 * page)
+        fs = linux_diskfs.DiskFS(os.path.join(tmp, "volume.img"), max_bytes=256 * page)
         try:
             assert fs.statfs([]).f_bfree == 256
             h, _ = fs.open(["sparse"], flags, 0o600, False)
@@ -501,7 +501,7 @@ def test_diskfs_allocation_failure():
     page = linux_diskfs.PAGE
     flags = linux_fs.O_RDWR | linux_fs.O_CREAT
     with tempfile.TemporaryDirectory() as tmp:
-        fs = linux_diskfs.DiskFS(tmp, max_bytes=2 * page)
+        fs = linux_diskfs.DiskFS(os.path.join(tmp, "volume.img"), max_bytes=2 * page)
         try:
             h, _ = fs.open(["file"], flags, 0o600, False)
             assert h.write(b"x") == 1
@@ -522,12 +522,12 @@ def test_diskfs_allocation_failure():
 
 def test_diskfs():
     with tempfile.TemporaryDirectory() as tmp:
-        vol_dir = os.path.join(tmp, "vol")
+        image_path = os.path.join(tmp, "vol")
 
         # Phase 1: create, write, sparse, hardlink, symlink, open-unlinked, punch-hole
         table = linux_fs.MountTable()
         try:
-            table.apply_spec({"op": "disk", "source": vol_dir, "target": "/data", "ro": False})
+            table.apply_spec({"op": "disk", "source": image_path, "target": "/data", "ro": False})
             h, is_dir = table.open(["data", "hello.txt"], linux_fs.O_RDWR | linux_fs.O_CREAT, 0o640, False)
             assert not is_dir and isinstance(h, linux_diskfs.DiskFile)
             assert h.write(b"hello") == 5
@@ -552,12 +552,12 @@ def test_diskfs():
             # Open-unlinked file stays readable while open, freed on close
             hu, _ = table.open(["data", "ephemeral"], linux_fs.O_RDWR | linux_fs.O_CREAT, 0o600, False)
             assert hu.write(b"Z" * (8 * linux_diskfs.PAGE)) == 8 * linux_diskfs.PAGE
-            blocks_with_big = os.stat(os.path.join(vol_dir, "data.img")).st_blocks
+            blocks_with_big = os.stat(image_path).st_blocks
             assert table.unlink(["data", "ephemeral"], False) == 0
             assert table.lstat(["data", "ephemeral"]) is None
             assert hu.read(4, offset=0) == b"ZZZZ"
             hu.close()
-            blocks_after_free = os.stat(os.path.join(vol_dir, "data.img")).st_blocks
+            blocks_after_free = os.stat(image_path).st_blocks
             assert blocks_after_free < blocks_with_big, f"expected F_PUNCHHOLE to reclaim blocks: {blocks_after_free} vs {blocks_with_big}"
 
             # Directory fsync and statfs
@@ -568,20 +568,20 @@ def test_diskfs():
             table.close()
 
         # Phase 2: simulate an orphan inode (nlink == 0) left from a crash and verify recovery
-        import sqlite3
-        conn = sqlite3.connect(os.path.join(vol_dir, "meta.sqlite"))
+        volume = linux_diskfs.DiskFS(image_path)
+        conn = volume._conn
         conn.execute(
             "INSERT INTO inodes (ino, mode, uid, gid, nlink, size, atime_ns, mtime_ns, ctime_ns, birthtime_ns, target) "
             "VALUES (9999, ?, 0, 0, 0, 16384, 0, 0, 0, 0, NULL)",
             (stat.S_IFREG | 0o600,),
         )
         conn.commit()
-        conn.close()
+        volume.close()
 
         # Phase 3: reopen rw, verify orphan recovered & all data persisted
         table2 = linux_fs.MountTable()
         try:
-            table2.apply_spec({"op": "disk", "source": vol_dir, "target": "/data", "ro": False})
+            table2.apply_spec({"op": "disk", "source": image_path, "target": "/data", "ro": False})
             st1 = table2.lstat(["data", "hello.txt"])
             st2 = table2.lstat(["data", "hello-link.txt"])
             assert st1 is not None and st2 is not None
@@ -600,14 +600,15 @@ def test_diskfs():
             table2.close()
 
         # Verify orphan was cleaned up on mount
-        conn = sqlite3.connect(os.path.join(vol_dir, "meta.sqlite"))
+        volume = linux_diskfs.DiskFS(image_path, read_only=True)
+        conn = volume._conn
         assert conn.execute("SELECT COUNT(*) FROM inodes WHERE ino = 9999").fetchone()[0] == 0
-        conn.close()
+        volume.close()
 
         # Phase 4: reopen ro and verify reads work while writes fail with EROFS
         table3 = linux_fs.MountTable()
         try:
-            table3.apply_spec({"op": "disk", "source": vol_dir, "target": "/data", "ro": True})
+            table3.apply_spec({"op": "disk", "source": image_path, "target": "/data", "ro": True})
             h3, _ = table3.open(["data", "hello.txt"], linux_fs.O_RDONLY, 0, False)
             assert h3.read(5, offset=0) == b"hello"
             h3.close()

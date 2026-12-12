@@ -302,4 +302,5 @@ printf '%s\n' 'namespace checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/ns-out"
 
 "$build_dir/nano-python" tests/test_overlay.py
+"$build_dir/nano-python" tests/disk-image.py
 "$build_dir/nano-python" tests/test_vnet.py

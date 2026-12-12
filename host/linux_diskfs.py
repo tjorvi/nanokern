@@ -1,16 +1,12 @@
-"""Persistent POSIX filesystem backed by SQLite metadata and a 16 KiB-page sparse data file.
+"""Persistent POSIX filesystem backed by a single sparse DiskFS image.
 
-A volume lives in a host directory containing:
-  - meta.sqlite: SQLite database (WAL mode, exclusive locking) storing inodes,
-    directory entries, per-page file extents, and the free page list.
-  - data.img: raw sparse file of 16 KiB pages. Freed pages are returned to the
-    host filesystem via fcntl(F_PUNCHHOLE) on APFS so disk usage shrinks as
-    files are truncated or deleted.
+SQLite metadata, journal streams and 16 KiB file data share the image.
+Freed data pages are returned to APFS with F_PUNCHHOLE.
 
 When running inside the Linux service (linux_shared.window is initialized),
 MAP_SHARED mappings use DiskObject(linux_shared.Object) backed by 16 KiB pages
 in linux_shared.pool, staying coherent with read/write/ftruncate and flushing
-back to data.img on fsync, msync, unmap, and clean VM shutdown.
+back to the image on fsync, msync, unmap, and clean VM shutdown.
 """
 import atexit
 import fcntl
@@ -25,6 +21,8 @@ import threading
 import time
 
 import linux_shared
+import linux_disk_image
+from linux_disk_image import data_offset
 
 PAGE = linux_shared.PAGE  # 16384
 VOLUME_VERSION = 1
@@ -72,7 +70,7 @@ def _punch_pages(fd, dev_pages):
     """Returns freed 16 KiB dev_pages to the host OS via F_PUNCHHOLE."""
     if not dev_pages:
         return
-    sorted_pages = sorted(set(dev_pages))
+    sorted_pages = sorted({data_offset(p) // PAGE for p in dev_pages})
     start = sorted_pages[0]
     count = 1
     runs = []
@@ -151,20 +149,20 @@ class DiskObject(linux_shared.Object):
         self.name = name
 
     def fill(self, index):
-        """Loads file page `index` from data.img into the freshly allocated window page.
+        """Loads file page `index` from the image into the freshly allocated window page.
         Called under linux_shared.LOCK from Object.ensure()."""
         with self.fs._lock:
             extents = self.fs._ensure_extents(self.node)
             dev_page = extents.get(index)
             if dev_page is None:
                 return  # Sparse hole: fresh pool page is already zeroed.
-            data = os.pread(self.fs._data_fd, PAGE, dev_page * PAGE)
+            data = os.pread(self.fs._data_fd, PAGE, data_offset(dev_page))
         if data:
             offset = self.pages[index] - linux_shared.HOST_BASE
             linux_shared.window[offset:offset + len(data)] = data
 
     def flush(self):
-        """Writes back mapped window pages up to node.size into data.img and commits
+        """Writes back mapped window pages up to node.size into the image and commits
         any newly allocated extents. Called under linux_shared.LOCK."""
         with self.fs._lock:
             if self.fs.read_only or self.fs._closed:
@@ -182,15 +180,15 @@ class DiskObject(linux_shared.Object):
                 data = linux_shared.window[base:base + length]
                 dev_page = extents.get(file_page)
                 if dev_page is not None:
-                    existing = os.pread(self.fs._data_fd, length, dev_page * PAGE)
+                    existing = os.pread(self.fs._data_fd, length, data_offset(dev_page))
                     if existing != data:
-                        os.pwrite(self.fs._data_fd, data, dev_page * PAGE)
+                        os.pwrite(self.fs._data_fd, data, data_offset(dev_page))
                 elif any(data):
                     dev_page = self.fs._alloc_page_locked()
                     if dev_page is None:
                         continue  # Out of space; keep data in window pages.
                     page_bytes = data if length == PAGE else data + bytes(PAGE - length)
-                    os.pwrite(self.fs._data_fd, page_bytes, dev_page * PAGE)
+                    os.pwrite(self.fs._data_fd, page_bytes, data_offset(dev_page))
                     extents[file_page] = dev_page
                     new_extents.append((self.node.ino, file_page, dev_page))
             if new_extents:
@@ -365,7 +363,7 @@ class DiskFile:
                 if pidx not in extents:
                     dev_page = self.fs._alloc_page_locked()
                     assert dev_page is not None  # Capacity checked above.
-                    os.pwrite(self.fs._data_fd, bytes(PAGE), dev_page * PAGE)
+                    os.pwrite(self.fs._data_fd, bytes(PAGE), data_offset(dev_page))
                     extents[pidx] = dev_page
                     new_extents.append((self.node.ino, pidx, dev_page))
             if mode == 0 and end > self.node.size:
@@ -487,10 +485,10 @@ def _open_host_fifo(path, flags):
 
 
 class DiskFS:
-    """Persistent POSIX filesystem backed by SQLite metadata + sparse 16 KiB data.img."""
+    """Persistent POSIX filesystem backed by a sparse image."""
 
-    def __init__(self, vol_dir, read_only=False, max_bytes=None):
-        self.vol_dir = os.path.abspath(vol_dir)
+    def __init__(self, image_path, read_only=False, max_bytes=None):
+        self.image_path = os.path.abspath(image_path)
         self.read_only = bool(read_only)
         self.max_pages = (max(PAGE, int(max_bytes)) // PAGE) if max_bytes is not None else None
         self.dev = _alloc_dev()
@@ -504,26 +502,14 @@ class DiskFS:
         self._sock_paths = {}     # ino -> host socket path
         self._fifo_paths = {}     # ino -> host fifo path
 
-        self._db_path = os.path.join(self.vol_dir, "meta.sqlite")
-        self._data_path = os.path.join(self.vol_dir, "data.img")
-
-        if self.read_only:
-            if not os.path.isdir(self.vol_dir) or not os.path.isfile(self._db_path) or not os.path.isfile(self._data_path):
-                raise FileNotFoundError(f"disk volume not found: {self.vol_dir}")
-            self._data_fd = os.open(self._data_path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-            uri = f"file:{self._db_path}?mode=ro"
-            self._conn = sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=False)
-        else:
-            os.makedirs(self.vol_dir, exist_ok=True)
-            self._data_fd = os.open(self._data_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o644)
-            self._conn = sqlite3.connect(self._db_path, isolation_level=None, check_same_thread=False)
-            self._conn.execute("PRAGMA journal_mode = WAL")
-            self._conn.execute("PRAGMA synchronous = NORMAL")
-            self._conn.execute("PRAGMA locking_mode = EXCLUSIVE")
-            self._conn.execute("PRAGMA cache_size = -16384")
-
-        self._cur = self._conn.cursor()
-        self._init_schema()
+        self._data_fd, self._conn = linux_disk_image.connect(self.image_path, read_only)
+        try:
+            self._cur = self._conn.cursor()
+            self._init_schema()
+        except BaseException:
+            self._conn.close()
+            os.close(self._data_fd)
+            raise
 
     def _begin(self):
         self._cur.execute("BEGIN IMMEDIATE")
@@ -543,7 +529,7 @@ class DiskFS:
         ).fetchone()
         if not has_meta:
             if self.read_only:
-                raise ValueError(f"uninitialized read-only disk volume: {self.vol_dir}")
+                raise ValueError(f"uninitialized read-only disk volume: {self.image_path}")
             now = time.time_ns()
             self._begin()
             try:
@@ -666,22 +652,13 @@ class DiskFS:
         self._cur.execute("UPDATE meta SET value = ? WHERE key = 'next_page'", (self._next_page,))
 
     def _sync_storage_locked(self):
-        """Data-ordered durability barrier: flush data.img first, then checkpoint/sync SQLite."""
+        """Data-ordered durability barrier: flush the image first, then checkpoint/sync SQLite."""
         _full_fsync(self._data_fd)
         try:
             self._cur.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
         except sqlite3.Error:
             pass
-        for path in (self._db_path + "-wal", self._db_path):
-            if os.path.exists(path):
-                try:
-                    fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-                    try:
-                        _full_fsync(fd)
-                    finally:
-                        os.close(fd)
-                except OSError:
-                    pass
+        _full_fsync(self._data_fd)
 
     def close(self):
         with linux_shared.LOCK, self._lock:
@@ -858,14 +835,14 @@ class DiskFS:
             else:
                 dev_page = extents.get(pidx)
                 if dev_page is not None:
-                    chunk = os.pread(self._data_fd, take, dev_page * PAGE + poff)
+                    chunk = os.pread(self._data_fd, take, data_offset(dev_page) + poff)
                     if chunk:
                         out[pos:pos + len(chunk)] = chunk
             pos += take
         return bytes(out)
 
     def _write_range_data_locked(self, node, offset, data):
-        """Writes data to data.img (and active MAP_SHARED window pages) and returns
+        """Writes data to the image (and active MAP_SHARED window pages) and returns
         (bytes_written_or_neg_errno, new_extents). Caller commits new_extents + inode
         in a single SQLite transaction. Called with linux_shared.LOCK and self._lock held."""
         length = len(data)
@@ -891,13 +868,13 @@ class DiskFS:
                 if take < PAGE:
                     buf = bytearray(PAGE)
                     buf[poff:poff + take] = chunk
-                    os.pwrite(self._data_fd, buf, dev_page * PAGE)
+                    os.pwrite(self._data_fd, buf, data_offset(dev_page))
                 else:
-                    os.pwrite(self._data_fd, chunk, dev_page * PAGE)
+                    os.pwrite(self._data_fd, chunk, data_offset(dev_page))
                 extents[pidx] = dev_page
                 new_extents.append((node.ino, pidx, dev_page))
             else:
-                os.pwrite(self._data_fd, chunk, dev_page * PAGE + poff)
+                os.pwrite(self._data_fd, chunk, data_offset(dev_page) + poff)
             if obj is not None and pidx in obj.pages:
                 base = obj.pages[pidx] - linux_shared.HOST_BASE + poff
                 linux_shared.window[base:base + take] = chunk
@@ -918,7 +895,7 @@ class DiskFS:
                 last_idx = keep_pages - 1
                 dev_page = extents.get(last_idx)
                 if dev_page is not None:
-                    os.pwrite(self._data_fd, bytes(PAGE - tail), dev_page * PAGE + tail)
+                    os.pwrite(self._data_fd, bytes(PAGE - tail), data_offset(dev_page) + tail)
                 if obj is not None and last_idx in obj.pages:
                     base = obj.pages[last_idx] - linux_shared.HOST_BASE + tail
                     linux_shared.window[base:base + (PAGE - tail)] = bytes(PAGE - tail)
@@ -1411,7 +1388,7 @@ class DiskFS:
             return 0
 
     def sync(self):
-        """Flushes all active shared mappings and syncs data.img + meta.sqlite."""
+        """Flushes all active shared mappings and syncs the image."""
         with linux_shared.LOCK, self._lock:
             if self.read_only or self._closed:
                 return 0
@@ -1425,7 +1402,7 @@ class DiskFS:
             used = self._used_pages
             inodes = self._cur.execute("SELECT COUNT(*) FROM inodes").fetchone()[0]
         try:
-            st = os.statvfs(self.vol_dir)
+            st = os.statvfs(self.image_path)
             host_total = (st.f_blocks * st.f_frsize) // PAGE
             host_free = (st.f_bavail * st.f_frsize) // PAGE
         except OSError:

@@ -1,25 +1,36 @@
 // One immutable, checkpointed database per worker. The runner supplies bytes,
 // never SQL. An active WAL would require a different mount protocol.
 #include "sqlite3.h"
+#include "image.h"
 #include <stdint.h>
 #include <string.h>
 
-extern int storage_read(unsigned char file, uint64_t offset, void *dst, int n);
-extern int64_t storage_size(unsigned char file);
+extern int storage_read(uint64_t offset, void *dst, int n);
+static ImageHeader header;
 
 static int db_read(sqlite3_file *f, void *dst, int n, sqlite3_int64 offset) {
     if (offset < 0 || n < 0) return SQLITE_IOERR_READ;
-    // Give Rust initialized bytes and satisfy the SQLite short-read contract.
     memset(dst, 0, n);
-    int got = storage_read(0, offset, dst, n);
-    if (got < 0) return SQLITE_IOERR_READ;
-    if (got == n) return SQLITE_OK;
-    return SQLITE_IOERR_SHORT_READ;
+    while (n) {
+        if ((uint64_t)offset >= header.length[DB]) return SQLITE_IOERR_SHORT_READ;
+        int take = STRIPE - offset % STRIPE;
+        if (take > n) take = n;
+        if ((uint64_t)take > header.length[DB] - offset) take = header.length[DB] - offset;
+        if (storage_read(image_offset(DB, offset), dst, take) != take) return SQLITE_IOERR_READ;
+        offset += take;
+        dst = (char *)dst + take;
+        n -= take;
+    }
+    return SQLITE_OK;
 }
 
 static int db_size(sqlite3_file *f, sqlite3_int64 *size) {
-    *size = storage_size(0);
-    return *size < 0 ? SQLITE_IOERR_FSTAT : SQLITE_OK;
+    *size = header.length[DB];
+    return SQLITE_OK;
+}
+
+uint64_t data_offset(uint64_t page) {
+    return image_offset(DATA, page * SUPER);
 }
 
 static int close_db(sqlite3_file *f) { return SQLITE_OK; }
@@ -67,6 +78,9 @@ static sqlite3_stmt *child, *info, *extent;
 int mount_db(void) {
     static _Alignas(16) unsigned char heap[4 * 1024 * 1024];
     sqlite3 *db = NULL;
+    if (storage_read(0, &header, sizeof header) != sizeof header ||
+        memcmp(header.magic, "NANODSK1", 8) || !header.length[DB] ||
+        header.length[DB] > INT64_MAX / 16 || header.length[WAL] || header.length[JOURNAL]) return 0;
     if (sqlite3_config(SQLITE_CONFIG_HEAP, heap, sizeof heap, 64) ||
         sqlite3_initialize() ||
         sqlite3_open_v2("meta.sqlite", &db, SQLITE_OPEN_READONLY, NULL)) return 0;

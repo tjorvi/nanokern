@@ -15,6 +15,7 @@ DYLD_LIBRARY_PATH="$sysroot/lib" "$sysroot/lib/rustlib/aarch64-apple-darwin/bin/
 for image in app child; do
     build_image guest/app.ld "examples/$image.rs" -o "$build/$image.bin"
 done
+xcrun clang -O2 -dynamiclib host/disk_vfs.c -o "$build/disk_vfs.dylib"
 xcrun swiftc -O -module-cache-path "$build/swift-modules" -import-objc-header host/Shim.h host/*.swift -o "$build/nano"
 python=$(mise exec uv -- uv --no-cache python find --offline)
 ln -sf "$python" "$build/nano-python"
