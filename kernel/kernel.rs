@@ -441,12 +441,13 @@ impl Scheduler {
         }
         // ISTATUS: the deadline has passed, so this interrupt is (also) the timer's.
         if control & 4 != 0 { profile::record(profile::LATENESS, deadline); }
-        // Only the runner's line needs exits. The line announces new host
-        // datagrams once, so a poll that stopped early (a full inbox or the
-        // per-interrupt budget) resumes on later interrupts.
+        // Only the runner's lines need exits, each for its own source. New
+        // host datagrams are announced once, so a host poll that stopped
+        // early (a full inbox or the per-interrupt budget) resumes on later
+        // interrupts.
         let id = gic::acknowledge();
-        if id == gic::RUNNER { self.poll_supervisor(); }
-        if id == gic::RUNNER || self.host_pending { self.poll_host(); }
+        if id == gic::REPLIES { self.poll_supervisor(); }
+        if id == gic::MESSAGES || self.host_pending { self.poll_host(); }
         self.expire_timers();
         if id != gic::SPURIOUS { gic::complete(id); }
         profile::record(profile::INTERRUPT, started);

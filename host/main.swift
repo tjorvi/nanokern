@@ -244,15 +244,15 @@ let wake = DispatchSemaphore(value: 0)
 let linuxService = linuxApps.isEmpty ? nil : LinuxService(
     ram: ramFD, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
-let runnerLine = RunnerLine()
-if let linuxService { runnerLine.replies = { linuxService.hasReplies } }
+let runnerLines = RunnerLines()
+if let linuxService { runnerLines.replies = { linuxService.hasReplies } }
 linuxService?.onReply = {
-    runnerLine.refresh()
+    runnerLines.refresh()
     wake.signal()  // Ends an idle wait early.
 }
 let messageSource = messageFD.map { fd in
     let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global(qos: .userInitiated))
-    source.setEventHandler { runnerLine.messagesArrived(source) }
+    source.setEventHandler { runnerLines.messagesArrived(source) }
     source.activate()
     return source
 }
@@ -266,7 +266,7 @@ while true {
     let esr = fault.syndrome
     if esr >> 26 == 1 { // Trapped WFI/WFE hint.
         let kernelIdle = readRegister(HV_REG_CPSR) & 15 == 5 && esr & 1 == 0
-        if kernelIdle && !runnerLine.raised {
+        if kernelIdle && !runnerLines.raised {
             // CNTVCT = mach_absolute_time() - the vCPU's virtual timer offset.
             var deadline: UInt64 = 0
             var offset: UInt64 = 0
@@ -321,12 +321,12 @@ while true {
         let buffer = ram.advanced(by: logOffset)
         buffer.storeBytes(of: UInt64.max, as: UInt64.self)
         if let fd = messageFD {
-            runnerLine.messagesPolled()
+            runnerLines.messagesPolled()
             if value == 0 {
                 incomingCount = incoming.withUnsafeMutableBytes {
                     recv(fd, $0.baseAddress!, $0.count, MSG_DONTWAIT)
                 }
-                if incomingCount < 0, let messageSource { runnerLine.messagesDrained(messageSource) }
+                if incomingCount < 0, let messageSource { runnerLines.messagesDrained(messageSource) }
             }
             if (8...maxPacket).contains(incomingCount) {
                 buffer.storeBytes(of: UInt64(incomingCount - 8), as: UInt64.self)
@@ -340,7 +340,7 @@ while true {
     case (0x1000_0018, 4):
         if let linuxService { linuxService.poll(ram.advanced(by: logOffset)) }
         else { ram.advanced(by: logOffset).storeBytes(of: UInt64(0), as: UInt64.self) }
-        runnerLine.refresh()
+        runnerLines.refresh()
     case (0x1000_001c, 4):
         linuxService?.released(ram.advanced(by: logOffset))
     case (0x1000_0020, 4):

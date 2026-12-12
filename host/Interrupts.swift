@@ -5,7 +5,8 @@ import Hypervisor
 let gicDistributor: UInt64 = 0x1200_0000
 let gicRedistributor: UInt64 = 0x1400_0000
 let gicEnd: UInt64 = 0x1600_0000
-let runnerInterrupt: UInt32 = 32  // The kernel polls the runner when this fires.
+let repliesInterrupt: UInt32 = 32   // The kernel polls for Linux replies.
+let messagesInterrupt: UInt32 = 33  // The kernel polls for host datagrams.
 
 // Must run after the VM exists and before any vCPU does.
 func createInterruptController() {
@@ -22,50 +23,54 @@ func createInterruptController() {
     }
     var base: UInt32 = 0, count: UInt32 = 0
     check(hv_gic_get_spi_interrupt_range(&base, &count), "read GIC shared interrupt range")
-    guard (base..<base + count).contains(runnerInterrupt) else { fail("GIC lacks interrupt \(runnerInterrupt)") }
+    guard (base..<base + count).contains(messagesInterrupt), base <= repliesInterrupt else {
+        fail("GIC lacks interrupts \(repliesInterrupt) and \(messagesInterrupt)")
+    }
     let config = hv_gic_config_create()
     check(hv_gic_config_set_distributor_base(config, gicDistributor), "place GIC distributor")
     check(hv_gic_config_set_redistributor_base(config, gicRedistributor), "place GIC redistributors")
     check(hv_gic_create(config), "create GIC")
 }
 
-// The level of the runner's interrupt: up while Linux replies wait, or
-// from the arrival of host datagrams until the kernel's next host poll.
-// The kernel keeps polling until the socket is empty, and only then does
-// the message source resume, so a full guest inbox cannot hold the line
-// up. Each refresh reads the reply queue under this lock, so the last one
-// after any change sees it.
-final class RunnerLine: @unchecked Sendable {
+// The levels of the runner's interrupts. The replies line is up while
+// Linux replies wait; each refresh reads the reply queue under this lock,
+// so the last one after any change sees it. The messages line is up from
+// the arrival of host datagrams until the kernel's next host poll. The
+// kernel keeps polling until the socket is empty, and only then does the
+// message source resume, so a full guest inbox cannot hold the line up.
+final class RunnerLines: @unchecked Sendable {
     private let lock = NSLock()
     var replies: () -> Bool = { false }
+    private var replyLevel = false
     private var messages = false
     private var suspended = false
-    private var level = false
 
     var raised: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return level
+        return replyLevel || messages
     }
 
     func refresh() {
         lock.lock()
-        apply()
+        let wanted = replies()
+        if wanted != replyLevel {
+            replyLevel = wanted
+            check(hv_gic_set_spi(repliesInterrupt, wanted), "set replies interrupt")
+        }
         lock.unlock()
     }
 
     func messagesArrived(_ source: DispatchSourceRead) {
         lock.lock()
         if !suspended { suspended = true; source.suspend() }
-        messages = true
-        apply()
+        setMessages(true)
         lock.unlock()
     }
 
     func messagesPolled() {
         lock.lock()
-        messages = false
-        apply()
+        setMessages(false)
         lock.unlock()
     }
 
@@ -75,10 +80,9 @@ final class RunnerLine: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func apply() {
-        let wanted = replies() || messages
-        if wanted == level { return }
-        level = wanted
-        check(hv_gic_set_spi(runnerInterrupt, wanted), "set runner interrupt")
+    private func setMessages(_ wanted: Bool) {
+        if wanted == messages { return }
+        messages = wanted
+        check(hv_gic_set_spi(messagesInterrupt, wanted), "set messages interrupt")
     }
 }
