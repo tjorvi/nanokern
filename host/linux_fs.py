@@ -2691,6 +2691,19 @@ class MountTable:
             return parent is not None and stat.S_ISDIR(parent.st_mode)
         return stat.S_ISREG(info.st_mode) and info.st_size == 0
 
+    def walk_link(self, parts, cursor):
+        """Check one prefix for a symlink, resolving nested mounts at each step."""
+        _, fs, rel = self.resolve(parts)
+        if fs is None:
+            return None, None
+        advance = getattr(fs, "walk_link", None)
+        if advance is not None:
+            return advance(rel, cursor)
+        info = fs.lstat(rel)
+        if info and stat.S_ISLNK(info.st_mode):
+            return fs.readlink(rel), None
+        return None, None
+
     def lstat(self, parts):
         _, fs, rel = self.resolve(parts)
         if fs is not None:

@@ -13,6 +13,7 @@ import tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "host"))
 
 import linux_diskfs
+import linux_files
 import linux_fs
 import linux_image
 import linux_ns
@@ -401,6 +402,44 @@ def test_tmpfs():
         table.close()
 
 
+def test_diskfs_walk():
+    with tempfile.TemporaryDirectory() as tmp:
+        table = linux_fs.MountTable()
+        disk = linux_diskfs.DiskFS(tmp)
+        table.mount("/disk", disk)
+        try:
+            parts = list("abcdefghij")
+            for depth in range(1, len(parts) + 1):
+                assert disk.mkdir(parts[:depth], 0o755) == 0
+            queries = []
+            disk._conn.set_trace_callback(queries.append)
+            path = "/disk/" + "/".join(parts)
+            assert linux_files.walk("/", path, True, table) == (["disk"] + parts, False)
+            disk._conn.set_trace_callback(None)
+            count = sum("FROM dirents" in q for q in queries)
+            assert count == len(parts), count
+
+            # A rename between steps must invalidate the old parent.
+            _, cursor = disk.walk_link(["a"], None)
+            assert disk.rename(["a"], ["old"]) == 0
+            assert disk.mkdir(["a"], 0o755) == 0
+            assert disk.symlink("/new", ["a", "b"]) == 0
+            assert disk.walk_link(["a", "b"], cursor) == ("/new", None)
+            assert disk.rename(["a"], ["new"]) == 0
+            assert disk.rename(["old"], ["a"]) == 0
+
+            assert disk.symlink("../b/c", ["a", "b", "link"]) == 0
+            assert disk.symlink("/disk/a", ["abs"]) == 0
+            assert linux_files.walk("/", "/disk/abs/b/link/d", True, table) == (
+                ["disk", "a", "b", "c", "d"], False)
+            assert linux_files.walk("/", "/disk/abs", False, table) == (["disk", "abs"], False)
+            table.apply_spec({"op": "tmpfs", "source": "size=1M", "target": "/disk/a/b", "ro": False})
+            assert table.symlink("/disk/abs", ["disk", "a", "b", "link"]) == 0
+            assert linux_files.walk("/", "/disk/a/b/link", True, table) == (["disk", "a"], False)
+        finally:
+            table.close()
+
+
 def test_diskfs_page_reuse():
     # Count comparisons instead of timing a filesystem operation on CI.
     class Page(int):
@@ -689,6 +728,7 @@ if __name__ == "__main__":
     test_stacked_overlays_submounts_and_image_overlay()
     test_classic_docker_layout_and_tar()
     test_tmpfs()
+    test_diskfs_walk()
     test_diskfs_page_reuse()
     test_diskfs_allocation_failure()
     test_diskfs()

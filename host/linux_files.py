@@ -351,6 +351,7 @@ def walk(base, path, follow, mounts=None, chroot=()):
     root_prefix = list(chroot) if chroot else []
     parts = list(root_prefix) if path.startswith("/") else [p for p in base.split("/") if p]
     pending = path.split("/")[::-1]
+    cursor = None
     links = 0
     must_dir = path.endswith("/")
     while pending:
@@ -388,12 +389,11 @@ def walk(base, path, follow, mounts=None, chroot=()):
             continue
         if not last or follow or must_dir:
             if not device(candidate, table):
-                info = table.lstat(candidate)
-                if info and stat.S_ISLNK(info.st_mode):
+                target, cursor = table.walk_link(candidate, cursor)
+                if target is not None:
                     links += 1
                     if links > MAX_LINKS:
                         return -ELOOP
-                    target = table.readlink(candidate)
                     if isinstance(target, int):
                         return target
                     if target.startswith("/"):

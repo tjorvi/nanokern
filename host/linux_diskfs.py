@@ -984,6 +984,22 @@ class DiskFS:
 
     # --- Public linux_fs.FS interface ---
 
+    def walk_link(self, parts, cursor):
+        """Reuse only the immediate parent from this walk. A mount change,
+        symlink, .. or intervening database change can invalidate the prefix."""
+        with self._lock:
+            version = self._conn.total_changes
+            if (cursor is not None and cursor[0] is self and cursor[1] == version
+                    and parts and cursor[2] == parts[:-1]):
+                node = self._lookup_child_locked(cursor[3], parts[-1])
+            else:
+                node, _ = self._walk_locked(parts)
+            if node is None:
+                return None, None
+            if stat.S_ISDIR(node.mode):
+                return None, (self, version, parts, node.ino)
+            return (node.target if stat.S_ISLNK(node.mode) else None), None
+
     def lstat(self, parts):
         with self._lock:
             node, err = self._walk_locked(parts)
