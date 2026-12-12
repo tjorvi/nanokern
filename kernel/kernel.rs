@@ -731,7 +731,9 @@ extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
 // Before a flagged thread returns to EL0, hand it to its supervisor, which
 // may deliver a signal or, for a new app, exec it.
 fn check_flagged(scheduler: &mut Scheduler, frame: &mut Frame) {
-    while scheduler.current != 0 && unsafe { core::mem::take(&mut (*process(scheduler.current)).check) } {
+    while scheduler.current != 0 {
+        if supervisor::resume_filtered(scheduler, frame) { continue }
+        if !unsafe { core::mem::take(&mut (*process(scheduler.current)).check) } { break }
         let call = calls::Call { number: calls::CHECK, args: [frame.regs[0], frame.regs[1]], caller: scheduler.current };
         calls::handle(scheduler, frame, call);
     }

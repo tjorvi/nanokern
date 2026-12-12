@@ -39,6 +39,12 @@ const CONTEXT: usize = 10;
 // the VA word, the pages word and the flags.
 const NOTIFY: usize = 11;
 const NOTIFY_SECOND: usize = 12;
+// Subscribe a group to pre-dispatch requests with an opaque handoff word.
+const FILTER: usize = 13;
+// The filter passed this call on. No result or other operations apply yet.
+const CONTINUE: usize = 14;
+const FILTER_PENDING: usize = 1;
+const FILTER_PASSED: usize = 2;
 // Request ID of a reply that only asks to check the thread in its result.
 const NUDGE: usize = usize::MAX;
 // Release status for a forked child that never ran.
@@ -76,6 +82,33 @@ pub fn split(pid: usize, va: usize, source: usize) -> usize {
     }
 }
 
+// Only subscribed groups consult the host before entering the rest of
+// their chain. Internal checks and faults never enter the filter.
+pub struct Filter;
+impl calls::Handler for Filter {
+    fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut calls::Call) -> calls::Verdict {
+        let p = unsafe { &mut *process(call.caller) };
+        if call.number >= calls::CHECK || p.hooks[calls::FILTER] == 0 { return calls::Verdict::Next }
+        p.hooks[calls::FILTER_STATE] = FILTER_PENDING;
+        p.hooks[calls::HANDOFF] = p.hooks[calls::FILTER];
+        [p.hooks[calls::ARG0], p.hooks[calls::ARG1]] = call.args;
+        scheduler.forward(frame, call.number, call.args);
+        calls::Verdict::Pending
+    }
+}
+
+// Resume on the caller's next turn, with its registers and address space
+// active. The host completion may arrive while another thread is running.
+pub fn resume_filtered(scheduler: &mut Scheduler, frame: &mut Frame) -> bool {
+    let caller = scheduler.current;
+    let p = unsafe { &mut *process(caller) };
+    if p.hooks[calls::FILTER_STATE] != FILTER_PASSED { return false }
+    p.hooks[calls::FILTER_STATE] = 0;
+    let args = [p.hooks[calls::ARG0], p.hooks[calls::ARG1]];
+    calls::resume(scheduler, frame, calls::Call { caller, number: p.call, args });
+    true
+}
+
 // The endpoint that sends every call reaching it to the supervisor.
 pub struct Supervisor;
 impl calls::Handler for Supervisor {
@@ -108,9 +141,10 @@ impl Scheduler {
                 SPAWN => spawned &= self.spawn(caller, va, pages, flags).is_some(),
                 FORK => spawned &= self.fork(caller, va, pages, flags).is_some(),
                 EXEC => self.exec(caller, va, pages)?,
-                CONTEXT => {
+                CONTEXT | FILTER => {
+                    let hook = if word as u32 as usize == FILTER { calls::FILTER } else { calls::CONTEXT };
                     for member in self.members(va) {
-                        unsafe { (*process(member)).hooks[calls::CONTEXT] = pages; }
+                        unsafe { (*process(member)).hooks[hook] = pages; }
                     }
                 }
                 NOTIFY | NOTIFY_SECOND => {
@@ -182,6 +216,12 @@ impl Scheduler {
         unsafe {
             let p = &mut *process(base);
             p.request = 0;
+            let filtering = core::mem::take(&mut p.hooks[calls::FILTER_STATE]) == FILTER_PENDING;
+            if filtering && !page.is_null() && page.add(OPS - 1).read_volatile() == 1
+                && page.add(OPS).read_volatile() == CONTINUE {
+                p.hooks[calls::FILTER_STATE] = FILTER_PASSED;
+                return Some(base);
+            }
             calls::complete(base, p.call);
             let applied = if page.is_null() { Some(Ok(true)) } else {
                 let outcome = self.apply(base, page);
@@ -193,7 +233,7 @@ impl Scheduler {
             match applied {
                 None => self.exit_thread(base, FAULT, true),
                 Some(Err(status)) => self.exit_thread(base, status, true),
-                Some(Ok(_)) if lifecycle(p).is_some_and(|l| p.call == l.exit || p.call == l.exit_group) => {
+                Some(Ok(_)) if !filtering && lifecycle(p).is_some_and(|l| p.call == l.exit || p.call == l.exit_group) => {
                     let status = p.frame.regs[0] as u8 as usize;
                     let whole = lifecycle(p).is_some_and(|l| p.call == l.exit_group);
                     self.exit_thread(base, status, whole);

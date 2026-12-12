@@ -1,6 +1,6 @@
 // Private futex waits, wakes and requeues for groups bound to this server.
 // Python keeps everything else: shared futexes, CLOCK_REALTIME and absolute
-// deadlines, and seccomp groups. See ARCHITECTURE.md, "Threads and
+// deadlines. See ARCHITECTURE.md, "Threads and
 // futex", for how wakes reach waiters held on the other side.
 use crate::abi::{Message, Request, Token, events::{CHECK, TIMER}};
 use core::arch::asm;

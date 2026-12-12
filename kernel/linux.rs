@@ -8,7 +8,8 @@ use calls::{Call, Handler, Lifecycle, Personality, Verdict};
 
 pub static LINUX: Personality = Personality {
     decode,
-    handlers: &[&profile::Profile, &Yield, &calls::CopyOnWrite, &server::Forward(0, routes::ROUTES), &server::Forward(1, routes::FILES), &supervisor::Supervisor],
+    handlers: &[&profile::Profile, &supervisor::Filter, &Yield, &calls::CopyOnWrite,
+                &server::Forward(0, routes::ROUTES), &server::Forward(1, routes::FILES), &supervisor::Supervisor],
     supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94 }),
 };
 

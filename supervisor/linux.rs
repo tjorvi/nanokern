@@ -7,8 +7,7 @@ mod futex;
 mod sleep;
 
 fn handle(futexes: &mut futex::Futexes, req: abi::Request) -> abi::Message {
-    // Python owns PID namespaces and seccomp. No binding means that
-    // Python must evaluate the original call, including all its arguments.
+    // Python supplies the namespace-local PID as the binding.
     // A wait registered before the binding went away still ends here.
     match req.number {
         routes::GETPID if req.context != 0 => req.token.reply_and_receive(req.context, &[]),

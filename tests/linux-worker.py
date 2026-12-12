@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as tmp:
     spaces = "host links passed\nbind mounts passed\nprivate namespace passed\nchroot passed\npivot_root passed"
     for mode, expected in (("io", "guest io passed"), ("runtime", "runtime tmpfs passed"),
                            ("overlay", "guest overlay passed"), ("mixed", "mixed descriptors passed"),
-                           ("more", more),
+                           ("more", more), ("filtered", "filtered guest io passed"),
                            ("namespaces", spaces), ("host", "host backend passed"), ("layers", "mixed overlay passed"),
                            ("notify", "guest events passed\nwaiting for events passed\nhost events passed")):
         result = subprocess.run(

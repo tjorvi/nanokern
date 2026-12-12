@@ -788,6 +788,8 @@ static void test_seccomp(void) {
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_nanosleep, 0, 1),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_exit, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getgid, 0, 1),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
@@ -798,9 +800,10 @@ static void test_seccomp(void) {
 
         /* getuid should fail with EPERM */
         CHECK(syscall(SYS_getuid) == -1 && errno == EPERM);
-        /* The EL0 identity handler must defer to the installed filter. */
+        /* A denial precedes both EL0 dispatch and lifecycle actions. */
         CHECK(syscall(SYS_getpid) == -1 && errno == EACCES);
         CHECK(syscall(SYS_nanosleep, &(struct timespec){0, 0}, NULL) == -1 && errno == EACCES);
+        CHECK(syscall(SYS_exit, 77) == -1 && errno == EACCES);
         /* getgid should trigger SIGSYS handler with si_syscall == SYS_getgid */
         syscall(SYS_getgid);
         CHECK(seccomp_trap_nr == SYS_getgid);

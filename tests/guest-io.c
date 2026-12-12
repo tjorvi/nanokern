@@ -26,6 +26,9 @@
 #include <sys/socket.h>
 #include <sys/sysmacros.h>
 #include <sys/un.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
 #define check(x) do { if (!(x)) { fprintf(stderr, "line %d: ", __LINE__); perror(#x); exit(1); } } while (0)
 static unsigned char data[262161], copy[sizeof data];
 static void exercise(const char *root) {
@@ -156,6 +159,45 @@ static void thread_fs(void) {
     check(!access("/data/outer",F_OK) && !unlink("/data/outer") && !close(container_ns));
     check(!kill(child,SIGKILL) && waitpid(child,0,0)==child);
     check(!unlink("/data/tr/inner") && !rmdir("/data/tr/old") && !rmdir("/data/tr"));
+}
+
+// runc installs seccomp after opening its exec FIFO. The name can no
+// longer be resolved once the container has switched roots.
+static void filtered_io(void) {
+    check(!mkfifo("/data/exec.fifo",0600));
+    int held=open("/data/exec.fifo",O_PATH);
+    char link[40];
+    snprintf(link,sizeof link,"/proc/self/fd/%d",held);
+    check(held>=0 && !rename("/data/exec.fifo","/data/moved"));
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_unlinkat,1,0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_sched_yield,0,1),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EACCES),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog={sizeof filter/sizeof filter[0],filter};
+    check(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+    check(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&prog,0,0));
+    int reader=open(link,O_RDONLY|O_NONBLOCK);
+    check(reader>=0);
+    check(syscall(SYS_sched_yield)==-1 && errno==EACCES);
+    check(unlinkat(AT_FDCWD,"/data/moved",0)==-1 && errno==EACCES);
+    int writer=open("/data/moved",O_WRONLY|O_NONBLOCK);
+    char byte;
+    check(writer>=0 && write(writer,"x",1)==1 && read(reader,&byte,1)==1 && byte=='x');
+    check(!close(reader) && !close(writer) && !close(held));
+    int fd=open("/ram/filtered",O_CREAT|O_RDWR,0600);
+    check(fd>=0 && write(fd,"y",1)==1);
+    pid_t pid=fork();
+    check(pid>=0);
+    if (!pid) {
+        check(unlinkat(AT_FDCWD,"/ram/filtered",0)==-1 && errno==EACCES);
+        check(pread(fd,&byte,1,0)==1 && byte=='y');
+        _exit(0);
+    }
+    int status;
+    check(waitpid(pid,&status,0)==pid && status==0 && !close(fd));
 }
 
 // Sockets, FIFOs and devices on a guest volume: the VFS owns the names, and
@@ -825,6 +867,11 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "namespaces")) {
         setvbuf(stdout, NULL, _IONBF, 0);
         namespaces();
+        return 0;
+    }
+    if (!strcmp(mode, "filtered")) {
+        filtered_io();
+        puts("filtered guest io passed");
         return 0;
     }
     if (!strcmp(mode, "more")) {

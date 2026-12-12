@@ -91,8 +91,10 @@ LOAD, EXEC = linux_exec.LOAD, linux_exec.EXEC
 # Ends the thread group as killed by the signal in the address word.
 KILL = 8
 # The EL0 identity handler receives the PID visible in the group's namespace.
-# With no binding it passes the call on, including for seccomp evaluation.
 CONTEXT = 10
+# A separate subscription preserves the group's PID and filesystem bindings.
+FILTER, CONTINUE = 13, 14
+SECCOMP_HANDOFF = 0x5343 << 48
 # A one-way notice to the EL0 server for the replying group: wake up to the
 # page count of its private futex waiters at the address, with the flags as
 # the bitset. See ARCHITECTURE.md, "Threads and futex".
@@ -1487,7 +1489,7 @@ def on_return(call, result, ops):
             return result, ops
         if thread.call is call:
             thread.call = thread.cancel = None
-        if call.number == 94 or any(op[0] in (EXEC, KILL) for op in ops):
+        if (call.number == 94 and call.continuation != SECCOMP_HANDOFF) or any(op[0] in (EXEC, KILL) for op in ops):
             return result, ops
         if any(op[0] in (FORK, SPAWN) for op in ops):
             if deliverable(thread):
@@ -1905,7 +1907,7 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
             thread.vfork_child = pid
     linux_tmpfs.cgroup2_process_fork(parent.tgid, pid)
     op_flags = (SET_TLS if flags & CLONE_SETTLS else 0) | (VFORK_WAIT if flags & CLONE_VFORK else 0)
-    local_pid = child_ns.pid.to_local(pid) if not leader.seccomp_mode else 0
+    local_pid = child_ns.pid.to_local(pid)
     call.reply(ret_pid, [(FORK, op_flags, stack, tls), (CONTEXT, 0, pid, local_pid)])
     return None
 
@@ -2597,7 +2599,7 @@ def seccomp_op(call, thread, op, flags, args_addr):
             if thread.seccomp_mode != linux_seccomp.SECCOMP_MODE_DISABLED:
                 return -EINVAL
             thread.seccomp_mode = linux_seccomp.SECCOMP_MODE_STRICT
-        call.reply(0, [(CONTEXT, 0, call.tgid, 0)])
+        call.reply(0, [(FILTER, 0, call.tgid, SECCOMP_HANDOFF)])
         return None
     if op == linux_seccomp.SECCOMP_SET_MODE_FILTER:
         if flags & ~linux_seccomp.SECCOMP_KNOWN_FLAGS:
@@ -2629,9 +2631,9 @@ def seccomp_op(call, thread, op, flags, args_addr):
                     if sibling is not thread:
                         sibling.seccomp_mode = linux_seccomp.SECCOMP_MODE_FILTER
                         sibling.seccomp_filters = list(thread.seccomp_filters)
-        # Route the whole group through the filter owner, including TSYNC
-        # siblings and any threads concurrently being cloned.
-        call.reply(0, [(CONTEXT, 0, call.tgid, 0)])
+        # Subscribe the group, including TSYNC siblings. The policy is
+        # per thread and new children inherit the subscription.
+        call.reply(0, [(FILTER, 0, call.tgid, SECCOMP_HANDOFF)])
         return None
     if op == linux_seccomp.SECCOMP_GET_ACTION_AVAIL:
         if flags != 0:
@@ -3415,10 +3417,6 @@ def credentials(call):
 def dispatch(call):
     """Returns the result, or None once the call has replied or will later."""
     number, args, root = call.number, call.args, call.root
-    if number < CHECK:
-        blocked, sec_result = seccomp_check(call)
-        if blocked:
-            return sec_result
     if getattr(call, "backend_query", False):
         return linux_files.descriptor_client.backend_query(call)
     if number == 172:
@@ -3843,7 +3841,8 @@ class Call:
                 return
             self.done = True
         result, ops = on_return(self, result, ops)
-        if self.tgid == 1 and (self.number in (93, 94) or any(op[0] == KILL for op in ops)):
+        if self.tgid == 1 and ((self.number in (93, 94) and self.continuation != SECCOMP_HANDOFF)
+                               or any(op[0] == KILL for op in ops)):
             for flush in before_stop:
                 if flush() < 0:
                     raise OSError("could not flush guest storage")
@@ -4060,6 +4059,15 @@ def serve(channel):
 
     def handle(call):
         try:
+            if call.continuation == SECCOMP_HANDOFF:
+                blocked, result = seccomp_check(call)
+                if not blocked:
+                    # Still inside the syscall. Leave signal delivery, VFS
+                    # notices and return registers to the final endpoint.
+                    Call.send(REPLY.pack(call.request, 0, call.tgid, 1) + OP.pack(CONTINUE, 0, 0, 0))
+                elif result is not None:
+                    call.reply(result)
+                return
             if call.number == CHECK:
                 with records_lock:
                     new = call.tid not in threads
