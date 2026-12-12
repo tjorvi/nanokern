@@ -138,6 +138,7 @@ impl Scheduler {
         unsafe {
             let p = &mut *process(self.current);
             let reserved = p.reserved;
+            let handoff = core::mem::take(&mut p.hooks[calls::HANDOFF]);
             p.frame = *frame;
             p.request = request;
             p.call = number;
@@ -157,6 +158,7 @@ impl Scheduler {
             page.add(10).write(p.group);
             page.add(11).write(reserved);
             page.add(12).write(p as *mut Process as usize);
+            page.add(13).write(handoff);
             messages::exchange(SUBMIT, 0);
         }
         self.resume_next(frame);
@@ -232,7 +234,10 @@ impl Scheduler {
                 if request == NUDGE {
                     for base in self.processes() {
                         let p = &mut *process(base);
-                        if lifecycle(p).is_some() && p.id == result && p.root != 0 { p.check = true; }
+                        if lifecycle(p).is_some() && p.id == result && p.root != 0 {
+                            p.check = true;
+                            self.notify(base, waits::events::CHECK);
+                        }
                     }
                     continue;
                 }

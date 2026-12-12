@@ -4,7 +4,7 @@
 use super::*;
 #[path = "../supervisor/ipc.rs"]
 mod ipc;
-use calls::{Call, Handler, Personality, Verdict, ARG0, ARG1, CONTEXT, DELIVERED, TICKET};
+use calls::{Call, Handler, Personality, Verdict, ARG0, ARG1, CONTEXT, DEADLINE, DELIVERED, EVENT, HANDOFF, TICKET};
 
 pub static SERVER: Personality = Personality {
     decode: |syndrome, frame| Some((syndrome & 0xffff, [frame.regs[0], frame.regs[1]])),
@@ -35,6 +35,8 @@ impl Endpoint {
                                     p.hooks[ARG0], p.hooks[ARG1]]);
         regs[7..11].copy_from_slice(&p.frame.regs[2..6]);
         regs[11] = p.reserved;
+        regs[12] = core::mem::take(&mut p.hooks[EVENT]);
+        regs[13] = core::mem::take(&mut p.hooks[DEADLINE]);
         p.hooks[DELIVERED] = 1;
         self.recent = Some((p.hooks[TICKET], caller));
         self.receiving = false;
@@ -54,6 +56,11 @@ impl Endpoint {
     fn forget(&mut self, caller: usize) {
         let p = unsafe { &mut *process(caller) };
         if self.recent == Some((p.hooks[TICKET], caller)) { self.recent = None; }
+        // A queued wake still has a live token. A standalone reply or
+        // cancellation can consume it before the next receive.
+        if p.hooks[DELIVERED] == 0 || p.hooks[EVENT] != 0 { self.queued -= 1; }
+        p.hooks[EVENT] = 0;
+        p.hooks[DEADLINE] = 0;
         p.hooks[TICKET] = 0;
         p.hooks[DELIVERED] = 0;
     }
@@ -67,13 +74,29 @@ impl Endpoint {
         } else if self.queued != 0 {
             let caller = processes.filter(|&base| {
                 let p = unsafe { &*process(base) };
-                p.hooks[TICKET] != 0 && p.hooks[DELIVERED] == 0
+                p.hooks[TICKET] != 0 && (p.hooks[DELIVERED] == 0 || p.hooks[EVENT] != 0)
             }).min_by_key(|&base| unsafe { (*process(base)).hooks[TICKET] }).unwrap();
             self.queued -= 1;
             self.deliver(caller);
         } else {
             self.receiving = true;
         }
+    }
+}
+
+// Deliver the selected message with the same token and original arguments.
+// A busy server picks it up through the ordinary pending request queue.
+fn wake(scheduler: &mut Scheduler, caller: usize, event: usize, deadline: usize) {
+    let server = &mut scheduler.server;
+    let p = unsafe { &mut *process(caller) };
+    p.hooks[EVENT] = event;
+    p.hooks[DEADLINE] = deadline;
+    if server.receiving {
+        server.deliver(caller);
+        let dest = server.base;
+        scheduler.enqueue(dest);
+    } else {
+        server.queued += 1;
     }
 }
 
@@ -109,10 +132,12 @@ impl Handler for Forward {
     fn cancel(&self, scheduler: &mut Scheduler, caller: usize) {
         let p = unsafe { &*process(caller) };
         if p.hooks[TICKET] == 0 { return }
+        let delivered = p.hooks[DELIVERED] != 0;
+        scheduler.cancel_wait(caller);
         let server = &mut scheduler.server;
-        if p.hooks[DELIVERED] == 0 {
-            server.queued -= 1;
-        } else if server.receiving {
+        server.forget(caller);
+        if !delivered { return }
+        if server.receiving {
             // Token zero asks the server to discard revoked work. Multiple
             // cancellations can share a single notification.
             let dest = server.base;
@@ -122,7 +147,6 @@ impl Handler for Forward {
         } else {
             server.revoked = true;
         }
-        scheduler.server.forget(caller);
     }
 }
 
@@ -170,14 +194,25 @@ impl Handler for Mailbox {
                 frame.regs[0] = client.is_some() as usize;
                 return Verdict::Done;
             }
-            ipc::REPLY_RECEIVE | ipc::FORWARD_RECEIVE | ipc::REPLY => {}
+            ipc::WAIT_RECEIVE | ipc::REPLY_RECEIVE | ipc::FORWARD_RECEIVE | ipc::REPLY => {}
             _ => stop_guest(1),
         }
 
         let forward = call.number == ipc::FORWARD_RECEIVE;
         let ready = client.and_then(|base| {
+            scheduler.cancel_wait(base);
+            if call.number == ipc::WAIT_RECEIVE {
+                if unsafe { (*process(base)).hooks[EVENT] == 0 } {
+                    scheduler.wait_for(base, result, address, wake);
+                }
+                return None
+            }
             scheduler.server.forget(base);
-            if forward { return Some(base) }
+            if forward {
+                // The next endpoint receives the server's continuation word.
+                unsafe { (*process(base)).hooks[HANDOFF] = result; }
+                return Some(base)
+            }
             unsafe { scheduler.complete_request(base, result, completion(address)) }
         });
         if call.number == ipc::REPLY {

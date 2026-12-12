@@ -3,6 +3,8 @@
 use core::arch::asm;
 #[path = "ipc.rs"]
 mod ipc;
+#[path = "events.rs"]
+pub mod events;
 
 pub enum Message {
     Request(Request),
@@ -17,6 +19,8 @@ pub struct Request {
     pub group: usize,
     pub args: [usize; 6],
     pub reserved: usize,
+    pub event: usize, // Zero for a new request.
+    pub deadline: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -32,7 +36,15 @@ impl Token {
     }
 
     pub fn forward_and_receive(self) -> Message {
-        exchange::<{ ipc::FORWARD_RECEIVE }>(self.0, 0, 0)
+        self.forward_with(0)
+    }
+
+    pub fn forward_with(self, continuation: usize) -> Message {
+        exchange::<{ ipc::FORWARD_RECEIVE }>(self.0, continuation, 0)
+    }
+
+    pub fn wait_and_receive(self, mask: usize, deadline: usize) -> Message {
+        exchange::<{ ipc::WAIT_RECEIVE }>(self.0, mask, deadline)
     }
 
     pub fn reply(self, result: usize, ops: &[[usize; 4]]) -> bool {
@@ -72,17 +84,18 @@ impl Token {
 }
 
 fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Message {
-    let (id, number, context, tid, group, a, b, c, d, e, f, reserved);
+    let (id, number, context, tid, group, a, b, c, d, e, f, reserved, event, deadline);
     unsafe {
         asm!("svc {op}", op = const OP,
              inlateout("x0") token => id, inlateout("x1") result => number,
              inlateout("x2") page => context, lateout("x3") tid, lateout("x4") group,
              lateout("x5") a, lateout("x6") b, lateout("x7") c, lateout("x8") d,
-             lateout("x9") e, lateout("x10") f, lateout("x11") reserved, options(nostack));
+             lateout("x9") e, lateout("x10") f, lateout("x11") reserved,
+             lateout("x12") event, lateout("x13") deadline, options(nostack));
     }
     if id == 0 { return Message::Revoked }
     Message::Request(Request { token: Token(id), number, context, tid, group,
-                               args: [a, b, c, d, e, f], reserved })
+                               args: [a, b, c, d, e, f], reserved, event, deadline })
 }
 
 // The runner reserves the second 16 KiB page for completion operations.

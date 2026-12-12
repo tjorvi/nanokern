@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,6 +12,15 @@
 #include <unistd.h>
 
 static atomic_uchar marker;
+
+static volatile sig_atomic_t caught;
+static void handle(int sig) { caught = sig; }
+
+static void *selective(void *unused) {
+    assert(syscall(SYS_getpid, &marker, 105) == 46);
+    assert(caught == SIGUSR1);
+    return NULL;
+}
 
 static void *defer(void *unused) {
     assert(syscall(SYS_getpid, &marker, 102) == 44);
@@ -58,6 +68,14 @@ int main(void) {
     // A later request can complete first while the original is parked.
     pthread_t thread = pending_call();
     assert(syscall(SYS_getpid, 0, 103) == 45);
+    assert(pthread_join(thread, NULL) == 0);
+    // A timer-only wait ignores the signal notification. The server then
+    // selects that pending notification before completing the same token.
+    signal(SIGUSR1, handle);
+    marker = 0;
+    assert(pthread_create(&thread, NULL, selective, NULL) == 0);
+    while (!marker) sched_yield();
+    assert(pthread_kill(thread, SIGUSR1) == 0);
     assert(pthread_join(thread, NULL) == 0);
     puts("server checks passed");
 }

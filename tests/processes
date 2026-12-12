@@ -113,9 +113,9 @@ NANO_TRACE=1 perl -e 'alarm 20; exec @ARGV or die $!' "$build_dir/nano" "$build_
     > "$tmp/threads-out" 2> "$tmp/threads-trace"
 printf '%s\n' 'threads 4 counter 80000' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/threads-out"
-# getpid completes in EL0 while gettid still passes through to Python.
+# getpid and nanosleep complete in EL0 while gettid still passes through to Python.
 grep -q ' gettid\[178\]' "$tmp/threads-trace"
-if grep ' getpid\[172\]' "$tmp/threads-trace"; then exit 1; fi
+if grep -E ' (getpid\[172\]|nanosleep\[101\])' "$tmp/threads-trace"; then exit 1; fi
 
 # File syscalls in a NANO_ROOT tree, with arguments and piped stdin. The
 # symlinks must resolve inside the root.

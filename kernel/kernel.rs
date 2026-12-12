@@ -13,6 +13,7 @@ mod native;
 mod pipes;
 mod profile;
 mod supervisor;
+mod waits;
 use memory::{CATALOG, PAGE};
 
 global_asm!(include_str!("entry.S"));
@@ -198,13 +199,14 @@ const _: () = assert!(core::mem::offset_of!(FpState, status) == 520);
 #[derive(Clone, Copy)]
 struct Process {
     frame: Frame,
+    wait_status: usize, // Shared snapshot for the supervisor, in the frame alignment gap.
     fp: FpState,
     waiter: usize,
     next: usize,
     id: usize,       // Zero denotes a free slot.
     owner: usize,    // Parent entitled to collect the exit status, or zero.
     exit_status: Option<u16>,
-    deadline: usize,
+    wait: Option<waits::Wait>,
     inbox_head: usize,
     inbox_len: usize,
     receiving: bool,
@@ -221,6 +223,7 @@ struct Process {
     check: bool,     // The supervisor asked to see this thread before it returns to EL0.
     hooks: [usize; calls::HOOK_WORDS], // Per-call data of the personality's handlers.
 }
+const _: () = assert!(core::mem::offset_of!(Process, wait_status) == 280);
 const _: () = assert!(core::mem::offset_of!(Process, fp) == 288);
 
 fn process(base: usize) -> *mut Process {
@@ -349,7 +352,7 @@ impl Scheduler {
         if supervised { [frame.regs[0], frame.regs[1]] = [image.name, image.name_len]; }
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         unsafe {
-            process(base).write(Process { frame, fp, personality: image.personality, request: 0, waiter, next: 0, id, owner, exit_status: None, deadline: 0, inbox_head: 0, inbox_len: 0, receiving: false, root, link: 0, group: id, reserved: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
+            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, receiving: false, root, link: 0, group: id, reserved: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
         }
         Some(base)
     }
@@ -403,17 +406,8 @@ impl Scheduler {
             frame.regs[0] = LAUNCH_ERROR;
             return;
         };
-        unsafe {
-            let sleeper = process(self.current);
-            (*sleeper).frame = *frame;
-            (*sleeper).deadline = deadline;
-            let mut link = &mut self.sleeping;
-            while *link != 0 && (*process(*link)).deadline <= deadline {
-                link = &mut (*process(*link)).next;
-            }
-            (*sleeper).next = *link;
-            *link = self.current;
-        }
+        unsafe { (*process(self.current)).frame = *frame; }
+        self.wait_for(self.current, waits::events::TIMER, deadline, |s, base, _, _| s.enqueue(base));
         self.resume_next(frame);
     }
 
@@ -441,15 +435,7 @@ impl Scheduler {
     fn timer_elapsed(&mut self) {
         self.poll_supervisor();
         self.poll_host();
-        let time = now();
-        unsafe {
-            while self.sleeping != 0 && (*process(self.sleeping)).deadline <= time {
-                let ready = self.sleeping;
-                self.sleeping = (*process(ready)).next;
-                self.enqueue(ready);
-            }
-        }
-        arm_timer();
+        self.expire_timers();
         unsafe { write_volatile(0x1000_0008 as *mut u32, 1); }
     }
 
@@ -504,6 +490,7 @@ impl Scheduler {
     // A leader stays behind as a zombie so its owner can collect the status.
     fn drop_thread(&mut self, base: usize) {
         calls::cancel(self, base);
+        self.cancel_wait(base);
         unsafe {
             let p = &mut *process(base);
             p.request = 0;
@@ -632,6 +619,8 @@ impl Scheduler {
 
     fn retire(&mut self, exiting_base: usize, status: usize) {
         calls::cancel(self, exiting_base);
+        // Whatever registered the wait, never leave a freed page on the timer queue.
+        self.cancel_wait(exiting_base);
         if unsafe { (*process(exiting_base)).id } == 1 {
             // A death by signal (FAULT plus its number) exits as 128 plus it.
             stop_guest(match status { FAULT => 1, s if s > FAULT => (128 + s - FAULT) as u8, s => s as u8 });
@@ -690,10 +679,10 @@ fn frequency() -> usize {
     hz
 }
 
-fn arm_timer() {
+fn arm_timer(deadline: usize) {
     unsafe {
-        asm!("msr cntv_tval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
-             in(reg) (frequency() / 100).max(1), in(reg) 1usize, options(nostack));
+        asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+             in(reg) deadline, in(reg) 1usize, options(nostack));
     }
 }
 
@@ -729,7 +718,7 @@ extern "C" fn kernel() -> ! {
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     assert!(scheduler.create(image, 0, 0).is_some());
     let mut frame = Frame::initial();
-    arm_timer();
+    scheduler.expire_timers();
     scheduler.resume_next(&mut frame);
     check_flagged(scheduler, &mut frame);
     unsafe { enter_user(&frame) }

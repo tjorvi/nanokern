@@ -99,11 +99,12 @@ final class LinuxService: @unchecked Sendable {
         worker.waitUntilExit()
     }
 
-    // A request is thirteen u64 words from the scratch page: request ID,
+    // A request is fourteen u64 words from the scratch page: request ID,
     // thread ID, syscall number, six arguments, the caller's root table, its
-    // thread group ID, the ID reserved for a clone's new thread, and the
-    // guest address of the thread's saved registers.
-    static let requestSize = 104
+    // thread group ID, the ID reserved for a clone's new thread, the guest
+    // address of the thread's saved registers, and the continuation word an
+    // EL0 server passed with a forwarded call.
+    static let requestSize = 112
 
     func submit(_ page: UnsafeRawPointer) {
         let request = Data(bytes: page, count: Self.requestSize)

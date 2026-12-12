@@ -36,9 +36,10 @@ EPERM, EINTR, EBADF, EAGAIN, ENOMEM, EFAULT, EEXIST, EINVAL, EPIPE, ENOSYS = \
 EIO, ESRCH, ENOTTY, ETIMEDOUT, ECHILD, EACCES = 5, 3, 25, 110, 10, 13
 
 # request, thread ID, number, six args, root table, thread group ID, the ID
-# the kernel set aside for a clone's new thread, and the guest address of the
-# thread's saved registers (its kernel bookkeeping page).
-HEADER = struct.Struct("<13Q")
+# the kernel set aside for a clone's new thread, the guest address of the
+# thread's saved registers (its kernel bookkeeping page), and the continuation
+# word the EL0 server passed with a forwarded call.
+HEADER = struct.Struct("<14Q")
 REPLY = struct.Struct("<QqQI")
 OP = struct.Struct("<IIQQ")
 EXITED = 0xFFFFFFFFFFFFFFFF  # Pseudo syscall number: the process is gone.
@@ -285,6 +286,12 @@ class GuestMemory:
     def frame(self, base):
         """A blocked thread's registers: x0-x30, sp, pc, pstate, thread pointer."""
         return list(FRAME.unpack_from(self.ram, base - RAM_BASE))
+
+    def waiting_call(self, thread):
+        if not thread.base:
+            return None
+        status, = struct.unpack_from("<Q", self.ram, thread.base - RAM_BASE + FRAME.size)
+        return status & 0xffffffff if status and status >> 32 == thread.tid else None
 
     def set_frame(self, base, frame):
         FRAME.pack_into(self.ram, base - RAM_BASE, *frame)
@@ -1111,6 +1118,7 @@ class Thread:
 
     def __init__(self, tid, group, mask=0, name=b""):
         self.tid, self.group = tid, group
+        self.base = 0  # Bookkeeping page, learned from the thread's first host request.
         self.ns = group.ns
         self.files = group.files
         self.signals = Signals(group.actions, mask)
@@ -1153,6 +1161,7 @@ def thread_for(call):
             if group is None:
                 group = groups[call.tgid] = Group(call.tgid)
             thread = threads[call.tid] = Thread(call.tid, group)
+        thread.base = call.base
         return thread
 
 
@@ -3419,7 +3428,9 @@ def dispatch(call):
         clock, flags, request = (CLOCK_MONOTONIC, 0, args[0]) if number == 101 else args[:3]
         if clock not in CLOCKS:
             return -EINVAL
-        nanoseconds = read_timespec(root, request)
+        # EL0 forwards a nudged relative sleep with the remaining duration
+        # as its continuation. Only the server can supply it.
+        nanoseconds = call.continuation if number == 101 and call.continuation else read_timespec(root, request)
         if nanoseconds < 0:
             return nanoseconds
         absolute = flags & TIMER_ABSTIME
@@ -3697,9 +3708,10 @@ class Call:
     lock = threading.Lock()
     claim = threading.Lock()
 
-    def __init__(self, request, tid, number, args, root, tgid, reserved, base):
+    def __init__(self, request, tid, number, args, root, tgid, reserved, base, continuation=0):
         self.request, self.tid, self.number, self.args = request, tid, number, args
         self.root, self.tgid, self.reserved, self.base = root, tgid, reserved, base
+        self.continuation = continuation
         self.done = False
         self.actions = []
 
@@ -3923,11 +3935,11 @@ def serve(channel):
         while header := stream.read(HEADER.size):
             if len(header) != HEADER.size:
                 raise EOFError("truncated syscall request")
-            request, tid, number, *args, root, tgid, reserved, base = HEADER.unpack(header)
+            request, tid, number, *args, root, tgid, reserved, base, continuation = HEADER.unpack(header)
             if number == EXITED:
                 exited(tid, args[0])
                 continue
-            pool.submit(handle, Call(request, tid, number, args, root, tgid, reserved, base))
+            pool.submit(handle, Call(request, tid, number, args, root, tgid, reserved, base, continuation))
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         linux_shared.flush_all()
         if root_ns is not None and root_ns.mnt is not None:

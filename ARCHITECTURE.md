@@ -35,7 +35,7 @@ Steps 1–3 have landed. The kernel core has no Linux personality: every process
 
 - The native personality (`kernel/native.rs`) runs nano's own apps.
 - The Linux personality (`kernel/linux.rs`) decodes Linux's ABI. Its chain is the profiler (middleware), an EL1 endpoint for sched_yield, the generic copy-on-write endpoint, the EL0 server endpoint, and the host supervisor endpoint.
-- The EL0 endpoint (`kernel/server.rs`) switches to the private Rust server only for calls registered in `supervisor/routes.rs`. The server (`supervisor/linux.rs`) answers getpid using the namespace-local PID supplied by Python. When Python owns a seccomp filter for the group, the server passes the call on.
+- The EL0 endpoint (`kernel/server.rs`) switches to the private Rust server only for calls registered in `supervisor/routes.rs`. The server (`supervisor/linux.rs`) answers getpid using the namespace-local PID supplied by Python. When Python owns a seccomp filter for the group, the server passes the call on. The sleep module handles nanosleep through a selective wait on the caller’s token.
 - The host endpoint (`kernel/supervisor.rs`) forwards remaining calls to Python. Both endpoints use the same completion machinery. Python still owns address-space policy, PID namespaces, seccomp, and signals.
 - Thread groups are plain kernel mechanism: threads sharing one address space.
 - Handlers keep per-call data in hook words on each process.
@@ -77,10 +77,12 @@ In order:
    - letting that server reach its client's memory;
    - letting it send the address-space operations Python sends today.
 4. **Asynchronous EL0 supervision.** *(Done.)* The server can defer replies, copy data using a live token, and resume a caller directly. Pending requests live on the callers’ bookkeeping pages. The syscall chain owns forwarding and cancellation.
+   - The scheduler supports one selective wait per blocked thread. A handler chooses a set of notification kinds and a wake function. The first matching notification removes the wait. A server wait delivers the original request with the notification and deadline, so the server can keep receiving other calls. Native sleep uses the same timer queue.
+   - A timer and a supervisor check are separate message kinds. Python still owns pending signals, masks and dispositions. When a check wakes nanosleep, EL0 forwards the remaining duration to Python for a decision. Normal expiry stays in the guest.
 5. **Move the core first:**
    - virtual memory policy (mmap, brk, mprotect, munmap), requesting backing pages from the runner;
    - threads and futex (456k calls in the `kind` run);
-   - sleeps (614k nanosleep calls, mostly from Go's runtime);
+   - sleeps (nanosleep runs in EL0, clock_nanosleep still reaches Python);
    - signals;
    - process lifecycle and credentials.
 

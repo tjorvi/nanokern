@@ -3,11 +3,16 @@
 
 pub mod abi;
 pub mod routes;
+mod sleep;
 
-// The host owns PID namespaces and seccomp. A binding is the PID visible
-// to this group. Without one the host must evaluate the call itself.
-fn identity(number: usize, pid: usize) -> Option<usize> {
-    (number == routes::GETPID && pid != 0).then_some(pid)
+fn handle(req: abi::Request) -> abi::Message {
+    // Python owns PID namespaces and seccomp. No binding means that
+    // Python must evaluate the original call, including all its arguments.
+    match req.number {
+        routes::GETPID if req.context != 0 => req.token.reply_and_receive(req.context, &[]),
+        routes::NANOSLEEP if req.context != 0 || req.event != 0 => sleep::handle(req),
+        _ => req.token.forward_and_receive(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -16,11 +21,8 @@ extern "C" fn _start() -> ! {
     let mut message = abi::receive();
     loop {
         message = match message {
-            abi::Message::Request(req) => match identity(req.number, req.context) {
-                Some(result) => req.token.reply_and_receive(result, &[]),
-                None => req.token.forward_and_receive(),
-            },
-            // No module retains tokens yet.
+            abi::Message::Request(req) => handle(req),
+            // The scheduler removes registered waits when a caller exits.
             abi::Message::Revoked => abi::receive(),
         };
     }

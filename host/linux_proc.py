@@ -190,6 +190,8 @@ def state(thread):
         return "Z", "zombie"
     if thread.group.stopped:
         return "T", "stopped"
+    if service.memory.waiting_call(thread) is not None:
+        return "S", "sleeping"
     call = thread.call
     if call is None or call.done or call is getattr(caller, "call", None):
         return "R", "running"
@@ -682,10 +684,10 @@ def format_mountinfo(group):
 def _wchan(tid):
     with service.records_lock:
         t = service.threads.get(tid)
-        c = t.call if t is not None else None
-    if c is None:
-        return "0"
-    return service.NAMES.get(c.number, f"sys_{c.number}")
+        if t is None:
+            return "0"
+        number = t.call.number if t.call is not None else service.memory.waiting_call(t)
+    return "0" if number is None else service.NAMES.get(number, f"sys_{number}")
 
 
 def thread_files(group, tid):

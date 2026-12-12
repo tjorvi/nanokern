@@ -5,3 +5,4 @@ pub const READ: usize = 2;
 pub const WRITE: usize = 3;
 pub const REPLY: usize = 4;
 pub const LIVE: usize = 5;
+pub const WAIT_RECEIVE: usize = 6;

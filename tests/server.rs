@@ -26,7 +26,10 @@ extern "C" fn _start() -> ! {
             message = abi::receive();
             continue;
         };
-        assert_eq!(req.number, routes::GETPID);
+        if req.number != routes::GETPID {
+            message = req.token.forward_and_receive();
+            continue;
+        }
         let [address, phase, ..] = req.args;
         let token = req.token;
         message = match phase {
@@ -46,7 +49,8 @@ extern "C" fn _start() -> ! {
             102 => {
                 assert!(pending.replace((token, address)).is_none());
                 assert!(token.write(address, &[1]));
-                abi::receive()
+                // Both exit_group and an explicit reply must unlink this timer.
+                token.wait_and_receive(abi::events::TIMER, usize::MAX)
             }
             103 => {
                 let (older, addr) = pending.take().unwrap();
@@ -56,6 +60,28 @@ extern "C" fn _start() -> ! {
                 older.reply_and_receive(44, &[])
             }
             104 => token.reply_and_receive(cancelled as usize, &[]),
+            105 => match req.event {
+                0 => {
+                    let ticks: usize;
+                    let hz: usize;
+                    unsafe {
+                        core::arch::asm!("mrs {}, cntvct_el0", "mrs {}, cntfrq_el0",
+                                         out(reg) ticks, out(reg) hz, options(nostack));
+                    }
+                    assert!(token.write(address, &[1]));
+                    token.wait_and_receive(abi::events::TIMER, ticks + hz / 20)
+                }
+                abi::events::TIMER => {
+                    assert!(req.deadline != 0);
+                    // A check arriving during the first wait must still be pending.
+                    token.wait_and_receive(abi::events::CHECK, 0)
+                }
+                abi::events::CHECK => {
+                    assert_eq!(req.deadline, 0);
+                    token.reply_and_receive(46, &[])
+                }
+                _ => unreachable!(),
+            },
             _ => token.forward_and_receive(),
         };
     }

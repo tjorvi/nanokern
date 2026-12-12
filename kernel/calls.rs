@@ -53,7 +53,7 @@ pub struct Personality {
 pub static PERSONALITIES: [&Personality; 3] = [&native::NATIVE, &linux::LINUX, &server::SERVER];
 
 // Words of per-process data handlers may keep, assigned here.
-pub const HOOK_WORDS: usize = 7;
+pub const HOOK_WORDS: usize = 10;
 pub const PROFILE_STARTED: usize = 0;
 const CONTINUATION: usize = 1;
 pub const CONTEXT: usize = 2;
@@ -61,6 +61,10 @@ pub const TICKET: usize = 3;
 pub const ARG0: usize = 4;
 pub const ARG1: usize = 5;
 pub const DELIVERED: usize = 6;
+pub const EVENT: usize = 7;
+pub const DEADLINE: usize = 8;
+// A word an endpoint passes on when it forwards a call down the chain.
+pub const HANDOFF: usize = 9;
 
 pub fn personality(p: &Process) -> &'static Personality { PERSONALITIES[p.personality as usize] }
 

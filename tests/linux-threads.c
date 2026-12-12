@@ -1,5 +1,6 @@
 // musl pthreads on Nano: clone, futex-backed mutexes, condition variables
 // and joins, set_tid_address, thread exit, nanosleep and clock_gettime.
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <time.h>
@@ -39,6 +40,12 @@ static long elapsed_ms(struct timespec a, struct timespec b) {
 
 int main(void) {
     struct timespec before, after, nap = { 0, 30 * 1000000 };
+    struct timespec bad = { -1, 0 };
+    if (syscall(SYS_nanosleep, &bad, NULL) != -1 || errno != EINVAL) return 6;
+    bad = (struct timespec){ 0, 1000000000 };
+    if (syscall(SYS_nanosleep, &bad, NULL) != -1 || errno != EINVAL) return 7;
+    struct timespec zero = { 0, 0 }, left = { 1, 2 };
+    if (syscall(SYS_nanosleep, &zero, &left) || left.tv_sec != 1 || left.tv_nsec != 2) return 8;
     clock_gettime(CLOCK_MONOTONIC, &before);
     nanosleep(&nap, 0);
     clock_gettime(CLOCK_MONOTONIC, &after);
