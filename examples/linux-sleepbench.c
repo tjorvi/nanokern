@@ -3,8 +3,10 @@
 // Go's sysmon does). Prints the slowdown and the sleeps' real length. Then
 // times calls the host service answers (gettid), alone and next to the
 // spinner, which shows how promptly a reply interrupts a busy vCPU.
-// Last, two threads hand a turn back and forth through a private futex,
-// as Go's notes and musl's locks do, and it prints each round trip.
+// Then two threads hand a turn back and forth through a private futex,
+// as Go's notes and musl's locks do, and it prints each round trip. Last,
+// three threads pass a turn around a ring with a condition variable
+// broadcast, which musl hands over with FUTEX_REQUEUE onto the mutex.
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sys/syscall.h>
@@ -58,6 +60,28 @@ static void *player(void *arg) {
     return 0;
 }
 
+#define RING 3
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t turned = PTHREAD_COND_INITIALIZER;
+static int ring_turn;
+static long passes;
+
+static void *ring_player(void *arg) {
+    int me = (int)(long)arg;
+    pthread_mutex_lock(&lock);
+    while (!atomic_load(&stop)) {
+        if (ring_turn != me) {
+            pthread_cond_wait(&turned, &lock);
+            continue;
+        }
+        passes++;
+        ring_turn = (me + 1) % RING;
+        pthread_cond_broadcast(&turned);
+    }
+    pthread_mutex_unlock(&lock);
+    return 0;
+}
+
 static double spin(double duration) {
     volatile unsigned long count = 0;
     double start = seconds(), now;
@@ -108,5 +132,21 @@ int main(void) {
     for (int i = 0; i < 2; i++) pthread_join(players[i], 0);
     elapsed = seconds() - start;
     printf("futex ping-pong: %.0f round trips/s, %.1f us each\n", trips / elapsed, 1e6 * elapsed / trips);
+
+    atomic_store(&stop, 0);
+    pthread_t ring[RING];
+    for (long i = 0; i < RING; i++) pthread_create(&ring[i], 0, ring_player, (void *)i);
+    start = seconds();
+    while (seconds() - start < 2) {
+        struct timespec nap = {0, 10000000};
+        nanosleep(&nap, 0);
+    }
+    pthread_mutex_lock(&lock);
+    atomic_store(&stop, 1);
+    pthread_cond_broadcast(&turned);
+    pthread_mutex_unlock(&lock);
+    for (int i = 0; i < RING; i++) pthread_join(ring[i], 0);
+    elapsed = seconds() - start;
+    printf("condvar ring: %.0f passes/s, %.1f us each\n", passes / elapsed, 1e6 * elapsed / passes);
     return 0;
 }

@@ -883,7 +883,8 @@ class Futexes:
     The EL0 server holds private waits of the groups it is bound to. A wake
     here on a private key therefore also notifies the server, on the reply
     of the call that woke, for whatever count is left. The server sends
-    its own wakes here when it has sent waits here for the same word.
+    its own wakes and requeues here when it has sent waits here for the
+    same word, with what it has done in the continuation.
     """
 
     def __init__(self):
@@ -948,7 +949,7 @@ class Futexes:
             waiter.reply(0)
         return len(taken)
 
-    def requeue(self, call, address, count, moved, target, expected):
+    def requeue(self, call, address, count, moved, target, expected, notify=True):
         key = self.key(call.tgid, call.root, address)
         destination = self.key(call.tgid, call.root, target)
         with self.lock:
@@ -964,7 +965,7 @@ class Futexes:
                 waiter[2] = destination
             if shifted:
                 self.waiters.setdefault(destination, []).extend(shifted)
-        if key[0] is not None:
+        if notify and key[0] is not None:
             # Waiters in EL0 cannot move here: wake them all instead, which
             # they see as spurious wakes.
             call.notices.append((NOTIFY, BITSET_ANY, address, 1 << 63))
@@ -1019,6 +1020,13 @@ class Futexes:
             return self.wake(call, address, value, bitset)
         if command in (FUTEX_REQUEUE, FUTEX_CMP_REQUEUE):
             # The timeout argument carries the requeue count here.
+            if call.continuation:
+                # EL0 compared the word, then woke and moved its own waiters:
+                # the low 32 bits count those woken, the rest those moved.
+                prior = call.continuation - 1
+                woken, shifted = prior & 0xFFFFFFFF, prior >> 32
+                return woken + shifted + self.requeue(call, address, value - woken, (timeout & 0xFFFFFFFF) - shifted,
+                                                      target, None, notify=False)
             expected = value3 if command == FUTEX_CMP_REQUEUE else None
             return self.requeue(call, address, value, timeout, target, expected)
         return -ENOSYS

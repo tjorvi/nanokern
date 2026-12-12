@@ -292,6 +292,50 @@ static int joined(pthread_t thread) {
     return ok != 0;
 }
 
+static volatile int other;
+
+static void *op_waiter(void *op) {
+    long result = futex(&word, (int)(intptr_t)op, 0, 0, 0);
+    return (void *)(intptr_t)(result == 0 || errno == EAGAIN);
+}
+
+// Adds a thread waiting on word, which stays zero, with op.
+static pthread_t add_waiter(int op) {
+    pthread_t thread;
+    pthread_create(&thread, 0, op_waiter, (void *)(intptr_t)op);
+    struct timespec pause = { 0, 50000000 };
+    nanosleep(&pause, 0);
+    return thread;
+}
+
+static long requeue(int op, int wake, long limit, int expected) {
+    return syscall(SYS_futex, &word, op, wake, limit, &other, expected);
+}
+
+static int requeues(void) {
+    word = 0;
+    // A requeue wakes the oldest waiter and moves the next to other.
+    pthread_t first = add_waiter(FUTEX_WAIT_PRIVATE), second = add_waiter(FUTEX_WAIT_PRIVATE);
+    if (requeue(FUTEX_REQUEUE_PRIVATE, 1, 1, 0) != 2 || !joined(first)) return 80;
+    if (futex(&word, FUTEX_WAKE_PRIVATE, 1, 0, 0) != 0) return 81;
+    if (futex(&other, FUTEX_WAKE_PRIVATE, 1, 0, 0) != 1 || !joined(second)) return 82;
+    // The compared form refuses a changed word, and counts cannot be negative.
+    if (requeue(FUTEX_CMP_REQUEUE_PRIVATE, 1, 1, 1) != -1 || errno != EAGAIN) return 83;
+    if (requeue(FUTEX_CMP_REQUEUE_PRIVATE, -1, 1, 0) != -1 || errno != EINVAL) return 84;
+    // Waiters on both sides move together: the shared one is held by the
+    // host service, the private one by the EL0 server. Counts stay exact.
+    first = add_waiter(FUTEX_WAIT);
+    second = add_waiter(FUTEX_WAIT_PRIVATE);
+    if (requeue(FUTEX_CMP_REQUEUE_PRIVATE, 0, 2, 0) != 2) return 85;
+    if (futex(&word, FUTEX_WAKE_PRIVATE, 2, 0, 0) != 0) return 86;
+    if (futex(&other, FUTEX_WAKE_PRIVATE, 2, 0, 0) != 2 || !joined(first) || !joined(second)) return 87;
+    // A shared requeue reaches private waiters too, which then wake.
+    first = add_waiter(FUTEX_WAIT_PRIVATE);
+    requeue(FUTEX_REQUEUE, 0, 1, 0);
+    if (!joined(first)) return 88;
+    return 0;
+}
+
 static int futexes(void) {
     // A handler without SA_RESTART ends a wait with EINTR...
     handle(SIGUSR1, 0);
@@ -438,6 +482,7 @@ int main(void) {
     if (!status) status = faults();
     if (!status) status = interruptions();
     if (!status) status = futexes();
+    if (!status) status = requeues();
     if (!status) status = other_processes();
     if (status) {
         printf("delivery check %d failed\n", status);

@@ -1,6 +1,6 @@
-// Private futex waits and wakes for groups bound to this server. Python
-// keeps everything else: shared futexes, requeue, CLOCK_REALTIME and
-// absolute deadlines, and seccomp groups. See ARCHITECTURE.md, "Threads and
+// Private futex waits, wakes and requeues for groups bound to this server.
+// Python keeps everything else: shared futexes, CLOCK_REALTIME and absolute
+// deadlines, and seccomp groups. See ARCHITECTURE.md, "Threads and
 // futex", for how wakes reach waiters held on the other side.
 use crate::abi::{Message, Request, Token, events::{CHECK, TIMER}};
 use core::arch::asm;
@@ -95,9 +95,28 @@ impl Futexes {
                 token.reply_and_receive(woken, &[])
             }
             REQUEUE | CMP_REQUEUE => {
-                // Python moves its own waiters and wakes ours by notice.
-                if self.recorded(req.group, address) { self.record(req.group, target); }
-                token.forward_and_receive()
+                let (wake, limit) = (value as u32 as i32, timeout as u32 as i32);
+                if address % 4 != 0 || target % 4 != 0 || wake < 0 || limit < 0 {
+                    return token.reply_and_receive(EINVAL, &[])
+                }
+                // Python may hold waiters on the source, and so on the target
+                // once it moves them.
+                let shared = self.recorded(req.group, address);
+                if shared { self.record(req.group, target); }
+                if command == CMP_REQUEUE {
+                    let mut word = [0; 4];
+                    // Python reads it, or returns EFAULT, and moves its own
+                    // waiters. It wakes ours by notice.
+                    if !token.read(address, &mut word) { return token.forward_and_receive() }
+                    if u32::from_le_bytes(word) != value3 as u32 { return token.reply_and_receive(EAGAIN, &[]) }
+                }
+                let (woken, moved) = self.requeue(req.group, address, target, wake as usize, limit as usize);
+                if shared && (woken < wake as usize || moved < limit as usize) {
+                    // Python wakes and moves the rest of both counts, without
+                    // comparing again, and adds ours.
+                    return token.forward_with(1 + woken + (moved << 32))
+                }
+                token.reply_and_receive(woken + moved, &[])
             }
             _ => {
                 if command == WAIT_BITSET { self.record(req.group, address); }
@@ -165,6 +184,33 @@ impl Futexes {
         }
         self.len = kept;
         woken
+    }
+
+    // Wakes up to wake waiters on from, oldest first, then moves up to
+    // limit more to the end of the queue as waiters on to, as Linux appends
+    // them to the target's queue. Requeue ignores bitsets, as on Linux.
+    fn requeue(&mut self, group: usize, from: usize, to: usize, wake: usize, limit: usize) -> (usize, usize) {
+        let (mut woken, mut moved) = (0, 0);
+        let mut i = 0;
+        let mut end = self.len; // Waiters from end onwards have just moved.
+        while i < end && (woken < wake || moved < limit) {
+            let w = self.waiters[i];
+            if w.group != group || w.address != from {
+                i += 1;
+                continue;
+            }
+            end -= 1;
+            if woken < wake {
+                self.waiters.copy_within(i + 1..self.len, i);
+                self.len -= 1;
+                if w.token.reply(0, &[]) { woken += 1; }
+            } else {
+                self.waiters[i..self.len].rotate_left(1);
+                self.waiters[self.len - 1].address = to;
+                moved += 1;
+            }
+        }
+        (woken, moved)
     }
 
     // A notice from Python: wake up to count waiters with these bits.
