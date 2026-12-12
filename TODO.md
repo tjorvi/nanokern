@@ -30,6 +30,15 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 - **Resource limits and usage.** Limits are stored but not enforced, and `getrusage` and `/proc` report zero CPU time.
 - **`/proc` gaps.** Most of `/proc` is read-only (writable entries are `/proc/<pid>/oom_score_adj`, `uid_map`, `gid_map`, `setgroups`, and selected `/proc/sys/{net,kernel,vm,fs}` tunables). There is no `pagemap` or dynamic `/sys/class/net`.
 
+## Guest VFS
+
+- **Missing file types and calls on guest mounts.** DiskFS and EL0 tmpfs mounts have no extended attributes, `O_TMPFILE`, device nodes, FIFOs, or Unix socket inodes, and `sendfile`, `splice`, and `copy_file_range` with a guest descriptor fail so callers fall back to read and write.
+- **Guest descriptors stay in the VFS.** Passing one over a Unix socket (`SCM_RIGHTS`) and `execveat` on one are not supported.
+- **Interpreters behind host links.** Exec of a program whose ELF interpreter lies on a guest mount, reached through a host symlink, returns `-ENOENT`.
+- **inotify limits.** 32 instances, 512 watches on guest files, and 8 KiB of queued events per instance; a full queue reports `IN_Q_OVERFLOW`. `readlink` of `/proc/self/fd` does not name an EL0 instance.
+- **Runtime tmpfs mounts** (`mount -t tmpfs`) use Python's tmpfs, not the EL0 one.
+- **Leaks.** Python never frees backends of unmounted filesystems or namespaces nobody uses any more.
+
 ## Networking
 
 - **Netlink lacks multicast notifications.** `AF_NETLINK` (`NETLINK_ROUTE`) handles link/address/route creation, modification, deletion, and queries (`veth`, `bridge`, `dummy`, `IFLA_NET_NS_FD`/`PID`), but does not broadcast multicast change notifications to subscribed listeners.
