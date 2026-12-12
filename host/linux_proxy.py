@@ -1,33 +1,58 @@
 """Calls the guest VFS forwards for host mounts and /proc.
 
-The guest VFS owns Linux descriptor numbers, working directories, guest
-mounts and their record locks. It reserves descriptor slots before it
-forwards a call, and the ordinary completion confirms or releases them. With
-a staging page (one per calling thread, in the VFS's grant) a call also
-carries resolved paths, guest pages to map or execute, the guest descriptors
-of a poll set, or a request to close a descriptor of ours or restart.
+The guest VFS owns Linux descriptor numbers, mount namespaces, root and
+working directories, guest mounts and their record locks. It reserves
+descriptor slots before it forwards a call, and the ordinary completion
+confirms or releases them. With a staging page (one per calling thread, in
+the VFS's grant) a call also carries resolved paths, guest pages to map or
+execute, the guest descriptors of a poll set, or a request to close a
+descriptor of ours, restart, canonicalize paths or build a mount's backend.
+
+Python reads the VFS's mount table from the grant and walks host paths
+through it. A walk that reaches a guest mount leaves the VFS a redirect in
+the staging page and restarts the call, so the VFS resolves the rest.
 """
+import os
 import socket
+import stat
 import struct
 import threading
 
 import linux_files
+import linux_fs
+import linux_image
 import linux_proc
 import linux_shared
+import linux_tmpfs
 
 TAG = 0x5646
 NOTIFY_SECOND = 12
-NOTE_FD, NOTE_CWD, NOTE_RELEASE = 4, 5, 6
+NOTE_FD, NOTE_CWD, NOTE_RELEASE, NOTE_INIT, NOTE_NS, NOTE_MOUNT, NOTE_ROOT = 4, 5, 6, 7, 8, 9, 10
+NOTE_EVENTS = 11
 FD_DIR = 1 << 14
 # Shared with diskfs/linux.rs.
-SLOT_BASE = linux_shared.SERVICE_BASE + 0x1080_0000
+GROUP_INFO, NS_INFO, MOUNT_TABLE, INIT = 0x1000_0000, 0x1001_0000, 0x1002_0000, 0x1030_0000
+CWDS, ROOTS = 0x1040_0000, 0x1080_0000
+GROUPS, NSES, MOUNTS, MOUNT_PATH = 1024, 256, 4096, 480
+SLOT_BASE = linux_shared.SERVICE_BASE + 0x1100_0000
 SLOT_SIZE = 16384
 PATH = 4096
 PATH0, PATH1, EXEC, MAP, READY, DUP, RESTART, CHDIR = 1, 2, 4, 8, 16, 32, 64, 128
-HEAD = struct.Struct("<16q")
+CANON, MOUNT, CHROOT, GUEST_TARGET, NOTIFY = 256, 512, 1024, 2048, 4096
+# inotify: the ring of host events, each instance's serial, queued bytes
+# and whether Python waits on it; host messages name instances by serial.
+NOTIFY_INFO, EVENT_RING, EVENT_RECS = 0x1031_0000, 0x1031_1000, 256
+WAKE, GONE = 0x4E57, 0x4E43
+REDIRECT0 = 1 << 16
+MOUNT_RO, BACKEND_RO = 1, 2
+KIND_DISK, KIND_TMP, KIND_HOST, KIND_PROC = 0, 1, 2, 3
+HEAD = struct.Struct("<32q")
+HEAD_SIZE = 256
 RUN = struct.Struct("<QQ")
+RECORD = struct.Struct("<IIQIIII")
 PAGE = linux_shared.PAGE
 READY_EVENTS = 0x1 | 0x4 | 0x40 | 0x100  # POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM
+MS_REC = 16384
 
 objects = {}   # Cache entry key -> GuestObject
 releases = []  # (entry key, holds) to return with the next reply
@@ -35,10 +60,40 @@ releases_lock = threading.Lock()
 
 
 def start(fd):
-    with socket.socket(fileno=fd) as channel:
-        channel.settimeout(15)
-        _, status = struct.unpack("<Qq", channel.recv(264))
-        return "guest VFS mount failed" if status else ""
+    channel = socket.socket(fileno=fd)
+    channel.settimeout(15)
+    _, status = struct.unpack("<Qq", channel.recv(264))
+    if status:
+        channel.close()
+        return "guest VFS mount failed"
+    channel.settimeout(None)
+    threading.Thread(target=listen, args=(channel,), daemon=True).start()
+    return ""
+
+
+def listen(channel):
+    """Host messages from the VFS: new events on, or the end of, an inotify
+    instance Python waits on."""
+    while True:
+        try:
+            data = channel.recv(264)
+        except OSError:
+            return
+        if len(data) < 16:
+            continue
+        (value,) = struct.unpack_from("<q", data, 8)
+        tag, serial = value >> 48, value & 0xFFFFFFFF
+        with notifiers_lock:
+            notifier = notifiers.get(serial)
+            if tag == GONE:
+                notifiers.pop(serial, None)
+        if notifier is None:
+            continue
+        if tag == GONE:
+            notifier.description.closed = True
+        notifier.description.rearm()
+        if tag == GONE:
+            notifier.description.put()
 
 
 def grant(offset, length):
@@ -46,10 +101,31 @@ def grant(offset, length):
     return linux_shared.window[at:at + length]
 
 
+def window_at(offset):
+    return linux_shared.SERVICE_BASE + offset - linux_shared.HOST_BASE
+
+
 def cstring(at):
     start = at - linux_shared.HOST_BASE
     end = linux_shared.window.find(b"\0", start, start + PATH)
     return bytes(linux_shared.window[start:end])
+
+
+def slot_at(slot):
+    return SLOT_BASE + slot * SLOT_SIZE - linux_shared.HOST_BASE
+
+
+def put_string(at, data):
+    """A NUL-terminated string at a window offset."""
+    linux_shared.window[at:at + len(data) + 1] = data + b"\0"
+
+
+def split(path):
+    return [p for p in os.fsdecode(path).split("/") if p]
+
+
+def joined(parts):
+    return os.fsencode("/" + "/".join(parts))
 
 
 def release(key, holds):
@@ -89,7 +165,7 @@ def prepare(call):
     slot = c & 4095
     base = SLOT_BASE + slot * SLOT_SIZE
     head = HEAD.unpack_from(linux_shared.window, base - linux_shared.HOST_BASE)
-    call.slot, call.stage = slot, head[0]
+    call.slot, call.stage, call.head = slot, head[0], head
     call.stale = head[15] & 0xFFFFFFFF != c >> 12 & 0xFFFFFFFF
     call.reserved_fds = [n - 1 for n in head[2:6] if n]
     if call.stale:
@@ -97,11 +173,15 @@ def prepare(call):
     staged = {}
     for which, bit in ((0, PATH0), (1, PATH1)):
         if head[0] & bit:
-            staged[call.args[head[1] >> 8 * which & 0xFF]] = cstring(base + (1 + which) * PATH)
+            # A canonical base, then the rest to walk from it.
+            at = base + (1 + which) * PATH
+            trusted = cstring(at)
+            rest = cstring(at + len(trusted) + 1)
+            staged[call.args[head[1] >> 8 * which & 0xFF]] = (os.fsdecode(trusted), os.fsdecode(rest))
     call.staged = staged
     if head[0] & (EXEC | MAP):
         key, size, count = head[6], head[7], head[8]
-        runs = [RUN.unpack_from(linux_shared.window, base + 128 + 16 * i - linux_shared.HOST_BASE)
+        runs = [RUN.unpack_from(linux_shared.window, base + HEAD_SIZE + 16 * i - linux_shared.HOST_BASE)
                 for i in range(count)]
         pages = [linux_shared.SERVICE_BASE + offset + k * PAGE for offset, n in runs for k in range(n)]
         if head[0] & MAP and head[14] >= 0 and call.args[3] & 3 != 2:  # MAP_SHARED
@@ -110,12 +190,20 @@ def prepare(call):
             data = b"".join(grant(offset, n * PAGE) for offset, n in runs)[:size]
             release(key, 1)
             if head[0] & EXEC:
-                call.guest_program = (cstring(base + PATH), data)
+                call.guest_program = data
             else:
                 call.guest_map = (key, None, data)
     if head[0] & READY:
-        bits = int.from_bytes(grant(SLOT_BASE - linux_shared.SERVICE_BASE + slot * SLOT_SIZE + 128, 128), "little")
+        bits = int.from_bytes(grant(SLOT_BASE - linux_shared.SERVICE_BASE + slot * SLOT_SIZE + HEAD_SIZE, 128), "little")
         call.ready_fds = {fd for fd in range(1024) if bits >> fd & 1}
+    if head[0] & NOTIFY:
+        if call.number in (27, 28):
+            call.notify_instance = head[23], head[24], head[25]  # serial, proposed wd, index
+        else:
+            at = base + HEAD_SIZE + 128 - linux_shared.HOST_BASE
+            (count,) = struct.unpack_from("<I", linux_shared.window, at)
+            entries = [struct.unpack_from("<III", linux_shared.window, at + 8 + 16 * i) for i in range(min(count, 64))]
+            call.notify_fds = {fd: (k, serial) for fd, k, serial in entries}
 
 
 def intercept(call, thread):
@@ -133,7 +221,76 @@ def intercept(call, thread):
         target = call.args[1] & 0xFFFFFFFF
         thread.files.close(target)
         return target
+    if stage & CANON:
+        call.intercepted = True
+        return canonicalize(call, thread)
     return None
+
+
+class Redirect(Exception):
+    """A walk reached a guest mount: the VFS resolves `rest` from `base`."""
+
+    def __init__(self, base, rest, slash=False):
+        super().__init__("guest mount")
+        self.base, self.rest, self.slash = list(base), list(rest), slash
+
+
+def write_redirect(call, address, base, rest, mode=0, slash=False):
+    """Leaves the VFS a path to resume from and restarts the call."""
+    at = slot_at(call.slot)
+    which = 0 if not getattr(call, "redirected", 0) else 1
+    call.redirected = getattr(call, "redirected", 0) + 1
+    tail = os.fsencode("/".join(rest)) + (b"/" if slash and rest else b"")
+    area = at + (1 + which) * PATH
+    trusted = joined(base)
+    put_string(area, trusted)
+    put_string(area + len(trusted) + 1, tail)
+    head = list(HEAD.unpack_from(linux_shared.window, at))
+    head[0] |= REDIRECT0 << which
+    head[9] = call.number
+    head[10 + which] = address
+    head[13 if which == 0 else 16] = mode
+    HEAD.pack_into(linux_shared.window, at, *head)
+
+
+def redirect(call, error):
+    """The answer to a call whose walk raised Redirect."""
+    if not hasattr(call, "slot") or getattr(call, "stale", False):
+        return -linux_files.ENOENT
+    target = error.base + error.rest
+    address = None
+    for addr, parts in reversed(getattr(call, "resolved", [])):
+        if parts is None or list(parts)[:len(target)] == target or target[:len(parts)] == list(parts):
+            address = addr
+            break
+    if address is None:
+        return -linux_files.ENOENT
+    write_redirect(call, address, error.base, error.rest, slash=error.slash)
+    return -linux_files.ERESTARTSYS
+
+
+def canonicalize(call, thread):
+    """Walks the requested path arguments and restarts the call with their
+    canonical paths, or a redirect where a walk reached a guest mount."""
+    head = call.head
+    calls = linux_files.Calls(call, thread.files, ns=thread.ns)
+    for k in (0, 1):
+        if not head[12] >> k & 1:
+            continue
+        address = call.args[head[19 + k]]
+        follow = bool(head[12] >> (4 + k) & 1)
+        dirfd = call.args[head[21 + k]] if head[21 + k] >= 0 else linux_files.AT_FDCWD
+        try:
+            found = calls.resolve(dirfd, address, follow)
+            if isinstance(found, int):
+                return found
+            parts = found[0]
+            mode = calls.mode_of(parts)
+        except Redirect as error:
+            write_redirect(call, address, error.base, error.rest, slash=error.slash)
+            continue
+        write_redirect(call, address, parts, [], mode)
+    return -linux_files.ERESTARTSYS
 
 
 def map_guest(call, space, addr, length, prot, flags, offset):
@@ -158,11 +315,13 @@ def staged_path(call, address):
 
 
 def program(path):
+    """The guest program the VFS staged for this execve, read once."""
     call = getattr(linux_proc.caller, "call", None)
-    found = getattr(call, "guest_program", None)
-    if found and found[0] == path:
-        return found[1], path.decode() if isinstance(path, bytes) else path
-    return None
+    data = getattr(call, "guest_program", None)
+    if data is None:
+        return None
+    call.guest_program = None
+    return data, os.fsdecode(path)
 
 
 def claim(lowest, cloexec, description):
@@ -171,7 +330,9 @@ def claim(lowest, cloexec, description):
         if fd >= lowest and fd not in call.installed_fds:
             backend = 2 if description.virtual is not None else 1
             kind = backend | (int(bool(cloexec)) << 15)
-            if description.directory and hasattr(call, "slot"):
+            if description.directory and hasattr(call, "slot") and description.path:
+                # The VFS keeps the directory's canonical path for *at calls.
+                put_string(slot_at(call.slot) + 3 * PATH, os.fsencode(description.path))
                 kind |= FD_DIR | (call.slot + 1) << 16
             call.installed_fds[fd] = kind
             return fd
@@ -181,6 +342,12 @@ def claim(lowest, cloexec, description):
 def complete(call, result):
     with releases_lock:
         held, releases[:] = releases[:], []
+        starting, init_notices[:] = init_notices[:], []
+    call.notices[:0] = starting
+    global events_posted
+    if events_posted:
+        events_posted = False
+        call.notices.append((NOTIFY_SECOND, 0, NOTE_EVENTS, 0))
     for key, holds in held:
         call.notices.append((NOTIFY_SECOND, holds, NOTE_RELEASE, key))
     if call.continuation >> 48 != TAG:
@@ -194,8 +361,14 @@ def complete(call, result):
         call.notices.append((NOTIFY_SECOND, slot, NOTE_FD, fd))
     if getattr(call, "intercepted", False) or result < 0:
         return
-    if getattr(call, "stage", 0) & CHDIR:
-        call.notices.append((NOTIFY_SECOND, 0, NOTE_CWD, call.slot))
+    stage = getattr(call, "stage", 0)
+    if stage & (CHDIR | CHROOT):
+        changed = getattr(call, "new_cwd" if stage & CHDIR else "new_root", None)
+        if changed is not None:
+            put_string(slot_at(call.slot) + 3 * PATH, os.fsencode(changed))
+            call.notices.append((NOTIFY_SECOND, 0, NOTE_CWD if stage & CHDIR else NOTE_ROOT, call.slot))
+    elif stage & MOUNT and getattr(call, "mount_records", 0):
+        call.notices.append((NOTIFY_SECOND, 0, NOTE_MOUNT, call.slot))
     elif call.number == 57:
         call.notices.append((NOTIFY_SECOND, 0, NOTE_FD, call.args[0] & 0xffffffff))
     elif call.number == 24:
@@ -204,3 +377,296 @@ def complete(call, result):
     elif call.number == 25 and call.args[1] == 2:
         slot = 1 | ((call.args[2] & 1) << 15)
         call.notices.append((NOTIFY_SECOND, slot, NOTE_FD, call.args[0] & 0xffffffff))
+
+
+# The VFS's mount namespaces, as MountTables Python walks.
+init_notices = []
+registry = linux_fs.StorageRegistry()
+backends = {}      # Backend id -> FS
+backend_ids = {}   # id(FS) -> backend id
+views = {}         # Namespace index -> (generation, MountTable)
+tables = {}        # Group -> table index
+views_lock = threading.Lock()
+
+
+def register(fs):
+    with views_lock:
+        found = backend_ids.get(id(fs))
+        if found is None:
+            found = backend_ids[id(fs)] = len(backends) + 1
+            backends[found] = fs
+            registry.register(fs)
+        return found
+
+
+class GuestStub(linux_fs.FS):
+    """A guest mount seen from Python. The VFS serves it, so a walk that
+    reaches below its root redirects there."""
+    NAMES = {KIND_DISK: ("ext4", "/dev/vda"), KIND_TMP: ("tmpfs", "tmpfs")}
+
+    def __init__(self, kind, ino, read_only, mountpoint):
+        self.kind, self.ino, self.read_only, self.mountpoint = kind, ino, read_only, list(mountpoint)
+        self.mount_type = self.NAMES[kind]
+
+    def away(self, parts):
+        raise Redirect(self.mountpoint, parts)
+
+    def walk_link(self, parts, cursor):
+        self.away(parts)
+
+    def lstat(self, parts):
+        if parts:
+            self.away(parts)
+        return linux_image.ImageStat(ino=self.ino, mode=stat.S_IFDIR | 0o755, nlink=2, size=0, mtime_ns=0)
+
+    def statfs(self, parts):
+        magic = linux_tmpfs.TMPFS_MAGIC if self.kind == KIND_TMP else 0xEF53
+        return type("GuestStatVFS", (), {"f_type": magic, "f_frsize": 4096, "f_bsize": 4096, "f_blocks": 0,
+                                          "f_bfree": 0, "f_bavail": 0, "f_files": 0, "f_ffree": 0,
+                                          "f_namemax": 255})()
+
+    def readlink(self, parts): self.away(parts)
+    def open(self, parts, flags, mode, must_dir): self.away(parts)
+    def copy_to_fd(self, parts, dst_fd): self.away(parts)
+    def read_program(self, parts, limit): self.away(parts)
+    def listing(self, parts, tty_mod=None): self.away(parts)
+    def access(self, parts, mode, must_dir): self.away(parts)
+    def mkdir(self, parts, mode): self.away(parts)
+    def symlink(self, target, parts): self.away(parts)
+    def link(self, old_parts, new_parts): self.away(old_parts)
+    def mknod(self, parts, kind, permissions, rdev=0): self.away(parts)
+    def unlink(self, parts, rmdir): self.away(parts)
+    def rename(self, old_parts, new_parts): self.away(old_parts)
+    def chmod(self, parts, mode): self.away(parts)
+    def chown(self, parts, uid, gid): self.away(parts)
+    def utimens(self, parts, pairs): self.away(parts)
+    def unix_path(self, parts, binding=False): self.away(parts)
+
+
+class Placeholder(linux_fs.FS):
+    """A guest directory the VFS verified as a mount target."""
+
+    def lstat(self, parts):
+        if parts:
+            return None
+        return linux_image.ImageStat(ino=1, mode=stat.S_IFDIR | 0o755, nlink=2, size=0, mtime_ns=0)
+
+
+def table_of(group):
+    t = tables.get(group)
+    if t is not None and struct.unpack_from("<Q", linux_shared.window, window_at(GROUP_INFO + 16 * t))[0] == group:
+        return t
+    data = bytes(grant(GROUP_INFO, GROUPS * 16))
+    for t in range(GROUPS):
+        if struct.unpack_from("<Q", data, 16 * t)[0] == group:
+            tables[group] = t
+            return t
+    return None
+
+
+def cwd_of(group):
+    t = table_of(group)
+    if t is None:
+        return None
+    return os.fsdecode(cstring(linux_shared.SERVICE_BASE + CWDS + t * PATH)) or "/"
+
+
+def root_of(group):
+    t = table_of(group)
+    if t is None:
+        return None
+    return tuple(split(cstring(linux_shared.SERVICE_BASE + ROOTS + t * PATH)))
+
+
+def ns_of(group):
+    t = table_of(group)
+    return 0 if t is None else struct.unpack_from("<Q", linux_shared.window, window_at(GROUP_INFO + 16 * t + 8))[0]
+
+
+def view_for(group):
+    return view(ns_of(group))
+
+
+def view(ns):
+    """Namespace `ns` as a MountTable, rebuilt when its generation moves."""
+    at = window_at(NS_INFO + 64 * ns)
+    while True:
+        ident, generation = struct.unpack_from("<QQ", linux_shared.window, at)
+        cached = views.get(ns)
+        if cached and cached[0] == generation:
+            return cached[1]
+        if generation & 1:
+            continue
+        data = bytes(grant(MOUNT_TABLE, MOUNTS * 512))
+        if struct.unpack_from("<Q", linux_shared.window, at + 8)[0] == generation:
+            break
+    entries = []
+    for i in range(MOUNTS):
+        number, flags, backend, mount_id, _, length, kind = RECORD.unpack_from(data, 512 * i)
+        if number == ns + 1:
+            entries.append((mount_id, kind, flags, backend, tuple(split(data[512 * i + 32:512 * i + 32 + length]))))
+    table = linux_fs.MountTable(registry=registry, owns_registry=False)
+    table.proc_mounts = set()
+    for _, kind, flags, backend, mp in sorted(entries):
+        if kind == KIND_PROC:
+            table.proc_mounts.add(mp)
+            continue
+        if kind == KIND_HOST:
+            fs = backends.get(backend)
+            if fs is None:
+                continue
+            if flags & MOUNT_RO and not fs.read_only:
+                fs = linux_fs.ReadOnlyFS(fs)
+        else:
+            fs = GuestStub(kind, backend, bool(flags & (MOUNT_RO | BACKEND_RO)), mp)
+        table.mounts[mp] = fs
+    table.generation = generation
+    table.id = ident
+    with views_lock:
+        views[ns] = (generation, table)
+    return table
+
+
+def record_for(mp, fs):
+    """(kind, flags, backend, path) of a Python mount, for the VFS."""
+    flags = 0
+    if isinstance(fs, linux_fs.ReadOnlyFS):
+        flags |= MOUNT_RO
+        fs = fs.fs
+    if isinstance(fs, GuestStub):
+        return fs.kind, flags | (MOUNT_RO if fs.read_only else 0), fs.ino, mp
+    if fs.read_only:
+        flags |= MOUNT_RO | BACKEND_RO
+    return KIND_HOST, flags, register(fs), mp
+
+
+def pack_records(records):
+    out = bytearray(struct.pack("<Q", len(records)))
+    for kind, flags, backend, mp in records:
+        path = joined(mp)
+        out += struct.pack("<QQQ", kind | flags << 32, backend, len(path)) + path
+        out += bytes(-len(out) % 8)
+    return bytes(out)
+
+
+def initialize(table, ns_id):
+    """Python's initial mounts become the VFS's first namespace."""
+    records = []
+    if table is not None:
+        records = [record_for(mp, fs) for mp, fs in table.mounts.items()]
+        records += [(KIND_PROC, 0, 0, mp) for mp in sorted(table.proc_mounts)]
+    data = struct.pack("<Q", ns_id) + pack_records(records)
+    at = window_at(INIT)
+    linux_shared.window[at:at + len(data)] = data
+    with releases_lock:
+        init_notices.append((NOTIFY_SECOND, 0, NOTE_INIT, 0))
+
+
+def note_ns(call, group, mnt):
+    """Tells the VFS which mount namespace a group uses now."""
+    if mnt is not None:
+        call.notices.append((NOTIFY_SECOND, mnt.id, NOTE_NS, group))
+
+
+def mount(calls, source, target, fstype, flags, data):
+    """mount(2) the VFS passed on to build a backend: it runs on a copy of
+    the namespace, and the mounts it adds go back to the VFS."""
+    call = calls.call
+    scratch = linux_fs.MountTable(registry=registry, owns_registry=False)
+    base = calls.fs
+    scratch.mounts, scratch._under = dict(base.mounts), dict(base._under)
+    scratch.proc_mounts = set(base.proc_mounts)
+    if call.stage & GUEST_TARGET:
+        trusted, _ = call.staged[target]
+        scratch.mounts[tuple(split(trusted))] = Placeholder()
+    before = dict(scratch.mounts)
+    calls.fs = scratch
+    try:
+        result = calls.mount_into(source, target, fstype, flags & ~MS_REC, data)
+    finally:
+        calls.fs = base
+    if result:
+        return result
+    records = [record_for(mp, fs) for mp, fs in scratch.mounts.items()
+               if before.get(mp) is not fs and not isinstance(fs, Placeholder)]
+    packed = pack_records(records)
+    if len(packed) > PATH:
+        return -linux_files.ENOMEM
+    at = slot_at(call.slot) + 3 * PATH
+    linux_shared.window[at:at + len(packed)] = packed
+    call.mount_records = len(records)
+    return 0
+
+
+# inotify instances belong to the VFS. Python waits on one in poll, select
+# and epoll through a description whose readiness is the instance's queued
+# count, and watches host paths for it, appending their events to the ring.
+notifiers = {}  # serial -> GuestNotify
+notifiers_lock = threading.Lock()
+events_lock = threading.Lock()
+events_posted = False
+
+
+def notify_info(k):
+    return struct.unpack_from("<III", linux_shared.window, window_at(NOTIFY_INFO + 64 + 16 * k))
+
+
+class GuestNotify:
+    """The VFS's inotify instance k, as Python's poll sees it."""
+    kind = "anon_inode:inotify"
+
+    def __init__(self, k, serial):
+        self.k, self.serial, self.ino = k, serial, serial
+        self.lock = threading.Lock()
+        self.description = None
+
+    def ready(self):
+        serial, queued, _ = notify_info(self.k)
+        return 0x1 if serial == self.serial and queued else 0  # EPOLLIN
+
+    def read(self, calls, description, count):
+        return -22
+
+    def write(self, calls, description, data):
+        return -22
+
+    def close(self):
+        pass
+
+    def stat(self):
+        return None
+
+
+def guest_notify(k, serial):
+    """The description for instance k, with a reference for the caller."""
+    with notifiers_lock:
+        notifier = notifiers.get(serial)
+        if notifier is None:
+            if notify_info(k)[0] != serial:
+                return None
+            notifier = notifiers[serial] = GuestNotify(k, serial)
+            host = os.open("/dev/null", os.O_RDONLY)
+            notifier.description = linux_files.Description(host, linux_files.O_RDONLY, None, False, anon=notifier)
+            # From now on the VFS sends a host message when events arrive.
+            struct.pack_into("<I", linux_shared.window, window_at(NOTIFY_INFO + 64 + 16 * k + 8), 1)
+        return notifier.description.get()
+
+
+def instance_alive(k, serial):
+    return notify_info(k)[0] == serial
+
+
+def post_event(serial, k, wd, mask, cookie=0, name=b""):
+    """Appends a host path's event for instance k; the call's reply tells the VFS."""
+    global events_posted
+    name = name[:255]
+    with events_lock:
+        head, tail = struct.unpack_from("<QQ", linux_shared.window, window_at(NOTIFY_INFO))
+        if head - tail >= EVENT_RECS:
+            struct.pack_into("<Q", linux_shared.window, window_at(NOTIFY_INFO + 16), 1)  # Lost
+        else:
+            at = window_at(EVENT_RING + (head % EVENT_RECS) * 512)
+            struct.pack_into("<IIIiII", linux_shared.window, at, serial, k, mask, wd, cookie, len(name))
+            linux_shared.window[at + 24:at + 24 + len(name)] = name
+            struct.pack_into("<Q", linux_shared.window, window_at(NOTIFY_INFO), head + 1)
+        events_posted = True

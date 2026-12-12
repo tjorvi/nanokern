@@ -9,6 +9,7 @@ interpreter at INTERPRETER_BASE, all below the mmap area and clear of the
 kernel's addresses. Scripts starting with #! run their interpreter. launch() does the same for a catalog app's host file, which is
 how every Linux app the kernel launches gets its first image.
 """
+import errno
 import os
 import stat
 import struct
@@ -344,7 +345,12 @@ def image_ops(cwd, data, path, argv, envp, exe, depth=0, mounts=None, chroot=())
     if image.interpreter is not None:
         # The interpreter (musl's libc.so, say) maps the program's libraries
         # with mmap and then jumps to AT_ENTRY.
-        found = read_program(cwd, os.fsdecode(image.interpreter), mounts=mounts, chroot=chroot)
+        try:
+            found = read_program(cwd, os.fsdecode(image.interpreter), mounts=mounts, chroot=chroot)
+        except Exception as error:
+            if not hasattr(error, "rest"):
+                raise
+            found = -errno.ENOENT  # An interpreter on a guest mount, reached through a host link.
         if isinstance(found, int):
             return found
         loader, loader_path = found

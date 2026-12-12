@@ -180,9 +180,11 @@ for (argument, extra) in specs {
     appendImage(name, app, kind: driver ? 0x100 : (app.linux ? 1 : 0))
 }
 
-let guestFiles = guestDisk != nil || guestTmp != nil
 let privateDriver = blockSpec?.driver == "" && guestDisk == nil
-if privateDriver && guestFiles { fail("choose one filesystem worker") }
+if privateDriver && (guestDisk != nil || guestTmp != nil) { fail("choose one filesystem worker") }
+// The guest VFS owns descriptors, mounts and namespaces for Linux apps.
+// The older private --disk-el0 worker keeps them in Python.
+let guestFiles = guestDisk != nil || guestTmp != nil || (initialLinux && !privateDriver)
 if privateDriver {
     guard initialLinux else { fail("--disk-el0 needs a Linux initial application") }
     let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()

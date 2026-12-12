@@ -13,6 +13,12 @@
 #include <sys/xattr.h>
 #include <poll.h>
 #include <time.h>
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/inotify.h>
+#include <sys/epoll.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
 #define check(x) do { if (!(x)) { fprintf(stderr, "line %d: ", __LINE__); perror(#x); exit(1); } } while (0)
 static unsigned char data[262161], copy[sizeof data];
 static void exercise(const char *root) {
@@ -143,13 +149,17 @@ static void maps(void) {
     check(!munmap(r, 16384) && !close(t));
 }
 
-// Programs run from guest mounts, by absolute and relative path.
-static void execs(void) {
-    int from = open("/t/guest-io", O_RDONLY), to = open("/data/exe", O_CREAT|O_WRONLY|O_TRUNC, 0755);
+static void copy_file(const char *source, const char *dest) {
+    int from = open(source, O_RDONLY), to = open(dest, O_CREAT|O_WRONLY|O_TRUNC, 0755);
     check(from>=0 && to>=0);
     ssize_t n;
     while ((n = read(from, copy, sizeof copy)) > 0) check(write(to, copy, n)==n);
     check(!close(from) && !close(to));
+}
+
+// Programs run from guest mounts, by absolute and relative path.
+static void execs(void) {
+    copy_file("/t/guest-io", "/data/exe");
     for (int i = 0; i < 2; i++) {
         pid_t child = fork();
         check(child>=0);
@@ -215,6 +225,227 @@ static void events(void) {
     check(!close(f) && !close(p[0]) && !close(p[1]));
 }
 
+static int in_child(void (*body)(void)) {
+    pid_t child = fork();
+    check(child>=0);
+    if (!child) { body(); _exit(0); }
+    int status;
+    check(waitpid(child, &status, 0)==child);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+static void private_mounts(void) {
+    struct stat st;
+    check(!unshare(CLONE_NEWNS));
+    check(!mount("none", "/data/linked", "tmpfs", 0, NULL));
+    check(access("/data/linked/file", F_OK)==-1 && errno==ENOENT);
+    int f = open("/data/linked/tmp", O_CREAT|O_WRONLY, 0644);
+    check(f>=0 && !close(f));
+    check(!stat("/t/todata/tmp", &st));  // A host link into the mount on the guest mount.
+}
+
+static void chrooted(void) {
+    char buf[256];
+    struct stat st;
+    check(!chroot("/data/root") && !chdir("/"));
+    check(getcwd(buf, sizeof buf) && !strcmp(buf, "/"));
+    check(!stat("/../../exe", &st) && S_ISREG(st.st_mode));
+    check(stat("/linked", &st)==-1 && errno==ENOENT);
+    check(!mkdir("/inside", 0755) && !chdir("inside") && getcwd(buf, sizeof buf) && !strcmp(buf, "/inside"));
+    execl("/exe", "exe", "child", (char *)0);
+    _exit(99);
+}
+
+static void pivoted(void) {
+    char buf[256];
+    check(!unshare(CLONE_NEWNS));
+    check(!mount("/data/nr", "/data/nr", NULL, MS_BIND, NULL));
+    check(!chdir("/data/nr") && !syscall(SYS_pivot_root, ".", "old") && !chdir("/"));
+    check(!access("/marker", F_OK) && !access("/old/t/guest-io", X_OK) && !access("/old/data/linked/file", F_OK));
+    check(getcwd(buf, sizeof buf) && !strcmp(buf, "/"));
+    check(!mount("proc", "/proc", "proc", 0, NULL) && !access("/proc/self/stat", R_OK));
+    check(!umount2("/old", MNT_DETACH));
+    check(access("/old/t", F_OK)==-1 && errno==ENOENT && !access("/marker", F_OK));
+    check(!access("/proc/self/stat", R_OK));
+}
+
+// Guest mounts in the namespace's one mount table: reached through host
+// links, bound and bound over, unmounted, hidden in a private namespace,
+// a chroot and a pivot_root target.
+static void namespaces(void) {
+    char buf[256];
+    struct stat st;
+    check(!mkdir("/data/linked", 0755) && !mkdir("/data/linked/made", 0755));
+    int f = open("/data/linked/file", O_CREAT|O_RDWR, 0644);
+    check(f>=0 && write(f, "via", 3)==3 && !close(f));
+    f = open("/t/todata/file", O_RDONLY);
+    check(f>=0 && read(f, buf, 3)==3 && !memcmp(buf, "via", 3) && !close(f));
+    check(!stat("/t/todata/../linked/file", &st) && st.st_size==3);
+    check(!mkdir("/t/todata/more", 0755) && !stat("/data/linked/more", &st) && S_ISDIR(st.st_mode));
+    check(!chdir("/t/todata") && getcwd(buf, sizeof buf) && !strcmp(buf, "/data/linked"));
+    check(!stat("file", &st) && !chdir("/"));
+    puts("host links passed");
+
+    check(!mount("/data/linked", "/t/mnt", NULL, MS_BIND, NULL));
+    check(!stat("/t/mnt/file", &st) && st.st_size==3);
+    f = open("/t/mnt/new", O_CREAT|O_WRONLY, 0644);
+    check(f>=0 && !close(f) && !access("/data/linked/new", F_OK));
+    check(!mkdir("/ram/b", 0755) && !mount("/data/linked", "/ram/b", NULL, MS_BIND|MS_RDONLY, NULL));
+    check(open("/ram/b/x", O_CREAT|O_WRONLY, 0644)==-1 && errno==EROFS);
+    check(!mount(NULL, "/ram/b", NULL, MS_REMOUNT|MS_BIND, NULL));
+    f = open("/ram/b/x", O_CREAT|O_WRONLY, 0644);
+    check(f>=0 && !close(f));
+    check(!mkdir("/data/hostview", 0755) && !mount("/t", "/data/hostview", NULL, MS_BIND|MS_REC, NULL));
+    check(!access("/data/hostview/guest-io", X_OK) && !stat("/data/hostview/mnt/file", &st));
+    FILE *mounts = fopen("/proc/self/mounts", "r");
+    check(mounts != NULL);
+    int seen = 0;
+    while (fgets(buf, sizeof buf, mounts)) seen |= (strstr(buf, " /data ") ? 1 : 0) | (strstr(buf, " /data/hostview ") ? 2 : 0);
+    check(!fclose(mounts) && seen==3);
+    check(umount("/t")==-1 && errno==EBUSY);
+    check(umount("/data/hostview")==-1 && errno==EBUSY && !umount2("/data/hostview", MNT_DETACH) && access("/data/hostview/guest-io", F_OK)==-1);
+    check(!umount("/t/mnt") && stat("/t/mnt/file", &st)==-1 && errno==ENOENT);
+    check(!umount("/ram/b") && umount("/ram/b")==-1 && errno==EINVAL);
+    puts("bind mounts passed");
+
+    check(in_child(private_mounts)==0);
+    check(!access("/data/linked/file", F_OK) && access("/data/linked/tmp", F_OK)==-1);
+    puts("private namespace passed");
+
+    check(!mkdir("/data/root", 0755));
+    copy_file("/t/guest-io", "/data/root/exe");
+    check(in_child(chrooted)==42 && !access("/data/root/inside", F_OK));
+    puts("chroot passed");
+
+    check(!mkdir("/data/nr", 0755) && !mkdir("/data/nr/old", 0755) && !mkdir("/data/nr/proc", 0755));
+    f = open("/data/nr/marker", O_CREAT|O_WRONLY, 0644);
+    check(f>=0 && !close(f));
+    check(in_child(pivoted)==0 && !access("/t/guest-io", X_OK) && !access("/data/nr/marker", F_OK));
+    puts("pivot_root passed");
+}
+
+static char notes[4096];
+static int event_at, event_end;
+
+// The next event, which must have this mask and name.
+static void expect(int fd, uint32_t mask, const char *name) {
+    if (event_at == event_end) {
+        event_end = read(fd, notes, sizeof notes);
+        if (event_end <= 0) printf("no event for %x %s: %d errno %d\n", mask, name ? name : "", event_end, errno);
+        check(event_end > 0);
+        event_at = 0;
+    }
+    struct inotify_event *e = (struct inotify_event *)(notes + event_at);
+    event_at += sizeof *e + e->len;
+    if (e->mask != mask || (name ? !e->len || strcmp(e->name, name) : e->len != 0))
+        printf("event %x %s, expected %x %s\n", e->mask, e->len ? e->name : "", mask, name ? name : "");
+    check(e->mask == mask && (name ? e->len && !strcmp(e->name, name) : e->len == 0));
+}
+
+static uint32_t last_cookie(void) {
+    struct inotify_event *e = (struct inotify_event *)notes;
+    int at = 0;
+    for (;;) {
+        int next = at + (int)sizeof *e + (int)((struct inotify_event *)(notes + at))->len;
+        if (next >= event_at) return ((struct inotify_event *)(notes + at))->cookie;
+        at = next;
+    }
+}
+
+static void make_later(const char *path) {
+    if (fork() == 0) {
+        usleep(50000);
+        int f = open(path, O_CREAT|O_WRONLY, 0644);
+        _exit(f < 0);
+    }
+}
+
+static void reap(void) {
+    int status;
+    check(wait(&status) > 0 && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
+// inotify instances live in the guest VFS: guest files raise events there,
+// host paths through Python. Reads wait in the VFS; poll and epoll in Python.
+static void notify(void) {
+    check(!mkdir("/data/w", 0755));
+    int in = inotify_init1(IN_NONBLOCK);
+    check(in >= 0);
+    int wd = inotify_add_watch(in, "/data/w", IN_ALL_EVENTS);
+    check(wd > 0 && inotify_add_watch(in, "/data/w", IN_ALL_EVENTS) == wd);
+    char byte;
+    check(read(in, &byte, 1) == -1 && errno == EAGAIN);
+    int f = open("/data/w/a", O_CREAT|O_WRONLY, 0644);
+    check(f >= 0 && write(f, "x", 1) == 1 && !close(f));
+    int queued = 0;
+    check(!ioctl(in, FIONREAD, &queued) && queued > 0);
+    expect(in, IN_CREATE, "a"); expect(in, IN_OPEN, "a"); expect(in, IN_MODIFY, "a"); expect(in, IN_CLOSE_WRITE, "a");
+    check(!rename("/data/w/a", "/data/w/b"));
+    expect(in, IN_MOVED_FROM, "a");
+    uint32_t cookie = last_cookie();
+    expect(in, IN_MOVED_TO, "b");
+    check(cookie && last_cookie() == cookie);
+    check(!mkdir("/data/w/d", 0755));
+    expect(in, IN_CREATE|IN_ISDIR, "d");
+    int fw = inotify_add_watch(in, "/data/w/b", IN_MODIFY|IN_DELETE_SELF|IN_ATTRIB);
+    check(fw > 0 && fw != wd);
+    f = open("/data/w/b", O_WRONLY|O_APPEND);
+    check(f >= 0 && write(f, "y", 1) == 1);
+    expect(in, IN_OPEN, "b");
+    expect(in, IN_MODIFY, NULL);  // The file's own watch, then its directory's.
+    expect(in, IN_MODIFY, "b");
+    check(!unlink("/data/w/b"));
+    expect(in, IN_ATTRIB, NULL);  // Still open, so not yet gone.
+    expect(in, IN_DELETE, "b");
+    check(!close(f));
+    expect(in, IN_CLOSE_WRITE, "b");  // The file's watch has no IN_CLOSE_WRITE.
+    expect(in, IN_DELETE_SELF, NULL);
+    expect(in, IN_IGNORED, NULL);
+    check(!inotify_rm_watch(in, wd));
+    expect(in, IN_IGNORED, NULL);
+    check(inotify_rm_watch(in, wd) == -1 && errno == EINVAL);
+    puts("guest events passed");
+
+    int blocking = inotify_init1(0);
+    check(blocking >= 0 && inotify_add_watch(blocking, "/data/w", IN_CREATE) > 0);
+    make_later("/data/w/later");
+    event_at = event_end = 0;
+    expect(blocking, IN_CREATE, "later");
+    reap();
+    struct pollfd fds[2] = {{.fd = blocking, .events = POLLIN}};
+    check(poll(fds, 1, 0) == 0);
+    int pipe_fds[2];
+    check(!pipe(pipe_fds));
+    fds[1] = (struct pollfd){.fd = pipe_fds[0], .events = POLLIN};
+    make_later("/data/w/polled");
+    check(poll(fds, 2, 5000) == 1 && fds[0].revents == POLLIN && !fds[1].revents);
+    reap();
+    event_at = event_end = 0;
+    expect(blocking, IN_CREATE, "polled");
+    int ep = epoll_create1(0);
+    struct epoll_event ev = {.events = EPOLLIN, .data.u32 = 7};
+    check(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, blocking, &ev));
+    check(epoll_wait(ep, &ev, 1, 0) == 0);
+    make_later("/data/w/epolled");
+    check(epoll_wait(ep, &ev, 1, 5000) == 1 && ev.data.u32 == 7 && ev.events == EPOLLIN);
+    reap();
+    event_at = event_end = 0;
+    expect(blocking, IN_CREATE, "epolled");
+    puts("waiting for events passed");
+
+    event_at = event_end = 0;
+    int hw = inotify_add_watch(in, "/hw", IN_CREATE|IN_DELETE);
+    check(hw > 0);
+    f = open("/hw/x", O_CREAT|O_WRONLY, 0644);
+    check(f >= 0 && !close(f) && !unlink("/hw/x"));
+    expect(in, IN_CREATE, "x");
+    expect(in, IN_DELETE, "x");
+    check(!inotify_rm_watch(in, hw));
+    expect(in, IN_IGNORED, NULL);
+    check(!close(in) && !close(blocking) && !close(ep));
+    puts("host events passed");
+}
+
 int main(int argc, char **argv) {
     for (size_t i=0;i<sizeof data;i++) data[i]=(i%251)+1;
     const char *mode = argc > 1 ? argv[1] : "io";
@@ -222,6 +453,16 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mixed")) {
         mixed();
         puts("mixed descriptors passed");
+        return 0;
+    }
+    if (!strcmp(mode, "notify")) {
+        setvbuf(stdout, NULL, _IONBF, 0);
+        notify();
+        return 0;
+    }
+    if (!strcmp(mode, "namespaces")) {
+        setvbuf(stdout, NULL, _IONBF, 0);
+        namespaces();
         return 0;
     }
     if (!strcmp(mode, "more")) {

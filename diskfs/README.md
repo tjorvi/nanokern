@@ -76,6 +76,18 @@ unsupported. Capacity exhaustion can surface as an I/O error.
 It boots the same Linux DiskFS test from the volume twice, writable then
 read-only, and checks the resulting image with SQLite.
 
+## The guest VFS
+
+Without `--disk-el0`, every Linux app runs with `files.nano` (`linux.rs`) as
+its VFS. `--guest-disk image:path[:ro|rw]` and `--guest-tmpfs path` mount
+volumes it serves without the host. It owns Linux descriptor numbers, path
+resolution, working and root directories, the mount table and namespaces,
+locks and inotify; Python backs host mounts and /proc. See the Guest VFS
+section of SPEC.md for the grant layout and the forwarding protocol.
+`./tests/disk-worker` runs `tests/guest-io.c` against it: guest I/O, mixed
+descriptors, paths, mappings, exec, locks, poll, host symlinks into guest
+mounts, binds, private namespaces, chroot, pivot_root and inotify.
+
 ## Native EL0 worker
 
 Run `./boot` followed by `./tests/disk-worker` on Apple silicon. The optional

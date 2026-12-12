@@ -462,7 +462,8 @@ def fd_link(group, fd):
         description = descriptors(group).get(fd)
         if description is None:
             return None
-        mount_gen = group.ns.mnt.generation if group.ns.mnt is not None else None
+        table = linux_files.mounts_of(group.files, group.ns)
+        mount_gen = table.generation if table is not None else None
         target, path = fd_target(description, mount_gen=mount_gen)
         return Node(parts, LINK, target=target, path=path, description=description)
     return make
@@ -623,6 +624,8 @@ def ns_link(group, kind, tid=None):
 
 def _mount_type_and_source(mp, fs_obj):
     raw_fs = fs_obj.fs if hasattr(fs_obj, "fs") and fs_obj.__class__.__name__ == "ReadOnlyFS" else fs_obj
+    if getattr(raw_fs, "mount_type", None):
+        return raw_fs.mount_type
     cls_name = raw_fs.__class__.__name__
     if cls_name == "VfsOverlayFS":
         return "overlay", "overlay"
@@ -641,7 +644,7 @@ def _mount_type_and_source(mp, fs_obj):
 
 
 def format_mounts(group):
-    table = group.ns.mnt if group.ns is not None else None
+    table = linux_files.mounts_of(group.files, group.ns)
     if table is None or not table.mounts:
         return MOUNTS
     lines = []
@@ -656,7 +659,7 @@ def format_mounts(group):
 
 
 def format_mountinfo(group):
-    table = group.ns.mnt if group.ns is not None else None
+    table = linux_files.mounts_of(group.files, group.ns)
     if table is None or not table.mounts:
         return MOUNTINFO
     lines = []

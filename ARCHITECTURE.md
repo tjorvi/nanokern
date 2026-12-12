@@ -98,7 +98,11 @@ Start DiskFS in a separate EL0 worker that owns SQLite and the volume. SQLite ca
 
 The client currently crosses the host for every operation. Native datagrams transfer control and a separate 128 KiB shared window transfers payloads. Storage uses virtio-blk. Ordinary `--disk` mounts continue to use Python and share the same image format and SQLite VFS.
 
-With `--guest-disk` and `--guest-tmpfs`, a VFS endpoint in EL0 owns descriptor numbers, working directories, path resolution, guest-file locks and a page cache for guest mappings. HostFS and /proc implement its interface by forwarding to Python, which stores its objects under the numbers the VFS reserves. Guest file I/O makes no host round trip.
+Every Linux app runs with a VFS endpoint in EL0 that owns descriptor numbers, working and root directories, the mount table and mount namespaces, path resolution, guest-file locks, inotify and a page cache for guest mappings. `--guest-disk` and `--guest-tmpfs` add mounts it serves itself. HostFS and /proc implement its interface by forwarding to Python, which stores its objects under the numbers the VFS reserves and keeps host filesystems as backends the mount table names by id. Guest file I/O makes no host round trip.
+
+The mount table lives in EL0 because every path walk depends on it: a chroot, pivot_root or private namespace that only Python knew about could not apply to guest mounts, and a host symlink into a guest mount could not be followed. The VFS is the only writer. Python reads the table from the grant to walk host paths; when its walk reaches a guest mount it hands the rest back with a redirect and a restart, so each side resolves only what it stores.
+
+inotify lives in EL0 for the same reason: guest file changes never reach Python, so only the VFS can raise their events. Python keeps watches on host paths and posts their events to the VFS, which owns the instance, its queue and its blocking reads. Poll and epoll still run in Python, so the VFS tells Python by host message when an instance it waits on gets events. When readiness waits move to EL0, that message goes away.
 
 Revisit placement once we can measure the cost of the extra handoff against the benefit of keeping the supervisor responsive during I/O. Compare cached lookups and reads, image unpacking and unrelated syscall latency under load. DiskFS can move into the supervisor if that works better without changing the filesystem interface.
 

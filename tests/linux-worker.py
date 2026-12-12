@@ -38,12 +38,19 @@ with tempfile.TemporaryDirectory() as tmp:
     bin_dir.mkdir()
     (bin_dir / "guest-io").write_bytes(Path("build/guest-io").read_bytes())
     (bin_dir / "guest-io").chmod(0o755)
+    (bin_dir / "todata").symlink_to("/data/linked")
+    (bin_dir / "mnt").mkdir()
+    host_dir = Path(tmp) / "hw"
+    host_dir.mkdir()
     disk.DiskFS(image).close()
     os.truncate(image, 64 << 20)
     more = "paths passed\nmappings passed\nexec passed\nlocks passed\npoll and redirection passed"
-    for mode, expected in (("io", "guest io passed"), ("mixed", "mixed descriptors passed"), ("more", more)):
+    spaces = "host links passed\nbind mounts passed\nprivate namespace passed\nchroot passed\npivot_root passed"
+    for mode, expected in (("io", "guest io passed"), ("mixed", "mixed descriptors passed"), ("more", more),
+                           ("namespaces", spaces),
+                           ("notify", "guest events passed\nwaiting for events passed\nhost events passed")):
         result = subprocess.run(
-            ["build/nano", "--mount", f"{bin_dir}:/t:ro", "--guest-disk", f"{image}:/data:rw",
+            ["build/nano", "--mount", f"{bin_dir}:/t:ro", "--mount", f"{host_dir}:/hw:rw", "--guest-disk", f"{image}:/data:rw",
              "--guest-tmpfs", "/ram", "build/kernel.bin", "/t/guest-io", "--", mode],
             env=dict(os.environ, NANO_TRACE="1"), capture_output=True, timeout=30, check=True)
         assert result.stdout == f"{expected}\n".encode(), result.stdout

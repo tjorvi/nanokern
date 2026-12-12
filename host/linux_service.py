@@ -1868,6 +1868,8 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
         new_cgroup=bool(ns_flags & CLONE_NEWCGROUP),
     )
     child.ns = child_ns
+    if linux_files.descriptor_client and child_ns.mnt is not thread.ns.mnt:
+        linux_files.descriptor_client.note_ns(call, pid, child_ns.mnt)
     with records_lock:
         if not child_ns.pid.register(pid, is_leader=True):
             return -ENOMEM
@@ -1992,6 +1994,8 @@ def unshare_call(thread, flags):
             pid_for_children_only=True,
             new_cgroup=bool(ns_flags & CLONE_NEWCGROUP),
         )
+        if linux_files.descriptor_client and new_ns.mnt is not thread.ns.mnt:
+            linux_files.descriptor_client.note_ns(linux_proc.caller.call, group.tgid, new_ns.mnt)
         thread.ns = new_ns
         if len(members(group)) <= 1:
             group.ns = new_ns
@@ -2041,6 +2045,8 @@ def setns_call(thread, fd, nstype):
                 if not has_sys_admin(thread):
                     return -EPERM
                 new_ns = thread.ns.with_ns(handle.kind, handle.ns)
+                if linux_files.descriptor_client and handle.kind == "mnt":
+                    linux_files.descriptor_client.note_ns(linux_proc.caller.call, group.tgid, handle.ns)
                 thread.ns = new_ns
                 if len(members(group)) <= 1:
                     group.ns = new_ns
@@ -2138,8 +2144,9 @@ def execve(call, thread):
     envp = linux_exec.strings(memory, call.root, call.args[2])
     if isinstance(envp, int):
         return envp
+    call.resolved = [(call.args[0], None)]  # A redirect names the program's path.
     program = linux_exec.prepare(files.cwd, os.fsencode(path), argv, envp,
-                                 mounts=thread.ns.mnt, chroot=files.chroot)
+                                 mounts=linux_files.mounts_of(files, thread.ns), chroot=files.chroot)
     if isinstance(program, int):
         return program
     return _finish_execve(call, thread, os.fsencode(path), program)
@@ -2172,7 +2179,7 @@ def execveat(call, thread):
             name = os.fsencode(description.path or f"/dev/fd/{dirfd}")
             program = linux_exec.prepare_description(
                 files.cwd, description, name, argv, envp,
-                mounts=thread.ns.mnt, chroot=files.chroot,
+                mounts=linux_files.mounts_of(files, thread.ns), chroot=files.chroot,
             )
             if not isinstance(program, int):
                 exe_desc = description.get()
@@ -2191,7 +2198,7 @@ def execveat(call, thread):
         name = os.fsencode(path)
         program = linux_exec.prepare(
             base_cwd, name, argv, envp,
-            mounts=thread.ns.mnt, chroot=files.chroot,
+            mounts=linux_files.mounts_of(files, thread.ns), chroot=files.chroot,
             follow=not (flags & AT_SYMLINK_NOFOLLOW),
         )
     if isinstance(program, int):
@@ -3878,7 +3885,12 @@ def load_catalog(channel, stdin_fd, driver):
             and linux_files.fs.lstat(["sys"]) is not None):
         linux_files.fs.mount("/sys/fs/cgroup", linux_tmpfs.Cgroup2FS())
     global root_ns
-    root_ns = linux_ns.Namespaces(mnt=linux_files.fs)
+    if linux_files.descriptor_client:
+        # The guest VFS keeps the table. Python's tables name namespaces.
+        root_ns = linux_ns.Namespaces(mnt=linux_files.fs or linux_fs.MountTable())
+        linux_files.descriptor_client.initialize(linux_files.fs, root_ns.mnt.id)
+    else:
+        root_ns = linux_ns.Namespaces(mnt=linux_files.fs)
     for app in apps:
         argv = [os.fsencode(word) for word in app["argv"]]
         guest = bool(app.get("guest", False))
@@ -4003,7 +4015,11 @@ def serve(channel):
             result = dispatch(call)
             if result is not None:
                 call.reply(result)
-        except Exception:
+        except Exception as error:
+            client = linux_files.descriptor_client
+            if client and isinstance(error, client.Redirect):
+                call.reply(client.redirect(call, error))
+                return
             traceback.print_exc(file=sys.stderr)
             linux_net.cleanup()
             os._exit(1)  # Disconnect the runner instead of stranding a pending call.

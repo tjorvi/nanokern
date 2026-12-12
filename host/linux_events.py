@@ -1040,7 +1040,28 @@ def inotify_init1(calls, flags):
     return fd
 
 
+class HostWatches(InotifyFd):
+    """Host path watches of the guest VFS's instance k. Events go to the VFS."""
+
+    def __init__(self, k, serial, mnt_ns=None):
+        super().__init__(mnt_ns)
+        self.k, self.serial = k, serial
+
+    def enqueue(self, wd, mask, cookie=0, name_bytes=b""):
+        client = linux_files.descriptor_client
+        if not client.instance_alive(self.k, self.serial):
+            with inotify_lock:
+                inotify_fds.discard(self)
+                host_watches.pop(self.serial, None)
+            return
+        client.post_event(self.serial, self.k, wd, mask, cookie, name_bytes)
+
+
+host_watches = {}  # Instance serial -> HostWatches
+
+
 def inotify_add_watch(calls, fd, pathname, mask):
+    instance = getattr(calls.call, "notify_instance", None)
     if not (mask & IN_ALL_EVENTS):
         return -EINVAL
     if (mask & IN_MASK_ADD) and (mask & IN_MASK_CREATE):
@@ -1064,30 +1085,55 @@ def inotify_add_watch(calls, fd, pathname, mask):
     if (must_dir or (mask & IN_ONLYDIR)) and not is_dir:
         return -20  # ENOTDIR
     path_str = "/" + "/".join(parts)
+    if instance is not None:
+        serial, proposed, k = instance
+        with inotify_lock:
+            ino = host_watches.get(serial)
+            if ino is None:
+                ino = host_watches[serial] = HostWatches(k, serial, calls.ns.mnt if calls.ns is not None else None)
+                inotify_fds.add(ino)
+        ino._next_wd = proposed  # The VFS numbers every instance's watches.
+        return add_to(ino, path_str, mask, is_dir)
     with linux_files.described(calls.files, fd) as desc:
         if desc is None:
             return -EBADF
         if not isinstance(desc.anon, InotifyFd):
             return -EINVAL
-        ino = desc.anon
-        with ino.lock:
-            existing = ino.by_path.get(path_str)
-            if existing is not None:
-                if mask & IN_MASK_CREATE:
-                    return -EEXIST
-                if mask & IN_MASK_ADD:
-                    ino.watches[existing][1] |= (mask & (IN_ALL_EVENTS | IN_ONESHOT))
-                else:
-                    ino.watches[existing][1] = mask & (IN_ALL_EVENTS | IN_ONESHOT)
-                return existing
-            wd = ino._next_wd
-            ino._next_wd += 1
-            ino.watches[wd] = [path_str, mask & (IN_ALL_EVENTS | IN_ONESHOT), is_dir]
-            ino.by_path[path_str] = wd
-            return wd
+        return add_to(desc.anon, path_str, mask, is_dir)
+
+
+def add_to(ino, path_str, mask, is_dir):
+    with ino.lock:
+        existing = ino.by_path.get(path_str)
+        if existing is not None:
+            if mask & IN_MASK_CREATE:
+                return -EEXIST
+            if mask & IN_MASK_ADD:
+                ino.watches[existing][1] |= (mask & (IN_ALL_EVENTS | IN_ONESHOT))
+            else:
+                ino.watches[existing][1] = mask & (IN_ALL_EVENTS | IN_ONESHOT)
+            return existing
+        wd = ino._next_wd
+        ino._next_wd += 1
+        ino.watches[wd] = [path_str, mask & (IN_ALL_EVENTS | IN_ONESHOT), is_dir]
+        ino.by_path[path_str] = wd
+        return wd
 
 
 def inotify_rm_watch(calls, fd, wd):
+    instance = getattr(calls.call, "notify_instance", None)
+    if instance is not None:
+        with inotify_lock:
+            ino = host_watches.get(instance[0])
+        if ino is None:
+            return -EINVAL
+        with ino.lock:
+            entry = ino.watches.pop(signed(wd, 32), None)
+            if entry is None:
+                return -EINVAL
+            ino.by_path.pop(entry[0], None)
+        ino.enqueue(signed(wd, 32), IN_IGNORED)
+        return 0
     with linux_files.described(calls.files, fd) as desc:
         if desc is None:
             return -EBADF

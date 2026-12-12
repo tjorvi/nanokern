@@ -101,40 +101,63 @@ stop can still require writable recovery.
 
 ## Guest VFS
 
-`--guest-disk image:path[:ro|rw]` and `--guest-tmpfs path[:size=N]` start
-`disk-el0/files.nano` as a second EL0 mailbox for the file calls listed in
-`supervisor/routes.rs`. It owns every Linux descriptor number, each thread
-group's working directory and umask, and the DiskFS and tmpfs mounts, and
-serves them without the host. Host mounts and /proc stay in Python, which
-the VFS reaches by forwarding the call. The runner grants the VFS 512 MiB of
+Every Linux initial app runs with `disk-el0/files.nano` as a second EL0
+mailbox for the file calls listed in `supervisor/routes.rs`, unless
+`--disk-el0` selects the private driver instead. `--guest-disk
+image:path[:ro|rw]` and `--guest-tmpfs path[:size=N]` add DiskFS and tmpfs
+mounts it serves without the host. The VFS owns every Linux descriptor
+number, each thread group's working directory, root directory and umask,
+the mount table and mount namespaces, record locks and inotify. Host mounts
+and /proc stay in Python as backends the mount table names by id; the VFS
+reaches them by forwarding the call. The runner grants the VFS 512 MiB of
 the service's host window, mapped at EL0 0x80000000 and seen by Python at
 SERVICE_BASE plus the same offset:
 
 | Grant offset | Use |
 |---|---|
 | 0x00000000–0x0FFFFFFF | tmpfs data, up to its size |
-| 0x10000000–0x1047FFFF | Working directories and directory descriptor paths |
-| 0x10800000–0x147FFFFF | 4096 staging pages of 16 KiB, one per calling thread |
-| 0x14800000–0x1FFFFFFF | Page cache of mapped and executed guest files |
+| 0x10000000–0x1000FFFF | Per descriptor table: u64 thread group, u64 mount namespace index |
+| 0x10010000–0x1001FFFF | 256 namespaces of 64 bytes: u64 Python id, u64 generation (odd while changing), u32 flags |
+| 0x10020000–0x101FFFFF | 4096 mount records of 512 bytes |
+| 0x10300000–0x1030FFFF | Python's initial mounts, read once |
+| 0x10310000–0x103BFFFF | inotify: host event ring, per-instance state, queues, open-file names |
+| 0x10400000–0x10FFFFFF | Working directories, root directories, directory descriptor paths |
+| 0x11000000–0x14FFFFFF | 4096 staging pages of 16 KiB, one per calling thread |
+| 0x15000000–0x1FFFFFFF | Page cache of mapped and executed guest files |
 
-The VFS resolves paths itself: relative paths, directory descriptors, `..`
-and symlinks inside guest mounts. A path that ends on a host mount or /proc
+A mount record holds u32 namespace index plus one (zero when free), u32
+flags (1 mounted read-only, 2 backend read-only), u64 backend (Python's id,
+or the root inode of a guest mount), u32 mount id, u32 parent id, u32 path
+length, u32 kind (0 DiskFS, 1 tmpfs, 2 host, 3 /proc) and the canonical
+mount point. Only the VFS writes the table. Python rebuilds its view of a
+namespace when the generation changes and walks host paths through it.
+
+The VFS resolves paths itself from the caller's root and working directory:
+relative paths, directory descriptors, `..` and symlinks inside guest
+mounts, and mount crossings. A path that ends on a host mount or /proc
 reaches Python unchanged when Python could resolve it alone, and otherwise
-as an absolute path in the caller's staging page. Host symlinks are followed
-only by Python, so one that leads into a guest mount does not reach it.
-Python's chroot, pivot_root and mounts do not apply to guest mounts.
+in the caller's staging page as a canonical base and the rest to walk. When
+Python's walk reaches a guest mount, through a host symlink for example, it
+leaves a redirect (base and rest) in the staging page and answers a
+restart; the restarted call resumes resolution in the VFS. umount2,
+pivot_root, MS_MOVE, remounts, binds of guest directories and /proc mounts
+happen in the VFS. Python builds the backend for other filesystem types and
+binds of host directories and returns their records. A mount covers the
+whole branch at and below its target.
 
 A forwarded call carries continuation 0x5646 << 48 with the backend (1
 host, 2 /proc) in bits 44–45. Without bit 47, four 11-bit fields name the
 descriptor numbers the VFS reserved for the call, plus one. With bit 47,
 bits 0–11 name the staging page and bits 12–43 its sequence number. The
-page holds sixteen words (flags, argument indexes, reserved descriptors,
-cache entry, data size, run count, writability, sequence), page runs from
-byte 128, and paths at 4096 and 8192. Python stores a backend object under
-each reserved number it uses. Its reply adds notices for the VFS: a
-descriptor installed or released (op 4, with the staging page for a
-directory's path), a new working directory (op 5), and released cache
-holds (op 6).
+page holds 32 words (flags, argument indexes, reserved descriptors, cache
+entry, data size, run count, redirect, canonicalization requests, mode,
+writability, sequence, mount flags, inotify instance), page runs or a poll
+set from byte 256, paths at 4096 and 8192, and a path Python reports at
+12288. Python stores a backend object under each reserved number it uses.
+Its reply adds notices for the VFS: a descriptor installed or released (op
+4), a new working directory (5), released cache holds (6), initial mounts
+(7), a group's new mount namespace (8), new mounts (9), a new root (10) and
+new host inotify events (11).
 
 Reads and writes of guest files copy through the kernel's transfer calls.
 A mapping or exec of a guest file fills the VFS page cache from the file.
@@ -144,8 +167,18 @@ VFS writes cached pages back on fsync, msync, sync, exit and the last
 release. Record locks, OFD locks and flock on guest files live in the VFS.
 A blocking wait keeps the caller's token. A check ends it, and Python
 answers a restart. Poll and select treat guest files as always ready.
-Extended attributes, inotify, special nodes, O_TMPFILE, sendfile, splice
-and copy_file_range are not supported on guest files, and passing a guest
+
+inotify instances are VFS descriptors. Watches on guest files name an inode
+and their events come from the VFS; Python keeps watches on host paths and
+appends their events to a ring of 256 records, then sends notice 11. Each
+instance queues up to 8 KiB of events. A read waits in the VFS. Poll,
+select and epoll on an instance wait in Python, which reads the queued count
+from the grant; once Python waits on an instance the VFS sends a host
+message (0x4E57 << 48 | serial) when events arrive and (0x4E43 << 48 |
+serial) when it closes.
+
+Extended attributes, special nodes, O_TMPFILE, sendfile, splice and
+copy_file_range are not supported on guest files, and passing a guest
 descriptor over a Unix socket is not supported.
 
 ## Block device
@@ -262,7 +295,7 @@ pselect6 translates the three descriptor sets into poll interests, uses the same
 
 ### Event loops
 
-`host/linux_events.py` implements eventfd2 (19), epoll, and inotify (inotify_init1 26, inotify_add_watch 27, inotify_rm_watch 28) in the service. An eventfd, epoll, or inotify descriptor is an anonymous description whose host descriptor is /dev/null and whose state lives in Python. fstat shows mode 0600 on device 0:13, and lseek, pread64, and pwrite64 return -ESPIPE. inotify delivers IN_CREATE, IN_MODIFY, IN_CLOSE_WRITE, IN_DELETE, IN_DELETE_SELF, IN_MOVED_FROM, IN_MOVED_TO, IN_MOVE_SELF, and IN_IGNORED events across file and directory mutations and integrates with poll/epoll.
+`host/linux_events.py` implements eventfd2 (19) and epoll in the service, and inotify (inotify_init1 26, inotify_add_watch 27, inotify_rm_watch 28) when the guest VFS is not running; with it, inotify lives in the VFS (see Guest VFS). An eventfd, epoll, or Python inotify descriptor is an anonymous description whose host descriptor is /dev/null and whose state lives in Python. fstat shows mode 0600 on device 0:13, and lseek, pread64, and pwrite64 return -ESPIPE. inotify delivers IN_CREATE, IN_MODIFY, IN_CLOSE_WRITE, IN_DELETE, IN_DELETE_SELF, IN_MOVED_FROM, IN_MOVED_TO, IN_MOVE_SELF, and IN_IGNORED events across file and directory mutations and integrates with poll/epoll.
 
 eventfd2 takes EFD_SEMAPHORE, EFD_NONBLOCK, and EFD_CLOEXEC. Reads need 8 bytes and return the counter, or 1 in semaphore mode, and writes add an 8-byte value; a read of zero or a write past 2^64 - 2 waits, or returns -EAGAIN when nonblocking, and a write of 2^64 - 1 returns -EINVAL. A signal ends a blocked read or write with a restart.
 

@@ -97,7 +97,7 @@ test "$(grep -c ' gettimeofday\[169\]' "$tmp/vdso-trace")" = 1
 # Exercise a private server with its own image, without changing the build.
 BUILD_DIR="$tmp" ./examples/build-linux linux-server
 build_image guest/app.ld tests/server.rs -o "$tmp/linux.bin"
-for file in nano nano-python linux_service.py vdso.so; do
+for file in nano nano-python linux_service.py vdso.so disk-el0; do
     ln -s "$(cd "$build_dir" && pwd)/$file" "$tmp/$file"
 done
 NANO_TRACE=1 perl -e 'alarm 10; exec @ARGV or die $!' "$tmp/nano" "$build_dir/kernel.bin" "$tmp/linux-server" \

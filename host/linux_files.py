@@ -238,9 +238,40 @@ class Files:
         self.lock = threading.Lock()
         self.table = {fd: [description.get(), False] for fd, description in enumerate(standard)}
         self._owner = self
-        self.cwd = "/"
-        self.chroot = ()
+        self._cwd = "/"
+        self._chroot = ()
         self.umask = 0o022
+
+    # With the guest VFS these are its directories: setting one tells it.
+    @property
+    def cwd(self):
+        if descriptor_client and self.group:
+            found = descriptor_client.cwd_of(self.group)
+            if found is not None:
+                return found
+        return self._cwd
+
+    @cwd.setter
+    def cwd(self, value):
+        self._cwd = value
+        call = getattr(linux_proc.caller, "call", None)
+        if descriptor_client and call is not None:
+            call.new_cwd = value
+
+    @property
+    def chroot(self):
+        if descriptor_client and self.group:
+            found = descriptor_client.root_of(self.group)
+            if found is not None:
+                return found
+        return self._chroot
+
+    @chroot.setter
+    def chroot(self, value):
+        self._chroot = tuple(value)
+        call = getattr(linux_proc.caller, "call", None)
+        if descriptor_client and call is not None:
+            call.new_root = guest_path(list(value))
 
     def detach_fs(self):
         """Returns a view sharing lock and fd table with independent cwd/chroot/umask."""
@@ -249,8 +280,8 @@ class Files:
         view.lock = self.lock
         view.table = self.table
         view._owner = self._owner
-        view.cwd = self.cwd
-        view.chroot = self.chroot
+        view._cwd = self.cwd
+        view._chroot = self.chroot
         view.umask = self.umask
         return view
 
@@ -259,6 +290,11 @@ class Files:
 
     def get(self, fd):
         """The description behind fd with a reference the caller must put, or None."""
+        if descriptor_client:
+            # An inotify instance of the guest VFS the call names.
+            notify = getattr(getattr(linux_proc.caller, "call", None), "notify_fds", None)
+            if notify and signed(fd, 32) in notify:
+                return descriptor_client.guest_notify(*notify[signed(fd, 32)])
         with self.lock:
             entry = self.table.get(signed(fd, 32))
             return entry[0].get() if entry else None
@@ -304,7 +340,7 @@ class Files:
         copy = Files((), group)
         with self.lock:
             copy.table = {fd: [description.get(), cloexec] for fd, (description, cloexec) in self.table.items()}
-            copy.cwd, copy.chroot, copy.umask = self.cwd, self.chroot, self.umask
+            copy._cwd, copy._chroot, copy.umask = self.cwd, self.chroot, self.umask
         return copy
 
     def exec(self):
@@ -400,7 +436,14 @@ def walk(base, path, follow, mounts=None, chroot=()):
             continue
         if not last or follow or must_dir:
             if not device(candidate, table):
-                target, cursor = table.walk_link(candidate, cursor)
+                try:
+                    target, cursor = table.walk_link(candidate, cursor)
+                except Exception as error:
+                    if not hasattr(error, "rest"):
+                        raise
+                    error.rest += [p for p in reversed(pending) if p not in ("", ".")]
+                    error.slash = must_dir
+                    raise
                 if target is not None:
                     links += 1
                     if links > MAX_LINKS:
@@ -589,16 +632,32 @@ def wait_ready(call, items, milliseconds, now=False):
             return None
 
 
+def mounts_of(files, ns):
+    """The mount table a thread group's paths resolve through."""
+    if descriptor_client and files is not None and files.group:
+        return descriptor_client.view_for(files.group)  # The guest VFS owns it.
+    return ns.mnt if ns is not None else fs
+
+
 class Calls:
     """File syscalls for one call. Each method returns a result or a negative errno."""
 
     def __init__(self, call, files, ns=None):
         self.call, self.files, self.root = call, files, call.root
         self.ns = ns
-        self.fs = ns.mnt if ns is not None else fs
+        self.fs = mounts_of(files, ns)
 
     def path(self, address):
+        """The path argument at address. A path the guest VFS resolved part
+        of comes back as its canonical base joined with the rest."""
         data = descriptor_client and descriptor_client.staged_path(self.call, address)
+        if isinstance(data, tuple):
+            # As the caller's root sees it, so callers can walk it as usual.
+            base, rest = data
+            parts, root = [p for p in base.split("/") if p], list(self.files.chroot)
+            if parts[:len(root)] == root:
+                parts = parts[len(root):]
+            return "/" + "/".join(parts + ([rest] if rest else []))
         if data is None:
             data = memory.string(self.root, address, PATH_MAX)
         if data is None:
@@ -609,6 +668,11 @@ class Calls:
 
     def resolve(self, dirfd, address, follow, empty_ok=False):
         """(components, must_dir), or a negative errno, for a *at path argument."""
+        staged = descriptor_client and descriptor_client.staged_path(self.call, address)
+        if isinstance(staged, tuple):
+            # Walk the rest from the canonical base the guest VFS found.
+            base, rest = staged
+            return self._walk_for(address, base, rest or ".", follow)
         path = self.path(address)
         if isinstance(path, int):
             return path
@@ -616,13 +680,29 @@ class Calls:
             return path
         dirfd = signed(dirfd, 32)
         if path.startswith("/") or dirfd == AT_FDCWD:
-            return walk(self.files.cwd, path, follow, mounts=self.fs, chroot=self.files.chroot)
+            return self._walk_for(address, self.files.cwd, path, follow)
         with described(self.files, dirfd) as description:
             if description is None:
                 return -EBADF
             if not description.directory:
                 return -ENOTDIR
-            return walk(description.path, path, follow, mounts=self.fs, chroot=self.files.chroot)
+            return self._walk_for(address, description.path, path, follow)
+
+    def _walk_for(self, address, base, path, follow):
+        resolved = getattr(self.call, "resolved", None)
+        if resolved is None:
+            resolved = self.call.resolved = []
+        resolved.append((address, None))
+        found = walk(base, path, follow, mounts=self.fs, chroot=self.files.chroot)
+        resolved[-1] = (address, found[0] if isinstance(found, tuple) else ())
+        return found
+
+    def mode_of(self, parts):
+        """A canonical path's file type for the guest VFS, or a negative errno."""
+        err = self._check_dir(parts)
+        if err == 0:
+            return stat.S_IFDIR
+        return stat.S_IFREG if err == -ENOTDIR else err
 
     def _detached_dir(self, dirfd, address):
         """If dirfd is a directory opened before pivot_root and address is a
@@ -1394,6 +1474,11 @@ class Calls:
         return 0
 
     def mount(self, source_addr, target_addr, fstype_addr, flags, data_addr):
+        if descriptor_client and getattr(self.call, "stage", 0) & descriptor_client.MOUNT:
+            return descriptor_client.mount(self, source_addr, target_addr, fstype_addr, flags, data_addr)
+        return self.mount_into(source_addr, target_addr, fstype_addr, flags, data_addr)
+
+    def mount_into(self, source_addr, target_addr, fstype_addr, flags, data_addr):
         MS_RDONLY, MS_REMOUNT, MS_BIND, MS_MOVE, MS_REC = 1, 32, 4096, 8192, 16384
         MS_PROPAGATION = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)
         flags &= 0xFFFFFFFF
