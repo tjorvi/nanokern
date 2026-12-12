@@ -8,8 +8,10 @@ pub const PAGE: usize = 16 * 1024;
 pub const CATALOG: usize = 0x4020_0000;
 pub const RAM_BASE: usize = 0x4000_0000;
 pub const RAM_END: usize = 0x4200_0000;
-pub const NATIVE_ENTRY: usize = 0x4000_8000;
-pub const NATIVE_STACK_TOP: usize = 0x4001_4000;
+// Native apps live in an unmapped hole below RAM, so the kernel image can
+// grow without reaching user addresses.
+pub const NATIVE_ENTRY: usize = 0x2000_0000;
+pub const NATIVE_STACK_TOP: usize = 0x2000_c000;
 // Supervised processes' memory the runner maps into the guest physical address
 // space. The kernel identity maps it for EL1 copies; EL0 sees it only
 // through pages the runner asks the kernel to install.
@@ -27,9 +29,6 @@ const ROOT: usize = 0x4010_0000;
 const LOW: usize = ROOT + PAGE;
 const RAM: usize = LOW + PAGE;
 const SHARED_TABLES: core::ops::Range<usize> = ROOT..RAM + PAGE;
-// RAM pages EL0 may map: the native image and stack window.
-const USER_WINDOW: core::ops::Range<usize> = NATIVE_ENTRY..NATIVE_STACK_TOP;
-const KERNEL_IMAGE_END: usize = RAM_BASE + 0x8000;
 const VALID: usize = 1;
 const TABLE: usize = 3;
 const ACCESS: usize = 1 << 10;
@@ -53,6 +52,8 @@ const PAGES: usize = (RAM_END - RAM_BASE) / PAGE;
 static mut USED: [u64; PAGES / 64] = [0; PAGES / 64];
 static mut FLOOR: usize = PAGES;
 
+unsafe extern "C" { static __image_end: u8; }
+
 fn table(address: usize) -> *mut usize { address as *mut usize }
 
 fn entry(table: usize, index: usize, value: usize) {
@@ -74,8 +75,8 @@ pub fn enable(first_free: usize) {
         entry(LOW, block >> 25, block | ACCESS | SHARED | UXN | PXN | VALID);
     }
     for page in (RAM_BASE..RAM_END).step_by(PAGE) {
-        if USER_WINDOW.contains(&page) { continue }
-        let execute_never = if page < KERNEL_IMAGE_END { 0 } else { PXN };
+        let image_end = (&raw const __image_end) as usize;
+        let execute_never = if page < image_end { 0 } else { PXN };
         entry(RAM, (page - RAM_BASE) / PAGE, page | ACCESS | SHARED | UXN | execute_never | TABLE);
     }
     unsafe {

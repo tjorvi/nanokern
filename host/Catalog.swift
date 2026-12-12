@@ -1,7 +1,7 @@
 import Foundation
 
 let pageSize = 16 * 1024
-let nativeBase: UInt64 = 0x4000_8000
+let nativeBase: UInt64 = 0x2000_0000
 let nativeCapacity = 32 * 1024
 
 // One page-aligned run of a native app. Flags use the ELF PF_X (1), PF_W (2),

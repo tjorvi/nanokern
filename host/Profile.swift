@@ -4,7 +4,7 @@ import Foundation
 // from guest RAM, so a report costs the guest nothing. `kill -USR1` the
 // runner for a report at any time; with NANO_PROFILE set, reports go to
 // that file (rewritten each time, and once more at exit), else to stderr.
-let profileOffset = 0x2_0000  // __profile in kernel/kernel.ld
+let profileOffset = 0x9_0000  // __profile in kernel/kernel.ld
 let profilePath = ProcessInfo.processInfo.environment["NANO_PROFILE"]
 
 func profileReport(ram: UnsafeMutableRawPointer) -> String {

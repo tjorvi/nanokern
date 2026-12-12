@@ -16,7 +16,7 @@ unsafe extern "C" {
 
 // All test processes use the same virtual address in the image's unused RAM.
 #[cfg(not(any(probe, spinner)))]
-const MARKER: *mut u64 = 0x4000_c000 as *mut u64;
+const MARKER: *mut u64 = 0x2000_4000 as *mut u64;
 
 #[unsafe(no_mangle)]
 extern "C" fn user_main() -> usize {

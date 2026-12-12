@@ -1,7 +1,7 @@
 ENTRY(_start)
 PHDRS { image PT_LOAD FLAGS(5); data PT_LOAD FLAGS(6); }
 SECTIONS {
-    . = 0x40008000;
+    . = 0x20000000;
     .text : { *(.text*) } :image
     .rodata : { *(.rodata*) } :image
     . = ALIGN(16384);

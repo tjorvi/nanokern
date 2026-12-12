@@ -1,14 +1,15 @@
 ENTRY(_start)
 MEMORY {
-    ram (rwx) : ORIGIN = 0x40000000, LENGTH = 32K
-    data (rw) : ORIGIN = 0x4001C000, LENGTH = 16K  /* Zeroed RAM after the console page */
+    ram (rwx) : ORIGIN = 0x40000000, LENGTH = 512K
+    data (rw) : ORIGIN = 0x40088000, LENGTH = 32K  /* Zeroed RAM after the console page */
 }
 SECTIONS {
     .text : { KEEP(*(.text.boot)) *(.text .text.*) } > ram
     .rodata : { *(.rodata .rodata.*) } > ram
     .data : { *(.data .data.*) } > ram
+    __image_end = .;  /* EL1 may execute only below this (kernel/memory.rs) */
     .bss (NOLOAD) : { *(.bss .bss.*) } > data
-    __stack_top = 0x40018000;  /* 16 KiB EL1 stack page below the console page */
+    __stack_top = 0x40084000;  /* 16 KiB EL1 stack page below the console page */
     __log_buffer = __stack_top;
-    __profile = 0x40020000;  /* Call latency histograms the runner reads (kernel/profile.rs) */
+    __profile = 0x40090000;  /* Call latency histograms the runner reads (kernel/profile.rs) */
 }

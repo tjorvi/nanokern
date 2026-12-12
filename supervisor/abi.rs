@@ -102,7 +102,7 @@ fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Messag
 fn completion(ops: &[[usize; 4]]) -> usize {
     if ops.is_empty() { return 0 }
     assert!(ops.len() <= (16384 - 24) / 32);
-    let page = 0x4000_c000 as *mut usize;
+    let page = 0x2000_4000 as *mut usize;
     unsafe {
         page.add(2).write(ops.len());
         page.add(3).cast::<[usize; 4]>().copy_from_nonoverlapping(ops.as_ptr(), ops.len());

@@ -106,9 +106,9 @@ let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
 let ramBase: UInt64 = 0x4000_0000
 let ramSize = 32 * 1024 * 1024
 let catalogOffset = 2 * 1024 * 1024
-let logOffset = 0x1_8000
+let logOffset = 0x8_4000
 let logCapacity = 4096
-guard !image.isEmpty && image.count <= 32 * 1024 else { fail("invalid kernel image size") }
+guard !image.isEmpty && image.count <= 512 * 1024 else { fail("invalid kernel image size") }
 
 // Guest RAM is shared memory so the Linux service can read and write
 // process memory directly.
