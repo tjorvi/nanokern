@@ -1,11 +1,13 @@
 // The inbox slots occupy the unused tail of each kernel bookkeeping page.
 // Only entries counted by Process.inbox_len are ever read.
 use super::*;
+use waits::events::{MESSAGE, TIMER};
 
 pub const LIMIT: usize = 256;
 const DEPTH: usize = 8;
 const FULL: usize = 1;
 const ERROR: usize = usize::MAX;
+const TIMEOUT: usize = usize::MAX - 1;
 const HOST_SEND: *mut u32 = 0x1000_000c as *mut u32;
 const HOST_POLL: *mut u32 = 0x1000_0010 as *mut u32;
 
@@ -46,7 +48,7 @@ impl Scheduler {
                 msg.length = bytes.len();
                 msg.data[..bytes.len()].copy_from_slice(bytes);
                 p.inbox_len += 1;
-                if core::mem::take(&mut p.receiving) { self.enqueue(base); }
+                self.notify(base, MESSAGE);
                 return 0;
             }
         }
@@ -70,7 +72,9 @@ impl Scheduler {
         }
     }
 
-    pub fn receive_message(&mut self, frame: &mut Frame) {
+    // Without a timeout, wait for a message indefinitely. A timeout of
+    // zero only polls; a deadline past the counter's range never expires.
+    pub fn receive_message(&mut self, frame: &mut Frame, timeout: Option<usize>) {
         // A fixed-size output range always fits the oldest message.
         let dst = frame.regs[0];
         if memory::user_chunks(dst, LIMIT, true).is_none() {
@@ -80,9 +84,16 @@ impl Scheduler {
         unsafe {
             let p = &mut *process(self.current);
             if p.inbox_len == 0 {
-                p.receiving = true;
+                let deadline = match timeout {
+                    Some(0) => { frame.regs[0] = TIMEOUT; return }
+                    Some(ms) => deadline_after(ms),
+                    None => None,
+                };
+                // A message reruns the call, which then finds it queued.
                 frame.pc -= 4;
                 p.frame = *frame;
+                let mask = if deadline.is_some() { MESSAGE | TIMER } else { MESSAGE };
+                self.wait_for(self.current, mask, deadline.unwrap_or(0), received);
                 self.resume_next(frame);
                 return;
             }
@@ -111,4 +122,13 @@ impl Scheduler {
             }
         }
     }
+}
+
+fn received(scheduler: &mut Scheduler, base: usize, event: usize, _: usize) {
+    if event == TIMER {
+        let frame = unsafe { &mut (*process(base)).frame };
+        frame.pc += 4;
+        frame.regs[0] = TIMEOUT;
+    }
+    scheduler.enqueue(base);
 }

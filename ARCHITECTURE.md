@@ -77,7 +77,7 @@ In order:
    - letting that server reach its client's memory;
    - letting it send the address-space operations Python sends today.
 4. **Asynchronous EL0 supervision.** *(Done.)* The server can defer replies, copy data using a live token, and resume a caller directly. Pending requests live on the callers’ bookkeeping pages. The syscall chain owns forwarding and cancellation.
-   - The scheduler supports one selective wait per blocked thread. A handler chooses a set of notification kinds and a wake function. The first matching notification removes the wait. A server wait delivers the original request with the notification and deadline, so the server can keep receiving other calls. Native sleep uses the same timer queue.
+   - The scheduler supports one selective wait per blocked thread (`kernel/waits.rs`). A handler chooses a set of notification kinds and a wake function. TIMER is an edge at the deadline; CHECK and MESSAGE are conditions, so a wait registered while one holds wakes at once. The first matching notification removes the wait, and exit always removes it. A server wait delivers the original request with the notification and deadline, so the server can keep receiving other calls. Native sleep and native message receive, with or without a timeout, are waits too. Futex and readiness waits should join as further kinds when they move to EL0, not before.
    - A timer and a supervisor check are separate message kinds. Python still owns pending signals, masks and dispositions. When a check wakes nanosleep, EL0 forwards the remaining duration to Python for a decision. Normal expiry stays in the guest.
 5. **Move the core first:**
    - virtual memory policy (mmap, brk, mprotect, munmap), requesting backing pages from the runner;
@@ -89,3 +89,13 @@ In order:
    These carry most of the call volume and are central to Linux. File and network backends stay on the host longest, because they need host access anyway. The EL0 core will eventually reach them through an interface narrower than whole system calls.
 
 While both halves run, state they share is the main risk. Signals touch threads, futex, sleeps, and process exit. A unit of migration should be a module that owns its state outright, with explicit interfaces wherever calls cross between modules.
+
+### Views over state owned elsewhere
+
+`/proc` reports state that several modules own. Where it reads another module's state, it should ask that module rather than read its internals. Once a module moves to EL0, Python's `/proc` code can query the EL0 server. When `/proc` itself moves to EL0, those queries become local calls. `/proc` reads come from tools and monitoring, such as `ps`, kubelet and container runtimes, and are rare next to futex or nanosleep. An extra hop per read is acceptable. A loop that would cost one hop per thread should use a batched query instead.
+
+- A query needs a path from Python into the EL0 server's mailbox. Today calls only flow from EL0 to Python.
+- **The server never blocks on Python.** It must not wait for a forwarded call while Python waits for its answer. Replies stay asynchronous, so a query can't deadlock against a forwarded call.
+- A view assembled from several owners is not an atomic snapshot. Linux `/proc` isn't either.
+
+This is the direction, not current work. For now, Python reads a wait snapshot that the kernel publishes on each thread's bookkeeping page. A thread that waits in EL0 before its first request to Python shows as running. The query path replaces this snapshot when that gap, or the coupling to the page layout, starts to matter.

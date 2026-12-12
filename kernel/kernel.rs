@@ -209,7 +209,6 @@ struct Process {
     wait: Option<waits::Wait>,
     inbox_head: usize,
     inbox_len: usize,
-    receiving: bool,
     personality: u8, // Index into calls::PERSONALITIES; children inherit it.
     request: usize,
     root: usize,     // Translation tables, or zero once the process has exited.
@@ -352,7 +351,7 @@ impl Scheduler {
         if supervised { [frame.regs[0], frame.regs[1]] = [image.name, image.name_len]; }
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         unsafe {
-            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, receiving: false, root, link: 0, group: id, reserved: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
+            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
         }
         Some(base)
     }
@@ -401,8 +400,7 @@ impl Scheduler {
         let ms = frame.regs[0];
         frame.regs[0] = 0;
         if ms == 0 { return }
-        let ticks = (ms as u128 * frequency() as u128).div_ceil(1000);
-        let Some(deadline) = usize::try_from(ticks).ok().and_then(|t| now().checked_add(t)) else {
+        let Some(deadline) = deadline_after(ms) else {
             frame.regs[0] = LAUNCH_ERROR;
             return;
         };
@@ -524,7 +522,6 @@ impl Scheduler {
             child.exit_status = None;
             child.inbox_head = 0;
             child.inbox_len = 0;
-            child.receiving = false;
             child.request = 0;
             child.check = false;
             child.link = self.processes;
@@ -565,7 +562,6 @@ impl Scheduler {
             child.exit_status = None;
             child.inbox_head = 0;
             child.inbox_len = 0;
-            child.receiving = false;
             child.request = 0;
             child.check = false;
             child.zombie = false;
@@ -677,6 +673,12 @@ fn frequency() -> usize {
     let hz;
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nostack)); }
     hz
+}
+
+// The virtual counter deadline ms milliseconds from now, rounded up.
+fn deadline_after(ms: usize) -> Option<usize> {
+    let ticks = (ms as u128 * frequency() as u128).div_ceil(1000);
+    usize::try_from(ticks).ok().and_then(|t| now().checked_add(t))
 }
 
 fn arm_timer(deadline: usize) {

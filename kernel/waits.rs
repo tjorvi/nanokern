@@ -3,7 +3,7 @@
 use super::*;
 #[path = "../supervisor/events.rs"]
 pub mod events;
-use events::{CHECK, TIMER};
+use events::{CHECK, MESSAGE, TIMER};
 
 type Wake = fn(&mut Scheduler, usize, usize, usize);
 
@@ -19,8 +19,9 @@ impl Scheduler {
     pub fn wait_for(&mut self, base: usize, mask: usize, deadline: usize, wake: Wake) {
         let p = unsafe { &mut *process(base) };
         assert!(p.wait.is_none());
-        if mask & CHECK != 0 && p.check {
-            return wake(self, base, CHECK, deadline);
+        let ready = mask & (if p.check { CHECK } else { 0 } | if p.inbox_len != 0 { MESSAGE } else { 0 });
+        if ready != 0 {
+            return wake(self, base, ready & ready.wrapping_neg(), deadline);
         }
         p.wait = Some(Wait { mask, deadline, wake });
         // Publish the owner and call together, so readers can reject a

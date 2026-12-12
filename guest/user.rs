@@ -144,6 +144,18 @@ pub fn receive(buf: &mut [u8; MESSAGE_LIMIT]) -> (usize, &[u8]) {
     (sender, &buf[..length])
 }
 
+/// Like receive, but give up after ms milliseconds. Zero only polls.
+#[allow(dead_code)]
+pub fn receive_timeout(buf: &mut [u8; MESSAGE_LIMIT], ms: usize) -> Option<(usize, &[u8])> {
+    let length: usize;
+    let sender: usize;
+    unsafe {
+        asm!("svc #15", inlateout("x0") buf.as_mut_ptr() => length,
+             inlateout("x1") ms => sender, clobber_abi("C"));
+    }
+    (length != usize::MAX - 1).then(|| (sender, &buf[..length]))
+}
+
 pub fn pid() -> usize {
     let id;
     unsafe { asm!("svc #14", lateout("x0") id, clobber_abi("C")); }

@@ -37,9 +37,12 @@ extern "C" fn user_main() -> usize {
         for i in 0..12 {
             if receive(&mut buf) != (HOST, &[i][..]) { return 5 }
         }
-        // Host waits for this before releasing the peer.
+        // Nothing more arrives until the host hears that the inbox drained.
+        if receive_timeout(&mut buf, 0).is_some() || receive_timeout(&mut buf, 20).is_some() { return 8 }
+        // Host waits for this before releasing the peer, whose message
+        // arrives long before this timeout.
         send(HOST, b"drained").unwrap();
-        if receive(&mut buf) != (child, &b"done"[..]) { return 6 }
+        if receive_timeout(&mut buf, 10_000) != Some((child, &b"done"[..])) { return 6 }
         if wait_child(child) != 42 || send(child, &[]).is_ok() { return 7 }
         return user_log(b"router checks passed\n");
     }

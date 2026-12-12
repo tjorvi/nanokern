@@ -66,8 +66,9 @@ impl Handler for Native {
                 }
             }
             12 => frame.regs[0] = scheduler.send_message(frame),
-            13 => scheduler.receive_message(frame),
+            13 => scheduler.receive_message(frame, None),
             14 => frame.regs[0] = unsafe { (*process(base)).id },
+            15 => scheduler.receive_message(frame, Some(frame.regs[1])),
             // Faults and unknown calls end the process.
             _ => scheduler.finish(frame, FAULT),
         }

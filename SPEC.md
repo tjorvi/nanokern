@@ -55,6 +55,7 @@ A synchronous launch blocks the caller until its child exits or faults. The kern
 | `svc #12` | x0 = destination PID, x1 = bytes, x2 = length | Send one message. Returns 0 on acceptance, 1 for backpressure, or usize::MAX for invalid input, a dead/unknown PID, or an unavailable host. |
 | `svc #13` | x0 = writable 256-byte buffer | Receive the oldest message, waiting if necessary. Returns its length in x0 and sender PID in x1. An invalid buffer returns usize::MAX without consuming a message. |
 | `svc #14` | none | Returns the caller's PID. |
+| `svc #15` | x0 = writable 256-byte buffer, x1 = timeout in milliseconds | Like `svc #13`, but returns usize::MAX − 1 once the timeout passes with no message. A zero timeout only polls. A timeout beyond the counter's range waits indefinitely. |
 
 An unsupported syscall also terminates the calling process as a fault. An unhandled initial-process fault ends the VM with status 1. Names are matched byte for byte.
 
@@ -66,7 +67,7 @@ A nonempty read blocks on an empty pipe while the writer is open. Once the write
 
 ## Messages
 
-PID 0 is the host and PID 1 is the boot process. Any live process can send to any live PID, including itself. The kernel stamps the sender. Each process has eight FIFO slots in its private bookkeeping page. One slot holds one message of 0–256 bytes. Sends never wait. Receiving from an empty inbox blocks until delivery makes the caller runnable. Messages sent to a sleeper, pipe waiter, or child waiter remain queued until it calls receive. Exit discards unread messages.
+PID 0 is the host and PID 1 is the boot process. Any live process can send to any live PID, including itself. The kernel stamps the sender. Each process has eight FIFO slots in its private bookkeeping page. One slot holds one message of 0–256 bytes. Sends never wait. Receiving from an empty inbox blocks on a scheduler wait for a message, and with a timeout also for the timer, whichever comes first. Messages sent to a sleeper, pipe waiter, or child waiter remain queued until it calls receive. Exit discards unread messages.
 
 For host messaging, the program launching the runner supplies a connected Unix datagram socket via the inherited file descriptor named by `NANO_MESSAGE_FD`. In either direction a datagram is an eight-byte little-endian guest PID followed by the payload. Outbound the PID identifies the sender, inbound it identifies the destination. Host-originated messages always have sender 0 at EL0. Successful host-bound sends mean the socket accepted the datagram. Without a configured socket, guest-to-host sends return an error.
 
@@ -99,7 +100,7 @@ The private server ABI is defined in `supervisor/ipc.rs` and `supervisor/abi.rs`
 | SVC #5, query | x0 = token | Return one if the request is still live, zero otherwise. |
 | SVC #6, wait and receive | x0 = token, x1 = notification mask, x2 = absolute virtual counter deadline | Register a one-shot wait and receive the next message. |
 
-The mask selects TIMER (1), CHECK (2), or both. TIMER uses the supplied deadline. CHECK matches a pending or subsequent supervisor request to check this thread. The first match detaches the wait and delivers the notification with the original token and arguments. A check remains pending for the caller’s return to user space. Reply, forward and cancellation remove the wait and any queued notification. These messages use caller bookkeeping space independently of the native datagram inbox.
+The mask selects any of TIMER (1), CHECK (2) and MESSAGE (4), defined in `supervisor/events.rs`. TIMER uses the supplied deadline. CHECK matches a pending or subsequent supervisor request to check this thread. MESSAGE matches a nonempty native inbox, which Linux threads do not normally have. The first match detaches the wait and delivers the notification with the original token and arguments. A check remains pending for the caller’s return to user space. Reply, forward and cancellation remove the wait and any queued notification. These messages use caller bookkeeping space independently of the native datagram inbox.
 
 
 A reply or forward consumes the token. A caller’s exit also invalidates it before its page can be reused. A receive with x0 zero reports that one or more delivered requests were cancelled. The server should recheck any retained tokens. A stale reply or forward has no effect on clients, and the combined operations still receive the next message.
