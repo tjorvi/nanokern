@@ -14,6 +14,7 @@ back to data.img on fsync, msync, unmap, and clean VM shutdown.
 """
 import atexit
 import fcntl
+import heapq
 import os
 import shutil
 import sqlite3
@@ -350,15 +351,20 @@ class DiskFile:
             first_page = offset // PAGE
             last_page = (end - 1) // PAGE
             extents = self.fs._ensure_extents(self.node)
+            # Check capacity under the allocation lock before changing any
+            # extents. Existing pages in a sparse range cost no extra space.
+            if self.fs.max_pages is not None:
+                available = self.fs.max_pages - self.fs._used_pages
+                count = last_page - first_page + 1
+                if count > available:
+                    present = sum(first_page <= index <= last_page for index in extents)
+                    if count - present > available:
+                        return -ENOSPC
             new_extents = []
             for pidx in range(first_page, last_page + 1):
                 if pidx not in extents:
                     dev_page = self.fs._alloc_page_locked()
-                    if dev_page is None:
-                        # Roll back any pages allocated in this call.
-                        for _, _, dp in new_extents:
-                            self.fs._free_page_mem_locked(dp)
-                        return -ENOSPC
+                    assert dev_page is not None  # Capacity checked above.
                     os.pwrite(self.fs._data_fd, bytes(PAGE), dev_page * PAGE)
                     extents[pidx] = dev_page
                     new_extents.append((self.node.ino, pidx, dev_page))
@@ -492,13 +498,8 @@ class DiskFS:
         self._closed = False
         self._nodes = {}          # ino -> DiskNode
         self._active_objects = {} # ino -> DiskObject
-        self._free_pages = []     # sorted min-heap / list of free dev_pages? kept sorted via set/list
-        self._free_set = set()
-        self._freed_since_commit = []
         self._alloc_since_commit = []
         self._next_ino = 2
-        self._next_page = 0
-        self._used_pages = 0
         self._sock_dir = None
         self._sock_paths = {}     # ino -> host socket path
         self._fifo_paths = {}     # ino -> host fifo path
@@ -608,8 +609,10 @@ class DiskFS:
             raise ValueError(f"unsupported disk volume format: {meta}")
         self._next_ino = meta.get("next_ino", 2)
         self._next_page = meta.get("next_page", 0)
-        self._free_set = {row[0] for row in self._cur.execute("SELECT dev_page FROM free_pages").fetchall()}
-        self._used_pages = self._next_page - len(self._free_set)
+        # Reuse low page numbers first without scanning the entire volume
+        # for every 16 KiB allocation. SQLite remains the durable free list.
+        self._free_pages = [row[0] for row in self._cur.execute("SELECT dev_page FROM free_pages")]
+        heapq.heapify(self._free_pages)
 
         if not self.read_only:
             self._recover_orphans()
@@ -633,29 +636,28 @@ class DiskFS:
         except Exception:
             self._rollback()
             raise
-        if freed:
-            self._free_set.update(freed)
-            self._used_pages = max(0, self._next_page - len(self._free_set))
-            _punch_pages(self._data_fd, freed)
+        self._reclaim_pages_locked(freed)
+
+    @property
+    def _used_pages(self):
+        return self._next_page - len(self._free_pages)
+
+    def _reclaim_pages_locked(self, pages):
+        """Return pages after the transaction removing their extents commits."""
+        for page in pages:
+            heapq.heappush(self._free_pages, page)
+        _punch_pages(self._data_fd, pages)
 
     def _alloc_page_locked(self):
         if self.max_pages is not None and self._used_pages >= self.max_pages:
             return None
-        if self._free_set:
-            dev_page = min(self._free_set)
-            self._free_set.remove(dev_page)
+        if self._free_pages:
+            dev_page = heapq.heappop(self._free_pages)
             self._alloc_since_commit.append(dev_page)
         else:
             dev_page = self._next_page
             self._next_page += 1
-        self._used_pages += 1
         return dev_page
-
-    def _free_page_mem_locked(self, dev_page):
-        self._free_set.add(dev_page)
-        self._used_pages = max(0, self._used_pages - 1)
-        if dev_page in self._alloc_since_commit:
-            self._alloc_since_commit.remove(dev_page)
 
     def _persist_alloc_state_locked(self):
         if self._alloc_since_commit:
@@ -782,10 +784,7 @@ class DiskFS:
         except Exception:
             self._rollback()
             raise
-        if freed:
-            self._free_set.update(freed)
-            self._used_pages = max(0, self._next_page - len(self._free_set))
-            _punch_pages(self._data_fd, freed)
+        self._reclaim_pages_locked(freed)
         self._nodes.pop(node.ino, None)
         for d in (self._sock_paths, self._fifo_paths):
             p = d.pop(node.ino, None)
@@ -958,10 +957,7 @@ class DiskFS:
         except Exception:
             self._rollback()
             raise
-        if freed_dev_pages:
-            self._free_set.update(freed_dev_pages)
-            self._used_pages = max(0, self._next_page - len(self._free_set))
-            _punch_pages(self._data_fd, freed_dev_pages)
+        self._reclaim_pages_locked(freed_dev_pages)
         return 0
 
     def _apply_utimens_node_locked(self, node, pairs):

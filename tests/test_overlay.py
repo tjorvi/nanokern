@@ -401,6 +401,86 @@ def test_tmpfs():
         table.close()
 
 
+def test_diskfs_page_reuse():
+    # Count comparisons instead of timing a filesystem operation on CI.
+    class Page(int):
+        comparisons = 0
+
+        def __lt__(self, other):
+            Page.comparisons += 1
+            return int.__lt__(self, other)
+
+    page = linux_diskfs.PAGE
+    flags = linux_fs.O_RDWR | linux_fs.O_CREAT
+    with tempfile.TemporaryDirectory() as tmp:
+        fs = linux_diskfs.DiskFS(tmp, max_bytes=256 * page)
+        try:
+            h, _ = fs.open(["file"], flags, 0o600, False)
+            assert h.fallocate(0, 0, 256 * page) == 0
+            for index, number in h.node.extents.items():
+                h.node.extents[index] = Page(number)
+            assert h.truncate(0) == 0
+            Page.comparisons = 0
+            assert h.fallocate(0, 0, 16 * page) == 0
+            assert [h.node.extents[i] for i in range(16)] == list(range(16))
+            assert Page.comparisons < 16 * 32, Page.comparisons
+            h.close()
+        finally:
+            fs.close()
+
+        fs = linux_diskfs.DiskFS(tmp, max_bytes=256 * page)
+        try:
+            assert fs.statfs([]).f_bfree == 240
+            h, _ = fs.open(["other"], flags, 0o600, False)
+            assert h.write(b"x") == 1
+            assert h.node.extents[0] == 16
+            assert fs.unlink(["file"], False) == 0
+            assert fs.statfs([]).f_bfree == 255
+            assert h.write(b"y", offset=page) == 1
+            assert h.node.extents[1] == 0
+            # Leave an open, unlinked inode for orphan recovery on mount.
+            assert fs.unlink(["other"], False) == 0
+        finally:
+            fs.close()
+        h.close()
+
+        fs = linux_diskfs.DiskFS(tmp, max_bytes=256 * page)
+        try:
+            assert fs.statfs([]).f_bfree == 256
+            h, _ = fs.open(["sparse"], flags, 0o600, False)
+            assert h.write(b"x", offset=255 * page) == 1
+            assert h.node.extents[255] == 0
+            assert h.fallocate(0, 0, 256 * page) == 0
+            assert set(h.node.extents.values()) == set(range(256))
+            assert h.read(1, offset=255 * page) == b"x"
+            h.close()
+        finally:
+            fs.close()
+
+
+def test_diskfs_allocation_failure():
+    page = linux_diskfs.PAGE
+    flags = linux_fs.O_RDWR | linux_fs.O_CREAT
+    with tempfile.TemporaryDirectory() as tmp:
+        fs = linux_diskfs.DiskFS(tmp, max_bytes=2 * page)
+        try:
+            h, _ = fs.open(["file"], flags, 0o600, False)
+            assert h.write(b"x") == 1
+            assert h.truncate(0) == 0
+            # Only one recycled page and one fresh page are available.
+            assert h.fallocate(0, 0, 3 * page) == -linux_diskfs.ENOSPC
+            assert fs.statfs([]).f_bfree == 2
+            other, _ = fs.open(["other"], flags, 0o600, False)
+            assert other.write(b"other") == 5
+            assert h.write(b"first", offset=0) == 5
+            assert other.read(5, offset=0) == b"other"
+            assert fs.statfs([]).f_bfree == 0
+            h.close()
+            other.close()
+        finally:
+            fs.close()
+
+
 def test_diskfs():
     with tempfile.TemporaryDirectory() as tmp:
         vol_dir = os.path.join(tmp, "vol")
@@ -609,6 +689,8 @@ if __name__ == "__main__":
     test_stacked_overlays_submounts_and_image_overlay()
     test_classic_docker_layout_and_tar()
     test_tmpfs()
+    test_diskfs_page_reuse()
+    test_diskfs_allocation_failure()
     test_diskfs()
     test_passthrough_holes()
     test_namespace_containers()
