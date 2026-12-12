@@ -175,7 +175,9 @@ class GuestMemory:
     def prepare(self, root, va):
         # Called under copyout. A separate pipe lets even the request reader
         # wait for the vCPU without depending on itself to dispatch the ack.
-        Call.send(REPLY.pack(COPYOUT, root, va, 0))
+        # Send the page address: bit 0 of the VA asks for a demand-paged fill
+        # instead, which counts a present copy-on-write page as done.
+        Call.send(REPLY.pack(COPYOUT, root, va & ~(PAGE - 1), 0))
         return os.read(self.ack, 1) == b"\x01"
 
     def populate(self, root, va, flags):

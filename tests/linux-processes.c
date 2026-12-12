@@ -542,6 +542,26 @@ int main(int argc, char **argv) {
     CHECK(shared == 1 && !strcmp(heap, "heap"));
     CHECK(status_of(pid) == 0);
 
+    // read copies into a page still shared copy-on-write with a live child,
+    // at an odd address, without the process ever storing to it itself.
+    unsigned char *odd = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(odd != MAP_FAILED);
+    odd[0] = 7;
+    int gate[2];
+    CHECK(pipe(gate) == 0);
+    pid = fork();
+    if (pid == 0) {
+        char byte;
+        _exit(read(gate[0], &byte, 1) == 1 && odd[0] == 7 && odd[1] == 0 ? 0 : 1);
+    }
+    CHECK(write(fds[1], "abc", 3) == 3);
+    CHECK(read(fds[0], odd + 1, 3) == 3 && !memcmp(odd, "\7abc", 4));
+    CHECK(write(gate[1], "x", 1) == 1);
+    CHECK(status_of(pid) == 0);
+    close(gate[0]);
+    close(gate[1]);
+    munmap(odd, 16384);
+
     // A fault ends the child as if by SIGSEGV.
     pid = fork();
     if (pid == 0) *(volatile int *)8 = 1;
