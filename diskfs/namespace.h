@@ -133,6 +133,34 @@ int attributes(I64 ino, int field, I64 a, I64 b, I64 now) {
     }
 }
 
+// All tmpfs instances share a page allocator and one in-memory connection.
+// Runtime roots are independent trees. No changes to the persistent format.
+I64 tmp_root(int mode, I64 uid, I64 gid, I64 now) {
+    if (!update("INSERT INTO inodes(ino,mode,uid,gid,nlink,atime_ns,mtime_ns,ctime_ns,birthtime_ns,volume)"
+                " SELECT value,?1,?2,?3,2,?4,?4,?4,?4,value FROM meta WHERE key='next_ino'",
+                mode,uid,gid,now) || !sqlite3_changes(db)) return -1;
+    I64 root = sqlite3_last_insert_rowid(db);
+    return exec_sql("UPDATE meta SET value=value+1 WHERE key='next_ino'") ? root : -1;
+}
+
+int drop_tmp(I64 root) {
+    return root > 1
+        && update("INSERT INTO free_pages SELECT dev_page FROM extents WHERE ino IN"
+                  " (SELECT ino FROM inodes WHERE volume=?1)",root,0,0,0)
+        && update("DELETE FROM extents WHERE ino IN (SELECT ino FROM inodes WHERE volume=?1)",root,0,0,0)
+        && update("DELETE FROM dirents WHERE parent IN (SELECT ino FROM inodes WHERE volume=?1)",root,0,0,0)
+        && update("DELETE FROM inodes WHERE volume=?1",root,0,0,0);
+}
+
+I64 tmp_used(I64 root) {
+    sqlite3_stmt *s = NULL;
+    const char *sql = "SELECT count(*) FROM inodes JOIN extents USING(ino) WHERE volume=?";
+    if (sqlite3_prepare_v2(db,sql,-1,&s,NULL)) return -1;
+    I64 n = scalar(s,root,SQLITE_OK);
+    sqlite3_finalize(s);
+    return n;
+}
+
 I64 used_pages(void) {
     sqlite3_stmt *s = NULL;
     if (sqlite3_prepare_v2(db,"SELECT count(*) FROM extents",-1,&s,NULL)) return -5;

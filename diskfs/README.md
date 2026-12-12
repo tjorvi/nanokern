@@ -80,13 +80,19 @@ read-only, and checks the resulting image with SQLite.
 
 Without `--disk-el0`, every Linux app runs with `files.nano` (`linux.rs`) as
 its VFS. `--guest-disk image:path[:ro|rw]` and `--guest-tmpfs path` mount
-volumes it serves without the host. It owns Linux descriptor numbers, path
+volumes it serves without Python. Runtime tmpfs mounts (`tmpfs.rs`) use
+separate roots and quotas in the same page pool. The mount table stacks
+directories in `overlay.rs`. The layer operations use the VFS backend
+interface, including `hostfs.rs` and `host/linux_backend.py` for host
+directories. The VFS owns Linux descriptor numbers, path
 resolution, working and root directories, the mount table and namespaces,
 locks and inotify; Python backs host mounts and /proc. See the Guest VFS
 section of SPEC.md for the grant layout and the forwarding protocol.
 `./tests/disk-worker` runs `tests/guest-io.c` against it: guest I/O, mixed
 descriptors, paths, mappings, exec, locks, poll, host symlinks into guest
-mounts, binds, private namespaces, chroot, pivot_root and inotify.
+mounts, binds, private namespaces, chroot, pivot_root and inotify. The
+runtime and overlay tests check the Python trace for unexpected file
+requests. They exercise both directions of copy-up across filesystems.
 
 ## Native EL0 worker
 

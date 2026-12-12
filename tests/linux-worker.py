@@ -40,23 +40,37 @@ with tempfile.TemporaryDirectory() as tmp:
     (bin_dir / "guest-io").chmod(0o755)
     (bin_dir / "todata").symlink_to("/data/linked")
     (bin_dir / "mnt").mkdir()
+    (bin_dir / "base").mkdir()
+    (bin_dir / "base/a").write_bytes(b"abc")
+    (bin_dir / "base/large").write_bytes(bytes(i%251+1 for i in range(262161)))
     host_dir = Path(tmp) / "hw"
     host_dir.mkdir()
     disk.DiskFS(image).close()
     os.truncate(image, 64 << 20)
     more = "paths passed\nmappings passed\nexec passed\nlocks passed\npoll and redirection passed"
     spaces = "host links passed\nbind mounts passed\nprivate namespace passed\nchroot passed\npivot_root passed"
-    for mode, expected in (("io", "guest io passed"), ("mixed", "mixed descriptors passed"), ("more", more),
-                           ("namespaces", spaces),
+    for mode, expected in (("io", "guest io passed"), ("runtime", "runtime tmpfs passed"),
+                           ("overlay", "guest overlay passed"), ("mixed", "mixed descriptors passed"),
+                           ("more", more),
+                           ("namespaces", spaces), ("host", "host backend passed"), ("layers", "mixed overlay passed"),
                            ("notify", "guest events passed\nwaiting for events passed\nhost events passed")):
         result = subprocess.run(
             ["build/nano", "--mount", f"{bin_dir}:/t:ro", "--mount", f"{host_dir}:/hw:rw", "--guest-disk", f"{image}:/data:rw",
              "--guest-tmpfs", "/ram", "build/kernel.bin", "/t/guest-io", "--", mode],
             env=dict(os.environ, NANO_TRACE="1"), capture_output=True, timeout=30, check=True)
         assert result.stdout == f"{expected}\n".encode(), result.stdout
-        if mode == "io":
-            calls = [line.split()[4].split("[")[0] for line in result.stderr.decode().splitlines()
-                     if line.startswith("linux pid=")]
-            host = [c for c in calls if c not in PROCESS | {"ioctl", "writev"}]
+        calls = [line.split(" backend=")[1] if " backend=" in line else line.split()[4].split("[")[0]
+                 for line in result.stderr.decode().splitlines()
+                 if line.startswith("linux pid=")]
+        host = {c for c in calls if c not in PROCESS | {"ioctl", "writev"}}
+        if mode in ("io", "runtime", "overlay"):
             assert calls and not host, host
+        if mode == "layers":
+            assert (bin_dir / "base/a").read_bytes() == b"abc"
+            assert {"fs.lookup", "fs.list", "fs.read", "fs.publish", "fs.create"} <= host <= {
+                "fs.lookup", "fs.info", "fs.list", "fs.open", "fs.read", "fs.close", "fs.mkdir", "fs.remove", "fs.resolve",
+                "fs.publish", "fs.create", "fs.write"}, host
+        if mode == "host":
+            assert {"fs.mkdir", "fs.open", "fs.write", "fs.read", "fs.stat", "fs.rename", "fs.remove", "fs.close"} <= set(calls), calls
+            assert all(c.startswith("fs.") for c in host), host
         print(expected)

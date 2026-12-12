@@ -1445,7 +1445,10 @@ def deliver(call, thread, result, sig, info, saved_mask):
     frame, fp = memory.frame(call.base), memory.fp(call.base)
     regs, sp, pc, pstate = frame[:31], frame[31], frame[32], frame[33]
     if result in (-ERESTARTSYS, -ERESTARTNOHAND):
-        if result == -ERESTARTSYS and flags & SA_RESTART:
+        # A VFS redirect continues a lookup with no side effects. A signal
+        # handler may reuse its staging slot, so resume from the original
+        # arguments even if the handler did not request SA_RESTART.
+        if result == -ERESTARTSYS and (flags & SA_RESTART or getattr(call, "redirected", 0)):
             result, pc = linux_files.signed(call.args[0]), pc - 4
         else:
             result = -EINTR
@@ -3366,6 +3369,8 @@ def dispatch(call):
         blocked, sec_result = seccomp_check(call)
         if blocked:
             return sec_result
+    if getattr(call, "backend_query", False):
+        return linux_files.descriptor_client.backend_query(call)
     if number == 172:
         with records_lock:
             return thread_for(call).group.ns.pid.to_local(call.tgid)
@@ -3542,7 +3547,10 @@ def dispatch(call):
                 s = thread.signals
                 s.saved_mask, s.mask = s.mask, struct.unpack("<Q", data)[0] & ~UNBLOCKABLE
         reload = linux_shared.before(call, thread.group.files)
-        result = module.handle(call, thread.files, ns=thread.ns)
+        if getattr(call, "filesystem_request", False):
+            result = linux_files.descriptor_client.filesystem_request(call, thread)
+        else:
+            result = module.handle(call, thread.files, ns=thread.ns)
         if reload:
             linux_shared.after(reload)
         flags_at = SEND_FLAGS.get(number)
@@ -3789,10 +3797,11 @@ class Call:
         trace_env = os.environ.get("NANO_TRACE")
         if trace and ((not linux_tty.console and trace_env != "0") or (trace_env and trace_env != "0")):
             name = NAMES.get(self.number, "unknown")
+            backend = f" backend={self.backend_op}" if hasattr(self, "backend_op") else ""
             values = ",".join(map(str, self.args))
             shown = hex(result) if self.number in (216, 222) and result > 0 else result
             os.write(2, f"linux pid={self.tgid} tid={self.tid} req={self.request} "
-                        f"{name}[{self.number}]({values}) -> {shown}\n".encode())
+                        f"{name}[{self.number}]({values}) -> {shown}{backend}\n".encode())
         # Memory pages belong to the thread group, so the reply names it.
         packet = REPLY.pack(self.request, result, self.tgid, len(ops))
         for op in ops:

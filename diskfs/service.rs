@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn move_entry(from: i64, to: i64, ino: i64, dir: i32, names: *const u8,
                   old_len: i32, new_len: i32, now: i64) -> i32;
     fn used_pages() -> i64;
+    fn tmp_used(root:i64) -> i64;
 }
 
 // Wire operation numbers shared with host/linux_worker.py.
@@ -45,6 +46,7 @@ struct File { ino: i64, pos: i64 }
 
 struct Volume {
     files: [File; 1024],
+    quota: Option<(i64, i64)>, // TmpFS root and limit in pages
     writable: bool,
 }
 
@@ -131,8 +133,10 @@ impl Volume {
                 transaction(|| self.remove(id, name, ino, b != 0, now))
             }
             INFO => Ok(unsafe { inode_info(id, buf.as_mut_ptr().cast()) } as i64),
-            LIST if (0..=255).contains(&a) =>
-                Ok(unsafe { directory(id, buf.as_mut_ptr(), buf.len() as i32, a as i32) } as i64),
+            LIST if (0..=255).contains(&a) => {
+                let capacity=if b>0 {buf.len().min(b as usize)} else {buf.len()};
+                Ok(unsafe { directory(id, buf.as_mut_ptr(), capacity as i32, a as i32) } as i64)
+            }
             OPEN => {
                 let slot = self.files.iter().position(|f| f.ino == 0).ok_or(-24)?;
                 if id == 0 || unsafe { file_size(id) } < 0 { return Err(-2) }
@@ -147,6 +151,7 @@ impl Volume {
                 Ok(0)
             }
             READ | WRITE => {
+                let quota = self.quota;
                 let f = self.file(id)?;
                 let pos = match a {
                     -2 if op == WRITE => unsafe { file_size(f.ino) },
@@ -161,12 +166,16 @@ impl Volume {
                     if !writable { return Err(-30) }
                     if pos.checked_add(b).is_none() { return Err(-27) }
                     if b == 0 { return Ok(0) }
-                    let limit = unsafe { RAM_LIMIT };
-                    if limit != 0 {
+                    if let Some((root,limit)) = quota {
                         let holes = (pos / PAGE as i64..=(pos+b-1) / PAGE as i64)
                             .filter(|&index| unsafe { dev_page(f.ino, index) } == -1).count();
-                        if holes > 0 && unsafe { used_pages() } + holes as i64 > (limit / PAGE) as i64 {
-                            return Err(-28)
+                        if holes > 0 {
+                            let local = unsafe { tmp_used(root) };
+                            let total = unsafe { used_pages() };
+                            if local < 0 || total < 0 { return Err(EIO) }
+                            if local + holes as i64 > limit || total + holes as i64 > RAM_PAGES {
+                                return Err(-28)
+                            }
                         }
                     }
                     check(unsafe { begin_write() })?;
@@ -221,7 +230,7 @@ pub mod linux;
 
 #[cfg(not(fileserver))]
 pub fn serve(mounted: bool, writable: bool) -> usize {
-    let mut volume = Volume { files: [File::default(); 1024], writable };
+    let mut volume = Volume { files: [File::default(); 1024], writable, quota:None };
     let ready = mounted && (!writable || transaction(|| {
         check(unsafe { collect_orphans(0) })?;
         Ok(0)

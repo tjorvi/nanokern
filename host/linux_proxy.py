@@ -18,6 +18,7 @@ import stat
 import struct
 import threading
 
+import linux_backend
 import linux_files
 import linux_fs
 import linux_image
@@ -29,6 +30,7 @@ TAG = 0x5646
 NOTIFY_SECOND = 12
 NOTE_FD, NOTE_CWD, NOTE_RELEASE, NOTE_INIT, NOTE_NS, NOTE_MOUNT, NOTE_ROOT = 4, 5, 6, 7, 8, 9, 10
 NOTE_EVENTS = 11
+FD_FILE = 1 << 13
 FD_DIR = 1 << 14
 # Shared with diskfs/linux.rs.
 GROUP_INFO, NS_INFO, MOUNT_TABLE, INIT = 0x1000_0000, 0x1001_0000, 0x1002_0000, 0x1030_0000
@@ -43,9 +45,10 @@ CANON, MOUNT, CHROOT, GUEST_TARGET, NOTIFY = 256, 512, 1024, 2048, 4096
 # and whether Python waits on it; host messages name instances by serial.
 NOTIFY_INFO, EVENT_RING, EVENT_RECS = 0x1031_0000, 0x1031_1000, 256
 WAKE, GONE = 0x4E57, 0x4E43
+FS_REQUEST = 8192
 REDIRECT0 = 1 << 16
 MOUNT_RO, BACKEND_RO = 1, 2
-KIND_DISK, KIND_TMP, KIND_HOST, KIND_PROC = 0, 1, 2, 3
+KIND_DISK, KIND_TMP, KIND_HOST, KIND_PROC, KIND_OVERLAY, KIND_DIRECTORY = range(6)
 HEAD = struct.Struct("<32q")
 HEAD_SIZE = 256
 RUN = struct.Struct("<QQ")
@@ -166,8 +169,12 @@ def prepare(call):
     base = SLOT_BASE + slot * SLOT_SIZE
     head = HEAD.unpack_from(linux_shared.window, base - linux_shared.HOST_BASE)
     call.slot, call.stage, call.head = slot, head[0], head
+    if head[0] == QUERY:
+        call.backend_query = True
+    if head[0] & FS_REQUEST:
+        call.filesystem_request = True
     call.stale = head[15] & 0xFFFFFFFF != c >> 12 & 0xFFFFFFFF
-    call.reserved_fds = [n - 1 for n in head[2:6] if n]
+    call.reserved_fds = [] if call.stale or head[0] == QUERY else [n - 1 for n in head[2:6] if n]
     if call.stale:
         return
     staged = {}
@@ -222,6 +229,7 @@ def intercept(call, thread):
         thread.files.close(target)
         return target
     if stage & CANON:
+        call.backend_op = "fs.resolve"
         call.intercepted = True
         return canonicalize(call, thread)
     return None
@@ -330,6 +338,8 @@ def claim(lowest, cloexec, description):
         if fd >= lowest and fd not in call.installed_fds:
             backend = 2 if description.virtual is not None else 1
             kind = backend | (int(bool(cloexec)) << 15)
+            if getattr(description, "backend_file", False):
+                kind |= FD_FILE
             if description.directory and hasattr(call, "slot") and description.path:
                 # The VFS keeps the directory's canonical path for *at calls.
                 put_string(slot_at(call.slot) + 3 * PATH, os.fsencode(description.path))
@@ -402,11 +412,11 @@ def register(fs):
 class GuestStub(linux_fs.FS):
     """A guest mount seen from Python. The VFS serves it, so a walk that
     reaches below its root redirects there."""
-    NAMES = {KIND_DISK: ("ext4", "/dev/vda"), KIND_TMP: ("tmpfs", "tmpfs")}
+    NAMES = {KIND_DISK: ("ext4", "/dev/vda"), KIND_TMP: ("tmpfs", "tmpfs"), KIND_OVERLAY: ("overlay", "overlay")}
 
     def __init__(self, kind, ino, read_only, mountpoint):
         self.kind, self.ino, self.read_only, self.mountpoint = kind, ino, read_only, list(mountpoint)
-        self.mount_type = self.NAMES[kind]
+        self.mount_type = self.NAMES[kind & 255]  # upper bits identify a TmpFS instance
 
     def away(self, parts):
         raise Redirect(self.mountpoint, parts)
@@ -420,7 +430,7 @@ class GuestStub(linux_fs.FS):
         return linux_image.ImageStat(ino=self.ino, mode=stat.S_IFDIR | 0o755, nlink=2, size=0, mtime_ns=0)
 
     def statfs(self, parts):
-        magic = linux_tmpfs.TMPFS_MAGIC if self.kind == KIND_TMP else 0xEF53
+        magic = {KIND_TMP: linux_tmpfs.TMPFS_MAGIC, KIND_OVERLAY: 0x794C7630}.get(self.kind & 255, 0xEF53)
         return type("GuestStatVFS", (), {"f_type": magic, "f_frsize": 4096, "f_bsize": 4096, "f_blocks": 0,
                                           "f_bfree": 0, "f_bavail": 0, "f_files": 0, "f_ffree": 0,
                                           "f_namemax": 255})()
@@ -511,7 +521,7 @@ def view(ns):
         if kind == KIND_PROC:
             table.proc_mounts.add(mp)
             continue
-        if kind == KIND_HOST:
+        if kind in (KIND_HOST, KIND_DIRECTORY):
             fs = backends.get(backend)
             if fs is None:
                 continue
@@ -537,7 +547,8 @@ def record_for(mp, fs):
         return fs.kind, flags | (MOUNT_RO if fs.read_only else 0), fs.ino, mp
     if fs.read_only:
         flags |= MOUNT_RO | BACKEND_RO
-    return KIND_HOST, flags, register(fs), mp
+    kind = KIND_DIRECTORY if isinstance(fs, (linux_fs.HostFS, linux_fs.ImageFS)) else KIND_HOST
+    return kind, flags, register(fs), mp
 
 
 def pack_records(records):
@@ -670,3 +681,174 @@ def post_event(serial, k, wd, mask, cookie=0, name=b""):
             linux_shared.window[at + 24:at + 24 + len(name)] = name
             struct.pack_into("<Q", linux_shared.window, window_at(NOTIFY_INFO), head + 1)
         events_posted = True
+
+
+def filesystem_request(call, thread):
+    """Transport for EL0 filesystem requests. Descriptor operations share the
+    same open objects as mmap, readiness, and descriptor passing."""
+    h = call.head
+    op = linux_backend.OPERATIONS[h[6]]
+    call.backend_op = "fs." + op
+    key, a, b, _ = h[7:11]
+    calls = linux_files.Calls(call, thread.files, ns=thread.ns)
+    if op in ("fchmod", "fchown"):
+        with linux_files.described(thread.files, key) as desc:
+            if desc and desc.mount_readonly:
+                return -30
+    if op in ("read", "write"):
+        at = slot_at(call.slot) + HEAD_SIZE
+        if b < 0:
+            pieces = calls.iovecs(h[10], -b)
+            if isinstance(pieces, int):
+                return pieces
+        else:
+            pieces = [RUN.unpack_from(linux_shared.window, at + i*16) for i in range(b)]
+        transfer = calls.input if op == "read" else calls.output
+        return transfer(key, pieces, None if a == -1 else a)
+    if op == "close":
+        return calls.close(key)
+    if op == "fstat":
+        if b:
+            info = calls.stat_fd(key)
+            return info if isinstance(info, int) else calls.put_statx(info, a)
+        return calls.fstat(key, a)
+    if op == "fstatfs":
+        return calls.fstatfs(key, a)
+    if op == "fchmod":
+        return calls.fchmod(key, a)
+    if op == "fchown":
+        return calls.fchown(key, a, b)
+    if op == "resize":
+        return calls.ftruncate(key, a)
+    if op == "sync":
+        return calls.fsync(key)
+    if op == "seek":
+        return calls.lseek(key, a, b)
+    if op == "list":
+        return calls.getdents64(key, a, b)
+    fs = backends.get(key)
+    if fs is None:
+        return -2
+    base = SLOT_BASE + call.slot * SLOT_SIZE
+    raw = cstring(base + PATH)
+    mount = split(raw[:h[11]])
+    parts = split(raw[h[11]:])
+    if h[18]:
+        parts = list(node_tables[key].paths[h[18]])
+        if h[19]:
+            parts.append(split(raw)[-1])
+    slash = bool(h[12] & 2)
+    other = None
+    if op in ("link", "rename"):
+        other = split(cstring(base + 2*PATH)[h[11]:])
+    elif op == "symlink":
+        other = os.fsdecode(cstring(base + 2*PATH))
+    elif op == "times":
+        other = [h[20:22], h[22:24]]
+    paths = [(parts, h[13], bool(h[12] & 1) or slash)]
+    if op in ("link", "rename"):
+        paths.append((other, h[16], False))
+    for rel, addr, follow in paths:
+        try:
+            found = linux_backend.lookup(fs, rel, follow)
+        except linux_backend.Link as link:
+            if h[18]:
+                return -40
+            prefix = list(thread.files.chroot) if link.target.startswith("/") else mount + rel[:link.index]
+            tail = split(link.target) + rel[link.index+1:]
+            if len(joined(prefix)) + len(joined(tail)) + 3 >= PATH:
+                return -36
+            write_redirect(call, addr, prefix, tail, slash=slash)
+            return -linux_files.ERESTARTSYS
+        if isinstance(found, int):
+            return found
+        if rel is parts:
+            info = found
+    if h[17]:
+        return h[17]
+    result = linux_backend.operate(fs, op, parts, info, a, b, other, slash)
+    if isinstance(result, int) and result < 0:
+        return result
+    path = os.fsdecode(raw)
+    notify = linux_files.inotify_notify
+
+    def event(name, mask, directory=False, cookie=0):
+        if notify:
+            notify(name, mask, is_dir=directory, cookie=cookie, mnt_ns=thread.ns.mnt)
+
+    if op == "directory":
+        if call.stage & CHDIR:
+            call.new_cwd = path
+        else:
+            call.new_root = path
+        return 0
+    if op == "statfs":
+        return calls.put_volume(a, result, bool(h[14] & (MOUNT_RO | BACKEND_RO)))
+    if op == "stat":
+        if b:
+            return calls.put_statx(result, a)
+        return 0 if linux_files.memory.write(call.root, a, linux_files.pack_stat(result)) else -14
+    if op == "readlink":
+        data = os.fsencode(result)[:b]
+        return len(data) if linux_files.memory.write(call.root, a, data) else -14
+    if op == "open":
+        handle, directory = result
+        status = a & linux_files.STATUS_FLAGS
+        if info is None and a & linux_files.O_CREAT:
+            calls._stamp_owner(mount + parts, handle if isinstance(handle, int) else None)
+            event(path, 0x100, directory)
+        if directory:
+            handle = linux_fs.DirHandle(calls.fs, mount + parts, backed_fs=fs, backed_rel=parts)
+        fd = handle if isinstance(handle, int) else -1
+        desc = linux_files.Description(fd, status, path, directory, image_file=None if fd >= 0 else handle)
+        desc.backend_file = True
+        desc.mount_readonly = bool(h[14] & (MOUNT_RO | BACKEND_RO))
+        desc.mount_gen = calls.fs.generation
+        return thread.files.install(desc, bool(a & linux_files.O_CLOEXEC))
+    if op in ("mkdir", "symlink", "mknod"):
+        calls._stamp_owner(mount + parts)
+        event(path, 0x100, op == "mkdir")
+    elif op == "remove":
+        event(path, 0x600, bool(a))
+    elif op == "rename":
+        cookie = linux_files.inotify_cookie() if linux_files.inotify_cookie else 0
+        event(path, 0x840, cookie=cookie)
+        event(os.fsdecode(joined(mount + other)), 0x80, cookie=cookie)
+    elif op == "link":
+        event(os.fsdecode(joined(mount + other)), 0x100)
+    return result
+
+
+node_tables = {}
+QUERY = 1 << 18
+QUERY_RECORD = struct.Struct("<6q")
+
+
+def backend_query(call):
+    at = slot_at(call.slot)
+    used = call.head[18]
+    row = at + HEAD_SIZE + used
+    backend, op, key, size, _, _ = QUERY_RECORD.unpack_from(linux_shared.window, row)
+    call.backend_op = "fs." + {1: "lookup", 2: "create", 4: "info", 5: "list", 8: "read", 9: "publish"}[op]
+    start = row + QUERY_RECORD.size
+    name = bytes(linux_shared.window[start:start+size])
+    table = node_tables.get(backend)
+    if table is None:
+        table = node_tables.setdefault(backend, linux_backend.Nodes(backends[backend]))
+    page, length = call.head[27:29]
+    bulk = memoryview(linux_shared.window)[window_at(page):window_at(page)+length]
+    try:
+        result, data = table.query(op, key, name, bulk)
+    except linux_backend.Link:
+        result, data = -40, b""
+    except OSError as error:
+        result, data = -linux_fs.linux_errno(error), b""
+    end = start + size + len(data)
+    if end > at + SLOT_SIZE:
+        return -12
+    QUERY_RECORD.pack_into(linux_shared.window, row, backend, op, key, size, result, len(data))
+    linux_shared.window[start+size:end] = data
+    struct.pack_into("<q", linux_shared.window, at + 18*8, end-at-HEAD_SIZE)
+    call.redirected = 1
+    call.intercepted = True
+    return -linux_files.ERESTARTSYS

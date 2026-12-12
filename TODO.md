@@ -36,7 +36,8 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 - **Guest descriptors stay in the VFS.** Passing one over a Unix socket (`SCM_RIGHTS`) and `execveat` on one are not supported.
 - **Interpreters behind host links.** Exec of a program whose ELF interpreter lies on a guest mount, reached through a host symlink, returns `-ENOENT`.
 - **inotify limits.** 32 instances, 512 watches on guest files, and 8 KiB of queued events per instance; a full queue reports `IN_Q_OVERFLOW`. `readlink` of `/proc/self/fd` does not name an EL0 instance.
-- **Runtime tmpfs mounts** (`mount -t tmpfs`) use Python's tmpfs, not the EL0 one.
+- **Overlay limits.** EL0 supports 64 views with up to eight lowers each. Nested overlays, rename and hard links through a view, and copying up special files are missing. Whiteouts use private work-directory markers. Mixed operations have a 16 KiB per-call record budget and a host copy must fit in contiguous VFS cache pages. Host layer handles are path based. Reclaim handles and obsolete whiteouts, and test concurrent changes to the layers.
+- **Finish the filesystem interface.** HostFS and images use backend operations for ordinary I/O. Some paths still use Linux forwarding, including synthetic paths, descriptor control and locking, mappings, and exec. Startup `--overlay` and `--overlay-image`, legacy Python backends and stacks requiring them still use Python composition. Startup `--tmpfs` and `--disk` are the legacy Python mounts. Use `--guest-tmpfs` and `--guest-disk` for EL0 volumes. Runtime tmpfs mounts share 256 MiB of data pages and the worker's SQLite heap.
 - **Leaks.** Python never frees backends of unmounted filesystems or namespaces nobody uses any more.
 
 ## Networking

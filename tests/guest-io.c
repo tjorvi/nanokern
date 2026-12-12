@@ -1,8 +1,10 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <string.h>
 #include <errno.h>
@@ -446,10 +448,147 @@ static void notify(void) {
     puts("host events passed");
 }
 
+static void runtime_tmpfs(void) {
+    struct stat a, b;
+    struct statfs info;
+    check(!mkdir("/ram/a", 0755) && !mkdir("/ram/b", 0755));
+    check(!mount("none", "/ram/a", "tmpfs", 0, "size=16K,mode=0700"));
+    check(!mount("none", "/ram/b", "tmpfs", 0, "size=32K"));
+    check(!stat("/ram/a", &a) && !stat("/ram/b", &b));
+    check(a.st_dev != b.st_dev && (a.st_mode & 0777)==0700);
+    int f = open("/ram/a/file", O_CREAT|O_RDWR, 0600);
+    int g = open("/ram/b/file", O_CREAT|O_RDWR, 0600);
+    check(f>=0 && g>=0 && write(f,"a",1)==1 && write(g,"b",1)==1);
+    check(pwrite(f,"z",1,16384)==-1 && errno==ENOSPC);
+    check(!fstatfs(g,&info) && info.f_blocks==2 && info.f_bfree==1);
+    check(pread(g,copy,1,0)==1 && copy[0]=='b');
+    check(!mkdir("/ram/bind",0755));
+    check(!mount("/ram/a","/ram/bind",NULL,MS_BIND,NULL));
+    check(!mount(NULL,"/ram/bind",NULL,MS_BIND|MS_REMOUNT|MS_RDONLY,NULL));
+    check(open("/ram/bind/file",O_WRONLY)<0 && errno==EROFS);
+    check(!umount2("/ram/a",MNT_DETACH));
+    check(!mount("none","/ram/a","tmpfs",0,NULL));
+    check(access("/ram/a/file",F_OK)<0 && errno==ENOENT);
+    check(pread(f,copy,1,0)==1 && copy[0]=='a');
+    check(!close(f) && !close(g));
+    check(!stat("/ram/bind/file",&b) && b.st_dev==a.st_dev);
+    check(!umount("/ram/bind"));
+    check(!umount("/ram/a") && !umount("/ram/b"));
+    puts("runtime tmpfs passed");
+}
+
+static void mixed_overlay(void) {
+    check(!mkdir("/ram/u",0755) && !mkdir("/ram/w",0755) && !mkdir("/ram/m",0755));
+    check(!mount("overlay","/ram/m","overlay",0,"lowerdir=/t/base,upperdir=/ram/u,workdir=/ram/w"));
+    int d=open("/ram/m",O_RDONLY|O_DIRECTORY);
+    check(d>=0 && syscall(SYS_getdents64,d,copy,sizeof copy)>0 && !close(d));
+    int f=open("/ram/m/a",O_RDONLY);
+    check(f>=0 && read(f,copy,3)==3 && !memcmp(copy,"abc",3) && !close(f));
+    f=open("/ram/m/a",O_RDWR);
+    check(f>=0 && pwrite(f,"Z",1,1)==1 && !close(f));
+    f=open("/ram/u/a",O_RDONLY);
+    check(f>=0 && read(f,copy,3)==3 && !memcmp(copy,"aZc",3) && !close(f));
+    check(!unlink("/ram/m/a") && access("/ram/m/a",F_OK)<0 && errno==ENOENT);
+    f=open("/ram/m/large",O_RDWR);
+    check(f>=0 && read(f,copy,sizeof copy)==sizeof copy && !memcmp(copy,data,sizeof data));
+    check(!close(f) && !umount("/ram/m"));
+    check(!mount("none","/ram/u","tmpfs",0,"size=16K"));
+    check(!mkdir("/ram/u/top",0700) && !mkdir("/ram/u/work",0700));
+    check(!mount("overlay","/ram/m","overlay",0,"lowerdir=/t/base,upperdir=/ram/u/top,workdir=/ram/u/work"));
+    check(open("/ram/m/large",O_RDWR)<0 && errno==ENOSPC);
+    check(access("/ram/u/top/large",F_OK)<0 && errno==ENOENT);
+    f=open("/ram/m/large",O_RDONLY);
+    check(f>=0 && read(f,copy,3)==3 && !memcmp(copy,data,3) && !close(f));
+    check(!umount("/ram/m") && !umount("/ram/u"));
+    check(!mkdir("/hw/view",0755));
+    check(!mount("overlay","/hw/view","overlay",0,"lowerdir=/t/base"));
+    check(open("/hw/view/a",O_WRONLY)<0 && errno==EROFS);
+    check(!umount("/hw/view") && !rmdir("/hw/view"));
+    check(!mkdir("/hw/upper",0700) && !mkdir("/hw/work",0700));
+    check(!mkdir("/ram/base",0755));
+    f=open("/ram/base/local",O_CREAT|O_RDWR,0644);
+    check(f>=0 && write(f,data,sizeof data)==sizeof data && !close(f));
+    check(!mount("overlay","/ram/m","overlay",0,"lowerdir=/ram/base,upperdir=/hw/upper,workdir=/hw/work"));
+    f=open("/ram/m/local",O_RDWR);
+    check(f>=0 && pwrite(f,"U",1,0)==1 && !close(f));
+    f=open("/hw/upper/local",O_RDONLY);
+    check(f>=0 && read(f,copy,sizeof copy)==sizeof copy && copy[0]=='U');
+    check(!memcmp(copy+1,data+1,sizeof data-1) && !close(f));
+    check(!unlink("/ram/m/local") && access("/ram/m/local",F_OK)<0 && errno==ENOENT);
+    check(!access("/ram/base/local",F_OK) && !umount("/ram/m"));
+    puts("mixed overlay passed");
+}
+
+static void host_io(void) {
+    check(!mkdir("/hw/files",0755));
+    int f=open("/hw/files/test",O_RDWR|O_CREAT,0644);
+    check(f>=0 && write(f,"abc",3)==3);
+    check(pread(f,copy,3,0)==3 && !memcmp(copy,"abc",3));
+    check(!close(f));
+    struct stat st;
+    check(!stat("/hw/files/test",&st) && st.st_size==3);
+    check(!rename("/hw/files/test","/hw/files/renamed"));
+    check(!unlink("/hw/files/renamed") && !rmdir("/hw/files"));
+    puts("host backend passed");
+}
+
+static void overlay(void) {
+    check(!mkdir("/data/lower",0755) && !mkdir("/ram/upper",0755));
+    check(!mkdir("/ram/work",0755) && !mkdir("/ram/view",0755));
+    int f=open("/data/lower/foo",O_CREAT|O_RDWR,0644);
+    check(f>=0 && write(f,data,sizeof data)==sizeof data);
+    const char *opts="lowerdir=/data/lower,upperdir=/ram/upper,workdir=/ram/work";
+    check(!mount("overlay","/ram/view","overlay",0,opts));
+    int g=open("/ram/view/foo",O_RDWR);
+    check(g>=0 && pwrite(g,"X",1,0)==1 && !close(g));
+    g=open("/ram/upper/foo",O_RDONLY);
+    check(g>=0 && read(g,copy,sizeof copy)==sizeof data && copy[0]=='X');
+    check(!memcmp(copy+1,data+1,sizeof data-1) && !close(g));
+    check(pread(f,copy,1,0)==1 && copy[0]==data[0] && !close(f));
+    check(!mkdir("/data/lower/bar",0755));
+    int d=open("/ram/view",O_RDONLY|O_DIRECTORY);
+    check(d>=0);
+    int foo=0, bar=0, size;
+    _Alignas(struct dirent) char buf[512];
+    while ((size=syscall(SYS_getdents64,d,buf,sizeof buf))>0) {
+        for (int p=0; p<size;) {
+            struct dirent *e=(struct dirent *)(buf+p);
+            foo+=!strcmp(e->d_name,"foo");
+            bar+=!strcmp(e->d_name,"bar");
+            p+=e->d_reclen;
+        }
+    }
+    check(size==0 && foo==1 && bar==1 && !close(d));
+    check(!unlink("/ram/view/foo") && !umount("/ram/view"));
+    check(!mount("overlay","/ram/view","overlay",0,opts));
+    check(access("/ram/view/foo",F_OK)<0 && errno==ENOENT);
+    check(!access("/data/lower/foo",F_OK) && !umount("/ram/view"));
+    // Reverse the backends. The overlay and its bind keep a detached
+    // lower alive until both are gone.
+    check(!mkdir("/ram/low",0755) && !mount("none","/ram/low","tmpfs",0,NULL));
+    check(!mkdir("/data/upper",0755) && !mkdir("/data/work",0755));
+    f=open("/ram/low/x",O_CREAT|O_RDWR,0644);
+    check(f>=0 && write(f,"abc",3)==3 && !close(f));
+    opts="lowerdir=/ram/low,upperdir=/data/upper,workdir=/data/work";
+    check(!mount("overlay","/ram/view","overlay",0,opts));
+    check(!mkdir("/ram/bind",0755) && !mount("/ram/view","/ram/bind",NULL,MS_BIND,NULL));
+    check(!umount2("/ram/low",MNT_DETACH) && !umount("/ram/view"));
+    f=open("/ram/bind/x",O_RDWR);
+    check(f>=0 && pwrite(f,"Z",1,1)==1 && !close(f));
+    f=open("/data/upper/x",O_RDONLY);
+    check(f>=0 && read(f,copy,3)==3 && !memcmp(copy,"aZc",3) && !close(f));
+    check(!umount("/ram/bind"));
+    puts("guest overlay passed");
+}
+
 int main(int argc, char **argv) {
     for (size_t i=0;i<sizeof data;i++) data[i]=(i%251)+1;
     const char *mode = argc > 1 ? argv[1] : "io";
     if (!strcmp(mode, "child")) return 42;
+    if (!strcmp(mode,"layers")) { mixed_overlay(); return 0; }
+    if (!strcmp(mode,"host")) { host_io(); return 0; }
+    if (!strcmp(mode,"overlay")) { overlay(); return 0; }
+    if (!strcmp(mode, "runtime")) { runtime_tmpfs(); return 0; }
     if (!strcmp(mode, "mixed")) {
         mixed();
         puts("mixed descriptors passed");

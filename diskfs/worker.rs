@@ -44,6 +44,7 @@ unsafe extern "C" {
 // operation, never across a call back into SQLite.
 static mut DEVICE: Option<block::Disk> = None;
 
+const RAM_PAGES: i64 = (256 << 20) / PAGE as i64;
 static mut RAM_LIMIT: u64 = 0;
 
 fn ram(offset: u64, len: usize) -> Option<*mut u8> {

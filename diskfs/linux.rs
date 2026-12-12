@@ -5,9 +5,9 @@
 // the VFS stays runnable during blocking host calls.
 //
 // Paths are resolved here: the working directory, directory descriptors,
-// `..` and symlinks inside guest mounts. A path that ends on a proxy mount
-// reaches Python unchanged when Python could resolve it alone, otherwise
-// absolute in the calling thread's staging page. Record locks on guest
+// `..` and symlinks inside guest mounts. HostFS receives operations on one
+// backend. A symlink can restart the walk here. Services which still take
+// Linux calls can use the original or a staged path. Record locks on guest
 // files, mapped pages and executed images of guest files live here too.
 use super::*;
 use crate::abi::{self, Request, Token, Message, events::CHECK};
@@ -119,13 +119,25 @@ const NOTE_EVENTS: usize = 11; // Python appended host events to the ring(2) to 
 const FD_DIR: usize = 1 << 14;
 
 unsafe extern "C" {
-    fn mount_tmp(rw: i32) -> i32;
+    fn mount_tmp() -> i32;
     fn select_db(index: i32);
 }
 
 #[repr(u8)]
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Backend { Disk, Tmp, Host, Proc, Notify }
+enum Backend { Disk, Tmp(u16), Host, Proc, Notify, Remote(u32) }
+
+// A backend-local object. Inode zero is reserved for unused slots.
+#[derive(Clone,Copy)]
+struct Location { fs:Backend, ino:i64 }
+const EMPTY_ROOT:Location=Location{fs:Backend::Disk,ino:0};
+
+#[path = "tmpfs.rs"]
+mod tmpfs;
+#[path = "overlay.rs"]
+mod overlay;
+#[path = "hostfs.rs"]
+mod hostfs;
 
 impl Backend {
     fn proxy(self) -> bool { matches!(self, Self::Host | Self::Proc) }
@@ -134,6 +146,7 @@ impl Backend {
 
 #[derive(Clone,Copy)]
 struct Description {
+    view:Option<overlay::View>,
     backend: Backend,
     ino: i64,
     handle: i64,
@@ -144,7 +157,7 @@ struct Description {
     serial: u32,  // Tells flock and OFD lock owners apart across reuse
     parent: i64,  // The directory it was opened in; its name is in NAMES
 }
-const EMPTY: Description = Description { backend:Backend::Disk, ino:0, handle:0, flags:0, refs:0, cursor:0, dir:0, serial:0, parent:0 };
+const EMPTY: Description = Description { view:None, backend:Backend::Disk, ino:0, handle:0, flags:0, refs:0, cursor:0, dir:0, serial:0, parent:0 };
 
 #[derive(Clone,Copy)]
 struct Table {
@@ -197,7 +210,15 @@ struct Vfs {
     files:[Description;FDS+3],
     volumes:[Volume;2],
     roots:[&'static [u8];2],
-    sizes:[u64;2],
+    disk_size:u64,
+    tmp:[tmpfs::Instance;MOUNTS],
+    stacks:[overlay::View;overlay::STACKS],
+    stack_refs:[u32;overlay::STACKS],
+    reap:bool,
+    query_slot:Option<usize>,
+    query_tid:usize,
+    query_group:usize,
+    scratch:[hostfs::Scratch;SLOTS],
     boot:i64,
     ticks:u64,
     serial:u32,
@@ -222,6 +243,7 @@ struct Vfs {
     rbuf:[[u8;PATH];2],
     rbase:[usize;2],
     rlen:[usize;2],
+    redirect_lengths:[usize;2],
     rva:[usize;2],
     rmode:[i64;2],
     rcount:[u8;SLOTS],
@@ -292,7 +314,10 @@ struct NsRec { id:u64, generation:u64, flags:u32, pad:u32, old_root:u32, pad2:u3
 fn nsrec(n:usize)->&'static mut NsRec { unsafe { &mut *((NS_INFO+n*64) as *mut NsRec) } }
 fn grec(t:usize)->&'static mut [u64;2] { unsafe { &mut *((GROUP_INFO+t*16) as *mut [u64;2]) } }
 fn kind_backend(kind:u32)->Backend {
-    match kind { 0=>Backend::Disk, 1=>Backend::Tmp, 3=>Backend::Proc, _=>Backend::Host }
+    match kind & 255 {
+        0=>Backend::Disk, 1=>Backend::Tmp((kind>>8) as u16),
+        3=>Backend::Proc, _=>Backend::Host
+    }
 }
 // `path` is `inside` or below it.
 fn under(path:&[u8],inside:&[u8])->bool { inside==b"/" || matches_path(path,inside) }
@@ -323,22 +348,21 @@ impl Vfs {
         if !self.roots[0].is_empty() {
             let Some(disk)=(unsafe { block::Disk::open() }) else { return false };
             let rw=disk.writable;
-            self.sizes[0]=disk.capacity;
+            self.disk_size=disk.capacity;
             self.volumes[0].writable=rw;
             unsafe { DEVICE=Some(disk); }
             if unsafe { mount_db(rw as i32) }==0 { return false }
             if rw && transaction(|| { check(unsafe { collect_orphans(0) })?; Ok(0) }).is_err() { return false }
         }
         if !self.roots[1].is_empty() {
-            self.volumes[1].writable=tmp_rw;
-            self.sizes[1]=size.max(PAGE);
-            if unsafe { mount_tmp(tmp_rw as i32) }==0 { return false }
+            self.tmp[0]=tmpfs::Instance::new(1,size,tmp_rw);
+            if unsafe { mount_tmp() }==0 { return false }
         }
         self.changing(0);
         for kind in 0..2 {
             let root=self.roots[kind];
             if root.is_empty() { continue }
-            let ro=if self.volumes[kind].writable {0} else {BACKEND_RO|MOUNT_RO};
+            let ro=if self.writable(kind_backend(kind as u32)) {0} else {BACKEND_RO|MOUNT_RO};
             if self.add_mount(0,root,kind as u32,1,ro).is_err() { return false }
         }
         self.changing(0);
@@ -353,10 +377,22 @@ impl Vfs {
     }
 
     fn call(&mut self, fs:Backend, op:i64, key:i64, a:i64,b:i64,c:i64)->Reply {
-        let i=fs as usize;
         let now=self.now();
-        unsafe { select_db(i as i32); RAM_LIMIT=if i==1 { self.sizes[1] } else { 0 }; }
-        let n=self.volumes[i].request([op,key,a,b,c,now],&mut self.buf.0)?;
+        let volume=match fs {
+            Backend::Remote(id)=>return self.remote(id,op,key,a,b),
+            Backend::Disk => {
+                unsafe { select_db(0); RAM_LIMIT=0; }
+                &mut self.volumes[0]
+            }
+            Backend::Tmp(id) => {
+                let instance=self.tmp[id as usize];
+                instance.select(&mut self.volumes[1]);
+                if op==USED { return instance.used() }
+                &mut self.volumes[1]
+            }
+            _ => return Err(EOPNOTSUPP),
+        };
+        let n=volume.request([op,key,a,b,c,now],&mut self.buf.0)?;
         if n<0 { Err(n) } else { Ok(n) }
     }
 
@@ -405,6 +441,10 @@ impl Vfs {
             self.unlock_owner(POSIX,group,Some((f.backend,f.ino)));
         }
         self.files[i].refs-=1;
+        if f.refs==1 {
+            self.check_detached(f.backend);
+            if f.dir!=0 && f.view.is_some() {self.reap=true}
+        }
         if f.refs>1 { return Ok(0) }
         if f.backend==Backend::Notify { self.free_notifier(f.ino as usize); return Ok(0) }
         if !f.backend.proxy() && f.flags&O_PATH==0 {
@@ -445,7 +485,7 @@ impl Vfs {
     }
 
     fn drop_slot(&mut self,tid:usize) {
-        if let Some(i)=self.slot_tids.iter().position(|&x| x==tid as u32) { self.slot_tids[i]=u32::MAX; }
+        if let Some(i)=self.slot_tids.iter().position(|&x| x==tid as u32) { self.release_scratch(i); self.slot_tids[i]=u32::MAX; }
     }
 
     fn stage(&mut self,r:&Request)->Result<usize,i64> {
@@ -517,6 +557,7 @@ impl Vfs {
                     *grec(t)=[0,0];
                     for i in 0..SLOTS {
                         if self.slot_groups[i]==group as u32 && !matches!(self.slot_tids[i],0|u32::MAX) {
+                            self.release_scratch(i);
                             self.slot_tids[i]=u32::MAX;
                         }
                     }
@@ -531,13 +572,19 @@ impl Vfs {
                     let _=self.close(t,arg);
                     let value=(kind&0xffff) as u16;
                     let s=kind>>16;
+                    if kind&hostfs::FD_FILE!=0 && kind&FD_DIR==0 {
+                        if let Ok(idx)=self.describe(Description{backend:Backend::Host,handle:hostfs::FILE,refs:1,..EMPTY}) {
+                            self.tables[t].slots[arg]=idx as u16 | (value&CLOEXEC);
+                            return
+                        }
+                    }
                     if kind&FD_DIR!=0 && s!=0 && s<=SLOTS && !stored(pending(s-1)).is_empty() {
                         let path=stored(pending(s-1));
                         let backend=if value&3==2 {Backend::Proc} else {Backend::Host};
                         let d=self.keep_dir(path);
                         if d!=0 {
                             let flags=0;
-                            if let Ok(idx)=self.describe(Description{backend,ino:0,handle:-1,flags,refs:1,cursor:0,dir:d,serial:0,parent:0}) {
+                            if let Ok(idx)=self.describe(Description{view:None,backend,ino:0,handle:if kind&hostfs::FD_FILE!=0 {hostfs::FILE} else {-1},flags,refs:1,cursor:0,dir:d,serial:0,parent:0}) {
                                 self.tables[t].slots[arg]=idx as u16 | (value&CLOEXEC);
                                 return
                             }
@@ -602,9 +649,31 @@ impl Vfs {
         self.mounts(ns).any(|m| under(rec(m).path(),path))
     }
 
-    fn guest(&self,m:Option<usize>)->bool { m.is_some_and(|m| rec(m).kind<2) }
+    fn guest(&self,m:Option<usize>)->bool { m.is_some_and(|m| matches!(rec(m).kind&255,0|1|4)) }
 
-    fn backend_of(&self,m:Option<usize>)->Backend { m.map_or(Backend::Host,|m| kind_backend(rec(m).kind)) }
+    fn backend_of(&self,m:Option<usize>)->Backend {
+        let Some(m)=m else {return Backend::Host};
+        match self.view(m) {
+            Some(view)=>view.backend(),
+            None=>kind_backend(rec(m).kind),
+        }
+    }
+
+    // Resolve a directory for a mount that consumes another mount. None
+    // denotes a backend without the required component operations.
+    fn layer_root(&mut self,t:usize,name:&[u8])->Result<Option<(Backend,i64,bool)>,i64> {
+        let mut out=[0;PATH];
+        let res=self.resolve(t,AT_FDCWD as usize,name,true,&mut out)?;
+        if res.fs.proxy() {
+            if !res.mount.is_some_and(|m|rec(m).kind==hostfs::MOUNT) {return Ok(None)}
+            let (fs,ino)=self.host_layer(&res,&out[..res.len])?;
+            let ro=rec(res.mount.unwrap()).flags&(MOUNT_RO|BACKEND_RO)!=0;
+            return Ok(Some((fs,ino,ro)))
+        }
+        if res.view.is_some() {return Err(EOPNOTSUPP)}
+        self.is_dir(&res)?;
+        Ok(Some((res.fs,res.node.ok_or(ENOENT)?.ino,res.ro)))
+    }
 
     fn changing(&self,ns:usize) {
         let g=&mut nsrec(ns).generation;
@@ -621,6 +690,8 @@ impl Vfs {
         r.len=path.len() as u32; r.kind=kind;
         r.path[..path.len()].copy_from_slice(path);
         r.ns=ns as u32+1;
+        if let Backend::Tmp(id)=kind_backend(kind) { self.tmp[id as usize].mounts+=1; }
+        if let Some(i)=overlay::index(kind) { self.stack_refs[i]+=1; }
         // Append, so a listing keeps mount order.
         self.mnext[m]=0;
         let tail=self.mounts(ns).last();
@@ -637,6 +708,14 @@ impl Vfs {
         else {
             let p=self.mounts(ns).find(|&p| self.mnext[p]==m as u16+1);
             if let Some(p)=p { self.mnext[p]=next; }
+        }
+        if let Backend::Tmp(id)=kind_backend(rec(m).kind) {
+            self.tmp[id as usize].mounts-=1;
+            self.reap |= self.tmp[id as usize].mounts==0;
+        }
+        if let Some(i)=overlay::index(rec(m).kind) {
+            self.stack_refs[i]-=1;
+            self.reap |= self.stack_refs[i]==0;
         }
         rec(m).ns=0;
     }
@@ -750,6 +829,7 @@ impl Vfs {
         let mut trusted=len;
         let mut m=self.mount_of(ns,&out[..len]);
         if self.guest(m) { touched=true; }
+        let mut view=None;
         let mut node:Option<Node>=None; // Of out[..len], inside a guest mount
         let (mut parent,mut found,mut exact)=(0,None,false);
         let mut links=0;
@@ -803,17 +883,33 @@ impl Vfs {
             }
             touched=true;
             let mi=m.unwrap();
-            let fs=kind_backend(rec(mi).kind);
+            let mut fs=self.backend_of(m);
             if len==rec(mi).len as usize {
                 let root=self.node(fs,rec(mi).backend as i64)?;
+                view=self.view(mi);
                 node=Some(root);
                 (parent,found,exact)=(0,Some(root),true);
                 trusted=len;
                 continue
             }
-            let dir=match node { Some(p) if prev==m => p, _ => self.walk_mount(mi,&out[..before])? };
+            let dir=match node {
+                Some(p) if prev==m => p,
+                _=>{
+                    let (parent,at)=self.walk_mount(mi,&out[..before])?;
+                    view=at;
+                    parent
+                }
+            };
             if !dir.dir() { return Err(ENOTDIR) }
-            match self.lookup_name(fs,dir.ino,name) {
+            let mut next=None;
+            let child=if let Some(parents)=view {
+                self.layer_child(parents,name).map(|(n,v)| {
+                    fs=v.backend();
+                    next=Some(v);
+                    n
+                })
+            } else {self.lookup_name(fs,dir.ino,name)};
+            match child {
                 Err(ENOENT) if last => { (parent,found,exact)=(dir.ino,None,true); node=None; trusted=len; }
                 Err(e) => return Err(e),
                 Ok(child) if child.link() && (!last || follow || slash) => {
@@ -843,6 +939,7 @@ impl Vfs {
                     trusted=len;
                 }
                 Ok(child) => {
+                    view=next;
                     node=Some(child);
                     trusted=len;
                     if last { (parent,found,exact)=(dir.ino,Some(child),true); }
@@ -854,22 +951,27 @@ impl Vfs {
             return Ok(Resolved{fs,mount:m,len,trusted,raw:!touched,slash,..NOWHERE})
         }
         let mi=m.unwrap();
-        let fs=kind_backend(rec(mi).kind);
+        let mut fs=self.backend_of(m);
         if !exact {
             let top=rec(mi).len as usize;
-            found=Some(self.walk_mount(mi,&out[..len])?);
+            let (node,at)=self.walk_mount(mi,&out[..len])?;
+            found=Some(node);
+            view=at;
             parent=if len==top {0} else {
                 let i=out[..len].iter().rposition(|&b|b==b'/').unwrap();
-                self.walk_mount(mi,&out[..i.max(1)])?.ino
+                self.walk_mount(mi,&out[..i.max(1)])?.0.ino
             };
         }
         if slash && found.is_some_and(|n| !n.dir()) { return Err(ENOTDIR) }
-        let ro=rec(mi).flags&MOUNT_RO!=0 || !self.volumes[fs as usize].writable;
-        Ok(Resolved{fs,mount:m,len,trusted:len,parent,node:found,raw:false,slash,ro,mode:0})
+        let ro=rec(mi).flags&MOUNT_RO!=0 || !self.writable(fs);
+        if found.is_none() {view=None}
+        if let Some(v)=view {fs=v.backend()}
+        Ok(Resolved{fs,view,mount:m,len,trusted:len,parent,node:found,raw:false,slash,ro,mode:0})
     }
 
     // A canonical path inside guest mount m.
-    fn walk_mount(&mut self,m:usize,name:&[u8])->Result<Node,i64> {
+    fn walk_mount(&mut self,m:usize,name:&[u8])->Result<(Node,Option<overlay::View>),i64> {
+        if self.view(m).is_some() {return self.overlay_walk(m,name,false).map(|(n,v)|(n,Some(v)))}
         let fs=kind_backend(rec(m).kind);
         let mut node=self.node(fs,rec(m).backend as i64)?;
         let top=rec(m).len as usize;
@@ -878,7 +980,7 @@ impl Vfs {
             if !node.dir(){return Err(ENOTDIR)}
             node=self.lookup_name(fs,node.ino,part)?;
         }
-        Ok(node)
+        Ok((node,None))
     }
 
     // The path argument `arg`: Python's redirect for it if it left one,
@@ -905,7 +1007,10 @@ impl Vfs {
     // Python's redirects for this call, if they match it.
     fn take_redirect(&mut self,r:&Request)->Result<(),i64> {
         self.rlen=[0;2];
-        let Some(s)=self.slot_tids.iter().position(|&x| x==r.tid as u32) else { return Ok(()) };
+        self.redirect_lengths=[0;2];
+        let slot=self.slot_tids.iter().position(|&x| x==r.tid as u32);
+        self.start_query(r,slot);
+        let Some(s)=slot else {return Ok(())};
         let h=head(s);
         let flags=h[0];
         h[0]&=!(REDIRECT0|REDIRECT1);
@@ -923,6 +1028,7 @@ impl Vfs {
             self.rbuf[k][base..base+rest].copy_from_slice(&a[base+1..base+1+rest]);
             self.rbase[k]=base;
             self.rlen[k]=base+rest;
+            self.redirect_lengths[k]=base+rest;
             self.rva[k]=h[10+k] as usize;
             self.rmode[k]=h[if k==0 {13} else {16}];
         }
@@ -1032,6 +1138,12 @@ impl Vfs {
         if fstype==0 { return Err(-22) }
         let mut ty=[0u8;32];
         let n=path(r.token,fstype,&mut ty)?;
+        if &ty[..n]==b"tmpfs" {
+            return self.mount_tmpfs(ns,tpath,flags,r).map(Step::Reply)
+        }
+        if &ty[..n]==b"overlay" {
+            if let Some(n)=self.mount_overlay(t,r,tpath)? {return Ok(Step::Reply(n))}
+        }
         if &ty[..n]==b"proc" {
             self.changing(ns);
             self.drop_under(ns,tpath,true);
@@ -1082,8 +1194,13 @@ impl Vfs {
     }
 
     fn bind_guest(&mut self,ns:usize,s:&Resolved,node:Node,from:&[u8],to:&[u8],flags:usize)->Reply {
-        let kind=rec(s.mount.unwrap()).kind;
-        let ro=(flags&MS_RDONLY!=0) as u32*MOUNT_RO;
+        let source=rec(s.mount.unwrap());
+        let kind=match s.view {
+            Some(view) if source.path()!=from=>self.register_view(view)?,
+            _=>source.kind,
+        };
+        let mut ro=source.flags | (flags&MS_RDONLY!=0) as u32*MOUNT_RO;
+        if s.view.is_some_and(|v|v.lower()) {ro|=MOUNT_RO|BACKEND_RO}
         let list=if flags&MS_REC!=0 { self.submounts(ns,from) } else { Smallvec{items:[0;MOUNTS],n:0} };
         self.changing(ns);
         self.drop_under(ns,to,true);
@@ -1095,7 +1212,7 @@ impl Vfs {
     fn remount(&mut self,ns:usize,path:&[u8],ro:bool)->Reply {
         let m=self.mounts(ns).find(|&m| rec(m).path()==path).ok_or(-22)?;
         let r=rec(m);
-        if !ro && (r.flags&BACKEND_RO!=0 || r.kind<2 && !self.volumes[r.kind as usize].writable) { return Err(EACCES) }
+        if !ro && (r.flags&BACKEND_RO!=0 || (r.kind&255)<2 && !self.writable(kind_backend(r.kind))) { return Err(EACCES) }
         self.changing(ns);
         if ro { r.flags|=MOUNT_RO } else { r.flags&=!MOUNT_RO }
         self.changing(ns);
@@ -1307,18 +1424,27 @@ impl Node {
 // caller's own path and directory descriptor. An empty path means the base
 // was a proxy directory whose path the VFS does not know.
 #[derive(Clone,Copy)]
-struct Resolved { fs:Backend, mount:Option<usize>, len:usize, trusted:usize, parent:i64, node:Option<Node>, raw:bool, slash:bool, ro:bool, mode:i64 }
-const NOWHERE: Resolved = Resolved{fs:Backend::Host,mount:None,len:0,trusted:0,parent:0,node:None,raw:true,slash:false,ro:false,mode:0};
+struct Resolved { fs:Backend, view:Option<overlay::View>, mount:Option<usize>, len:usize, trusted:usize, parent:i64, node:Option<Node>, raw:bool, slash:bool, ro:bool, mode:i64 }
+const NOWHERE: Resolved = Resolved{fs:Backend::Host,view:None,mount:None,len:0,trusted:0,parent:0,node:None,raw:true,slash:false,ro:false,mode:0};
 
 enum Step { Reply(i64), Proxy(Backend,Option<usize>), Wait }
 
 impl Vfs {
+    // Some backends use a temporary object handle for addressing. Only
+    // the filesystem inode number may be used in persistent metadata.
+    fn inode_number(&mut self,fs:Backend,ino:i64)->Reply {
+        if !matches!(fs,Backend::Remote(_)) {return Ok(ino)}
+        self.call(fs,INFO,ino,0,0,0)?;
+        Ok(word(&self.buf.0,0))
+    }
+
     fn node(&mut self,fs:Backend,ino:i64)->Result<Node,i64>{
         self.call(fs,INFO,ino,0,0,0)?;
         Ok(Node{ino,mode:word(&self.buf.0,1)})
     }
 
     fn lookup_name(&mut self,fs:Backend,parent:i64,name:&[u8])->Result<Node,i64>{
+        if let Backend::Remote(id)=fs {return self.host_child(id,parent,name)}
         self.buf.0[..name.len()].copy_from_slice(name);
         let ino=self.call(fs,LOOKUP,parent,name.len() as i64,0,0)?;
         self.node(fs,ino)
@@ -1365,10 +1491,14 @@ impl Vfs {
     }
 
     fn dispatch(&mut self,r:Request)->Message {
+        if self.reap { self.reap_tmpfs(); }
         let t=self.table(r.group);
         if r.event!=0 { return self.woken(t,r) }
         if let Err(e)=self.take_redirect(&r) { return r.token.reply_and_receive(e as usize,&[]) }
-        match self.route(t,&r) {
+        let result=self.route(t,&r);
+        if matches!(result,Err(hostfs::DEFER)) {return self.defer_query(r)}
+        self.finish_query();
+        match result {
             Ok(Step::Reply(n))=>r.token.reply_and_receive(n as usize,&[]),
             Ok(Step::Proxy(backend,slot))=>self.proxy(t,&r,backend,slot),
             Ok(Step::Wait)=>r.token.wait_and_receive(CHECK,0),
@@ -1399,7 +1529,7 @@ impl Vfs {
             53=>Some((Some(0),1,true)),
             439|452=>Some((Some(0),1,d&AT_SYMLINK_NOFOLLOW==0)),
             54|281=>Some((Some(0),1,e&AT_SYMLINK_NOFOLLOW==0)),
-            56=>Some((Some(0),1,c&0o400000==0 && c&0o300!=0o300)),
+            56=>Some((Some(0),1,c&0o100000==0 && c&0o300!=0o300)),
             79|88=>Some((Some(0),1,d&AT_SYMLINK_NOFOLLOW==0)),
             291=>Some((Some(0),1,c&AT_SYMLINK_NOFOLLOW==0)),
             _=>None,
@@ -1424,6 +1554,9 @@ impl Vfs {
                 let i=self.tables[t].index(fd as usize)?;
                 let f=self.files[i];
                 if n==37 { return self.link_fd(t,r,f) }
+                if f.handle==hostfs::FILE {
+                    if let Some(step)=self.host_fd(r)? {return Ok(step)}
+                }
                 if f.backend.proxy() { return Ok(Step::Proxy(f.backend,None)) }
                 let done=self.fd_meta(r,f)?;
                 if matches!(n,54|88) { self.fd_event(i,IN_ATTRIB); }
@@ -1505,6 +1638,9 @@ impl Vfs {
                 let i=self.tables[t].index(a)?;
                 let f=self.files[i];
                 if f.backend.proxy(){
+                    if f.handle==hostfs::FILE {
+                        if let Some(step)=self.host_fd(r)? {return Ok(step)}
+                    }
                     if n==50 { return self.fchdir_host(t,r,f) }
                     return Ok(Step::Proxy(f.backend,None))
                 }
@@ -1530,6 +1666,7 @@ impl Vfs {
         let dest=self.user_path(t,r,3,r.args[2],false,&mut out)?;
         if f.backend.proxy()!=dest.fs.proxy() { return Err(EXDEV) }
         if f.backend.proxy() { return self.forward_at(r,&dest,&out,3,Some(2),1) }
+        if f.view.is_some() || dest.mount.is_some_and(|m|self.view(m).is_some()) {return Err(EOPNOTSUPP)}
         if f.backend!=dest.fs { return Err(EXDEV) }
         if dest.ro { return Err(EROFS) }
         if self.node(f.backend,f.ino)?.dir() { return Err(EPERM) }
@@ -1548,6 +1685,7 @@ impl Vfs {
     // fstat, statx, fchownat and utimensat of a descriptor itself.
     fn fd_meta(&mut self,r:&Request,f:Description)->Reply {
         let [_,_,c,d,e,_]=r.args;
+        if f.view.is_some_and(|v|v.lower()) && matches!(r.number,54|88) {return Err(EOPNOTSUPP)}
         if f.backend==Backend::Notify { return if r.number==79 {self.anon_stat(f,r.token,c)} else {Err(-22)} }
         match r.number {
             79=>self.stat(f.backend,f.ino,r.token,c),
@@ -1558,7 +1696,7 @@ impl Vfs {
         }
     }
 
-    fn at_path(&mut self,t:usize,r:&Request,res:Resolved,out:&[u8;PATH],arg:usize,dirfd:Option<usize>)->Result<Step,i64> {
+    fn at_path(&mut self,t:usize,r:&Request,mut res:Resolved,out:&[u8;PATH],arg:usize,dirfd:Option<usize>)->Result<Step,i64> {
         let n=r.number;
         let [a,b,c,d,e,_]=r.args;
         // Two-path calls resolve their destination too.
@@ -1568,6 +1706,7 @@ impl Vfs {
             let guest=!res.fs.proxy() || !dest.fs.proxy();
             if guest && res.mount!=dest.mount || res.fs.proxy()!=dest.fs.proxy() { return Err(EXDEV) }
             if res.fs.proxy() {
+                if let Some(step)=self.host_path(t,r,&res,out,arg,Some((&dest,&out2)))? {return Ok(step)}
                 let s=self.stage(r)?;
                 if !(res.raw && dest.raw) {
                     self.stage_path(s,0,1,Some(0),&out[..],&res);
@@ -1575,11 +1714,13 @@ impl Vfs {
                 }
                 return Ok(Step::Proxy(res.fs,Some(s)))
             }
+            if res.mount.is_some_and(|m|self.view(m).is_some()) {return Err(EOPNOTSUPP)}
             if res.ro || dest.ro { return Err(EROFS) }
             return Ok(Step::Reply(self.two_paths(r,res,&out[..res.len],dest,&out2[..dest.len])?))
         }
         if n==27 { return self.add_watch(t,r,&res,out,arg) }
         if res.fs.proxy() {
+            if let Some(step)=self.host_path(t,r,&res,out,arg,None)? {return Ok(step)}
             return match n {
                 // Python reports the canonical path of a new working
                 // directory, root or directory description in the page.
@@ -1601,7 +1742,6 @@ impl Vfs {
                 _=>self.forward(r,&res,&out[..],arg,dirfd),
             }
         }
-        let fs=res.fs;
         let name=&out[..res.len];
         let writable=!res.ro;
         // A read-only mount refuses changes; a read-only volume refuses them too.
@@ -1611,6 +1751,20 @@ impl Vfs {
             _ => false,
         };
         if changes && res.ro { return Err(EROFS) }
+        let overlay=res.mount.filter(|&m|self.view(m).is_some());
+        if changes {
+            if let Some(m)=overlay {
+                if let Some(result)=self.overlay_change(m,&mut res,name,r)? {return Ok(Step::Reply(result))}
+            }
+        }
+        let fs=res.fs;
+        if matches!(fs,Backend::Remote(_)) {
+            if changes || n==56 && res.node.is_some_and(|node|!node.dir()) {
+                if let Some(step)=self.host_path(t,r,&res,out,arg,None)? {return Ok(step)}
+                return Err(EOPNOTSUPP)
+            }
+            if n==221 || n==281 {self.prepare_source(fs,res.node.ok_or(ENOENT)?.ino)?;}
+        }
         let exists=|res:&Resolved| res.node.ok_or(ENOENT);
         let perm=|mode:usize| (mode&0o7777&!self.tables[t].mask) as i64;
         let base=last_name(name);
@@ -1646,7 +1800,7 @@ impl Vfs {
                 self.notify(fs,ino,0,res.parent,base,IN_CREATE,0,false,false);
                 Ok(0)
             }
-            43=>self.statfs(fs,r.token,b),
+            43=>self.statfs(self.backend_of(res.mount),r.token,b,overlay.is_some()),
             45=>{
                 let node=exists(&res)?;
                 if node.dir() { return Err(EISDIR) }
@@ -1761,7 +1915,7 @@ impl Vfs {
         let node=match res.node {
             Some(_) if create && flags&0o200!=0=>return Err(EEXIST),
             Some(n)=>n,
-            None if create && flags&0o200000==0 && !res.slash=>{
+            None if create && flags&0o40000==0 && !res.slash=>{
                 let ino=self.create(res,name,REG|mode,0,&[])?;
                 self.notify(fs,ino,0,res.parent,last_name(name),IN_CREATE,0,false,false);
                 Node {ino,mode:REG}
@@ -1769,9 +1923,13 @@ impl Vfs {
             None=>return Err(ENOENT),
         };
         if node.dir() && (writing||create) {return Err(EISDIR)}
-        if !node.dir() && flags&0o200000!=0 {return Err(ENOTDIR)}
-        if writing && !self.volumes[fs as usize].writable {return Err(EROFS)}
+        if !node.dir() && flags&0o40000!=0 {return Err(ENOTDIR)}
+        if writing && !self.writable(fs) {return Err(EROFS)}
         if node.link() && !path {return Err(ELOOP)}
+        let view=match res.view {
+            Some(v)=>Some(v),
+            None=>res.mount.and_then(|m|self.view(m)).map(|v|v.upper_file(node.ino)),
+        };
         let handle=if node.dir()||path {-1} else {
             if flags&0o1000!=0 {
                 self.call(fs,RESIZE,node.ino,0,0,0)?;
@@ -1781,7 +1939,7 @@ impl Vfs {
             self.call(fs,OPEN,node.ino,0,0,0)?
         };
         let dir=if node.dir() { self.keep_dir(name) } else { 0 };
-        let idx=match self.describe(Description{backend:fs,ino:node.ino,handle,flags,refs:1,cursor:0,dir,serial:0,parent:res.parent}) {
+        let idx=match self.describe(Description{view,backend:fs,ino:node.ino,handle,flags,refs:1,cursor:0,dir,serial:0,parent:res.parent}) {
             Ok(i)=>i,
             Err(e)=>{
                 if handle>=0 { let _=self.call(fs,CLOSE,handle,0,0,0); }
@@ -1800,7 +1958,7 @@ impl Vfs {
         let get=|i|word(&self.buf.0,i) as u64;
         let mut out=[0u8;128];
         let mut store=|i:usize,n:u64|out[i*8..i*8+8].copy_from_slice(&n.to_le_bytes());
-        store(0,0x7d000001+fs as u64); store(1,get(0));
+        store(0,self.dev(fs)); store(1,get(0));
         store(2,get(1)|(get(4)<<32)); store(3,get(2)|(get(3)<<32));
         store(6,get(5));store(7,PAGE);store(8,get(10)*32);
         for i in 0..3 {
@@ -1820,7 +1978,7 @@ impl Vfs {
         put32(16,get(4) as u32);
         put32(20,get(2) as u32);
         put32(24,get(3) as u32);
-        let dev=0x7d000001+fs as u64;
+        let dev=self.dev(fs);
         put32(136,((dev>>8)&0xfff) as u32);
         put32(140,((dev&0xff)|((dev>>12)&!0xff)) as u32);
         out[28..30].copy_from_slice(&(get(1) as u16).to_le_bytes());
@@ -1837,7 +1995,7 @@ impl Vfs {
     }
 
     fn utimes(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply {
-        if !self.volumes[fs as usize].writable { return Err(EROFS) }
+        if !self.writable(fs) { return Err(EROFS) }
         let now=self.now();
         self.call(fs,INFO,ino,0,0,0)?;
         let mut times=[word(&self.buf.0,6),word(&self.buf.0,7)];
@@ -1857,15 +2015,21 @@ impl Vfs {
         self.call(fs,ATTR,ino,2,times[0],times[1])
     }
 
-    fn statfs(&mut self,fs:Backend,token:Token,addr:usize)->Reply{
-        let size=self.sizes[fs as usize];
+    fn statfs(&mut self,fs:Backend,token:Token,addr:usize,overlay:bool)->Reply{
+        let size=match fs {
+            Backend::Tmp(id)=>self.tmp[id as usize].pages as u64*PAGE,
+            Backend::Disk=>self.disk_size,
+            Backend::Remote(_)=>0,
+            _=>return Err(EOPNOTSUPP),
+        };
         let (magic,total)=if fs==Backend::Disk {
             let n=size.saturating_sub(PAGE);
             (0xef53,n/4194304*208+(n%4194304).saturating_sub(786432)/PAGE)
         } else {(0x01021994,size/PAGE)};
+        let magic=if overlay {0x794c7630} else {magic};
         let free=total.saturating_sub(self.call(fs,USED,0,0,0,0)? as u64);
         let mut out=[0;120];
-        for (i,n) in [magic,PAGE,total,free,free,0,0,0,255,PAGE,32+!self.volumes[fs as usize].writable as u64].iter().enumerate(){
+        for (i,n) in [magic,PAGE,total,free,free,0,0,0,255,PAGE,32+!self.writable(fs) as u64].iter().enumerate(){
             out[8*i..8*i+8].copy_from_slice(&n.to_le_bytes());
         }
         put(token,addr,&out)
@@ -1904,7 +2068,7 @@ impl Vfs {
                 _=>Err(-22)
             },
             57=>self.close(t,fd),
-            44=>self.statfs(fs,r.token,b),
+            44=>self.statfs(fs,r.token,b,f.view.is_some()),
             50=>{
                 if !self.node(fs,f.ino)?.dir() || f.dir==0 { return Err(ENOTDIR) }
                 store(cwd(t),stored(dir_path(f.dir)));
@@ -1920,6 +2084,7 @@ impl Vfs {
                 self.fd_event(i,IN_MODIFY);
                 Ok(n)
             }
+            52|55 if f.view.is_some_and(|v|v.lower())=>Err(EOPNOTSUPP),
             52|55=>{
                 let n=if r.number==52 {self.call(fs,ATTR,f.ino,0,b as i64,0)} else {self.call(fs,ATTR,f.ino,1,b as u32 as i64,c as u32 as i64)}?;
                 self.fd_event(i,IN_ATTRIB);
@@ -2040,14 +2205,21 @@ impl Vfs {
         let mut index=0;
         let mut key=0;
         loop {
-            let size=self.call(f.backend,LIST,f.ino,key,0,0)? as usize;
+            let size=match f.view {
+                Some(view)=>self.merged_list(view,key)?,
+                None=>self.call(f.backend,LIST,f.ino,key,0,0)?,
+            } as usize;
             if size==0 {break}
             let mut p=0;
             while p<size {
                 let n=self.buf.0[p+9] as usize;
                 if index>=f.cursor {
                     let len=(20+n).next_multiple_of(8);
-                    if used+len>limit{return if used==0 {Err(-22)}else{Ok(used as i64)}}
+                    if used+len>limit {
+                        if used==0 {return Err(EINVAL)}
+                        self.files[i].cursor=index;
+                        return Ok(used as i64)
+                    }
                     let mut entry=[0u8;280];
                     entry[..8].copy_from_slice(&self.buf.0[p..p+8]);
                     entry[8..16].copy_from_slice(&(index+1).to_le_bytes());
@@ -2056,7 +2228,7 @@ impl Vfs {
                     entry[19..19+n].copy_from_slice(&self.buf.0[p+10..p+10+n]);
                     put(r.token,r.args[1].wrapping_add(used),&entry[..len])?;
                     used+=len;
-                    self.files[i].cursor+=1;
+
                 }
                 p+=10+n;
                 index+=1;
@@ -2064,6 +2236,7 @@ impl Vfs {
             }
             self.buf.0.copy_within(size-key as usize..size,0);
         }
+        self.files[i].cursor=index;
         Ok(used as i64)
     }
 }
@@ -2277,6 +2450,7 @@ impl Vfs {
         for x in &en.ext[..en.n] { for q in x.page..x.page+x.count { self.mark(q as usize,false); } }
         let _=self.call(en.fs,CLOSE,en.handle,0,0,0);
         self.entries[e]=NO_ENTRY;
+        self.check_detached(en.fs);
     }
 
     fn release_entry(&mut self,key:usize,count:u32) {
@@ -2347,10 +2521,13 @@ impl Vfs {
         if self.node_mode(res.fs,node.ino)?&0o111==0 { return Err(EACCES) }
         let size=self.size(res.fs,node.ino)? as u64;
         let count=size.div_ceil(PAGE) as u32;
-        let s=self.stage(r)?;
+        let e=self.cache(res.fs,node.ino,0,count)?;
+        let s=match self.stage(r) {
+            Ok(s)=>s,
+            Err(err)=>{self.entries[e].maps-=1;self.settle(e);return Err(err)}
+        };
         self.stage_path(s,0,arg,dirfd,name,res);
         head(s)[0]|=STAGE_EXEC;
-        let e=self.cache(res.fs,node.ino,0,count)?;
         if let Err(x)=self.stage_pages(s,e,0,count,size) {
             self.entries[e].maps-=1;
             self.settle(e);

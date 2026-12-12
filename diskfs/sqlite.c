@@ -67,24 +67,42 @@ void select_db(int index) {
 
 static int init_db(void) {
     static _Alignas(16) unsigned char heap[4 * 1024 * 1024];
-    return db || (!sqlite3_config(SQLITE_CONFIG_HEAP, heap, sizeof heap, 64) && !sqlite3_initialize());
+    static int ready;
+    if (!ready) ready = !sqlite3_config(SQLITE_CONFIG_HEAP, heap, sizeof heap, 64) && !sqlite3_initialize();
+    return ready;
 }
 
 static int prepare_mount(int index);
 
-int mount_tmp(int rw) {
-    writable = rw;
-    if (!init_db() || sqlite3_open(":memory:", &db)) return 0;
+int mount_tmp(void) {
+    if (mounts[1].conn) return 1;
+    writable = 1;
+    if (!init_db()) return 0;
+    db = NULL;
+    child = info = extent = NULL;
+    if (sqlite3_open(":memory:", &db)) goto fail;
     const char *schema =
         "CREATE TABLE meta(key TEXT PRIMARY KEY,value INTEGER) WITHOUT ROWID;"
         "INSERT INTO meta VALUES('next_ino',2),('next_page',0);"
         "CREATE TABLE inodes(ino INTEGER PRIMARY KEY,mode,uid DEFAULT 0,gid DEFAULT 0,nlink,"
-        "size DEFAULT 0,atime_ns,mtime_ns,ctime_ns,birthtime_ns,target);"
-        "INSERT INTO inodes VALUES(1,17407,0,0,2,0,0,0,0,0,NULL);"
+        "size DEFAULT 0,atime_ns,mtime_ns,ctime_ns,birthtime_ns,target,volume INTEGER);"
+        "INSERT INTO inodes VALUES(1,17407,0,0,2,0,0,0,0,0,NULL,1);"
         "CREATE TABLE dirents(parent,name,ino,PRIMARY KEY(parent,name)) WITHOUT ROWID;"
+        // The root inode is a stable volume identity even through binds.
+        "CREATE INDEX by_volume ON inodes(volume);"
+        "CREATE TRIGGER inherit_volume AFTER INSERT ON dirents BEGIN"
+        " UPDATE inodes SET volume=(SELECT volume FROM inodes WHERE ino=new.parent)"
+        " WHERE ino=new.ino AND volume IS NULL; END;"
         "CREATE TABLE extents(ino,file_page,dev_page,PRIMARY KEY(ino,file_page)) WITHOUT ROWID;"
         "CREATE TABLE free_pages(dev_page INTEGER PRIMARY KEY);";
-    return !sqlite3_exec(db, schema, NULL, NULL, NULL) && prepare_mount(1);
+    if (!sqlite3_exec(db, schema, NULL, NULL, NULL) && prepare_mount(1)) return 1;
+fail:
+    sqlite3_finalize(child);
+    sqlite3_finalize(info);
+    sqlite3_finalize(extent);
+    sqlite3_close(db);
+    select_db(0);
+    return 0;
 }
 
 int mount_db(int rw) {

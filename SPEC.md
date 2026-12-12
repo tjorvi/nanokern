@@ -105,17 +105,18 @@ Every Linux initial app runs with `disk-el0/files.nano` as a second EL0
 mailbox for the file calls listed in `supervisor/routes.rs`, unless
 `--disk-el0` selects the private driver instead. `--guest-disk
 image:path[:ro|rw]` and `--guest-tmpfs path[:size=N]` add DiskFS and tmpfs
-mounts it serves without the host. The VFS owns every Linux descriptor
+mounts it serves without Python. The VFS owns every Linux descriptor
 number, each thread group's working directory, root directory and umask,
-the mount table and mount namespaces, record locks and inotify. Host mounts
-and /proc stay in Python as backends the mount table names by id; the VFS
-reaches them by forwarding the call. The runner grants the VFS 512 MiB of
+the mount table and mount namespaces, record locks and inotify. Runtime
+`mount -t tmpfs` creates an independent EL0 volume. HostFS and image mounts
+accept operations on backend IDs or open handles. Other services such as
+/proc still receive forwarded calls. The runner grants the VFS 512 MiB of
 the service's host window, mapped at EL0 0x80000000 and seen by Python at
 SERVICE_BASE plus the same offset:
 
 | Grant offset | Use |
 |---|---|
-| 0x00000000–0x0FFFFFFF | tmpfs data, up to its size |
+| 0x00000000–0x0FFFFFFF | Shared 256 MiB pool for guest tmpfs data |
 | 0x10000000–0x1000FFFF | Per descriptor table: u64 thread group, u64 mount namespace index |
 | 0x10010000–0x1001FFFF | 256 namespaces of 64 bytes: u64 Python id, u64 generation (odd while changing), u32 flags |
 | 0x10020000–0x101FFFFF | 4096 mount records of 512 bytes |
@@ -123,27 +124,46 @@ SERVICE_BASE plus the same offset:
 | 0x10310000–0x103BFFFF | inotify: host event ring, per-instance state, queues, open-file names |
 | 0x10400000–0x10FFFFFF | Working directories, root directories, directory descriptor paths |
 | 0x11000000–0x14FFFFFF | 4096 staging pages of 16 KiB, one per calling thread |
-| 0x15000000–0x1FFFFFFF | Page cache of mapped and executed guest files |
+| 0x15000000–0x1FFFFFFF | Page cache and temporary buffers for cross-backend copies |
 
 A mount record holds u32 namespace index plus one (zero when free), u32
 flags (1 mounted read-only, 2 backend read-only), u64 backend (Python's id,
 or the root inode of a guest mount), u32 mount id, u32 parent id, u32 path
-length, u32 kind (0 DiskFS, 1 tmpfs, 2 host, 3 /proc) and the canonical
-mount point. Only the VFS writes the table. Python rebuilds its view of a
-namespace when the generation changes and walks host paths through it.
+length, u32 kind and the canonical mount point. The low byte of kind
+selects DiskFS (0), tmpfs (1), legacy Python (2), /proc (3), overlay (4)
+or a Python filesystem backend (5). Bits 8–31 select the tmpfs instance
+or overlay view, where applicable. Only the VFS writes the table. Python
+rebuilds its view of a namespace when the generation changes and walks
+host paths through it.
 
 The VFS resolves paths itself from the caller's root and working directory:
 relative paths, directory descriptors, `..` and symlinks inside guest
-mounts, and mount crossings. A path that ends on a host mount or /proc
-reaches Python unchanged when Python could resolve it alone, and otherwise
-in the caller's staging page as a canonical base and the rest to walk. When
-Python's walk reaches a guest mount, through a host symlink for example, it
-leaves a redirect (base and rest) in the staging page and answers a
-restart; the restarted call resumes resolution in the VFS. umount2,
-pivot_root, MS_MOVE, remounts, binds of guest directories and /proc mounts
-happen in the VFS. Python builds the backend for other filesystem types and
-binds of host directories and returns their records. A mount covers the
+mounts, and mount crossings. On a host directory or image mount the VFS
+can send one operation with a backend ID and a path split at the mount
+point. Python batches lookups inside that filesystem and returns symlinks
+to EL0. Legacy forwarded calls can use the original path or a staged
+canonical base and the rest to walk. When Python's walk reaches a guest
+mount, it leaves a redirect (base and rest) in the staging page. The
+restarted call resumes resolution in the VFS. The VFS handles umount2,
+pivot_root, MS_MOVE, remounts, binds of guest directories, /proc mounts,
+runtime tmpfs and supported overlay mounts. Python builds the backends
+for other filesystem types and binds of host directories and returns
+their records. A mount covers the
 whole branch at and below its target.
+
+Each tmpfs has a distinct root, device ID and page quota. The VFS accepts
+`size=` (bytes, K/M/G or a percentage of the pool), `mode=`, `uid=` and
+`gid=`. Bind mounts and namespace copies retain the same volume. Detached
+volumes survive while referenced by mounts, overlays, descriptions or
+mapped pages. SQLite metadata is in memory and shared across instances.
+
+An overlay view has one optional upper directory and up to eight lower
+directories, leftmost first. At most 64 views can be live. EL0 merges sorted
+directory pages and copies lower regular files to the upper before writing.
+Whiteouts are empty files under `workdir/work/<upper parent inode>/` keyed by
+name. They survive remount with the same work directory. A marker hides
+the lower entry even after an upper directory replaces it. This format is
+private to this VFS. A stack without an upper is read-only.
 
 A forwarded call carries continuation 0x5646 << 48 with the backend (1
 host, 2 /proc) in bits 44–45. Without bit 47, four 11-bit fields name the
@@ -158,6 +178,26 @@ Its reply adds notices for the VFS: a descriptor installed or released (op
 4), a new working directory (5), released cache holds (6), initial mounts
 (7), a group's new mount namespace (8), new mounts (9), a new root (10) and
 new host inotify events (11).
+
+The staging page also carries filesystem requests. Flag 8192 selects a
+terminal operation. Words 6–10 hold the operation, backend ID or fd, and
+three operands. Paths start at 4096 and 8192. Word 11 splits a path at the
+mount point. Word 12 contains follow and trailing slash bits. The VFS
+normalizes scalar and vectored transfers into spans starting at byte 256.
+A negative span count names an external vector in word 10. Bit 13 of a
+descriptor installation identifies a filesystem handle. With `NANO_TRACE`,
+the original syscall trace includes `backend=fs.<operation>` for these requests.
+
+Flag 1 << 18 selects an intermediate operation. The 16 KiB staging page
+retains completed operations until this call finishes. Words 18 and 19
+give the end and start of the records relative to byte 256. Each record
+holds six 64-bit words (backend, operation, object, input length, result,
+output length), then input and output bytes. The VFS matches restarts by
+thread, syscall and arguments, reuses completed results and releases the
+temporary storage on completion. Bulk data for a mixed copy uses a
+contiguous allocation from the VFS page cache, identified by grant offset
+and length in words 27–28. The ordinary reply path restarts the caller
+while the VFS can continue serving unrelated calls.
 
 Reads and writes of guest files copy through the kernel's transfer calls.
 A mapping or exec of a guest file fills the VFS page cache from the file.

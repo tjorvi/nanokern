@@ -1282,6 +1282,9 @@ class Calls:
         if isinstance(info, int):
             return info
 
+        return self.put_statx(info, buffer)
+
+    def put_statx(self, info, buffer):
         def time(ns):
             return divmod(ns, 1_000_000_000)
         birth = getattr(info, "st_birthtime_ns", None)
@@ -2575,13 +2578,18 @@ class Calls:
             values = tty.DEVPTS_STATFS
         else:
             info = self.fs.statfs(list(parts)) if self.fs is not None else None
-            flags = ST_VALID | (ST_RDONLY if (readonly or (self.fs is not None and self.fs.is_readonly(list(parts)))) else 0)
-            if info is not None:
-                magic = getattr(info, "f_type", EXT4_SUPER_MAGIC)
-                values = (magic, info.f_frsize, info.f_blocks, info.f_bfree, info.f_bavail,
-                          info.f_files, info.f_ffree, 0, 0, NAME_MAX, info.f_frsize, flags)
-            else:
-                values = (EXT4_SUPER_MAGIC, 4096, 0, 0, 0, 0, 0, 0, 0, NAME_MAX, 4096, flags)
+            readonly = readonly or (self.fs is not None and self.fs.is_readonly(list(parts)))
+            return self.put_volume(buffer, info, readonly)
+        return 0 if memory.write(self.root, buffer, STATFS.pack(*values)) else -EFAULT
+
+    def put_volume(self, buffer, info, readonly):
+        flags = ST_VALID | (ST_RDONLY if readonly else 0)
+        if info is not None:
+            magic = getattr(info, "f_type", EXT4_SUPER_MAGIC)
+            values = (magic, info.f_frsize, info.f_blocks, info.f_bfree, info.f_bavail,
+                      info.f_files, info.f_ffree, 0, 0, NAME_MAX, info.f_frsize, flags)
+        else:
+            values = (EXT4_SUPER_MAGIC, 4096, 0, 0, 0, 0, 0, 0, 0, NAME_MAX, 4096, flags)
         return 0 if memory.write(self.root, buffer, STATFS.pack(*values)) else -EFAULT
 
     def umask(self, mask):
