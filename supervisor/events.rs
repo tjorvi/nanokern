@@ -4,3 +4,4 @@
 pub const TIMER: usize = 1;
 pub const CHECK: usize = 2;   // The supervisor asked to see the thread.
 pub const MESSAGE: usize = 4; // The thread's native inbox is not empty.
+pub const DEVICE: usize = 8; // The assigned device interrupt is asserted.

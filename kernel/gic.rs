@@ -20,11 +20,11 @@ pub fn init() {
     write(DISTRIBUTOR, 1 << 4 | 1 << 1 | 1);
     while read(DISTRIBUTOR) & 1 << 31 != 0 {}
     // The runner's lines: group 1, routed to the vCPU with affinity 0.
-    for id in [REPLIES, MESSAGES] {
+    for id in [REPLIES, MESSAGES, DEVICE] {
         let (word, bit) = (id / 32 * 4, 1 << (id % 32));
         write(DISTRIBUTOR + 0x80 + word, read(DISTRIBUTOR + 0x80 + word) | bit);
         unsafe { write_volatile((DISTRIBUTOR + 0x6000 + id * 8) as *mut u64, 0); }
-        write(DISTRIBUTOR + 0x100 + word, bit);
+        if id != DEVICE { write(DISTRIBUTOR + 0x100 + word, bit); }
     }
     // Wake the redistributor, then enable the timer in group 1.
     write(REDISTRIBUTOR + 0x14, read(REDISTRIBUTOR + 0x14) & !2);
@@ -50,4 +50,14 @@ pub fn acknowledge() -> usize {
 
 pub fn complete(id: usize) {
     unsafe { asm!("msr S3_0_C12_C12_1, {}", in(reg) id, options(nostack)); }
+}
+
+pub const DEVICE: usize = 34;
+
+pub fn device_enabled(enabled: bool) {
+    let offset = if enabled { 0x100 } else { 0x180 };
+    write(DISTRIBUTOR + offset + DEVICE / 32 * 4, 1 << (DEVICE % 32));
+    if !enabled {
+        while read(DISTRIBUTOR) & 1 << 31 != 0 {}
+    }
 }

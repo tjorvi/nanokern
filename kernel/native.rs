@@ -69,6 +69,7 @@ impl Handler for Native {
             13 => scheduler.receive_message(frame, None),
             14 => frame.regs[0] = unsafe { (*process(base)).id },
             15 => scheduler.receive_message(frame, Some(frame.regs[1])),
+            16 => scheduler.wait_device(frame),
             // Faults and unknown calls end the process.
             _ => scheduler.finish(frame, FAULT),
         }

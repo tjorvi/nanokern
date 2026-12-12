@@ -188,6 +188,19 @@ pub fn map(root: usize, va: usize, flags: u32) -> Option<usize> {
     Some(page)
 }
 
+// The first page is device-nGnRnE. The other pages are normal shared
+// memory. Neither is part of the EL1 page pool.
+pub fn map_device(root: usize) -> Option<()> {
+    use super::device::{BASE, END};
+    for va in (BASE..END).step_by(PAGE) {
+        let (l3, i) = slot(root, va, true)?;
+        if unsafe { table(l3).add(i).read() } != 0 { return None }
+        let attr = if va == BASE { 4 } else { SHARED };
+        entry(l3, i, va | ACCESS | USER | PXN | UXN | TABLE | attr);
+    }
+    Some(())
+}
+
 // Points pages at runner-provided host memory, replacing any owned page.
 pub fn install(root: usize, va: usize, pages: usize, flags: u32, physical: usize) -> Option<()> {
     for i in 0..pages {
@@ -366,6 +379,8 @@ fn translate(va: usize, write: bool) -> Option<usize> {
         }
     }
     if par & 1 != 0 { return None }
+    // Device pages have no kernel alias and cannot serve as syscall buffers.
+    if (super::device::BASE..super::device::END).contains(&(par & ADDRESS)) { return None }
     Some((par & ADDRESS) | (va & (PAGE - 1)))
 }
 

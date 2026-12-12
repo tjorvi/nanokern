@@ -12,10 +12,11 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --disk image:path[:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --disk image:path[:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
 var interactive = false
+var blockSpec: BlockSpec?
 
 func takeValue(_ flag: String, _ inline: Substring?) -> String {
     if let inline = inline { return String(inline) }
@@ -89,6 +90,9 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
         mounts.append(parseMount("overlay-image", takeValue(flag, inline), alwaysReadOnly: true))
     case "--tmpfs":
         mounts.append(parseTmpfs(takeValue(flag, inline)))
+    case "--virtio-blk":
+        guard blockSpec == nil else { fail("only one device slot") }
+        blockSpec = BlockSpec(takeValue(flag, inline))
     case "--disk":
         mounts.append(parseMount("disk", takeValue(flag, inline), alwaysReadOnly: false))
     case "--hole":
@@ -154,8 +158,12 @@ for (argument, extra) in specs {
         guard app.linux || extra.isEmpty else { fail("arguments are only for Linux apps: " + argument) }
         if app.linux { linuxApps.append(LinuxApp(name: label, path: url.path, arguments: [label] + extra)) }
     }
-    appendImage(name, app, kind: app.linux ? 1 : 0)
+    let driver = label == blockSpec?.driver
+    if driver && app.linux { fail("device requires a native driver") }
+    appendImage(name, app, kind: driver ? 0x100 : (app.linux ? 1 : 0))
 }
+
+if let blockSpec, !names.contains(Data(blockSpec.driver.utf8)) { fail("unknown block driver") }
 
 // Anonymous records are private to kernel endpoints. They cannot be
 // selected by a native app's launch-by-name calls.
@@ -248,6 +256,12 @@ let linuxService = linuxApps.isEmpty ? nil : LinuxService(
     ram: ramFD, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
 let runnerLines = RunnerLines()
+let block = blockSpec.map { spec in
+    BlockDevice(spec) { asserted in
+        runnerLines.setDevice(asserted)
+        if asserted { wake.signal() }
+    }
+}
 if let linuxService { runnerLines.replies = { linuxService.hasReplies } }
 linuxService?.onReply = {
     runnerLines.refresh()
@@ -285,6 +299,20 @@ while true {
         check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after wait hint")
         continue
     }
+    if let block, esr >> 26 == 0x24, esr & (1 << 24) != 0,
+       (BlockDevice.base..<BlockDevice.base + UInt64(pageSize)).contains(fault.physical_address) {
+        let offset = fault.physical_address - BlockDevice.base
+        let rt = UInt32((esr >> 16) & 31)
+        let reg = hv_reg_t(rawValue: HV_REG_X0.rawValue + rt)
+        let word = (esr >> 22) & 3 == 2 && offset % 4 == 0
+        if esr & (1 << 6) != 0 {
+            if word { block.write(offset, rt == 31 ? 0 : UInt32(truncatingIfNeeded: readRegister(reg))) }
+        } else if rt != 31 {
+            check(hv_vcpu_set_reg(cpu, reg, word ? UInt64(block.read(offset)) : 0), "read device")
+        }
+        check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after MMIO")
+        continue
+    }
     // Data abort with a valid instruction syndrome for a write.
     guard esr >> 26 == 0x24, esr & (1 << 24) != 0,
           esr & (1 << 6) != 0 else {
@@ -300,6 +328,7 @@ while true {
         guard writeKernelLog(&byte, count: 1) else { fail("write to stdout failed") }
     case (0x1000_0001, 1):
         if profilePath != nil { writeProfile(ram: ram) }
+        block?.drain()
         linuxService?.stop()
         restoreTerminal()
         exit(Int32(value & 0xff))

@@ -10,6 +10,8 @@ One AArch64 vCPU boots in EL1h with interrupts masked. The runner supplies 32 Mi
 | 0x20000000–0x20007FFF | Native app code and data (EL0 virtual addresses) |
 | 0x20008000–0x2000BFFF | Native app's non-executable stack |
 | 0x20010000–0x2002FFFF | Private EL0 server's zero-initialized state (EL0 virtual addresses) |
+| 0x30000000–0x30003FFF | Optional device registers, mapped only to its native driver |
+| 0x30004000–0x30027FFF | Device DMA window, one queue page and 128 KiB of data |
 | 0x40000000–0x4007FFFF | Kernel image, entered at its first byte (EL1 identity mapping) |
 | 0x40080000–0x40083FFF | EL1 stack growing down from 0x40084000 |
 | 0x40084000 | EL1 console buffer (4 KiB used) |
@@ -25,7 +27,7 @@ One AArch64 vCPU boots in EL1h with interrupts masked. The runner supplies 32 Mi
 | 0x7FFFFF7FC000–0x7FFFFF7FFFFF | Linux vDSO including signal return trampoline (read and execute) |
 | 0x7FFFFF800000–0x7FFFFFFFFFFF | Linux process's non-executable stack, mapped on demand |
 
-The catalog starts with a little-endian u64 total size including the header. Each consecutive record contains a little-endian u32 UTF-8 name length, a u32 region count, a u32 kind naming the app's personality (0 for a native app, 1 for a Linux app, 2 for the private EL0 server), the name bytes, and the regions, without padding. Linux records have no regions: the Linux service builds their images. Each region has a u64 page-aligned virtual address, a u32 page count, u32 flags (ELF PF_X = 1, PF_W = 2, PF_R = 4), a u32 byte count of at most the region's size, and those bytes. The rest of the region starts zeroed. The first entry is the initial process. For a catalog containing Linux apps, the runner appends an anonymous server record from `linux.bin`. Its empty name excludes it from app launches. It has one read-execute page at 0x20000000, one read-write completion page at 0x20004000 and eight zeroed read-write pages of state at 0x20010000 (`supervisor/server.ld` places its `.bss` there and requires an empty `.data`), plus the usual native stack. The runner rejects empty or duplicate names, invalid image sizes, and catalogs that leave insufficient room for the first process.
+The catalog starts with a little-endian u64 total size including the header. Each consecutive record contains a little-endian u32 UTF-8 name length, a u32 region count, a u32 kind naming the app's personality (0 for a native app, 1 for a Linux app, 2 for the private EL0 server), the name bytes, and the regions, without padding. Linux records have no regions: the Linux service builds their images. Bit 8 of the kind word grants the device slot to a native app. Each region has a u64 page-aligned virtual address, a u32 page count, u32 flags (ELF PF_X = 1, PF_W = 2, PF_R = 4), a u32 byte count of at most the region's size, and those bytes. The rest of the region starts zeroed. The first entry is the initial process. For a catalog containing Linux apps, the runner appends an anonymous server record from `linux.bin`. Its empty name excludes it from app launches. It has one read-execute page at 0x20000000, one read-write completion page at 0x20004000 and eight zeroed read-write pages of state at 0x20010000 (`supervisor/server.ld` places its `.bss` there and requires an empty `.data`), plus the usual native stack. The runner rejects empty or duplicate names, invalid image sizes, and catalogs that leave insufficient room for the first process.
 
 ## Memory
 
@@ -61,6 +63,7 @@ A synchronous launch blocks the caller until its child exits or faults. The kern
 | `svc #13` | x0 = writable 256-byte buffer | Receive the oldest message, waiting if necessary. Returns its length in x0 and sender PID in x1. An invalid buffer returns usize::MAX without consuming a message. |
 | `svc #14` | none | Returns the caller's PID. |
 | `svc #15` | x0 = writable 256-byte buffer, x1 = timeout in milliseconds | Like `svc #13`, but returns usize::MAX − 1 once the timeout passes with no message. A zero timeout only polls. A timeout beyond the counter's range waits indefinitely. |
+| `svc #16` | none | Wait for the assigned device interrupt, returning zero. Unassigned callers receive usize::MAX. |
 
 An unsupported syscall also terminates the calling process as a fault. An unhandled initial-process fault ends the VM with status 1. Names are matched byte for byte.
 
@@ -78,11 +81,33 @@ For host messaging, the program launching the runner supplies a connected Unix d
 
 EL1 reuses the console scratch page at 0x40084000 while interrupts are masked. A 32-bit store to 0x1000000C sends the PID and payload in the page, using the store value as the payload length. The runner writes the syscall status to the first word. A 32-bit store to 0x10000010 polls input and returns a 64-bit length, destination PID, and payload in the page (usize::MAX length for no packet). A poll value of 1 retries the previous packet. The kernel polls up to eight times per interrupt, when SPI 33 fires, and on later interrupts while its last poll stopped early, for a full inbox or the budget. A full guest inbox holds up subsequent host input until that inbox drains or its process exits. Malformed datagrams and destinations that are no longer live are discarded. The wire protocol has no delivery acknowledgement.
 
+## Block device
+
+`--virtio-blk driver=image[:ro|rw]` assigns one existing regular file to the
+named native catalog app. The default is read-only. The runner takes a shared
+or exclusive lock and exposes the file length in 512-byte sectors. The length
+must be a positive multiple of 512. Only one instance of the driver may run.
+Its MMIO and DMA pages are identity mapped at EL0 and excluded from normal
+kernel user-buffer copies. The backend accepts descriptor addresses only
+within this device's DMA window.
+
+The modern virtio-mmio device (version 2, device ID 2) supports VERSION_1,
+SIZE_MAX, SEG_MAX, FLUSH and RO. The supported subset uses queue zero,
+eight split-ring entries, a 16-byte request header, a single data descriptor
+of up to 128 KiB for IN/OUT, and a one-byte writable status. FLUSH omits
+the data descriptor. The native driver keeps one chain outstanding and
+performs read-modify-write for unaligned writes. The runner processes kicks
+on a serial I/O queue, publishes the used index and asserts SPI 34. The
+driver acknowledges the device through InterruptACK. See the
+[virtio 1.2 specification](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
+for the MMIO, split-ring and block layouts. This subset has only been tested
+with nano's paired driver and backend.
+
 ## Timer interrupts
 
-The runner creates a GICv3 through Hypervisor.framework (`host/Interrupts.swift`, `kernel/gic.rs`), with the distributor at 0x12000000 and the redistributors from 0x14000000, and gives the vCPU affinity 0 in MPIDR_EL1. The kernel enables affinity routing and group 1, uses the system-register CPU interface, and enables three interrupts: the EL1 virtual timer (PPI 27), Linux replies (SPI 32) and host datagrams (SPI 33). The runner holds SPI 32 high while Linux replies wait, and SPI 33 from the arrival of host datagrams until the kernel's next host poll. EL1 programs the Arm virtual timer (CNTV_CVAL_EL0 and CNTV_CTL_EL0) for the earlier of a 10 ms tick and the first timer message deadline, using CNTFRQ_EL0. The GIC delivers timer expiry without a runner exit. EL0 runs with IRQs enabled. Exception entry masks IRQs so the kernel can finish a syscall or context switch atomically with respect to scheduling. The lower-EL IRQ vector saves the interrupted frame. The handler acknowledges one interrupt through ICC_IAR1_EL1. SPI 32 makes it poll for replies and SPI 33 for host datagrams; the timer needs no exit. Every interrupt then enqueues sleepers whose deadlines have passed and rearms the timer before ICC_EOIR1_EL1 ends it. The ready queue then determines which process runs. Exception return resumes the selected process at its saved PC.
+The runner creates a GICv3 through Hypervisor.framework (`host/Interrupts.swift`, `kernel/gic.rs`), with the distributor at 0x12000000 and the redistributors from 0x14000000, and gives the vCPU affinity 0 in MPIDR_EL1. The kernel enables affinity routing and group 1, uses the system-register CPU interface, and enables three interrupts at boot: the EL1 virtual timer (PPI 27), Linux replies (SPI 32) and host datagrams (SPI 33). The device wait unmasks SPI 34 after registration. EL1 masks it again on delivery so the driver can acknowledge the device at EL0. The runner holds SPI 32 high while Linux replies wait, and SPI 33 from the arrival of host datagrams until the kernel's next host poll. EL1 programs the Arm virtual timer (CNTV_CVAL_EL0 and CNTV_CTL_EL0) for the earlier of a 10 ms tick and the first timer message deadline, using CNTFRQ_EL0. The GIC delivers timer expiry without a runner exit. EL0 runs with IRQs enabled. Exception entry masks IRQs so the kernel can finish a syscall or context switch atomically with respect to scheduling. The lower-EL IRQ vector saves the interrupted frame. The handler acknowledges one interrupt through ICC_IAR1_EL1. SPI 32 makes it poll for replies and SPI 33 for host datagrams; the timer needs no exit. Every interrupt then enqueues sleepers whose deadlines have passed and rearms the timer before ICC_EOIR1_EL1 ends it. The ready queue then determines which process runs. Exception return resumes the selected process at its saved PC.
 
-If every process is blocked, EL1 enables IRQs and executes `wfi`. When Hypervisor.framework traps this instruction, the runner sleeps until the virtual timer deadline or a Linux service reply, unless SPI 32 or 33 is already high. An IRQ arriving before or during the wait returns through the EL1h IRQ vector. The kernel checks the sleep queue again with IRQs masked. Waking makes a process eligible to run on the first tick at or after its deadline.
+If every process is blocked, EL1 enables IRQs and executes `wfi`. When Hypervisor.framework traps this instruction, the runner sleeps until the virtual timer deadline or a Linux service reply or block completion, unless a runner interrupt is already high. An IRQ arriving before or during the wait returns through the EL1h IRQ vector. The kernel checks the sleep queue again with IRQs masked. Waking makes a process eligible to run on the first tick at or after its deadline.
 
 ## Host console
 

@@ -5,6 +5,7 @@ import Hypervisor
 let gicDistributor: UInt64 = 0x1200_0000
 let gicRedistributor: UInt64 = 0x1400_0000
 let gicEnd: UInt64 = 0x1600_0000
+let deviceInterrupt: UInt32 = 34
 let repliesInterrupt: UInt32 = 32   // The kernel polls for Linux replies.
 let messagesInterrupt: UInt32 = 33  // The kernel polls for host datagrams.
 
@@ -23,8 +24,8 @@ func createInterruptController() {
     }
     var base: UInt32 = 0, count: UInt32 = 0
     check(hv_gic_get_spi_interrupt_range(&base, &count), "read GIC shared interrupt range")
-    guard (base..<base + count).contains(messagesInterrupt), base <= repliesInterrupt else {
-        fail("GIC lacks interrupts \(repliesInterrupt) and \(messagesInterrupt)")
+    guard (base..<base + count).contains(deviceInterrupt), base <= repliesInterrupt else {
+        fail("GIC lacks interrupts \(repliesInterrupt) through \(deviceInterrupt)")
     }
     let config = hv_gic_config_create()
     check(hv_gic_config_set_distributor_base(config, gicDistributor), "place GIC distributor")
@@ -45,10 +46,20 @@ final class RunnerLines: @unchecked Sendable {
     private var messages = false
     private var suspended = false
 
+    private var device = false
+
+    func setDevice(_ asserted: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if device == asserted { return }
+        device = asserted
+        check(hv_gic_set_spi(deviceInterrupt, asserted), "set device interrupt")
+    }
+
     var raised: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return replyLevel || messages
+        return replyLevel || messages || device
     }
 
     func refresh() {

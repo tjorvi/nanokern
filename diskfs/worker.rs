@@ -4,7 +4,9 @@
 #[path = "../guest/user.rs"]
 mod user;
 
-use user::{HOST, MESSAGE_LIMIT, receive, receive_timeout, send};
+use user::{HOST, MESSAGE_LIMIT, receive, send};
+#[path = "../guest/block.rs"]
+mod block;
 use core::arch::global_asm;
 
 global_asm!(r#"
@@ -18,40 +20,50 @@ worker_start:
 
 unsafe extern "C" {
     fn data_offset(page: u64) -> u64;
-    fn mount_db() -> i32;
+    fn mount_db(writable: i32) -> i32;
+    fn unmount_db() -> i32;
+    fn begin_write() -> i32;
+    fn abort_write();
+    fn allocate_page(ino: i64, index: i64) -> i64;
+    fn commit_write(ino: i64, end: i64, now: i64) -> i32;
+    fn sync_db_image() -> i32;
     fn lookup(parent: i64, name: *const u8, len: i32) -> i64;
     fn file_size(ino: i64) -> i64;
     fn dev_page(ino: i64, page: i64) -> i64;
 }
 
-// One outstanding byte-range request against the entire image. Only a
-// single client may use this prototype, waiting for each reply before sending.
-fn storage(offset: u64, count: usize, buf: &mut [u8; MESSAGE_LIMIT]) -> Option<&[u8]> {
-    let mut req = [0; 10];
-    req[..8].copy_from_slice(&offset.to_le_bytes());
-    req[8..].copy_from_slice(&(count as u16).to_le_bytes());
-    send(HOST, &req).ok()?;
-    let (from, bytes) = receive_timeout(buf, 2000)?;
-    (from == HOST).then_some(bytes)
-}
+// Single-threaded worker. Each SQLite callback borrows the driver for one
+// operation, never across a call back into SQLite.
+static mut DEVICE: Option<block::Disk> = None;
 
 fn read_at(offset: u64, out: &mut [u8]) -> Option<usize> {
-    let mut done = 0;
-    for dst in out.chunks_mut(MESSAGE_LIMIT) {
-        let mut buf = [0; MESSAGE_LIMIT];
-        let bytes = storage(offset.checked_add(done as u64)?, dst.len(), &mut buf)?;
-        dst.get_mut(..bytes.len())?.copy_from_slice(bytes);
-        done += bytes.len();
-        if bytes.len() < dst.len() { break }
-    }
-    Some(done)
+    let disk = unsafe { (*(&raw mut DEVICE)).as_mut()? };
+    out.copy_from_slice(disk.read(offset, out.len())?);
+    Some(out.len())
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn storage_read(offset: u64, dst: *mut u8, n: i32) -> i32 {
-    // SQLite supplies a writable buffer of n bytes to xRead.
-    let out = unsafe { core::slice::from_raw_parts_mut(dst, n as usize) };
-    read_at(offset, out).map_or(-1, |n| n as i32)
+    // The C destination can contain uninitialized bytes.
+    let Some(disk) = (unsafe { (*(&raw mut DEVICE)).as_mut() }) else { return -1 };
+    let Some(data) = disk.read(offset, n as usize) else { return -1 };
+    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()); }
+    n
+}
+
+fn write_at(offset: u64, data: &[u8]) -> Option<()> {
+    unsafe { (*(&raw mut DEVICE)).as_mut()? }.write(offset, data)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn storage_write(offset: u64, src: *const u8, n: i32) -> i32 {
+    let data = unsafe { core::slice::from_raw_parts(src, n as usize) };
+    write_at(offset, data).is_some() as i32
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn storage_flush() -> i32 {
+    unsafe { (*(&raw mut DEVICE)).as_mut() }.and_then(|disk| disk.flush()).is_some() as i32
 }
 
 const PAGE: u64 = 16384;
@@ -79,6 +91,33 @@ fn read_file(ino: i64, mut offset: u64, out: &mut [u8]) -> Option<usize> {
     Some(len)
 }
 
+fn write_file(ino: i64, mut offset: u64, now: i64, mut data: &[u8]) -> Option<()> {
+    let end = i64::try_from(offset.checked_add(data.len() as u64)?).ok()?;
+    if unsafe { file_size(ino) } < 0 || now < 0 || data.is_empty() { return None }
+    while !data.is_empty() {
+        let index = (offset / PAGE) as i64;
+        let within = (offset % PAGE) as usize;
+        let count = data.len().min(PAGE as usize - within);
+        let (chunk, tail) = data.split_at(count);
+        let page = unsafe { dev_page(ino, index) };
+        if page == -1 {
+            let fresh = u64::try_from(unsafe { allocate_page(ino, index) }).ok()?;
+            // Recycled pages may contain data from the previous inode.
+            let mut zeroed = [0; PAGE as usize];
+            zeroed[within..within + count].copy_from_slice(chunk);
+            write_at(unsafe { data_offset(fresh) }, &zeroed)?;
+        } else {
+            let page = u64::try_from(page).ok()?;
+            if page > i64::MAX as u64 / (2 * PAGE) { return None }
+            write_at(unsafe { data_offset(page) } + within as u64, chunk)?;
+        }
+        offset += count as u64;
+        data = tail;
+    }
+    // Order new data before publishing its extent in the WAL.
+    (storage_flush() != 0 && unsafe { commit_write(ino, end, now) } != 0).then_some(())
+}
+
 // Single-client probe protocol. Lookup takes a parent and a single name.
 // Read takes an inode and an offset. The first reply byte is a status.
 fn handle(req: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -91,6 +130,15 @@ fn handle(req: &[u8], out: &mut [u8]) -> Option<usize> {
             Some(8)
         }
         2 => read_file(ino, u64::from_le_bytes(req[9..].try_into().ok()?), out),
+        3 => {
+            let offset = u64::from_le_bytes(req.get(9..17)?.try_into().ok()?);
+            let now = i64::from_le_bytes(req.get(17..25)?.try_into().ok()?);
+            if unsafe { begin_write() } == 0 { return None }
+            let result = write_file(ino, offset, now, &req[25..]);
+            if result.is_none() { unsafe { abort_write(); } }
+            result.map(|_| 0)
+        }
+        4 => (unsafe { sync_db_image() } != 0).then_some(0),
         _ => None,
     }
 }
@@ -99,7 +147,10 @@ fn handle(req: &[u8], out: &mut [u8]) -> Option<usize> {
 extern "C" fn user_main() -> usize {
     let mut buf = [0; MESSAGE_LIMIT];
     let (client, mut req) = receive(&mut buf);
-    if client == HOST || unsafe { mount_db() } == 0 { return 1 }
+    let Some(disk) = (unsafe { block::Disk::open() }) else { return 1 };
+    let writable = disk.writable;
+    unsafe { DEVICE = Some(disk); }
+    if client == HOST || unsafe { mount_db(writable as i32) } == 0 { return 1 }
     while !req.is_empty() {
         let mut reply = [0; MESSAGE_LIMIT];
         let n = handle(req, &mut reply[1..]).unwrap_or_else(|| { reply[0] = 1; 0 });
@@ -108,5 +159,5 @@ extern "C" fn user_main() -> usize {
         if sender != client { return 3 }
         req = next;
     }
-    0
+    (unsafe { unmount_db() } == 0) as usize
 }

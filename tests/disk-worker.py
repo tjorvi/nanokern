@@ -1,4 +1,4 @@
-"""An offline DiskFS fixture and a byte-range server for the native worker."""
+"""Exercise the native virtio-blk driver and the SQLite worker."""
 from pathlib import Path
 import os
 import socket
@@ -6,7 +6,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
 
 sys.path.insert(0, str(Path("host").resolve()))
 import linux_diskfs as disk
@@ -41,49 +40,28 @@ def populate(path):
     f, _ = fs.open(["sparse"], disk.O_CREAT | disk.O_RDWR, 0o644, False)
     assert f.write(b"end", offset=32768) == 3
     f.close()
+    f, _ = fs.open(["retired"], disk.O_CREAT | disk.O_RDWR, 0o600, False)
+    assert f.write(b"z" * disk.PAGE) == disk.PAGE
+    f.close()
+    assert fs.unlink(["retired"], False) == 0
     fs.close()
 
 
-def run(image):
+def run(image, driver, apps, expected, words):
     host, runner = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
-    with host, runner, subprocess.Popen(
-        ["build/nano", "build/kernel.bin", "build/disk-client.bin", "disk=build/disk-el0/disk.nano"],
-        env=dict(os.environ, NANO_MESSAGE_FD=str(runner.fileno())),
-        pass_fds=(runner.fileno(),), stdout=subprocess.PIPE,
-    ) as vm:
-        runner.close()
-        host.settimeout(0.1)
-        requests = 0
-        report = None
-        deadline = time.monotonic() + 10
-        try:
-            while report is None or vm.poll() is None:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("DiskFS guest stalled")
-                try:
-                    packet = host.recv(264)
-                except TimeoutError:
-                    if vm.poll() is not None:
-                        break
-                    continue
-                if len(packet) == 24:
-                    client, lookup, read = struct.unpack("<QQQ", packet)
-                    assert client == 1
-                    report = (lookup, read)
-                    continue
-                sender, offset, count = struct.unpack("<QQH", packet)
-                assert 0 < count <= 256 and sender != 1
-                requests += 1
-                data = os.pread(image.fileno(), count, offset)
-                host.send(struct.pack("<Q", sender) + data)
-            assert vm.returncode == 0, vm.returncode
-            assert vm.stdout.read() == b"DiskFS EL0 passed\n"
-            assert report and requests
-            print(f"Mean warm lookup {lookup / 1000:.2f} µs, 5-byte read {read / 1000:.2f} µs")
-            print(f"Storage requests including mount: {requests}")
-        finally:
-            if vm.poll() is None:
-                vm.kill()
+    with host, runner:
+        result = subprocess.run(
+            ["build/nano", "--virtio-blk", f"{driver}={image}", "build/kernel.bin", *apps],
+            env=dict(os.environ, NANO_MESSAGE_FD=str(runner.fileno())),
+            pass_fds=(runner.fileno(),), stdout=subprocess.PIPE, timeout=10, check=True,
+        )
+        assert result.stdout == expected, result.stdout
+        if not words:
+            return
+        host.settimeout(1)
+        sender, *times = struct.unpack("<Q" + "Q"*words, host.recv(264))
+        assert sender == 1
+        return [ns / 1000 for ns in times]
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -92,6 +70,32 @@ with tempfile.TemporaryDirectory() as tmp:
     image = path / "volume.img"
     populate(image)
     assert list(path.iterdir()) == [image]
-    with image.open("rb") as source:
-        run(source)
+    lookup, read = run(image, "disk", ["build/disk-client.bin", "disk=build/disk-el0/disk.nano"],
+                       b"DiskFS EL0 passed\n", 2)
+    print(f"Mean warm lookup {lookup:.2f} µs, 5-byte read {read:.2f} µs")
+    # Reserve sparse capacity for data and WAL growth on a fixed-size device.
+    os.truncate(image, 64 << 20)
+    for mode in ("write", "recover", "verify"):
+        device = str(image) + (":ro" if mode == "verify" else ":rw")
+        run(device, "disk", [f"build/disk-{mode}.bin", "disk=build/disk-el0/disk.nano"],
+            b"persisted\n", 0)
+        with image.open("rb") as stream:
+            _, _, wal, journal = struct.unpack("<8sQQQ", stream.read(32))
+            assert bool(wal) == (mode == "write") and not journal, (mode, wal, journal)
+    fs = disk.DiskFS(image, read_only=True)
+    assert fs._conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert fs._conn.execute("SELECT count(*) FROM free_pages").fetchone() == (0,)
+    f, _ = fs.open(["sparse"], disk.O_RDONLY, 0, False)
+    assert f.read(8, offset=16380) == b"\0\0bulk\0\0"
+    assert f.read(5, offset=65535) == b"\0tail"
+    f.close()
+    fs.close()
+    print("EL0 write, WAL recovery, checkpoint and host reopen passed")
+    raw = path / "raw.img"
+    raw.write_bytes(bytes(i % 251 for i in range(131072 + 512)))
+    run(raw, "probe", ["probe=build/block.bin"], b"block passed\n", 6)
+    times = run(str(raw) + ":rw", "probe", ["probe=build/block.bin"], b"block passed\n", 6)
+    assert raw.read_bytes()[510:] == b"\x08bulk" + b"\xa5" * (131072 - 3)
+    for size, read, write in zip((4, 16, 128), times, times[3:]):
+        print(f"{size} KiB mean read {read:.2f} µs, write {write:.2f} µs")
 print("DiskFS EL0 passed")

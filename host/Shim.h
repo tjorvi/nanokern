@@ -39,3 +39,4 @@ static inline int nano_send_fds(int socket, const int *fds, int count) {
     memcpy(CMSG_DATA(header), fds, sizeof(int) * count);
     return sendmsg(socket, &message, 0) == 1 ? 0 : -1;
 }
+#include "VirtQueue.h"

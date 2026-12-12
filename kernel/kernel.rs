@@ -6,6 +6,7 @@ use core::ptr::write_volatile;
 
 mod calls;
 mod gic;
+mod device;
 mod linux;
 mod server;
 mod memory;
@@ -59,7 +60,7 @@ extern "C" fn stop_guest(status: u8) -> ! {
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Only the idle assembly routine unmasks IRQs in EL1.
-static mut SCHEDULER: Scheduler = Scheduler { current: 0, processes: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, server: server::Endpoint::new(), pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler { device_owner: 0, current: 0, processes: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, server: server::Endpoint::new(), pipes: pipes::Table::new() };
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -95,7 +96,7 @@ fn read_u64(address: usize) -> usize {
 // regions, each a header followed by its file bytes. A supervisor builds a
 // supervised app's image itself.
 #[derive(Clone, Copy)]
-struct Image { personality: u8, name: usize, name_len: usize, regions: usize, count: usize }
+struct Image { device: bool, personality: u8, name: usize, name_len: usize, regions: usize, count: usize }
 
 impl Image {
     fn supervised(&self) -> bool { calls::PERSONALITIES[self.personality as usize].supervised.is_some() }
@@ -107,10 +108,11 @@ fn find_image(matches: impl Fn(u8, &[u8]) -> bool) -> Option<Image> {
     while cursor < catalog_end() {
         let name_len = read_u32(cursor);
         let count = read_u32(cursor + 4);
-        let personality = read_u32(cursor + 8);
+        let kind = read_u32(cursor + 8);
+        let personality = kind & !device::GRANT;
         let name = cursor + 12;
         cursor = name + name_len;
-        let image = Image { personality: personality as u8, name, name_len, regions: cursor, count };
+        let image = Image { device: kind & device::GRANT != 0, personality: personality as u8, name, name_len, regions: cursor, count };
         for _ in 0..count { cursor += 20 + read_u32(cursor + 16); }
         if personality < calls::PERSONALITIES.len() && matches(personality as u8, unsafe { core::slice::from_raw_parts(name as *const u8, name_len) }) { return Some(image) }
     }
@@ -140,6 +142,7 @@ fn load_image(image: Image) -> Option<usize> {
             }
             cursor += length;
         }
+        if image.device { memory::map_device(root)?; }
         if !image.supervised() { memory::map(root, memory::NATIVE_STACK_TOP - PAGE, memory::WRITE)?; }
         Some(())
     };
@@ -247,6 +250,7 @@ impl Iterator for Processes {
 const _: () = assert!(size_of::<Process>() <= PAGE);
 
 struct Scheduler {
+    device_owner: usize,
     current: usize,
     processes: usize,
     head: usize,
@@ -332,7 +336,9 @@ impl Scheduler {
 
     fn create(&mut self, image: Image, owner: usize, waiter: usize) -> Option<usize> {
         let id = self.last_id.checked_add(1).filter(|&id| id != LAUNCH_ERROR)?;
+        if image.device && self.device_owner != 0 { return None }
         let base = Self::allocate_process(image, id, owner, waiter)?;
+        if image.device { self.device_owner = base; }
         self.last_id = id;
         unsafe { (*process(base)).link = self.processes; }
         self.processes = base;
@@ -446,6 +452,7 @@ impl Scheduler {
         // early (a full inbox or the per-interrupt budget) resumes on later
         // interrupts.
         let id = gic::acknowledge();
+        if id == gic::DEVICE { self.device_interrupt(); }
         if id == gic::REPLIES { self.poll_supervisor(); }
         if id == gic::MESSAGES || self.host_pending { self.poll_host(); }
         self.expire_timers();
@@ -633,6 +640,7 @@ impl Scheduler {
         calls::cancel(self, exiting_base);
         // Whatever registered the wait, never leave a freed page on the timer queue.
         self.cancel_wait(exiting_base);
+        if self.device_owner == exiting_base { self.device_owner = 0; }
         if unsafe { (*process(exiting_base)).id } == 1 {
             // A death by signal (FAULT plus its number) exits as 128 plus it.
             stop_guest(match status { FAULT => 1, s if s > FAULT => (128 + s - FAULT) as u8, s => s as u8 });

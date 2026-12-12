@@ -40,31 +40,43 @@ checks the resulting SQLite database and refuses to overwrite an existing
 destination. It rejects nonempty legacy journals. Keep the original directory
 until you have verified the new image.
 
-## Read-only EL0 worker
+## Native EL0 worker
 
 Run `./boot` followed by `./tests/disk-worker` on Apple silicon. The optional
 build downloads SQLite 3.50.4 from sqlite.org and checks its SHA-256 digest.
-The ordinary boot path has no SQLite build dependency.
+The native worker uses a 4 MiB heap for SQLite and a 128 KiB stack. Normal
+Linux `--disk` mounts continue to use Python.
 
-The test creates and closes a volume using the existing Python DiskFS. It
-launches a native client and a separate native EL0 worker. The worker runs
-SQLite with a 4 MiB private heap and a 128 KiB stack. Its VFS opens one
-immutable database. Only use an offline, fully checkpointed volume. No WAL
-recovery, writes, live mounts or Linux descriptor integration are implemented.
+Pass `--virtio-blk disk=volume.img:rw` before the kernel image and include
+`disk=build/disk-el0/disk.nano` in the catalog alongside a native client.
+The device defaults to read-only. Its capacity is fixed at attach time.
+For growth, extend the offline image sparsely to a larger sector-aligned size
+before attaching. Never shrink an existing image to provision capacity.
+The worker opens an existing formatted image. Writable mode replays the WAL
+and checkpoints on sync or clean unmount. Read-only mode requires a clean image.
 
-The client sends one request at a time. Lookup takes a directory inode and
-one byte-string name, returning an inode or a negative result. Read takes
-a regular-file inode and byte offset, returning up to 255 bytes. The worker
-uses prepared statements for directory entries, sizes and extents. Absent
-extents read as zero. No path or Linux permission policy lives in the worker.
+The single-client probe sends one native message at a time. The first byte
+is the operation and the next eight bytes are the little-endian inode number.
+A reply starts with a status byte (zero for success).
 
-The test host answers storage calls over the existing host datagram channel.
-Requests contain an image offset (u64) and length (u16), little endian.
-A reply carries up to 256 bytes. This deliberately simple test
-transport assumes one outstanding request and a reliable host. A 4 KiB
-SQLite page takes 16 messages. Measure a bulk transport before deciding
-where DiskFS should run long term.
+| Operation | Remaining payload | Result |
+|---|---|---|
+| 1 lookup | Name in the parent directory | Signed 64-bit inode, −1 absent, −2 error |
+| 2 read | u64 byte offset | Up to 255 bytes |
+| 3 write | u64 byte offset, i64 timestamp in ns, 1–231 bytes | Status |
+| 4 sync | None | Status |
 
-The benchmark times 1,000 warm component lookups and 1,000 five-byte reads
-with the guest virtual counter. These include client/worker messaging.
-They omit Linux syscall dispatch, full path resolution and descriptor lookup.
+An empty message closes the worker. The client supplies timestamps. The worker
+updates size, timestamps and extent allocation in a transaction. It zeroes new
+and recycled pages and flushes data before committing metadata. In-place
+overwrites have no data journal. File creation, truncation, shared mappings
+and the Linux descriptor path remain outside this prototype.
+
+The worker uses [virtio-blk](../SPEC.md#block-device) for storage. The host
+handles block ranges without decoding SQLite or DiskFS. The small native
+client messages are independent of the 128 KiB device transfers. The test
+checks read-only denial, writes across a page boundary, sparse growth, a VM
+exit with uncheckpointed writes, WAL recovery in a second worker and a Python
+integrity check. It also times 1,000 warm reads and writes per size at the
+block driver, with flush outside the timed loop. These timings exclude Linux
+syscalls, SQLite transactions and client messaging.
