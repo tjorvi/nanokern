@@ -40,6 +40,42 @@ checks the resulting SQLite database and refuses to overwrite an existing
 destination. It rejects nonempty legacy journals. Keep the original directory
 until you have verified the new image.
 
+## Linux mounts served by EL0
+
+Build the runner and optional worker with `./boot` and `./diskfs/build`.
+Attach an existing, formatted image with spare capacity. For example, to
+run a local Linux ELF named `build/linux-hello` with a writable volume:
+
+```sh
+build/nano --disk-el0 volume.img:/data:rw build/kernel.bin build/linux-hello
+```
+
+The default is writable. Use `:ro` for a clean read-only image. Provision
+the fixed capacity offline as described below. The private driver uses the
+single device slot and host message port, so choose one EL0 volume and
+leave `NANO_MESSAGE_FD` unset. Other Linux mounts can coexist.
+
+Linux can launch an ELF from the mount, enumerate directories, create and
+remove files and directories, link, rename, truncate, change attributes,
+map files and sync. A driver handle names an open regular file with a
+position shared across dup and fork. Positional reads and writes leave that
+position alone. Unlink and replacement preserve open handles. The worker
+collects orphaned inodes at last close and during writable recovery.
+
+The Python VFS still handles path traversal, Linux descriptor tables and
+mapped pages. It serializes requests per volume. A request carries six
+little-endian signed 64-bit words (operation, inode or handle, three
+arguments and a timestamp in ns). A reply carries a result or negative
+errno. Names, metadata and data use a separate 128 KiB transfer window.
+Operations larger than one window use multiple requests. The worker
+supports 1,024 simultaneous regular file descriptions, including mapping
+pins. Special nodes, Unix socket paths, fallocate and hole punching remain
+unsupported. Capacity exhaustion can surface as an I/O error.
+
+`./tests/disk-worker` exercises both the native driver and the Linux mount.
+It boots the same Linux DiskFS test from the volume twice, writable then
+read-only, and checks the resulting image with SQLite.
+
 ## Native EL0 worker
 
 Run `./boot` followed by `./tests/disk-worker` on Apple silicon. The optional
@@ -69,8 +105,8 @@ A reply starts with a status byte (zero for success).
 An empty message closes the worker. The client supplies timestamps. The worker
 updates size, timestamps and extent allocation in a transaction. It zeroes new
 and recycled pages and flushes data before committing metadata. In-place
-overwrites have no data journal. File creation, truncation, shared mappings
-and the Linux descriptor path remain outside this prototype.
+overwrites have no data journal. The native probe uses a smaller protocol
+than the Linux mount.
 
 The worker uses [virtio-blk](../SPEC.md#block-device) for storage. The host
 handles block ranges without decoding SQLite or DiskFS. The small native

@@ -12,11 +12,13 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --disk image:path[:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--guest-disk image:path[:ro|rw]] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --disk image:path[:ro|rw] | --disk-el0 image:path[:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
 var interactive = false
 var blockSpec: BlockSpec?
+var guestDisk: MountSpec?
+var guestTmp: MountSpec?
 
 func takeValue(_ flag: String, _ inline: Substring?) -> String {
     if let inline = inline { return String(inline) }
@@ -93,6 +95,19 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     case "--virtio-blk":
         guard blockSpec == nil else { fail("only one device slot") }
         blockSpec = BlockSpec(takeValue(flag, inline))
+    case "--guest-disk":
+        guard blockSpec == nil else { fail("only one device slot") }
+        let mount = parseMount("guest-disk", takeValue(flag, inline), alwaysReadOnly: false)
+        guestDisk = mount
+        blockSpec = BlockSpec(driver: "", path: mount.source, readOnly: mount.readOnly)
+    case "--guest-tmpfs":
+        guard guestTmp == nil else { fail("only one guest tmpfs") }
+        guestTmp = parseTmpfs(takeValue(flag, inline))
+    case "--disk-el0":
+        guard blockSpec == nil else { fail("only one device slot") }
+        let mount = parseMount("disk-el0", takeValue(flag, inline), alwaysReadOnly: false)
+        mounts.append(mount)
+        blockSpec = BlockSpec(driver: "", path: mount.source, readOnly: mount.readOnly)
     case "--disk":
         mounts.append(parseMount("disk", takeValue(flag, inline), alwaysReadOnly: false))
     case "--hole":
@@ -123,6 +138,7 @@ guard ram != MAP_FAILED else { fail("mmap failed") }
 image.copyBytes(to: ram.assumingMemoryBound(to: UInt8.self), count: image.count)
 sys_icache_invalidate(ram, image.count)
 
+var initialLinux = false
 var linuxApps: [LinuxApp] = []
 var cursor = catalogOffset + 8
 var names = Set<Data>()
@@ -158,12 +174,29 @@ for (argument, extra) in specs {
         guard app.linux || extra.isEmpty else { fail("arguments are only for Linux apps: " + argument) }
         if app.linux { linuxApps.append(LinuxApp(name: label, path: url.path, arguments: [label] + extra)) }
     }
+    if names.count == 1 { initialLinux = app.linux }
     let driver = label == blockSpec?.driver
     if driver && app.linux { fail("device requires a native driver") }
     appendImage(name, app, kind: driver ? 0x100 : (app.linux ? 1 : 0))
 }
 
-if let blockSpec, !names.contains(Data(blockSpec.driver.utf8)) { fail("unknown block driver") }
+let guestFiles = guestDisk != nil || guestTmp != nil
+let privateDriver = blockSpec?.driver == "" && guestDisk == nil
+if privateDriver && guestFiles { fail("choose one filesystem worker") }
+if privateDriver {
+    guard initialLinux else { fail("--disk-el0 needs a Linux initial application") }
+    let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+    guard let worker = try? Data(contentsOf: directory.appendingPathComponent("disk-el0/disk.nano")) else {
+        fail("run ./diskfs/build before using --disk-el0")
+    }
+    appendImage(Data(), nativeELF(worker), kind: 0x100)
+} else if guestDisk == nil, let blockSpec, !names.contains(Data(blockSpec.driver.utf8)) { fail("unknown block driver") }
+
+if guestFiles {
+    guard initialLinux else { fail("guest mounts require a Linux initial application") }
+    appendImage(Data(), fileServer(disk: guestDisk, tmp: guestTmp, other: mounts),
+                kind: guestDisk == nil ? 3 : 0x103)
+}
 
 // Anonymous records are private to kernel endpoints. They cannot be
 // selected by a native app's launch-by-name calls.
@@ -233,7 +266,8 @@ func readRegister(_ register: hv_reg_t) -> UInt64 {
 
 // Optional connected datagram socket inherited from the host application.
 // One datagram is an 8-byte little-endian guest PID followed by its payload.
-let messageFD: Int32? = ProcessInfo.processInfo.environment["NANO_MESSAGE_FD"].map { text in
+let port = privateDriver || guestFiles ? DriverPort(bulk: privateDriver) : nil
+let externalFD: Int32? = ProcessInfo.processInfo.environment["NANO_MESSAGE_FD"].map { text in
     guard let fd = Int32(text), fd >= 0 else { fail("invalid NANO_MESSAGE_FD") }
     var kind: Int32 = 0
     var size = socklen_t(MemoryLayout.size(ofValue: kind))
@@ -242,6 +276,8 @@ let messageFD: Int32? = ProcessInfo.processInfo.environment["NANO_MESSAGE_FD"].m
     }
     return fd
 }
+if port != nil && externalFD != nil { fail("filesystem worker requires the host message port") }
+let messageFD = port?.runner ?? externalFD
 let maxPacket = 8 + 256
 var incoming = [UInt8](repeating: 0, count: maxPacket + 1)
 var incomingCount = 0
@@ -253,7 +289,7 @@ watchProfileSignal(ram: ram)
 // finds nothing left.
 let wake = DispatchSemaphore(value: 0)
 let linuxService = linuxApps.isEmpty ? nil : LinuxService(
-    ram: ramFD, apps: linuxApps, mounts: mounts, interactive: interactive,
+    ram: ramFD, port: port, guestFiles: guestFiles, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
 let runnerLines = RunnerLines()
 let block = blockSpec.map { spec in
@@ -269,7 +305,7 @@ linuxService?.onReply = {
 }
 let messageSource = messageFD.map { fd in
     let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global(qos: .userInitiated))
-    source.setEventHandler { runnerLines.messagesArrived(source) }
+    source.setEventHandler { runnerLines.messagesArrived(source); wake.signal() }
     source.activate()
     return source
 }

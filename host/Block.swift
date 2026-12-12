@@ -7,6 +7,12 @@ struct BlockSpec {
     let path: String
     let readOnly: Bool
 
+    init(driver: String, path: String, readOnly: Bool) {
+        self.driver = driver
+        self.path = path
+        self.readOnly = readOnly
+    }
+
     init(_ argument: String) {
         let parts = argument.split(separator: "=", maxSplits: 1)
         guard parts.count == 2 else { fail("expected --virtio-blk driver=image[:ro|rw]") }
@@ -126,5 +132,27 @@ final class BlockDevice: @unchecked Sendable {
                 }
             }
         }
+    }
+}
+
+// Private driver RPC uses native datagrams for control and an independent
+// shared window for bulk data. The virtqueue cannot address this window.
+final class DriverPort {
+    let runner: Int32
+    let descriptors: [Int32]
+
+    init(bulk: Bool) {
+        var pair = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &pair) == 0 else { fail("driver socket") }
+        runner = pair[0]
+        if !bulk { descriptors = [pair[1]]; return }
+        let size = 8 * pageSize
+        let fd = nano_shared_memory(size)
+        guard fd >= 0,
+              let window = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0),
+              window != MAP_FAILED else { fail("create driver port") }
+        check(hv_vm_map(window, BlockDevice.base + UInt64(10 * pageSize), size,
+                        UInt64(HV_MEMORY_READ | HV_MEMORY_WRITE)), "map driver port")
+        descriptors = [pair[1], fd]
     }
 }

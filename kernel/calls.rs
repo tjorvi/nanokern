@@ -50,10 +50,11 @@ pub struct Personality {
     pub supervised: Option<Lifecycle>,
 }
 
-pub static PERSONALITIES: [&Personality; 3] = [&native::NATIVE, &linux::LINUX, &server::SERVER];
+pub static PERSONALITIES: [&Personality; 4] = [&native::NATIVE, &linux::LINUX, &server::SERVER, &server::SERVER];
 
 // Words of per-process data handlers may keep, assigned here.
-pub const HOOK_WORDS: usize = 10;
+pub const HOOK_WORDS: usize = 11;
+pub const ENDPOINT: usize = 10;
 pub const PROFILE_STARTED: usize = 0;
 const CONTINUATION: usize = 1;
 pub const CONTEXT: usize = 2;

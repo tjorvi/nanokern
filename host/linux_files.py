@@ -227,10 +227,14 @@ def standard_descriptions(stdin):
             Description(2, O_WRONLY, None, False, 2)]
 
 
+descriptor_client = None  # Optional guest VFS owns Linux descriptor numbers.
+
+
 class Files:
     """A thread group's descriptor table, working directory, and umask."""
 
-    def __init__(self, standard):
+    def __init__(self, standard, group=0):
+        self.group = group
         self.lock = threading.Lock()
         self.table = {fd: [description.get(), False] for fd, description in enumerate(standard)}
         self._owner = self
@@ -241,6 +245,7 @@ class Files:
     def detach_fs(self):
         """Returns a view sharing lock and fd table with independent cwd/chroot/umask."""
         view = Files.__new__(Files)
+        view.group = self.group
         view.lock = self.lock
         view.table = self.table
         view._owner = self._owner
@@ -261,9 +266,15 @@ class Files:
     def install(self, description, cloexec, lowest=0):
         """Takes over the caller's reference to description."""
         with self.lock:
-            fd = lowest
-            while fd in self.table:
-                fd += 1
+            if descriptor_client and self.group:
+                fd = descriptor_client.claim(lowest, cloexec, description)
+                if fd < 0:
+                    description.put()
+                    return fd
+            else:
+                fd = lowest
+                while fd in self.table:
+                    fd += 1
             if fd >= MAX_FDS:
                 description.put()
                 return -EMFILE
@@ -288,9 +299,9 @@ class Files:
         entry[0].put()
         return 0
 
-    def fork(self):
+    def fork(self, group=0):
         """A copy for a forked child, sharing every open description."""
-        copy = Files(())
+        copy = Files((), group)
         with self.lock:
             copy.table = {fd: [description.get(), cloexec] for fd, (description, cloexec) in self.table.items()}
             copy.cwd, copy.chroot, copy.umask = self.cwd, self.chroot, self.umask
@@ -587,7 +598,9 @@ class Calls:
         self.fs = ns.mnt if ns is not None else fs
 
     def path(self, address):
-        data = memory.string(self.root, address, PATH_MAX)
+        data = descriptor_client and descriptor_client.staged_path(self.call, address)
+        if data is None:
+            data = memory.string(self.root, address, PATH_MAX)
         if data is None:
             return -EFAULT
         if isinstance(data, int):
@@ -745,8 +758,11 @@ class Calls:
                             description = Description(reopened, status, source.path, source.directory,
                                                       virtual=source.virtual)
                         else:
+                            handle = source.image_file.dup_handle()
+                            if isinstance(handle, int):
+                                return handle
                             description = Description(-1, status, source.path, source.directory,
-                                                      virtual=source.virtual, image_file=source.image_file.dup_handle())
+                                                      virtual=source.virtual, image_file=handle)
                     else:
                         if source.virtual is not None and source.virtual.kind == "file":
                             content = source.virtual.content()
@@ -955,6 +971,8 @@ class Calls:
                     return data
             elif description.image_file is not None:
                 data = description.image_file.read(total, offset)
+                if isinstance(data, int):
+                    return data
             elif offset is None:
                 data = self.transfer(description, select.POLLIN, lambda: os.read(description.host, total))
                 if isinstance(data, int):
@@ -2172,6 +2190,8 @@ class Calls:
             try:
                 if source.image_file is not None:
                     data = source.image_file.read(count, offset)
+                    if isinstance(data, int):
+                        return data
                 else:
                     data = os.read(source.host, count) if offset is None else os.pread(source.host, count, offset)
             except OSError as error:
@@ -2299,24 +2319,27 @@ class Calls:
             return milliseconds
         events = select.POLLIN, select.POLLOUT, select.POLLPRI
         ready = events[0] | POLLERR | POLLHUP, events[1] | POLLERR, events[2]
+        guest = getattr(self.call, "ready_fds", ())  # Guest files, always ready
         with contextlib.ExitStack() as stack:
-            items, bits = [], []
+            items, bits, ready_now = [], [], 0
             for fd in range(count):
                 bit = 1 << fd
                 wanted = sum(event for event, mask in zip(events, sets) if mask & bit)
-                if wanted:
+                if wanted and fd in guest:
+                    ready_now |= bit
+                elif wanted:
                     description = stack.enter_context(described(self.files, fd))
                     if description is None:
                         return -EBADF
                     items.append((description, wanted))
                     bits.append(bit)
-            results = wait_ready(self.call, items, milliseconds)
+            results = wait_ready(self.call, items, milliseconds, bool(ready_now))
             if results is None:
                 return -ERESTARTNOHAND
             total = 0
-            for address, mask, event in zip(addresses, sets, ready):
+            for address, mask, event, always in zip(addresses, sets, ready, (ready_now, ready_now, 0)):
                 if address:
-                    value = sum(bit for bit, result in zip(bits, results) if result & event) & mask
+                    value = (sum(bit for bit, result in zip(bits, results) if result & event) | always) & mask
                     if not memory.write(self.root, address, value.to_bytes(size, "little")):
                         return -EFAULT
                     total += value.bit_count()
@@ -2335,21 +2358,24 @@ class Calls:
         milliseconds = self.poll_timeout(timeout)
         if milliseconds is not None and milliseconds < 0:
             return milliseconds
-        held, items = [], []
+        held, items, polled = [], [], []
+        guest = getattr(self.call, "ready_fds", ())  # Guest files, always ready
         try:
             for entry in entries:
+                if entry[0] in guest:
+                    entry[2] = entry[1] & 0x145  # POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM
+                    continue
                 description = self.files.get(entry[0]) if entry[0] >= 0 else None
                 if description is not None:
                     held.append(description)
                     items.append((description, entry[1]))
+                    polled.append(entry)
                 entry[2] = POLLNVAL if entry[0] >= 0 and description is None else 0
             revents = wait_ready(self.call, items, milliseconds, any(entry[2] for entry in entries))
             if revents is None:
                 return -ERESTARTNOHAND
-            revents.reverse()
-            for entry in entries:
-                if entry[0] >= 0 and not entry[2]:
-                    entry[2] = revents.pop()
+            for entry, result in zip(polled, revents):
+                entry[2] = result
         finally:
             for description in held:
                 description.put()
@@ -2377,6 +2403,8 @@ class Calls:
                 if hasattr(description.image_file, "shared_object"):
                     if shared:
                         obj = description.image_file.shared_object()
+                        if isinstance(obj, int):
+                            return obj
                         if obj is not None:
                             return obj, access == O_RDWR
                         return snapshot(description.image_file.read_all(0, info.st_size)), False

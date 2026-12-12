@@ -24,8 +24,8 @@ static inline int nano_shared_memory(size_t size) {
 static inline int nano_send_fds(int socket, const int *fds, int count) {
     char byte = 0;
     struct iovec io = { &byte, 1 };
-    char control[CMSG_SPACE(sizeof(int) * 4)];
-    if (count > 4) return -1;
+    char control[CMSG_SPACE(sizeof(int) * 6)];
+    if (count > 6) return -1;
     memset(control, 0, sizeof control);
     struct msghdr message = { 0 };
     message.msg_iov = &io;

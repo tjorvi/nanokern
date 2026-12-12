@@ -17,7 +17,7 @@ pub static SERVER: Personality = Personality {
 const NOTICES: usize = 32;
 
 pub struct Endpoint {
-    base: usize,
+    pub(super) base: usize,
     serial: usize,
     receiving: bool,
     queued: usize,
@@ -81,7 +81,7 @@ impl Endpoint {
         }
         processes.find(|&base| {
             let p = unsafe { &*process(base) };
-            p.hooks[TICKET] == token && p.hooks[DELIVERED] != 0
+            p.hooks[calls::ENDPOINT] == self.base && p.hooks[TICKET] == token && p.hooks[DELIVERED] != 0
         })
     }
 
@@ -109,7 +109,7 @@ impl Endpoint {
         if self.queued != 0 {
             let caller = processes.filter(|&base| {
                 let p = unsafe { &*process(base) };
-                p.hooks[TICKET] != 0 && (p.hooks[DELIVERED] == 0 || p.hooks[EVENT] != 0)
+                p.hooks[calls::ENDPOINT] == self.base && p.hooks[TICKET] != 0 && (p.hooks[DELIVERED] == 0 || p.hooks[EVENT] != 0)
             }).min_by_key(|&base| unsafe { (*process(base)).hooks[TICKET] }).unwrap();
             self.queued -= 1;
             self.deliver(caller);
@@ -122,8 +122,8 @@ impl Endpoint {
 // Deliver the selected message with the same token and original arguments.
 // A busy server picks it up through the ordinary pending request queue.
 fn wake(scheduler: &mut Scheduler, caller: usize, event: usize, deadline: usize) {
-    let server = &mut scheduler.server;
     let p = unsafe { &mut *process(caller) };
+    let server = scheduler.servers.iter_mut().find(|s| s.base == p.hooks[calls::ENDPOINT]).unwrap();
     p.hooks[EVENT] = event;
     p.hooks[DEADLINE] = deadline;
     if server.receiving {
@@ -139,7 +139,25 @@ impl Scheduler {
     // A notice for a server that has not started yet concerns nothing it
     // holds, so it is dropped.
     pub fn post_notice(&mut self, words: [usize; 4]) {
-        let server = &mut self.server;
+        self.notice(0, words);
+    }
+
+    pub fn lifecycle_notice(&mut self, words: [usize; 4]) {
+        self.notice(1, words);
+    }
+
+    pub fn start_endpoint(&mut self, index: usize, image: Image) {
+        let base = Self::allocate_process(image, usize::MAX - index, 0, 0).unwrap();
+        self.servers[index].base = base;
+        if image.device {
+            assert!(self.device_owner == 0);
+            self.device_owner = base;
+        }
+        self.enqueue(base);
+    }
+
+    fn notice(&mut self, index: usize, words: [usize; 4]) {
+        let server = &mut self.servers[index];
         if server.base == 0 { return }
         if server.pending_notices == NOTICES {
             server.lost = true;
@@ -155,19 +173,20 @@ impl Scheduler {
     }
 }
 
-pub struct Forward(pub &'static [usize]);
+pub struct Forward(pub usize, pub &'static [usize]);
 impl Handler for Forward {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
-        if !self.0.contains(&call.number) { return Verdict::Next }
+        if self.0 != 0 && scheduler.servers[self.0].base == 0 { return Verdict::Next }
+        if !self.1.contains(&call.number) { return Verdict::Next }
         scheduler.reserve_child(call.number);
-        let server = &mut scheduler.server;
-        let launch = server.base == 0;
-        if launch {
+        if scheduler.servers[self.0].base == 0 {
             let image = find_image(|kind, name| kind == 2 && name.is_empty()).unwrap();
-            server.base = Scheduler::allocate_process(image, usize::MAX, 0, 0).unwrap();
+            scheduler.start_endpoint(self.0, image);
         }
+        let server = &mut scheduler.servers[self.0];
         let p = unsafe { &mut *process(call.caller) };
         server.serial = server.serial.checked_add(1).unwrap();
+        p.hooks[calls::ENDPOINT] = server.base;
         p.hooks[TICKET] = server.serial;
         [p.hooks[ARG0], p.hooks[ARG1]] = call.args;
         p.frame = *frame;
@@ -178,7 +197,6 @@ impl Handler for Forward {
             scheduler.switch_to(dest, frame);
         } else {
             server.queued += 1;
-            if launch { scheduler.enqueue(dest); }
             scheduler.resume_next(frame);
         }
         Verdict::Pending
@@ -186,10 +204,10 @@ impl Handler for Forward {
 
     fn cancel(&self, scheduler: &mut Scheduler, caller: usize) {
         let p = unsafe { &*process(caller) };
-        if p.hooks[TICKET] == 0 { return }
+        if p.hooks[TICKET] == 0 || p.hooks[calls::ENDPOINT] != scheduler.servers[self.0].base { return }
         let delivered = p.hooks[DELIVERED] != 0;
         scheduler.cancel_wait(caller);
-        let server = &mut scheduler.server;
+        let server = &mut scheduler.servers[self.0];
         server.forget(caller);
         if !delivered { return }
         if server.receiving {
@@ -207,24 +225,45 @@ impl Handler for Forward {
 // Copy through a bounded buffer, checking each side with its own EL0
 // permissions. A missing page is left to the mapping owner. Writes to
 // inherited pages use the same private split as client stores.
+// Copies between the client's and the server's memory through the kernel's
+// alias of physical memory: the client's pages are translated (and made
+// writable) once in its address space, then copied in the server's.
+pub const TRANSFER: usize = 256 * 1024;
+
 fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> bool {
     let [_, address, buffer, len, ..] = frame.regs;
-    let mut bytes = [0; 1024];
-    let Some(data) = bytes.get_mut(..len) else { return false };
-    if write && !copy_from_user(data, buffer) { return false }
+    if len > TRANSFER { return false }
+    if len == 0 { return true }
+    let Some(end) = address.checked_add(len - 1) else { return false };
+    let mut physical = [0usize; TRANSFER / PAGE + 1];
+    let pages = end / PAGE - address / PAGE + 1;
     let p = unsafe { &*process(client) };
     memory::activate(p.root);
-    let ok = if write {
-        let writable = len == 0 || address.checked_add(len - 1).is_some_and(|end| {
-            memory::make_writable(p.root, p.group, address) &&
-            (address / PAGE == end / PAGE || memory::make_writable(p.root, p.group, end))
-        });
-        writable && copy_to_user(address, data)
-    } else {
-        copy_from_user(data, address)
-    };
+    let ok = (0..pages).all(|i| {
+        let va = (address & !(PAGE - 1)) + i * PAGE;
+        if write && !memory::make_writable(p.root, p.group, va.max(address)) { return false }
+        memory::translate(va.max(address), write).map(|pa| physical[i] = pa & !(PAGE - 1)).is_some()
+    });
     memory::activate(unsafe { (*process(server)).root });
-    ok && (write || copy_to_user(buffer, data))
+    if !ok { return false }
+    let Some(chunks) = memory::user_chunks(buffer, len, !write) else { return false };
+    let mut offset = 0;
+    for chunk in chunks {
+        let mut done = 0;
+        while done < chunk.len() {
+            let va = address + offset + done;
+            let within = va % PAGE;
+            let n = (chunk.len() - done).min(PAGE - within);
+            let there = (physical[va / PAGE - address / PAGE] + within) as *mut u8;
+            unsafe {
+                if write { core::ptr::copy_nonoverlapping(chunk[done..].as_ptr(), there, n) }
+                else { core::ptr::copy_nonoverlapping(there, chunk[done..].as_mut_ptr(), n) }
+            }
+            done += n;
+        }
+        offset += chunk.len();
+    }
+    true
 }
 
 fn completion(address: usize) -> *const usize {
@@ -237,7 +276,16 @@ struct Mailbox;
 impl Handler for Mailbox {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
         let [token, result, address, ..] = frame.regs;
-        let client = scheduler.server.client(token, scheduler.processes());
+        if call.number == 12 {
+            frame.regs[0] = scheduler.send_message(frame);
+            return Verdict::Done;
+        }
+        if call.number == 16 {
+            scheduler.wait_device(frame);
+            return Verdict::Done;
+        }
+        let index = unsafe { (*process(call.caller)).personality as usize } - 2;
+        let client = scheduler.servers[index].client(token, scheduler.processes());
         match call.number {
             ipc::READ | ipc::WRITE => {
                 let ok = client.is_some_and(|b| transfer(b, call.caller, frame, call.number == ipc::WRITE));
@@ -261,7 +309,7 @@ impl Handler for Mailbox {
                 }
                 return None
             }
-            scheduler.server.forget(base);
+            scheduler.servers[index].forget(base);
             if forward {
                 // The next endpoint receives the server's continuation word.
                 unsafe { (*process(base)).hooks[HANDOFF] = result; }
@@ -276,8 +324,8 @@ impl Handler for Mailbox {
             return Verdict::Done;
         }
 
-        scheduler.server.receive(frame, scheduler.processes());
-        if !scheduler.server.receiving { scheduler.enqueue(call.caller); }
+        scheduler.servers[index].receive(frame, scheduler.processes());
+        if !scheduler.servers[index].receiving { scheduler.enqueue(call.caller); }
         if let Some(base) = ready {
             scheduler.switch_to(base, frame);
             if forward {

@@ -25,7 +25,12 @@ static int capabilities(sqlite3_file *file) { return writable ? 0 : SQLITE_IOCAP
 
 #include "vfs.h"
 
-uint64_t data_offset(uint64_t page) { return image_offset(DATA, page * SUPER); }
+// The same namespace implementation can back an ephemeral mount. Its
+// database is in memory and its data pages never reach the block driver.
+static int ephemeral;
+uint64_t data_offset(uint64_t page) {
+    return ephemeral ? page * SUPER : image_offset(DATA, page * SUPER);
+}
 
 // Seed SQLite's WAL salts from the virtual counter. No cryptographic use.
 static int randomness(sqlite3_vfs *v, int n, char *out) {
@@ -46,15 +51,49 @@ int sqlite3_os_end(void) { return SQLITE_OK; }
 static sqlite3 *db;
 static sqlite3_stmt *child, *info, *extent;
 
-int mount_db(int rw) {
+typedef struct {
+    sqlite3 *conn;
+    sqlite3_stmt *lookup, *info, *extent;
+    int rw;
+} Database;
+static Database mounts[2];
+
+void select_db(int index) {
+    Database m = mounts[index];
+    db = m.conn; child = m.lookup; info = m.info; extent = m.extent;
+    writable = m.rw;
+    ephemeral = index;
+}
+
+static int init_db(void) {
     static _Alignas(16) unsigned char heap[4 * 1024 * 1024];
+    return db || (!sqlite3_config(SQLITE_CONFIG_HEAP, heap, sizeof heap, 64) && !sqlite3_initialize());
+}
+
+static int prepare_mount(int index);
+
+int mount_tmp(int rw) {
+    writable = rw;
+    if (!init_db() || sqlite3_open(":memory:", &db)) return 0;
+    const char *schema =
+        "CREATE TABLE meta(key TEXT PRIMARY KEY,value INTEGER) WITHOUT ROWID;"
+        "INSERT INTO meta VALUES('next_ino',2),('next_page',0);"
+        "CREATE TABLE inodes(ino INTEGER PRIMARY KEY,mode,uid DEFAULT 0,gid DEFAULT 0,nlink,"
+        "size DEFAULT 0,atime_ns,mtime_ns,ctime_ns,birthtime_ns,target);"
+        "INSERT INTO inodes VALUES(1,17407,0,0,2,0,0,0,0,0,NULL);"
+        "CREATE TABLE dirents(parent,name,ino,PRIMARY KEY(parent,name)) WITHOUT ROWID;"
+        "CREATE TABLE extents(ino,file_page,dev_page,PRIMARY KEY(ino,file_page)) WITHOUT ROWID;"
+        "CREATE TABLE free_pages(dev_page INTEGER PRIMARY KEY);";
+    return !sqlite3_exec(db, schema, NULL, NULL, NULL) && prepare_mount(1);
+}
+
+int mount_db(int rw) {
     writable = rw;
     ImageHeader header;
     if (storage_read(0, &header, sizeof header) != sizeof header ||
         memcmp(header.magic, "NANODSK1", 8) || !header.length[DB] ||
         header.length[DB] > INT64_MAX / 16 || (!rw && (header.length[WAL] || header.length[JOURNAL]))) return 0;
-    if (sqlite3_config(SQLITE_CONFIG_HEAP, heap, sizeof heap, 64) ||
-        sqlite3_initialize() ||
+    if (!init_db() ||
         sqlite3_open_v2("volume", &db, rw ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY, NULL)) return 0;
     if (rw && sqlite3_exec(db, "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;"
                                 "PRAGMA synchronous=FULL", NULL, NULL, NULL)) return 0;
@@ -63,9 +102,15 @@ int mount_db(int rw) {
                                " OR (key='page_size' AND value=16384)", -1, &check, NULL) ||
         sqlite3_step(check) != SQLITE_ROW || sqlite3_column_int(check, 0) != 2) return 0;
     sqlite3_finalize(check);
-    return !sqlite3_prepare_v2(db, "SELECT ino FROM dirents WHERE parent=? AND name=?", -1, &child, NULL)
+    return prepare_mount(0);
+}
+
+static int prepare_mount(int index) {
+    int ok = !sqlite3_prepare_v2(db, "SELECT ino FROM dirents WHERE parent=? AND name=?", -1, &child, NULL)
         && !sqlite3_prepare_v2(db, "SELECT size FROM inodes WHERE ino=? AND (mode & 61440)=32768", -1, &info, NULL)
         && !sqlite3_prepare_v2(db, "SELECT dev_page FROM extents WHERE ino=? AND file_page=?", -1, &extent, NULL);
+    if (ok) mounts[index] = (Database){db,child,info,extent,writable};
+    return ok;
 }
 
 // DiskFS stores nonnegative values. Keep an absent row distinct from I/O failure.
@@ -129,7 +174,7 @@ int commit_write(int64_t ino, int64_t end, int64_t now) {
 }
 
 int sync_db_image(void) {
-    return !writable || (storage_flush() &&
+    return ephemeral || !writable || (storage_flush() &&
         sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL) == SQLITE_OK &&
         storage_flush());
 }
@@ -140,3 +185,5 @@ int unmount_db(void) {
     sqlite3_finalize(extent);
     return sync_db_image() && sqlite3_close(db) == SQLITE_OK;
 }
+
+#include "namespace.h"

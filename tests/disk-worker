@@ -10,4 +10,7 @@ for mode in write recover verify; do
     build_image guest/app.ld --cfg "$mode" tests/disk-worker.rs -o "build/disk-$mode.bin"
 done
 ./diskfs/build
-exec build/nano-python tests/disk-worker.py
+build/nano-python tests/disk-worker.py
+./examples/build-linux linux-diskfs
+./examples/build-linux guest-io
+exec build/nano-python tests/linux-worker.py

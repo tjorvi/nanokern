@@ -1,0 +1,1752 @@
+// Linux VFS endpoint. Every file call enters here. A mount selects a
+// backend: DiskFS and tmpfs are served in this process, host mounts and
+// /proc by Python through a proxy. Descriptors carry that choice across dup,
+// fork, unlink and rename. Proxy requests hand off the caller's token, so
+// the VFS stays runnable during blocking host calls.
+//
+// Paths are resolved here: the working directory, directory descriptors,
+// `..` and symlinks inside guest mounts. A path that ends on a proxy mount
+// reaches Python unchanged when Python could resolve it alone, otherwise
+// absolute in the calling thread's staging page. Record locks on guest
+// files, mapped pages and executed images of guest files live here too.
+use super::*;
+use crate::abi::{self, Request, Token, Message, events::CHECK};
+use core::arch::asm;
+
+const CONFIG: usize = 0x2fff_c000;
+const PATH: usize = 4096;
+const FDS: usize = 1024;
+const GROUPS: usize = 128;
+const CLOEXEC: u16 = 1 << 15;
+const EPERM: i64 = -1;
+const ENOENT: i64 = -2;
+const EAGAIN: i64 = -11;
+const ENOMEM: i64 = -12;
+const EACCES: i64 = -13;
+const EBADF: i64 = -9;
+const EFAULT: i64 = -14;
+const EBUSY: i64 = -16;
+const EEXIST: i64 = -17;
+const EXDEV: i64 = -18;
+const ENOTDIR: i64 = -20;
+const EISDIR: i64 = -21;
+const ENFILE: i64 = -23;
+const ENOTTY: i64 = -25;
+const EROFS: i64 = -30;
+const EDEADLK: i64 = -35;
+const ENAMETOOLONG: i64 = -36;
+const ENOLCK: i64 = -37;
+const ELOOP: i64 = -40;
+const EOPNOTSUPP: i64 = -95;
+const ERANGE: i64 = -34;
+const DIR: i64 = 0o040000;
+const REG: i64 = 0o100000;
+const LINK: i64 = 0o120000;
+const TYPE: i64 = 0o170000;
+const O_PATH: usize = 0o10000000;
+const O_TMPFILE: usize = 0o20000000;
+const AT_FDCWD: i32 = -100;
+const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+const AT_EMPTY_PATH: usize = 0x1000;
+const PAGE_SIZE: usize = PAGE as usize;
+
+// The runner's grant, which Python sees at SERVICE_BASE + offset. Tmpfs
+// data uses the first 256 MiB. The rest belongs to this VFS.
+const GRANT: usize = 0x8000_0000;
+const CWDS: usize = GRANT + 0x1000_0000;        // A path per descriptor table
+const DIR_PATHS: usize = CWDS + GROUPS * PATH;  // A path per directory description
+const DIR_SLOTS: usize = 1024;
+const SLOT_OFFSET: usize = 0x1080_0000;         // A staging page per calling thread
+const SLOT_SIZE: usize = 16384;
+const SLOTS: usize = 4096;
+const CACHE_OFFSET: usize = 0x1480_0000;        // Mapped and executed file pages
+const CACHE_PAGES: usize = (0x2000_0000 - CACHE_OFFSET) / PAGE_SIZE;
+const ENTRIES: usize = 64;
+const EXTENTS: usize = 32;
+const RUNS: usize = 248;
+
+// What a staging page holds for Python (word 0), shared with linux_proxy.py.
+const STAGE_PATH0: i64 = 1;
+const STAGE_PATH1: i64 = 2;
+const STAGE_EXEC: i64 = 4;
+const STAGE_MAP: i64 = 8;
+const STAGE_READY: i64 = 16;  // Guest descriptors in a poll set, always ready
+const STAGE_DUP: i64 = 32;    // Python closes its descriptor at the target
+const STAGE_RESTART: i64 = 64; // A lock wait a check ended: answer a restart
+const STAGE_CHDIR: i64 = 128;
+
+// Notices from Python, shared with linux_proxy.py.
+const NOTE_FD: usize = 4;
+const NOTE_CWD: usize = 5;
+const NOTE_RELEASE: usize = 6;
+const FD_DIR: usize = 1 << 14;
+
+unsafe extern "C" {
+    fn mount_tmp(rw: i32) -> i32;
+    fn select_db(index: i32);
+}
+
+#[repr(u8)]
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Backend { Disk, Tmp, Host, Proc }
+
+impl Backend {
+    fn proxy(self) -> bool { matches!(self, Self::Host | Self::Proc) }
+    fn continuation(self) -> usize { if self == Self::Proc { 2 } else { 1 } }
+}
+
+#[derive(Clone,Copy)]
+struct Description {
+    backend: Backend,
+    ino: i64,
+    handle: i64,
+    flags: usize,
+    refs: usize,
+    cursor: usize,
+    dir: u16,     // Its path, for directories, as a DIR_PATHS index plus one
+    serial: u32,  // Tells flock and OFD lock owners apart across reuse
+}
+const EMPTY: Description = Description { backend:Backend::Disk, ino:0, handle:0, flags:0, refs:0, cursor:0, dir:0, serial:0 };
+
+#[derive(Clone,Copy)]
+struct Table {
+    group: usize,
+    slots: [u16; FDS],
+    mask: usize,
+}
+const UNUSED: Table = Table {group:0,slots:[0;FDS],mask:0};
+impl Table {
+    fn free(&self, low:usize) -> Result<usize,i64> {
+        (low..FDS).find(|&i| self.slots[i]==0).ok_or(-24)
+    }
+    fn index(&self, fd:usize) -> Result<usize,i64> {
+        let slot = *self.slots.get(fd as u32 as usize).ok_or(EBADF)? & !CLOEXEC;
+        if slot==0 { Err(EBADF) } else { Ok(slot as usize) }
+    }
+}
+
+#[derive(Clone,Copy)]
+struct Extent { index: u32, page: u32, count: u32 }
+// The cached pages of one file, shared by its mappings and executions.
+#[derive(Clone,Copy)]
+struct Entry { used: bool, fs: Backend, ino: i64, handle: i64, generation: u32, maps: u32, writable: bool, n: usize, ext: [Extent; EXTENTS] }
+const NO_ENTRY: Entry = Entry { used:false, fs:Backend::Disk, ino:0, handle:-1, generation:0, maps:0, writable:false, n:0, ext:[Extent{index:0,page:0,count:0};EXTENTS] };
+
+const POSIX: u8 = 0;
+const OFD: u8 = 1;
+const FLOCK: u8 = 2;
+const LOCKS: usize = 256;
+const WAITS: usize = 64;
+const END: u64 = u64::MAX;
+#[derive(Clone,Copy)]
+struct Lock { fs: Backend, ino: i64, start: u64, end: u64, write: bool, owner: usize, kind: u8, pid: usize }
+const NO_LOCK: Lock = Lock { fs:Backend::Disk, ino:0, start:0, end:0, write:false, owner:0, kind:0, pid:0 };
+#[derive(Clone,Copy)]
+struct Wait { token: Token, lock: Lock }
+
+#[repr(align(8))]
+struct Buffer([u8;block::MAX]);
+struct Vfs {
+    tables:[Table;GROUPS],
+    files:[Description;FDS+3],
+    volumes:[Volume;2],
+    roots:[&'static [u8];2],
+    sizes:[u64;2],
+    boot:i64,
+    ticks:u64,
+    serial:u32,
+    dirs:[bool;DIR_SLOTS],
+    slot_tids:[u32;SLOTS],
+    slot_groups:[u32;SLOTS],
+    seq:u32,
+    entries:[Entry;ENTRIES],
+    pages:[u64;CACHE_PAGES/64],
+    generation:u32,
+    locks:[Lock;LOCKS],
+    nlocks:usize,
+    waits:[Wait;WAITS],
+    nwaits:usize,
+    buf:Buffer,
+}
+static mut STATE:core::mem::MaybeUninit<Vfs> = core::mem::MaybeUninit::zeroed();
+
+fn counter() -> u64 {
+    let t;
+    unsafe { asm!("mrs {}, cntvct_el0",out(reg) t,options(nomem,nostack)); }
+    t
+}
+
+fn send_host(n:i64) {
+    let status:usize;
+    unsafe { asm!("svc #12", inlateout("x0") 0usize=>status,in("x1") &n,in("x2") 8usize,clobber_abi("C")); }
+    assert_eq!(status,0);
+}
+
+fn matches_path(path:&[u8], root:&[u8])->bool {
+    !root.is_empty() && path.starts_with(root) && (path.len()==root.len() || path[root.len()]==b'/')
+}
+
+fn area(addr:usize, len:usize)->&'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, len) }
+}
+
+// A NUL-terminated path in the grant.
+fn stored(addr:usize)->&'static [u8] {
+    let a=area(addr,PATH);
+    &a[..a.iter().position(|&b| b==0).unwrap_or(0)]
+}
+
+fn store(addr:usize, path:&[u8]) {
+    let a=area(addr,PATH);
+    a[..path.len()].copy_from_slice(path);
+    a[path.len()]=0;
+}
+
+fn cwd(t:usize)->usize { CWDS+t*PATH }
+fn dir_path(d:u16)->usize { DIR_PATHS+(d as usize-1)*PATH }
+fn slot_base(s:usize)->usize { GRANT+SLOT_OFFSET+s*SLOT_SIZE }
+fn head(s:usize)->&'static mut [i64;16] { unsafe { &mut *(slot_base(s) as *mut [i64;16]) } }
+fn pending(s:usize)->usize { slot_base(s)+3*PATH }
+fn page_bytes(page:u32)->&'static mut [u8] { area(GRANT+CACHE_OFFSET+page as usize*PAGE_SIZE, PAGE_SIZE) }
+
+fn last_name(path:&[u8])->&[u8] {
+    &path[path.iter().rposition(|&b| b==b'/').map_or(0,|i| i+1)..]
+}
+
+impl Vfs {
+    fn mount(&mut self) -> bool {
+        let mut p = CONFIG as *const u8;
+        let word = |p:&mut *const u8| unsafe {
+            let n=(*p as *const u64).read_unaligned();
+            *p=p.add(8);
+            n
+        };
+        let size=word(&mut p);
+        let tmp_rw=word(&mut p)==0;
+        self.boot=word(&mut p) as i64;
+        self.ticks=counter();
+        for root in &mut self.roots {
+            let n=word(&mut p) as usize;
+            unsafe { *root=core::slice::from_raw_parts(p,n); p=p.add(n); }
+        }
+        self.files[1].backend=Backend::Host;
+        self.files[2].backend=Backend::Proc;
+        if !self.roots[0].is_empty() {
+            let Some(disk)=(unsafe { block::Disk::open() }) else { return false };
+            let rw=disk.writable;
+            self.sizes[0]=disk.capacity;
+            self.volumes[0].writable=rw;
+            unsafe { DEVICE=Some(disk); }
+            if unsafe { mount_db(rw as i32) }==0 { return false }
+            if rw && transaction(|| { check(unsafe { collect_orphans(0) })?; Ok(0) }).is_err() { return false }
+        }
+        if !self.roots[1].is_empty() {
+            self.volumes[1].writable=tmp_rw;
+            self.sizes[1]=size.max(PAGE);
+            if unsafe { mount_tmp(tmp_rw as i32) }==0 { return false }
+        }
+        true
+    }
+
+    fn now(&self)->i64 {
+        let frequency:u64;
+        unsafe { asm!("mrs {}, cntfrq_el0",out(reg) frequency,options(nomem,nostack)); }
+        let t=counter()-self.ticks;
+        self.boot + ((t/frequency)*1_000_000_000 + (t%frequency)*1_000_000_000/frequency) as i64
+    }
+
+    fn backend(&self,path:&[u8])->Backend {
+        if matches_path(path,self.roots[0]) { Backend::Disk }
+        else if matches_path(path,self.roots[1]) { Backend::Tmp }
+        else if matches_path(path,b"/proc") { Backend::Proc }
+        else { Backend::Host }
+    }
+
+    fn call(&mut self, fs:Backend, op:i64, key:i64, a:i64,b:i64,c:i64)->Reply {
+        let i=fs as usize;
+        let now=self.now();
+        unsafe { select_db(i as i32); RAM_LIMIT=if i==1 { self.sizes[1] } else { 0 }; }
+        let n=self.volumes[i].request([op,key,a,b,c,now],&mut self.buf.0)?;
+        if n<0 { Err(n) } else { Ok(n) }
+    }
+
+    fn size(&mut self,fs:Backend,ino:i64)->Reply {
+        self.call(fs,INFO,ino,0,0,0)?;
+        Ok(word(&self.buf.0,5))
+    }
+
+    fn table(&mut self,group:usize)->usize {
+        if let Some(t)=self.tables.iter().position(|t| t.group==group) { return t }
+        let t=self.tables.iter().position(|t| t.group==0).expect("VFS group limit");
+        self.tables[t]=UNUSED;
+        self.tables[t].slots[..3].fill(1);
+        self.tables[t].group=group;
+        self.tables[t].mask=0o22;
+        store(cwd(t),b"/");
+        t
+    }
+
+    fn describe(&mut self,d:Description)->Result<usize,i64> {
+        let idx=(3..self.files.len()).find(|&i|self.files[i].refs==0).ok_or(ENFILE)?;
+        self.serial=self.serial.wrapping_add(1);
+        self.files[idx]=Description{serial:self.serial,..d};
+        Ok(idx)
+    }
+
+    fn keep_dir(&mut self,path:&[u8])->u16 {
+        let Some(i)=self.dirs.iter().position(|&u|!u) else { return 0 };
+        self.dirs[i]=true;
+        let d=(i+1) as u16;
+        store(dir_path(d),path);
+        d
+    }
+
+    fn close(&mut self,t:usize,fd:usize)->Reply {
+        let i=self.tables[t].index(fd)?;
+        self.tables[t].slots[fd]=0;
+        if i<=2 { return Ok(0) }
+        let f=self.files[i];
+        if !f.backend.proxy() && self.nlocks>0 {
+            let group=self.tables[t].group;
+            self.unlock_owner(POSIX,group,Some((f.backend,f.ino)));
+        }
+        self.files[i].refs-=1;
+        if f.refs>1 { return Ok(0) }
+        if f.dir!=0 { self.dirs[f.dir as usize-1]=false; }
+        if !f.backend.proxy() && self.nlocks>0 {
+            self.unlock_owner(OFD,i<<32|f.serial as usize,None);
+            self.unlock_owner(FLOCK,i<<32|f.serial as usize,None);
+        }
+        if f.handle>=0 { self.call(f.backend,CLOSE,f.handle,0,0,0)?; }
+        Ok(0)
+    }
+
+    // Staging pages are per thread: a thread has one call at a time.
+    fn slot(&mut self,tid:usize,group:usize)->Option<usize> {
+        let tid=tid as u32;
+        let start=(tid as usize).wrapping_mul(2654435761)%SLOTS;
+        let mut free=None;
+        for k in 0..SLOTS {
+            let i=(start+k)%SLOTS;
+            match self.slot_tids[i] {
+                0=>{ free.get_or_insert(i); break }
+                u32::MAX=>{ free.get_or_insert(i); }
+                x if x==tid=>return Some(i),
+                _=>(),
+            }
+        }
+        let i=free?;
+        self.slot_tids[i]=tid;
+        self.slot_groups[i]=group as u32;
+        Some(i)
+    }
+
+    fn drop_slot(&mut self,tid:usize) {
+        if let Some(i)=self.slot_tids.iter().position(|&x| x==tid as u32) { self.slot_tids[i]=u32::MAX; }
+    }
+
+    fn stage(&mut self,r:&Request)->Result<usize,i64> {
+        let s=self.slot(r.tid,r.group).ok_or(EAGAIN)?;
+        self.seq=self.seq.wrapping_add(1);
+        *head(s)=[0;16];
+        head(s)[1]=-1;
+        head(s)[15]=self.seq as i64;
+        Ok(s)
+    }
+
+    // A path argument for Python. Its dirfd argument, if any, becomes AT_FDCWD.
+    fn stage_path(&mut self,s:usize,which:usize,arg:usize,dirfd:Option<usize>,path:&[u8],slash:bool) {
+        let at=slot_base(s)+(1+which)*PATH;
+        store(at,path);
+        if slash && path.len()>1 { store(at,path); area(at,PATH)[path.len()]=b'/'; area(at,PATH)[path.len()+1]=0; }
+        let h=head(s);
+        h[0]|=if which==0 {STAGE_PATH0} else {STAGE_PATH1};
+        let shift=which*8;
+        h[1]&=!(0xff<<shift | 0xff<<(16+shift));
+        h[1]|=(arg as i64)<<shift | (dirfd.unwrap_or(0xff) as i64)<<(16+shift);
+    }
+
+    fn notice(&mut self,[group,op,arg,kind]:[usize;4]) {
+        if op==3 && !self.tables.iter().any(|x|x.group==group) {return}
+        if op==NOTE_RELEASE { self.release_entry(arg,kind as u32); return }
+        let t=self.table(group);
+        match op {
+            1 => {
+                let child=self.table(arg);
+                self.tables[child]=self.tables[t];
+                self.tables[child].group=arg;
+                let here=stored(cwd(t));
+                store(cwd(child),here);
+                for &slot in &self.tables[t].slots {
+                    let i=(slot & !CLOEXEC) as usize;
+                    if i>2 { self.files[i].refs+=1; }
+                }
+            }
+            2|3 => {
+                for fd in 0..FDS {
+                    let slot=self.tables[t].slots[fd];
+                    if slot!=0 && (op==3 || slot&CLOEXEC!=0) { let _=self.close(t,fd); }
+                }
+                if op==3 {
+                    self.unlock_owner(POSIX,group,None);
+                    self.tables[t]=UNUSED;
+                    for i in 0..SLOTS {
+                        if self.slot_groups[i]==group as u32 && !matches!(self.slot_tids[i],0|u32::MAX) {
+                            self.slot_tids[i]=u32::MAX;
+                        }
+                    }
+                }
+            }
+            // Proxy completions ride the original syscall reply. A failed
+            // open releases its reservation, a successful one records the
+            // backend and close-on-exec flag. A directory keeps the path the
+            // VFS staged for it. No callback to the host.
+            NOTE_FD => {
+                if arg<FDS {
+                    let _=self.close(t,arg);
+                    let value=(kind&0xffff) as u16;
+                    let s=kind>>16;
+                    if kind&FD_DIR!=0 && s!=0 && s<=SLOTS && !stored(pending(s-1)).is_empty() {
+                        let path=stored(pending(s-1));
+                        let backend=if value&3==2 {Backend::Proc} else {Backend::Host};
+                        let d=self.keep_dir(path);
+                        if d!=0 {
+                            let flags=0;
+                            if let Ok(idx)=self.describe(Description{backend,ino:0,handle:-1,flags,refs:1,cursor:0,dir:d,serial:0}) {
+                                self.tables[t].slots[arg]=idx as u16 | (value&CLOEXEC);
+                                return
+                            }
+                            self.dirs[d as usize-1]=false;
+                        }
+                    }
+                    self.tables[t].slots[arg]=value&(3|CLOEXEC);
+                }
+            }
+            NOTE_CWD => {
+                if arg<SLOTS { let path=stored(pending(arg)); store(cwd(t),path); }
+            }
+            _ => (),
+        }
+    }
+}
+
+pub fn run()->! {
+    // All-zero is valid for the integers, bools and first enum variant.
+    // Initialize slice references before forming the unique mutable borrow.
+    let fs=unsafe {
+        let ptr=(&raw mut STATE).cast::<Vfs>();
+        core::ptr::addr_of_mut!((*ptr).roots).write([&[],&[]]);
+        &mut *ptr
+    };
+    let ready=fs.mount();
+    send_host(if ready {0} else {-5});
+    let mut msg=abi::receive();
+    loop {
+        msg=match msg {
+            Message::Request(r) if r.context!=0 => fs.dispatch(r),
+            Message::Request(r)=>r.token.forward_and_receive(),
+            Message::Notice(words)=>{ fs.notice(words); abi::receive() }
+            Message::Revoked=>{ fs.revoke(); abi::receive() }
+            Message::Lost=>panic!("VFS lifecycle notice lost"),
+        }
+    }
+}
+
+fn path(token:Token,addr:usize,out:&mut [u8])->Result<usize,i64>{
+    let mut n=0;
+    while n<out.len() {
+        let at=addr.checked_add(n).ok_or(EFAULT)?;
+        let count=(out.len()-n).min(256).min(PAGE as usize-at%PAGE as usize);
+        if !token.read(at,&mut out[n..n+count]) {return Err(EFAULT)}
+        if let Some(i)=out[n..n+count].iter().position(|&b| b==0) {return Ok(n+i)}
+        n+=count;
+    }
+    Err(ENAMETOOLONG)
+}
+
+// The kernel moves up to 256 KiB per transfer.
+const TRANSFER: usize = 256*1024;
+
+fn copy(token:Token,addr:usize,bytes:&mut [u8],out:bool)->Result<(),i64>{
+    for (i,chunk) in bytes.chunks_mut(TRANSFER).enumerate(){
+        let p=addr.checked_add(i*TRANSFER).ok_or(EFAULT)?;
+        if !(if out {token.write(p,chunk)} else {token.read(p,chunk)}) {return Err(EFAULT)}
+    }
+    Ok(())
+}
+
+fn copy_out(token:Token,addr:usize,bytes:&[u8])->Result<(),i64>{
+    for (i,chunk) in bytes.chunks(TRANSFER).enumerate(){
+        let p=addr.checked_add(i*TRANSFER).ok_or(EFAULT)?;
+        if !token.write(p,chunk) {return Err(EFAULT)}
+    }
+    Ok(())
+}
+
+fn put(token:Token,addr:usize,bytes:&[u8])->Reply {
+    if token.write(addr,bytes) { Ok(0) } else { Err(EFAULT) }
+}
+
+fn word(data:&[u8],i:usize)->i64 {
+    i64::from_le_bytes(data[8*i..8*i+8].try_into().unwrap())
+}
+
+#[derive(Clone,Copy)]
+struct Node { ino:i64, mode:i64 }
+impl Node {
+    fn dir(self)->bool { self.mode&TYPE==DIR }
+    fn link(self)->bool { self.mode&TYPE==LINK }
+}
+
+// Where a path led. For a guest mount, the parent directory (zero for the
+// mount's root) and the node, if it exists. `raw` says Python can take the
+// caller's own path and directory descriptor. An empty path means the base
+// was a proxy directory whose path the VFS does not know.
+#[derive(Clone,Copy)]
+struct Resolved { fs:Backend, len:usize, parent:i64, node:Option<Node>, raw:bool, slash:bool }
+
+enum Step { Reply(i64), Proxy(Backend,Option<usize>), Wait }
+
+impl Vfs {
+    fn node(&mut self,fs:Backend,ino:i64)->Result<Node,i64>{
+        self.call(fs,INFO,ino,0,0,0)?;
+        Ok(Node{ino,mode:word(&self.buf.0,1)})
+    }
+
+    fn lookup_name(&mut self,fs:Backend,parent:i64,name:&[u8])->Result<Node,i64>{
+        self.buf.0[..name.len()].copy_from_slice(name);
+        let ino=self.call(fs,LOOKUP,parent,name.len() as i64,0,0)?;
+        self.node(fs,ino)
+    }
+
+    // A canonical path inside a guest mount: no symlinks, `.` or `..`.
+    fn walk(&mut self,fs:Backend,name:&[u8])->Result<Node,i64> {
+        let mut node=Node{ino:1,mode:DIR};
+        for part in name[self.roots[fs as usize].len()..].split(|&b|b==b'/') {
+            if part.is_empty() {continue}
+            if !node.dir(){return Err(ENOTDIR)}
+            node=self.lookup_name(fs,node.ino,part)?;
+        }
+        Ok(node)
+    }
+
+    fn resolve(&mut self,t:usize,dirfd:usize,raw:&[u8],follow:bool,out:&mut [u8;PATH])->Result<Resolved,i64> {
+        let unknown=Resolved{fs:Backend::Host,len:0,parent:0,node:None,raw:true,slash:false};
+        if raw.is_empty() { return Err(ENOENT) }
+        let mut len;
+        let mut known=true;
+        if raw[0]==b'/' { out[0]=b'/'; len=1; }
+        else {
+            let fd=dirfd as u32 as i32;
+            let base=if fd==AT_FDCWD { stored(cwd(t)) } else {
+                if fd<0 { return Err(EBADF) }
+                let f=self.files[self.tables[t].index(fd as usize)?];
+                if f.dir==0 {
+                    if f.backend.proxy() { return Ok(unknown) }
+                    return Err(ENOTDIR)
+                }
+                stored(dir_path(f.dir))
+            };
+            if base.is_empty() { return Ok(unknown) }
+            len=base.len();
+            out[..len].copy_from_slice(base);
+            known=self.backend(&out[..len]).proxy();
+        }
+        let slash=raw.ends_with(b"/");
+        let mut work=[0u8;PATH];
+        work[..raw.len()].copy_from_slice(raw);
+        let (mut pos,mut end)=(0,raw.len());
+        let mut node:Option<Node>=None; // Of out, when inside a guest mount
+        let mut parent=0;
+        let mut found:Option<Node>=None;
+        let mut exact=false;
+        let mut touched=false;
+        let mut links=0;
+        loop {
+            while pos<end && work[pos]==b'/' { pos+=1 }
+            if pos==end { break }
+            let start=pos;
+            while pos<end && work[pos]!=b'/' { pos+=1 }
+            let n=pos-start;
+            if n>255 { return Err(ENAMETOOLONG) }
+            let mut name=[0u8;256];
+            name[..n].copy_from_slice(&work[start..pos]);
+            let name=&name[..n];
+            let last=work[pos..end].iter().all(|&b| b==b'/');
+            exact=false;
+            if name==b"." { continue }
+            if name==b".." {
+                while len>1 && out[len-1]!=b'/' { len-=1 }
+                if len>1 { len-=1 }
+                node=None;
+                if !self.backend(&out[..len]).proxy() { touched=true; }
+                continue
+            }
+            let before=len;
+            let prefix=self.backend(&out[..before]);
+            if before+n+1>=PATH { return Err(ENAMETOOLONG) }
+            if before!=1 { out[len]=b'/'; len+=1; }
+            out[len..len+n].copy_from_slice(name);
+            len+=n;
+            let fs=self.backend(&out[..len]);
+            if fs.proxy() { node=None; continue }
+            touched=true;
+            if len==self.roots[fs as usize].len() {
+                node=Some(Node{ino:1,mode:DIR});
+                (parent,found,exact)=(0,node,true);
+                continue
+            }
+            let dir=match node { Some(p) if prefix==fs => p, _ => self.walk(fs,&out[..before])? };
+            if !dir.dir() { return Err(ENOTDIR) }
+            match self.lookup_name(fs,dir.ino,name) {
+                Err(ENOENT) if last => { (parent,found,exact)=(dir.ino,None,true); node=None; }
+                Err(e) => return Err(e),
+                Ok(child) if child.link() && (!last || follow || slash) => {
+                    links+=1;
+                    if links>40 { return Err(ELOOP) }
+                    let size=self.call(fs,INFO,child.ino,0,0,0)? as usize;
+                    let rest=end-pos;
+                    if size==0 { return Err(ENOENT) }
+                    if size+1+rest>=PATH { return Err(ENAMETOOLONG) }
+                    let mut next=[0u8;PATH];
+                    next[..size].copy_from_slice(&self.buf.0[88..88+size]);
+                    next[size]=b'/';
+                    next[size+1..size+1+rest].copy_from_slice(&work[pos..end]);
+                    work=next;
+                    (pos,end)=(0,size+1+rest);
+                    len=before;
+                    node=Some(dir);
+                    if work[0]==b'/' { out[0]=b'/'; len=1; node=None; }
+                }
+                Ok(child) => {
+                    node=Some(child);
+                    if last { (parent,found,exact)=(dir.ino,Some(child),true); }
+                }
+            }
+        }
+        let fs=self.backend(&out[..len]);
+        if fs.proxy() {
+            return Ok(Resolved{fs,len,parent:0,node:None,raw:known&&!touched,slash})
+        }
+        if !exact {
+            let root=self.roots[fs as usize].len();
+            found=Some(self.walk(fs,&out[..len])?);
+            parent=if len==root {0} else {
+                let i=out[..len].iter().rposition(|&b|b==b'/').unwrap();
+                self.walk(fs,&out[..i.max(1)])?.ino
+            };
+        }
+        if slash && found.is_some_and(|n| !n.dir()) { return Err(ENOTDIR) }
+        Ok(Resolved{fs,len,parent,node:found,raw:false,slash})
+    }
+
+    // The resolved path again for Python, unless it can use its own.
+    fn forward(&mut self,r:&Request,res:&Resolved,out:&[u8],arg:usize,dirfd:Option<usize>)->Result<Step,i64> {
+        if res.raw { return Ok(Step::Proxy(res.fs,None)) }
+        let s=self.stage(r)?;
+        self.stage_path(s,0,arg,dirfd,&out[..res.len],res.slash);
+        Ok(Step::Proxy(res.fs,Some(s)))
+    }
+
+    fn proxy(&mut self,t:usize,r:&Request,backend:Backend,slot:Option<usize>)->Message {
+        let [a,b,c,..]=r.args;
+        let (count,low)=match r.number {
+            59|199=>(2,0),
+            212|243=>(4,0),
+            25 if b==0 || b==1030=>(1,c),
+            74 if a as i32 == -1 =>(1,0),
+            280 if a==5 =>(1,0),
+            19|20|23|26|56|85|180|198|202|242|279|434|438=>(1,0),
+            _=>(0,0),
+        };
+        let mut handoff=0x5646usize<<48 | backend.continuation()<<44;
+        let mut fds=[0usize;4];
+        for fd in fds.iter_mut().take(count) {
+            let Ok(n)=self.tables[t].free(low) else {break};
+            // A reserved slot is unavailable to concurrent opens.
+            self.tables[t].slots[n]=1;
+            *fd=n+1;
+        }
+        match slot {
+            Some(s)=>{
+                let h=head(s);
+                for i in 0..4 { h[2+i]=fds[i] as i64; }
+                handoff|=1<<47 | s | (h[15] as u32 as usize)<<12;
+            }
+            None=>for (i,&fd) in fds.iter().enumerate() { handoff|=fd<<(i*11); },
+        }
+        r.token.forward_with(handoff)
+    }
+
+    fn dispatch(&mut self,r:Request)->Message {
+        let t=self.table(r.group);
+        if r.event!=0 { return self.woken(t,r) }
+        match self.route(t,&r) {
+            Ok(Step::Reply(n))=>r.token.reply_and_receive(n as usize,&[]),
+            Ok(Step::Proxy(backend,slot))=>self.proxy(t,&r,backend,slot),
+            Ok(Step::Wait)=>r.token.wait_and_receive(CHECK,0),
+            Err(e)=>r.token.reply_and_receive(e as usize,&[]),
+        }
+    }
+
+    fn guest_fd(&self,t:usize,fd:usize)->Option<usize> {
+        let i=self.tables[t].index(fd).ok()?;
+        (!self.files[i].backend.proxy()).then_some(i)
+    }
+
+    fn route(&mut self,t:usize,r:&Request)->Result<Step,i64> {
+        let [a,b,c,d,e,_]=r.args;
+        let n=r.number;
+        // Path calls: (dirfd argument, path argument, follow the last link).
+        let spec=match n {
+            33|34|35|78=>Some((Some(0),1,false)),
+            36=>Some((Some(1),2,false)),
+            37=>Some((Some(0),1,e&0x400!=0)),
+            38|276=>Some((Some(0),1,false)),
+            43|45|49|221|5|8|11|14=>Some((None,0,true)),
+            6|9|12|15=>Some((None,0,false)),
+            27=>Some((None,1,true)),
+            48=>Some((Some(0),1,true)),
+            53=>Some((Some(0),1,true)),
+            439|452=>Some((Some(0),1,d&AT_SYMLINK_NOFOLLOW==0)),
+            54|281=>Some((Some(0),1,e&AT_SYMLINK_NOFOLLOW==0)),
+            56=>Some((Some(0),1,c&0o400000==0 && c&0o300!=0o300)),
+            79|88=>Some((Some(0),1,d&AT_SYMLINK_NOFOLLOW==0)),
+            291=>Some((Some(0),1,c&AT_SYMLINK_NOFOLLOW==0)),
+            _=>None,
+        };
+        if let Some((dirfd,arg,follow))=spec {
+            let dirfd_value=dirfd.map_or(AT_FDCWD as usize,|i| r.args[i]);
+            let addr=r.args[arg];
+            // An empty path with AT_EMPTY_PATH, and futimens, name the descriptor.
+            let flags=match n { 54|281=>e, 79|88=>d, 291=>c, _=>0 };
+            if n==88 && addr==0 || flags&AT_EMPTY_PATH!=0 && {
+                let mut probe=[0u8;1];
+                r.token.read(addr,&mut probe) && probe[0]==0
+            } {
+                let fd=dirfd_value as u32 as i32;
+                if fd==AT_FDCWD && n!=88 {
+                    // The working directory itself.
+                    let mut out=[0u8;PATH];
+                    let res=self.resolve(t,AT_FDCWD as usize,b".",true,&mut out)?;
+                    return self.at_path(t,r,res,&out,arg,dirfd)
+                }
+                let i=self.tables[t].index(fd as usize)?;
+                let f=self.files[i];
+                if f.backend.proxy() { return Ok(Step::Proxy(f.backend,None)) }
+                return Ok(Step::Reply(self.fd_meta(r,f)?))
+            }
+            let mut raw=[0u8;PATH];
+            let len=path(r.token,addr,&mut raw)?;
+            let mut out=[0u8;PATH];
+            let res=self.resolve(t,dirfd_value,&raw[..len],follow,&mut out)?;
+            return self.at_path(t,r,res,&out,arg,dirfd)
+        }
+        match n {
+            17=>{
+                let here=stored(cwd(t));
+                if here.is_empty() || self.backend(here).proxy() { return Ok(Step::Proxy(Backend::Host,None)) }
+                if here.len()+1>b { return Err(ERANGE) }
+                let mut buf=[0u8;PATH];
+                buf[..here.len()].copy_from_slice(here);
+                copy_out(r.token,a,&buf[..here.len()+1])?;
+                Ok(Step::Reply(here.len() as i64+1))
+            }
+            72=>self.select(t,r),
+            73=>self.poll(t,r),
+            81|93|94|227=>{
+                self.flush_maps();
+                if !self.roots[0].is_empty() {
+                    if let Err(e)=self.call(Backend::Disk,SYNC,0,0,0,0) {
+                        if n==81 || n==227 {return Err(e)}
+                    }
+                }
+                if n==93 { self.drop_slot(r.tid); }
+                Ok(Step::Proxy(Backend::Host,None))
+            }
+            166=>{self.tables[t].mask=a&0o777;Ok(Step::Proxy(Backend::Host,None))}
+            21=>if self.guest_fd(t,c).is_some() {Err(EPERM)} else {Ok(Step::Proxy(Backend::Host,None))},
+            71|76|285=>{
+                let (src,dst)=match n { 71=>(b,a), 76|285=>(a,c), _=>unreachable!() };
+                if self.guest_fd(t,src).is_some() || self.guest_fd(t,dst).is_some() {
+                    // Callers fall back to read and write.
+                    return Err(if n==285 {EXDEV} else {-22})
+                }
+                Ok(Step::Proxy(Backend::Host,None))
+            }
+            436=>{
+                // close_range: guest descriptors here, Python's by proxy.
+                let (first,last)=(a as u32 as usize,b as u32 as usize);
+                if first>last || c & !6 !=0 { return Err(-22) }
+                for fd in first..=last.min(FDS-1) {
+                    let slot=self.tables[t].slots[fd];
+                    if slot==0 { continue }
+                    let host=matches!(slot&!CLOEXEC,1|2) || self.files[(slot&!CLOEXEC) as usize].backend.proxy();
+                    if c&4!=0 { self.tables[t].slots[fd]|=CLOEXEC; }
+                    else if host && slot&!CLOEXEC<=2 { self.tables[t].slots[fd]=0; }
+                    else { let _=self.close(t,fd); }
+                }
+                Ok(Step::Proxy(Backend::Host,None))
+            }
+            222=>self.mmap(t,r),
+            267=>{
+                let Ok(i)=self.tables[t].index(a) else {return Err(EBADF)};
+                let f=self.files[i];
+                if f.backend.proxy(){return Ok(Step::Proxy(f.backend,None))}
+                self.flush_maps();
+                Ok(Step::Reply(self.call(f.backend,SYNC,0,0,0,0)?))
+            }
+            7|10|13|16|23|24|25|29|32|44|46|47|50|52|55|57|61..=70|80|82|83|223=>{
+                let i=self.tables[t].index(a)?;
+                let f=self.files[i];
+                if f.backend.proxy(){
+                    if n==50 { return self.fchdir_host(t,r,f) }
+                    return Ok(Step::Proxy(f.backend,None))
+                }
+                self.by_fd(t,r,i)
+            }
+            _=>Ok(Step::Proxy(Backend::Host,None)),
+        }
+    }
+
+    fn fchdir_host(&mut self,t:usize,r:&Request,f:Description)->Result<Step,i64> {
+        let s=self.stage(r)?;
+        head(s)[0]|=STAGE_CHDIR;
+        store(pending(s),if f.dir!=0 {stored(dir_path(f.dir))} else {b""});
+        let _=t;
+        Ok(Step::Proxy(f.backend,Some(s)))
+    }
+
+    // fstat, statx, fchownat and utimensat of a descriptor itself.
+    fn fd_meta(&mut self,r:&Request,f:Description)->Reply {
+        let [_,_,c,d,e,_]=r.args;
+        match r.number {
+            79=>self.stat(f.backend,f.ino,r.token,c),
+            291=>self.statx(f.backend,f.ino,r.token,e),
+            54=>self.call(f.backend,ATTR,f.ino,1,c as u32 as i64,d as u32 as i64),
+            88=>self.utimes(f.backend,f.ino,r.token,c),
+            _=>Err(EBADF),
+        }
+    }
+
+    fn at_path(&mut self,t:usize,r:&Request,res:Resolved,out:&[u8;PATH],arg:usize,dirfd:Option<usize>)->Result<Step,i64> {
+        let n=r.number;
+        let [a,b,c,d,e,_]=r.args;
+        // Two-path calls resolve their destination too.
+        if matches!(n,37|38|276) {
+            let mut raw=[0u8;PATH];
+            let len=path(r.token,d,&mut raw)?;
+            let mut out2=[0u8;PATH];
+            let dest=self.resolve(t,c,&raw[..len],false,&mut out2)?;
+            if res.fs!=dest.fs && (!res.fs.proxy() || !dest.fs.proxy()) { return Err(EXDEV) }
+            if res.fs.proxy() {
+                if res.raw && dest.raw { return Ok(Step::Proxy(res.fs,None)) }
+                let s=self.stage(r)?;
+                self.stage_path(s,0,1,Some(0),&out[..res.len],res.slash);
+                self.stage_path(s,1,3,Some(2),&out2[..dest.len],dest.slash);
+                return Ok(Step::Proxy(res.fs,Some(s)))
+            }
+            return Ok(Step::Reply(self.two_paths(r,res,&out[..res.len],dest,&out2[..dest.len])?))
+        }
+        if res.fs.proxy() {
+            return match n {
+                49=>{
+                    let s=self.stage(r)?;
+                    if !res.raw { self.stage_path(s,0,arg,dirfd,&out[..res.len],res.slash); }
+                    head(s)[0]|=STAGE_CHDIR;
+                    store(pending(s),&out[..res.len]);
+                    Ok(Step::Proxy(res.fs,Some(s)))
+                }
+                56 if res.len>0 => {
+                    // A directory remembers its path for later *at calls.
+                    let s=self.stage(r)?;
+                    if !res.raw { self.stage_path(s,0,arg,dirfd,&out[..res.len],res.slash); }
+                    store(pending(s),&out[..res.len]);
+                    Ok(Step::Proxy(res.fs,Some(s)))
+                }
+                _=>self.forward(r,&res,&out[..],arg,dirfd),
+            }
+        }
+        let fs=res.fs;
+        let name=&out[..res.len];
+        let writable=self.volumes[fs as usize].writable;
+        let exists=|res:&Resolved| res.node.ok_or(ENOENT);
+        let perm=|mode:usize| (mode&0o7777&!self.tables[t].mask) as i64;
+        let result=match n {
+            33=>{
+                if c as i64&TYPE!=0 && c as i64&TYPE!=REG { return Err(EPERM) }
+                self.create(&res,name,REG|perm(c),0,&[]).map(|_|0)
+            }
+            34=>self.create(&res,name,DIR|perm(c),0,&[]).map(|_|0),
+            35=>{
+                let old=exists(&res)?;
+                if res.parent==0 { return Err(EBUSY) }
+                if old.dir()!=(c&512!=0){return Err(if old.dir(){EISDIR}else{ENOTDIR})}
+                let base=last_name(name);
+                self.buf.0[..base.len()].copy_from_slice(base);
+                self.call(fs,REMOVE,res.parent,base.len() as i64,old.dir() as i64,0)
+            }
+            36=>{
+                let mut target=[0u8;PATH];
+                let len=path(r.token,a,&mut target)?;
+                if len==0 { return Err(ENOENT) }
+                self.create(&res,name,LINK|0o777,0,&target[..len]).map(|_|0)
+            }
+            43=>self.statfs(fs,r.token,b),
+            45=>{
+                let node=exists(&res)?;
+                if node.dir() { return Err(EISDIR) }
+                let r=self.call(fs,RESIZE,node.ino,b as i64,0,0)?;
+                self.truncated(fs,node.ino,b as u64);
+                Ok(r)
+            }
+            48|439=>{
+                let node=exists(&res)?;
+                if c&2!=0 && !writable { Err(EROFS) }
+                else if c&1!=0 && !node.dir() && self.node_mode(fs,node.ino)?&0o111==0 { Err(EACCES) }
+                else { Ok(0) }
+            }
+            49=>{
+                let node=exists(&res)?;
+                if !node.dir() { return Err(ENOTDIR) }
+                store(cwd(t),name);
+                Ok(0)
+            }
+            53|452=>self.call(fs,ATTR,exists(&res)?.ino,0,c as i64,0),
+            54=>self.call(fs,ATTR,exists(&res)?.ino,1,c as u32 as i64,d as u32 as i64),
+            56=>self.open(t,&res,name,c,perm(d)),
+            78=>{
+                let node=exists(&res)?;
+                if !node.link() { return Err(-22) }
+                let size=(self.call(fs,INFO,node.ino,0,0,0)? as usize).min(d);
+                copy(r.token,c,&mut self.buf.0[88..88+size],true)?;
+                Ok(size as i64)
+            }
+            79=>self.stat(fs,exists(&res)?.ino,r.token,c),
+            88=>self.utimes(fs,exists(&res)?.ino,r.token,c),
+            291=>self.statx(fs,exists(&res)?.ino,r.token,e),
+            221|281=>return self.exec(r,&res,name,arg,dirfd),
+            // Extended attributes and inotify are not supported on guest mounts.
+            5|6|8|9|11|12|14|15|27=>{ exists(&res)?; Err(EOPNOTSUPP) }
+            _=>Err(EOPNOTSUPP),
+        };
+        Ok(Step::Reply(result?))
+    }
+
+    fn node_mode(&mut self,fs:Backend,ino:i64)->Reply {
+        self.call(fs,INFO,ino,0,0,0)?;
+        Ok(word(&self.buf.0,1))
+    }
+
+    fn create(&mut self,res:&Resolved,name:&[u8],mode:i64,source:i64,target:&[u8])->Reply {
+        if res.node.is_some() { return Err(EEXIST) }
+        if res.parent==0 { return Err(EEXIST) }
+        let base=last_name(name);
+        if base.len()>255 { return Err(ENAMETOOLONG) }
+        self.buf.0[..base.len()].copy_from_slice(base);
+        self.buf.0[base.len()..base.len()+target.len()].copy_from_slice(target);
+        self.call(res.fs,ADD,res.parent,base.len() as i64,mode,if source!=0 {source} else {target.len() as i64})
+    }
+
+    fn two_paths(&mut self,r:&Request,old:Resolved,from:&[u8],dest:Resolved,to:&[u8])->Reply {
+        let fs=old.fs;
+        let node=old.node.ok_or(ENOENT)?;
+        if r.number==37 {
+            if node.dir(){return Err(EPERM)}
+            return self.create(&dest,to,0,node.ino,&[]).map(|_|0)
+        }
+        let flags=if r.number==276 {r.args[4]} else {0};
+        if flags & !1 !=0 { return Err(-22) }
+        if old.parent==0 || dest.parent==0 && dest.node.is_some() { return Err(EBUSY) }
+        if node.dir() && to!=from && matches_path(to,from) {return Err(-22)}
+        if let Some(dst)=dest.node {
+            if flags&1!=0 { return Err(EEXIST) }
+            if dst.dir()!=node.dir() {return Err(if dst.dir(){EISDIR}else{ENOTDIR})}
+        }
+        let (x,y)=(last_name(from),last_name(to));
+        if y.len()>255 { return Err(ENAMETOOLONG) }
+        self.buf.0[..x.len()].copy_from_slice(x);
+        self.buf.0[x.len()..x.len()+y.len()].copy_from_slice(y);
+        self.call(fs,RENAME,old.parent,dest.parent,x.len() as i64,if node.dir(){-(y.len() as i64)}else{y.len() as i64})
+    }
+
+    fn open(&mut self,t:usize,res:&Resolved,name:&[u8],flags:usize,mode:i64)->Reply {
+        let fs=res.fs;
+        if flags&O_TMPFILE==O_TMPFILE { return Err(EOPNOTSUPP) }
+        let fd=self.tables[t].free(0)?;
+        let path=flags&O_PATH!=0;
+        let create=flags&0o100!=0 && !path;
+        let writing=flags&(3|0o1000)!=0 && !path;
+        let node=match res.node {
+            Some(_) if create && flags&0o200!=0=>return Err(EEXIST),
+            Some(n)=>n,
+            None if create && flags&0o200000==0 && !res.slash=>{
+                Node {ino:self.create(res,name,REG|mode,0,&[])?,mode:REG}
+            }
+            None=>return Err(ENOENT),
+        };
+        if node.dir() && (writing||create) {return Err(EISDIR)}
+        if !node.dir() && flags&0o200000!=0 {return Err(ENOTDIR)}
+        if writing && !self.volumes[fs as usize].writable {return Err(EROFS)}
+        if node.link() && !path {return Err(ELOOP)}
+        let handle=if node.dir()||path {-1} else {
+            if flags&0o1000!=0 {
+                self.call(fs,RESIZE,node.ino,0,0,0)?;
+                self.truncated(fs,node.ino,0);
+            }
+            self.call(fs,OPEN,node.ino,0,0,0)?
+        };
+        let dir=if node.dir() { self.keep_dir(name) } else { 0 };
+        let idx=match self.describe(Description{backend:fs,ino:node.ino,handle,flags,refs:1,cursor:0,dir,serial:0}) {
+            Ok(i)=>i,
+            Err(e)=>{
+                if handle>=0 { let _=self.call(fs,CLOSE,handle,0,0,0); }
+                if dir!=0 { self.dirs[dir as usize-1]=false; }
+                return Err(e)
+            }
+        };
+        self.tables[t].slots[fd]=idx as u16 | if flags&0o2000000!=0 {CLOEXEC}else{0};
+        Ok(fd as i64)
+    }
+
+    fn stat(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply{
+        self.call(fs,INFO,ino,0,0,0)?;
+        let get=|i|word(&self.buf.0,i) as u64;
+        let mut out=[0u8;128];
+        let mut store=|i:usize,n:u64|out[i*8..i*8+8].copy_from_slice(&n.to_le_bytes());
+        store(0,0x7d000001+fs as u64); store(1,get(0));
+        store(2,get(1)|(get(4)<<32)); store(3,get(2)|(get(3)<<32));
+        store(6,get(5));store(7,PAGE);store(8,get(10)*32);
+        for i in 0..3 {
+            store(9+i*2,get(6+i)/1_000_000_000);
+            store(10+i*2,get(6+i)%1_000_000_000);
+        }
+        put(token,addr,&out)
+    }
+
+    fn statx(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply{
+        self.call(fs,INFO,ino,0,0,0)?;
+        let get=|i|word(&self.buf.0,i) as u64;
+        let mut out=[0u8;256];
+        let mut put32=|at:usize,n:u32|out[at..at+4].copy_from_slice(&n.to_le_bytes());
+        put32(0,0x7ff);
+        put32(4,PAGE as u32);
+        put32(16,get(4) as u32);
+        put32(20,get(2) as u32);
+        put32(24,get(3) as u32);
+        let dev=0x7d000001+fs as u64;
+        put32(136,((dev>>8)&0xfff) as u32);
+        put32(140,((dev&0xff)|((dev>>12)&!0xff)) as u32);
+        out[28..30].copy_from_slice(&(get(1) as u16).to_le_bytes());
+        out[32..40].copy_from_slice(&get(0).to_le_bytes());
+        out[40..48].copy_from_slice(&get(5).to_le_bytes());
+        out[48..56].copy_from_slice(&(get(10)*32).to_le_bytes());
+        // atime, btime (ctime stands in), ctime, mtime
+        for (at,i) in [(64,6),(80,8),(96,8),(112,7)] {
+            out[at..at+8].copy_from_slice(&(get(i)/1_000_000_000).to_le_bytes());
+            out[at+8..at+12].copy_from_slice(&((get(i)%1_000_000_000) as u32).to_le_bytes());
+        }
+        copy_out(token,addr,&out)?;
+        Ok(0)
+    }
+
+    fn utimes(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply {
+        if !self.volumes[fs as usize].writable { return Err(EROFS) }
+        let now=self.now();
+        self.call(fs,INFO,ino,0,0,0)?;
+        let mut times=[word(&self.buf.0,6),word(&self.buf.0,7)];
+        if addr==0 { times=[now,now]; } else {
+            let mut raw=[0u8;32];
+            if !token.read(addr,&mut raw) { return Err(EFAULT) }
+            for (i,time) in times.iter_mut().enumerate() {
+                let (sec,nsec)=(word(&raw,2*i),word(&raw,2*i+1));
+                match nsec {
+                    0x3fff_ffff=>*time=now,
+                    0x3fff_fffe=>(),
+                    0..=999_999_999=>*time=sec.saturating_mul(1_000_000_000).saturating_add(nsec),
+                    _=>return Err(-22),
+                }
+            }
+        }
+        self.call(fs,ATTR,ino,2,times[0],times[1])
+    }
+
+    fn statfs(&mut self,fs:Backend,token:Token,addr:usize)->Reply{
+        let size=self.sizes[fs as usize];
+        let (magic,total)=if fs==Backend::Disk {
+            let n=size.saturating_sub(PAGE);
+            (0xef53,n/4194304*208+(n%4194304).saturating_sub(786432)/PAGE)
+        } else {(0x01021994,size/PAGE)};
+        let free=total.saturating_sub(self.call(fs,USED,0,0,0,0)? as u64);
+        let mut out=[0;120];
+        for (i,n) in [magic,PAGE,total,free,free,0,0,0,255,PAGE,32+!self.volumes[fs as usize].writable as u64].iter().enumerate(){
+            out[8*i..8*i+8].copy_from_slice(&n.to_le_bytes());
+        }
+        put(token,addr,&out)
+    }
+
+    fn by_fd(&mut self,t:usize,r:&Request,i:usize)->Result<Step,i64> {
+        let [a,b,c,d,_,_]=r.args;
+        let fd=a as u32 as usize;
+        let f=self.files[i];
+        let fs=f.backend;
+        let result=match r.number {
+            23|24|25 if r.number!=25 || b==0 || b==1030=>{
+                let new=if r.number==24 {
+                    if b>=FDS || b==fd || c & !0o2000000!=0 {return Err(-22)}
+                    if matches!(self.tables[t].slots[b]&!CLOEXEC,1|2) {
+                        // Python's descriptor at the target closes there.
+                        self.files[i].refs+=1;
+                        self.tables[t].slots[b]=i as u16|if c!=0{CLOEXEC}else{0};
+                        let s=self.stage(r)?;
+                        head(s)[0]|=STAGE_DUP;
+                        return Ok(Step::Proxy(Backend::Host,Some(s)))
+                    }
+                    let _=self.close(t,b);
+                    b
+                }else{self.tables[t].free(if r.number==25{c}else{0})?};
+                self.files[i].refs+=1;
+                self.tables[t].slots[new]=i as u16|if (r.number==24&&c!=0)||(r.number==25&&b==1030){CLOEXEC}else{0};
+                Ok(new as i64)
+            }
+            25=>match b {
+                1=>Ok((self.tables[t].slots[fd]&CLOEXEC!=0) as i64),
+                2=>{self.tables[t].slots[fd]=i as u16 | ((c&1) as u16)*CLOEXEC;Ok(0)}
+                3=>Ok((f.flags&!0o2001700) as i64),
+                4=>{self.files[i].flags=(f.flags&!0o6000)|(c&0o6000);Ok(0)}
+                5|6|7|36|37|38=>return self.fcntl_lock(t,r,i),
+                _=>Err(-22)
+            },
+            57=>self.close(t,fd),
+            44=>self.statfs(fs,r.token,b),
+            50=>{
+                if !self.node(fs,f.ino)?.dir() || f.dir==0 { return Err(ENOTDIR) }
+                store(cwd(t),stored(dir_path(f.dir)));
+                Ok(0)
+            }
+            7|10|13|16=>Err(EOPNOTSUPP),
+            32=>return self.flock(t,r,i),
+            _ if f.flags&O_PATH!=0=>Err(EBADF),
+            46 if f.flags&3==0=>Err(-22),
+            46=>{
+                let n=self.call(fs,RESIZE,f.ino,b as i64,0,0)?;
+                self.truncated(fs,f.ino,b as u64);
+                Ok(n)
+            }
+            52=>self.call(fs,ATTR,f.ino,0,b as i64,0),
+            55=>self.call(fs,ATTR,f.ino,1,b as u32 as i64,c as u32 as i64),
+            61 if f.handle<0=>self.list(r,i),
+            62 if f.handle<0 && b==0 && c==0=>{self.files[i].cursor=0;Ok(0)}
+            62=>self.call(fs,SEEK,f.handle,b as i64,c as i64,0),
+            63..=70=>{
+                let write=r.number%2==0;
+                if f.handle<0{return Err(EISDIR)}
+                if f.flags&3==if write{0}else{1} {return Err(EBADF)}
+                let pos=if r.number>=67 {
+                    if (d as i64) < 0 {return Err(-22)}
+                    d as i64
+                }else if write && f.flags&0o2000!=0 {-2} else {-1};
+                if matches!(r.number,63|64|67|68){return Ok(Step::Reply(self.io(f,r.token,b,c,pos,write)?))}
+                if c>1024{return Err(-22)}
+                let mut done=0;
+                for j in 0..c {
+                    let mut v=[0;16];
+                    if !r.token.read(b.wrapping_add(j*16),&mut v){return if done>0 {Ok(Step::Reply(done))}else{Err(EFAULT)}}
+                    let len=word(&v,1) as usize;
+                    let off=if pos<0 {pos}else{pos.checked_add(done).ok_or(-22)?};
+                    match self.io(f,r.token,word(&v,0) as usize,len,off,write) {
+                        Ok(n)=>{done+=n;if n as usize!=len {break}}
+                        Err(_) if done>0=>break,
+                        Err(e)=>return Err(e),
+                    }
+                }
+                Ok(done)
+            }
+            80=>self.stat(fs,f.ino,r.token,b),
+            82|83=>{
+                if let Some(e)=self.entry_for(fs,f.ino) { self.write_back(e); }
+                self.call(fs,SYNC,0,0,0,0)
+            }
+            223=>Ok(0),
+            29=>Err(ENOTTY),
+            _=>Err(EOPNOTSUPP)
+        };
+        Ok(Step::Reply(result?))
+    }
+
+    fn io(&mut self,f:Description,token:Token,addr:usize,len:usize,pos:i64,write:bool)->Reply{
+        if let Some(e)=self.entry_for(f.backend,f.ino) { return self.cached_io(e,f,token,addr,len,pos,write) }
+        let mut done=0;
+        let len=len.min(0x7ffff000);
+        while done<len {
+            let size=(len-done).min(block::MAX);
+            let off=if pos<0 {pos}else{pos.checked_add(done as i64).ok_or(-22)?};
+            let part=(||{
+                let p=addr.checked_add(done).ok_or(EFAULT)?;
+                if write {copy(token,p,&mut self.buf.0[..size],false)?;}
+                let n=self.call(f.backend,if write{WRITE}else{READ},f.handle,off,size as i64,0)?;
+                if !write && copy(token,p,&mut self.buf.0[..n as usize],true).is_err(){
+                    if off<0 {self.call(f.backend,SEEK,f.handle,-n,1,0)?;}
+                    return Err(EFAULT)
+                }
+                Ok(n)
+            })();
+            match part {
+                Ok(n)=>{done+=n as usize;if n as usize!=size{break}}
+                Err(_) if done>0=>break,
+                Err(e)=>return Err(e),
+            }
+        }
+        Ok(done as i64)
+    }
+
+    // Reads and writes of a file with cached pages. The cache holds what
+    // mappings see, so reads come from it and writes go through to both.
+    fn cached_io(&mut self,e:usize,f:Description,token:Token,addr:usize,len:usize,pos:i64,write:bool)->Reply {
+        let fs=f.backend;
+        let start=match pos { -1=>self.call(fs,SEEK,f.handle,0,1,0)?, -2=>self.size(fs,f.ino)?, n=>n } as u64;
+        let size=if write {0} else {self.size(fs,f.ino)? as u64};
+        let len=len.min(0x7ffff000);
+        let (mut off,mut done)=(start,0usize);
+        let result=loop {
+            if done==len { break Ok(()) }
+            let within=(off%PAGE) as usize;
+            let piece=(len-done).min(PAGE_SIZE-within);
+            let Some(p)=addr.checked_add(done) else { break Err(EFAULT) };
+            let cached=self.page_of(e,(off/PAGE) as u32);
+            if write {
+                if let Err(x)=copy(token,p,&mut self.buf.0[..piece],false) { break Err(x) }
+                let n=match self.call(fs,WRITE,f.handle,off as i64,piece as i64,0) { Ok(n)=>n as usize, Err(x)=>break Err(x) };
+                if let Some(page)=cached { page_bytes(page)[within..within+n].copy_from_slice(&self.buf.0[..n]); }
+                done+=n; off+=n as u64;
+                if n<piece { break Ok(()) }
+            } else {
+                if off>=size { break Ok(()) }
+                let piece=piece.min((size-off) as usize);
+                match cached {
+                    Some(page)=>if let Err(x)=copy_out(token,p,&page_bytes(page)[within..within+piece]) { break Err(x) },
+                    None=>{
+                        let n=match self.call(fs,READ,f.handle,off as i64,piece as i64,0) { Ok(n)=>n as usize, Err(x)=>break Err(x) };
+                        if let Err(x)=copy(token,p,&mut self.buf.0[..n],true) { break Err(x) }
+                        if n<piece { done+=n; break Ok(()) }
+                    }
+                }
+                done+=piece; off+=piece as u64;
+            }
+        };
+        if pos<0 && done>0 { self.call(fs,SEEK,f.handle,(start+done as u64) as i64,0,0)?; }
+        match result { Err(x) if done==0=>Err(x), _=>Ok(done as i64) }
+    }
+
+    fn list(&mut self,r:&Request,i:usize)->Reply {
+        let f=self.files[i];
+        let limit=r.args[2];
+        let mut used=0;
+        let mut index=0;
+        let mut key=0;
+        loop {
+            let size=self.call(f.backend,LIST,f.ino,key,0,0)? as usize;
+            if size==0 {break}
+            let mut p=0;
+            while p<size {
+                let n=self.buf.0[p+9] as usize;
+                if index>=f.cursor {
+                    let len=(20+n).next_multiple_of(8);
+                    if used+len>limit{return if used==0 {Err(-22)}else{Ok(used as i64)}}
+                    let mut entry=[0u8;280];
+                    entry[..8].copy_from_slice(&self.buf.0[p..p+8]);
+                    entry[8..16].copy_from_slice(&(index+1).to_le_bytes());
+                    entry[16..18].copy_from_slice(&(len as u16).to_le_bytes());
+                    entry[18]=self.buf.0[p+8];
+                    entry[19..19+n].copy_from_slice(&self.buf.0[p+10..p+10+n]);
+                    put(r.token,r.args[1].wrapping_add(used),&entry[..len])?;
+                    used+=len;
+                    self.files[i].cursor+=1;
+                }
+                p+=10+n;
+                index+=1;
+                key=n as i64;
+            }
+            self.buf.0.copy_within(size-key as usize..size,0);
+        }
+        Ok(used as i64)
+    }
+}
+
+// Poll and select. Regular files and directories are always ready. A set
+// with only guest descriptors is answered here, one with Python's too
+// names the guest ones for Python, which treats them as ready.
+impl Vfs {
+    fn ready_set(&mut self,r:&Request,bits:&[u8;128])->Result<Step,i64> {
+        let s=self.stage(r)?;
+        head(s)[0]|=STAGE_READY;
+        area(slot_base(s)+128,128).copy_from_slice(bits);
+        Ok(Step::Proxy(Backend::Host,Some(s)))
+    }
+
+    fn poll(&mut self,t:usize,r:&Request)->Result<Step,i64> {
+        let [a,b,..]=r.args;
+        if b>FDS { return Err(-22) }
+        let (mut guest,mut host,mut ready)=(false,false,0);
+        let mut bits=[0u8;128];
+        let mut entries=[[0u8;8];FDS];
+        for (i,entry) in entries.iter_mut().take(b).enumerate() {
+            if !r.token.read(a.wrapping_add(i*8),entry) { return Err(EFAULT) }
+            let fd=i32::from_le_bytes(entry[..4].try_into().unwrap());
+            if fd<0 { continue }
+            if self.guest_fd(t,fd as usize).is_some() {
+                guest=true;
+                bits[fd as usize/8]|=1<<(fd%8);
+                let events=u16::from_le_bytes([entry[4],entry[5]]);
+                let revents=events&(0x1|0x4|0x40|0x100);
+                entry[6..8].copy_from_slice(&revents.to_le_bytes());
+                if revents!=0 { ready+=1; }
+            } else { host=true; }
+        }
+        if !guest { return Ok(Step::Proxy(Backend::Host,None)) }
+        if host || ready==0 { return self.ready_set(r,&bits) }
+        for (i,entry) in entries.iter().take(b).enumerate() { put(r.token,a+i*8,entry)?; }
+        Ok(Step::Reply(ready))
+    }
+
+    fn select(&mut self,t:usize,r:&Request)->Result<Step,i64> {
+        let [n,reads,writes,excepts,..]=r.args;
+        let n=(n as u32 as i32).clamp(0,FDS as i32) as usize;
+        let size=n.div_ceil(64)*8;
+        let mut sets=[[0u8;128];3];
+        for (set,&addr) in sets.iter_mut().zip(&[reads,writes,excepts]) {
+            if addr!=0 && size>0 { copy(r.token,addr,&mut set[..size],false)?; }
+        }
+        let (mut guest,mut host,mut ready)=(false,false,0);
+        let mut bits=[0u8;128];
+        for fd in 0..n {
+            let wanted=sets.iter().any(|s| s[fd/8]&1<<(fd%8)!=0);
+            if !wanted { continue }
+            if self.guest_fd(t,fd).is_some() {
+                guest=true;
+                bits[fd/8]|=1<<(fd%8);
+                sets[2][fd/8]&=!(1<<(fd%8));
+                ready+=sets[..2].iter().filter(|s| s[fd/8]&1<<(fd%8)!=0).count();
+            } else { host=true; }
+        }
+        if !guest { return Ok(Step::Proxy(Backend::Host,None)) }
+        if host || ready==0 { return self.ready_set(r,&bits) }
+        for (set,&addr) in sets.iter_mut().zip(&[reads,writes,excepts]) {
+            if addr!=0 && size>0 { copy(r.token,addr,&mut set[..size],true)?; }
+        }
+        Ok(Step::Reply(ready as i64))
+    }
+}
+
+// The page cache of mapped and executed guest files. Python maps these
+// pages for MAP_SHARED and copies them for private mappings and exec.
+// Each forwarded mapping or exec holds the entry until Python releases it.
+impl Vfs {
+    fn entry_for(&self,fs:Backend,ino:i64)->Option<usize> {
+        self.entries.iter().position(|e| e.used && e.fs==fs && e.ino==ino)
+    }
+
+    fn page_of(&self,e:usize,index:u32)->Option<u32> {
+        let en=&self.entries[e];
+        en.ext[..en.n].iter().find(|x| (x.index..x.index+x.count).contains(&index)).map(|x| x.page+index-x.index)
+    }
+
+    fn taken(&self,p:usize)->bool { self.pages[p/64]>>(p%64)&1!=0 }
+    fn mark(&mut self,p:usize,on:bool) { if on {self.pages[p/64]|=1<<(p%64)} else {self.pages[p/64]&=!(1<<(p%64))} }
+
+    // The longest free run up to want pages, preferring one that fits.
+    fn take(&mut self,want:u32)->Option<(u32,u32)> {
+        let mut best=(0,0);
+        let mut p=0;
+        while p<CACHE_PAGES {
+            if self.taken(p) { p+=1; continue }
+            let start=p;
+            while p<CACHE_PAGES && !self.taken(p) && p-start<want as usize { p+=1 }
+            if p-start>best.1 { best=(start,p-start); }
+            if best.1==want as usize { break }
+            while p<CACHE_PAGES && !self.taken(p) { p+=1 }
+        }
+        if best.1==0 { return None }
+        for q in best.0..best.0+best.1 { self.mark(q,true); }
+        Some((best.0 as u32,best.1 as u32))
+    }
+
+    fn cache(&mut self,fs:Backend,ino:i64,first:u32,count:u32)->Result<usize,i64> {
+        if count as usize>CACHE_PAGES { return Err(ENOMEM) }
+        let e=match self.entry_for(fs,ino) {
+            Some(e)=>e,
+            None=>{
+                let e=self.entries.iter().position(|e| !e.used).ok_or(ENOMEM)?;
+                let handle=self.call(fs,OPEN,ino,0,0,0)?;
+                self.generation=self.generation.wrapping_add(1);
+                self.entries[e]=Entry{used:true,fs,ino,handle,generation:self.generation,..NO_ENTRY};
+                e
+            }
+        };
+        let mut i=first;
+        while i<first+count {
+            if self.page_of(e,i).is_some() { i+=1; continue }
+            let mut run=1;
+            while i+run<first+count && self.page_of(e,i+run).is_none() { run+=1 }
+            let Some((page,k))=self.take(run) else { self.settle(e); return Err(ENOMEM) };
+            let en=&mut self.entries[e];
+            if en.n>0 && { let x=en.ext[en.n-1]; x.index+x.count==i && x.page+x.count==page } {
+                en.ext[en.n-1].count+=k;
+            } else if en.n<EXTENTS {
+                en.ext[en.n]=Extent{index:i,page,count:k};
+                en.n+=1;
+            } else {
+                for q in page..page+k { self.mark(q as usize,false); }
+                self.settle(e);
+                return Err(ENOMEM)
+            }
+            if let Err(x)=self.fill(e,i,page,k) { self.settle(e); return Err(x) }
+            i+=k;
+        }
+        Ok(e)
+    }
+
+    fn fill(&mut self,e:usize,index:u32,page:u32,count:u32)->Result<(),i64> {
+        let (fs,handle)=(self.entries[e].fs,self.entries[e].handle);
+        let step=(block::MAX/PAGE_SIZE) as u32;
+        let mut j=0;
+        while j<count {
+            let k=step.min(count-j);
+            let len=k as usize*PAGE_SIZE;
+            let n=self.call(fs,READ,handle,(index+j) as i64*PAGE as i64,len as i64,0)? as usize;
+            for q in 0..k as usize {
+                let dst=page_bytes(page+j+q as u32);
+                let from=(q*PAGE_SIZE).min(n);
+                let to=((q+1)*PAGE_SIZE).min(n);
+                dst[..to-from].copy_from_slice(&self.buf.0[from..to]);
+                dst[to-from..].fill(0);
+            }
+            j+=k;
+        }
+        Ok(())
+    }
+
+    // Pages past the end of the file read as zero after truncation.
+    fn truncated(&mut self,fs:Backend,ino:i64,size:u64) {
+        let Some(e)=self.entry_for(fs,ino) else { return };
+        let en=self.entries[e];
+        for x in &en.ext[..en.n] {
+            for q in 0..x.count {
+                let off=(x.index+q) as u64*PAGE;
+                if off+PAGE<=size { continue }
+                page_bytes(x.page+q)[size.saturating_sub(off) as usize..].fill(0);
+            }
+        }
+    }
+
+    fn write_back(&mut self,e:usize) {
+        let en=self.entries[e];
+        if !en.writable { return }
+        let Ok(size)=self.size(en.fs,en.ino) else { return };
+        for x in &en.ext[..en.n] {
+            for q in 0..x.count {
+                let off=(x.index+q) as i64*PAGE as i64;
+                if off>=size { continue }
+                let n=((size-off) as usize).min(PAGE_SIZE);
+                let page=&page_bytes(x.page+q)[..n];
+                if self.call(en.fs,READ,en.handle,off,n as i64,0).is_ok_and(|got| got as usize==n && &self.buf.0[..n]==page) { continue }
+                self.buf.0[..n].copy_from_slice(page);
+                let _=self.call(en.fs,WRITE,en.handle,off,n as i64,0);
+            }
+        }
+    }
+
+    fn flush_maps(&mut self) {
+        for e in 0..ENTRIES { if self.entries[e].used { self.write_back(e); } }
+    }
+
+    // An entry nothing holds goes away, its pages written back first.
+    fn settle(&mut self,e:usize) {
+        let en=self.entries[e];
+        if !en.used || en.maps>0 { return }
+        self.write_back(e);
+        for x in &en.ext[..en.n] { for q in x.page..x.page+x.count { self.mark(q as usize,false); } }
+        let _=self.call(en.fs,CLOSE,en.handle,0,0,0);
+        self.entries[e]=NO_ENTRY;
+    }
+
+    fn release_entry(&mut self,key:usize,count:u32) {
+        let (e,generation)=(key&0xffff_ffff,(key>>32) as u32);
+        if e>=ENTRIES || !self.entries[e].used || self.entries[e].generation!=generation { return }
+        self.entries[e].maps=self.entries[e].maps.saturating_sub(count);
+        self.settle(e);
+    }
+
+    // Stage pages [first, first + count) of an entry for Python.
+    fn stage_pages(&mut self,s:usize,e:usize,first:u32,count:u32,size:u64)->Result<(),i64> {
+        let en=&mut self.entries[e];
+        en.maps+=1;
+        let h=head(s);
+        h[6]=e as i64|(en.generation as i64)<<32;
+        h[7]=size as i64;
+        let runs=area(slot_base(s)+128,RUNS*16);
+        let mut n=0;
+        let mut i=first;
+        while i<first+count {
+            let x=en.ext[..en.n].iter().find(|x| (x.index..x.index+x.count).contains(&i)).unwrap();
+            let k=(x.index+x.count-i).min(first+count-i);
+            if n==RUNS { return Err(ENOMEM) }
+            let offset=(CACHE_OFFSET+(x.page+i-x.index) as usize*PAGE_SIZE) as u64;
+            runs[n*16..n*16+8].copy_from_slice(&offset.to_le_bytes());
+            runs[n*16+8..n*16+16].copy_from_slice(&(k as u64).to_le_bytes());
+            n+=1;
+            i+=k;
+        }
+        h[8]=n as i64;
+        Ok(())
+    }
+
+    fn mmap(&mut self,t:usize,r:&Request)->Result<Step,i64> {
+        let [_,len,prot,flags,fd,offset]=r.args;
+        if flags&0x20!=0 { return Ok(Step::Proxy(Backend::Host,None)) }
+        let Ok(i)=self.tables[t].index(fd) else { return Ok(Step::Proxy(Backend::Host,None)) };
+        let f=self.files[i];
+        if f.backend.proxy() { return Ok(Step::Proxy(f.backend,None)) }
+        if f.flags&O_PATH!=0 { return Err(EBADF) }
+        if f.handle<0 { return Err(-19) }
+        let shared=matches!(flags&3,1|3);
+        let access=f.flags&3;
+        if access==1 || shared && prot&2!=0 && access!=2 { return Err(EACCES) }
+        if len==0 || offset%PAGE_SIZE!=0 { return Err(-22) }
+        let size=self.size(f.backend,f.ino)? as u64;
+        let first=(offset/PAGE_SIZE) as u32;
+        let pages=len.div_ceil(PAGE_SIZE) as u64;
+        let data=if shared { pages*PAGE } else { (len as u64).min(size.saturating_sub(offset as u64)) };
+        let count=data.div_ceil(PAGE) as u32;
+        if pages as usize>CACHE_PAGES { return Err(ENOMEM) }
+        let s=self.stage(r)?;
+        let e=self.cache(f.backend,f.ino,first,count)?;
+        if shared && access==2 { self.entries[e].writable=true; }
+        head(s)[0]|=STAGE_MAP;
+        head(s)[14]=(shared && access==2) as i64;
+        if let Err(x)=self.stage_pages(s,e,first,count,data) {
+            self.entries[e].maps-=1;
+            self.settle(e);
+            return Err(x)
+        }
+        Ok(Step::Proxy(Backend::Host,Some(s)))
+    }
+
+    fn exec(&mut self,r:&Request,res:&Resolved,name:&[u8],arg:usize,dirfd:Option<usize>)->Result<Step,i64> {
+        let node=res.node.ok_or(ENOENT)?;
+        if node.dir() || node.mode&TYPE!=REG { return Err(EACCES) }
+        if self.node_mode(res.fs,node.ino)?&0o111==0 { return Err(EACCES) }
+        let size=self.size(res.fs,node.ino)? as u64;
+        let count=size.div_ceil(PAGE) as u32;
+        let s=self.stage(r)?;
+        self.stage_path(s,0,arg,dirfd,name,false);
+        head(s)[0]|=STAGE_EXEC;
+        let e=self.cache(res.fs,node.ino,0,count)?;
+        if let Err(x)=self.stage_pages(s,e,0,count,size) {
+            self.entries[e].maps-=1;
+            self.settle(e);
+            return Err(x)
+        }
+        Ok(Step::Proxy(Backend::Host,Some(s)))
+    }
+}
+
+// Record locks and flock on guest files, as Linux keeps them: POSIX locks
+// belong to the process and go with any close of the file, OFD and flock
+// locks to the open description and go with its last close. flock locks
+// never conflict with the others.
+impl Vfs {
+    fn conflicts(&self,l:&Lock)->Option<usize> {
+        self.locks[..self.nlocks].iter().position(|h| {
+            h.fs==l.fs && h.ino==l.ino && (h.kind==FLOCK)==(l.kind==FLOCK)
+                && !(h.owner==l.owner && h.kind==l.kind) && (h.write || l.write)
+                && h.start<l.end && l.start<h.end
+        })
+    }
+
+    // Replaces the owner's locks over the range with l, or removes them.
+    fn apply(&mut self,l:Lock,unlock:bool)->Result<(),i64> {
+        let mut kept=[NO_LOCK;LOCKS];
+        let mut n=0;
+        for h in &self.locks[..self.nlocks] {
+            let mine=h.fs==l.fs && h.ino==l.ino && h.owner==l.owner && h.kind==l.kind;
+            if !mine || h.end<=l.start || l.end<=h.start { kept[n]=*h; n+=1; continue }
+            for (a,b) in [(h.start,l.start),(l.end,h.end)] {
+                if a<b {
+                    if n==LOCKS { return Err(ENOLCK) }
+                    kept[n]=Lock{start:a,end:b,..*h};
+                    n+=1;
+                }
+            }
+        }
+        if !unlock {
+            if n==LOCKS { return Err(ENOLCK) }
+            kept[n]=l;
+            n+=1;
+        }
+        self.locks=kept;
+        self.nlocks=n;
+        Ok(())
+    }
+
+    fn grant_waiters(&mut self) {
+        let mut i=0;
+        while i<self.nwaits {
+            let w=self.waits[i];
+            if self.conflicts(&w.lock).is_none() {
+                let result=self.apply(w.lock,false).map_or_else(|e|e,|_|0);
+                w.token.reply(result as usize,&[]);
+                self.waits.copy_within(i+1..self.nwaits,i);
+                self.nwaits-=1;
+                i=0;
+                continue
+            }
+            i+=1;
+        }
+    }
+
+    fn unlock_owner(&mut self,kind:u8,owner:usize,file:Option<(Backend,i64)>) {
+        let before=self.nlocks;
+        let mut n=0;
+        for i in 0..before {
+            let h=self.locks[i];
+            let gone=h.kind==kind && h.owner==owner && file.is_none_or(|(fs,ino)| h.fs==fs && h.ino==ino);
+            if !gone { self.locks[n]=h; n+=1; }
+        }
+        self.nlocks=n;
+        if n!=before { self.grant_waiters(); }
+    }
+
+    // A wait for one of the owner's blockers, which itself waits for the owner.
+    fn deadlock(&self,owner:usize,l:&Lock)->bool {
+        let mut blockers=[0usize;16];
+        let mut n=0;
+        for h in &self.locks[..self.nlocks] {
+            if h.kind==POSIX && h.fs==l.fs && h.ino==l.ino && h.owner!=owner && (h.write||l.write)
+                && h.start<l.end && l.start<h.end && n<16 { blockers[n]=h.owner; n+=1; }
+        }
+        let mut depth=0;
+        while n>0 && depth<8 {
+            let mut next=[0usize;16];
+            let mut m=0;
+            for w in &self.waits[..self.nwaits] {
+                if w.lock.kind!=POSIX || !blockers[..n].contains(&w.lock.owner) { continue }
+                for h in &self.locks[..self.nlocks] {
+                    if h.kind==POSIX && h.fs==w.lock.fs && h.ino==w.lock.ino && h.owner!=w.lock.owner
+                        && (h.write||w.lock.write) && h.start<w.lock.end && w.lock.start<h.end {
+                        if h.owner==owner { return true }
+                        if m<16 { next[m]=h.owner; m+=1; }
+                    }
+                }
+            }
+            blockers=next;
+            n=m;
+            depth+=1;
+        }
+        false
+    }
+
+    fn lock_or_wait(&mut self,r:&Request,l:Lock,unlock:bool,wait:bool)->Result<Step,i64> {
+        if unlock {
+            self.apply(l,true)?;
+            self.grant_waiters();
+            return Ok(Step::Reply(0))
+        }
+        if self.conflicts(&l).is_none() {
+            self.apply(l,false)?;
+            self.grant_waiters();
+            return Ok(Step::Reply(0))
+        }
+        if !wait { return Err(EAGAIN) }
+        if l.kind==POSIX && self.deadlock(l.owner,&l) { return Err(EDEADLK) }
+        if self.nwaits==WAITS { return Err(ENOLCK) }
+        self.waits[self.nwaits]=Wait{token:r.token,lock:l};
+        self.nwaits+=1;
+        Ok(Step::Wait)
+    }
+
+    fn fcntl_lock(&mut self,t:usize,r:&Request,i:usize)->Result<Step,i64> {
+        let [_,cmd,addr,..]=r.args;
+        let f=self.files[i];
+        let mut raw=[0u8;32];
+        if !r.token.read(addr,&mut raw) { return Err(EFAULT) }
+        let kind_=i16::from_le_bytes([raw[0],raw[1]]);
+        let whence=i16::from_le_bytes([raw[2],raw[3]]);
+        let (mut start,length)=(word(&raw,1),word(&raw,2));
+        let pid=i32::from_le_bytes(raw[24..28].try_into().unwrap());
+        let ofd=matches!(cmd,36|37|38);
+        if !matches!(kind_,0|1|2) || ofd && pid!=0 { return Err(-22) }
+        if f.flags&O_PATH!=0 || f.handle<0 { return Err(EBADF) }
+        start=start.checked_add(match whence {
+            0=>0,
+            1=>self.call(f.backend,SEEK,f.handle,0,1,0)?,
+            2=>self.size(f.backend,f.ino)?,
+            _=>return Err(-22),
+        }).ok_or(-75)?;
+        let (s,e)=if length<0 { (start+length,start) } else { (start,if length==0 {i64::MAX} else {start.saturating_add(length)}) };
+        if s<0 { return Err(-22) }
+        let end=if e==i64::MAX {END} else {e as u64};
+        let group=self.tables[t].group;
+        let owner=if ofd {i<<32|f.serial as usize} else {group};
+        let l=Lock{fs:f.backend,ino:f.ino,start:s as u64,end,write:kind_==1,owner,kind:if ofd{OFD}else{POSIX},pid:group};
+        if matches!(cmd,5|36) {
+            if kind_==2 { return Err(-22) }
+            let mut out=raw;
+            match self.conflicts(&l) {
+                Some(h)=>{
+                    let h=self.locks[h];
+                    out[..2].copy_from_slice(&(h.write as i16).to_le_bytes());
+                    out[2..4].copy_from_slice(&0i16.to_le_bytes());
+                    out[8..16].copy_from_slice(&(h.start as i64).to_le_bytes());
+                    let len=if h.end==END {0} else {(h.end-h.start) as i64};
+                    out[16..24].copy_from_slice(&len.to_le_bytes());
+                    let pid=if h.kind==POSIX {h.pid as i32} else {-1};
+                    out[24..28].copy_from_slice(&pid.to_le_bytes());
+                }
+                None=>out[..2].copy_from_slice(&2i16.to_le_bytes()),
+            }
+            put(r.token,addr,&out)?;
+            return Ok(Step::Reply(0))
+        }
+        let access=f.flags&3;
+        if kind_==0 && access==1 || kind_==1 && access==0 { return Err(EBADF) }
+        self.lock_or_wait(r,l,kind_==2,matches!(cmd,7|38))
+    }
+
+    fn flock(&mut self,t:usize,r:&Request,i:usize)->Result<Step,i64> {
+        let op=r.args[1] as u32 as usize;
+        let f=self.files[i];
+        let shape=op&!4;
+        if !matches!(shape,1|2|8) { return Err(-22) }
+        if f.flags&O_PATH!=0 { return Err(EBADF) }
+        let owner=i<<32|f.serial as usize;
+        let l=Lock{fs:f.backend,ino:f.ino,start:0,end:END,write:shape==2,owner,kind:FLOCK,pid:self.tables[t].group};
+        if shape!=8 {
+            // Converting drops the old lock first, as on Linux.
+            let held=self.locks[..self.nlocks].iter().any(|h| h.kind==FLOCK && h.owner==owner && h.write!=l.write);
+            if held { self.apply(l,true)?; self.grant_waiters(); }
+        }
+        self.lock_or_wait(r,l,shape==8,op&4==0)
+    }
+
+    // A waiting caller's check: Python decides whether a signal ends the
+    // wait or the call simply starts again.
+    fn woken(&mut self,t:usize,r:Request)->Message {
+        if let Some(i)=self.waits[..self.nwaits].iter().position(|w| w.token==r.token) {
+            self.waits.copy_within(i+1..self.nwaits,i);
+            self.nwaits-=1;
+        }
+        match self.stage(&r) {
+            Ok(s)=>{ head(s)[0]|=STAGE_RESTART; self.proxy(t,&r,Backend::Host,Some(s)) }
+            Err(e)=>r.token.reply_and_receive(e as usize,&[]),
+        }
+    }
+
+    fn revoke(&mut self) {
+        let mut kept=0;
+        for i in 0..self.nwaits {
+            if self.waits[i].token.live() { self.waits[kept]=self.waits[i]; kept+=1; }
+        }
+        self.nwaits=kept;
+    }
+}

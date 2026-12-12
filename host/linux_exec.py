@@ -101,6 +101,8 @@ def read_program_description(description, fallback_path=""):
             return -ENOMEM
         if hasattr(description.image_file, "read_all"):
             data = description.image_file.read_all(0, info.st_size)
+            if isinstance(data, int):
+                return data
         else:
             data = description.image_file.image.read(description.image_file.node, 0, info.st_size)
         return data, description.path or fallback_path
@@ -132,6 +134,10 @@ def read_program(cwd, path, mounts=None, chroot=(), follow=True):
     """(the file's bytes, its guest path), or a negative errno. It must be a
     regular file with an execute bit. A descriptor's link in /proc names its
     file, as fexecve uses."""
+    if linux_files.descriptor_client:
+        guest = linux_files.descriptor_client.program(os.fsencode(path))
+        if guest:
+            return guest
     table = mounts if mounts is not None else linux_files.fs
     found = linux_files.walk(cwd, path, follow, mounts=table, chroot=chroot)
     if isinstance(found, int):

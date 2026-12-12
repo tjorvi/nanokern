@@ -60,7 +60,7 @@ extern "C" fn stop_guest(status: u8) -> ! {
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Only the idle assembly routine unmasks IRQs in EL1.
-static mut SCHEDULER: Scheduler = Scheduler { device_owner: 0, current: 0, processes: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, server: server::Endpoint::new(), pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler { device_owner: 0, current: 0, processes: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -131,6 +131,12 @@ fn load_image(image: Image) -> Option<usize> {
             let flags = read_u32(cursor + 12) as u32;
             let length = read_u32(cursor + 16);
             cursor += 20;
+            // An anonymous server can receive a runner-backed memory grant.
+            if flags == 8 && image.name_len == 0 && length == 8 {
+                memory::install(root, va, pages, memory::READ | memory::WRITE, read_u64(cursor))?;
+                cursor += length;
+                continue;
+            }
             for i in 0..pages {
                 let page = memory::map(root, va.checked_add(i * PAGE)?, flags)?;
                 let offset = i * PAGE;
@@ -142,7 +148,7 @@ fn load_image(image: Image) -> Option<usize> {
             }
             cursor += length;
         }
-        if image.device { memory::map_device(root)?; }
+        if image.device { memory::map_device(root, image.name_len == 0 && image.personality == 0)?; }
         if !image.supervised() { memory::map(root, memory::NATIVE_STACK_TOP - PAGE, memory::WRITE)?; }
         Some(())
     };
@@ -260,7 +266,7 @@ struct Scheduler {
     host_pending: bool, // The last host poll stopped before the runner ran dry.
     last_request: usize,
     last_id: usize,
-    server: server::Endpoint,
+    servers: [server::Endpoint; 2],
     pipes: pipes::Table,
 }
 
@@ -504,6 +510,7 @@ impl Scheduler {
             if self.members(group).next().is_some() { return }
         }
         unsafe { (*process(leader)).zombie = false; }
+        self.lifecycle_notice([group, 3, 0, 0]);
         self.retire(leader, status);
     }
 
@@ -593,6 +600,7 @@ impl Scheduler {
             if flags & supervisor::VFORK_WAIT != 0 { (*process(parent)).check = true; }
         }
         self.processes = base;
+        self.lifecycle_notice([unsafe { (*process(parent)).group }, 1, id, 0]);
         self.enqueue(base);
         Some(())
     }
@@ -633,6 +641,7 @@ impl Scheduler {
             // The caller's FP registers may still be live in hardware.
             if self.current == caller { restore_fp(&raw const p.fp); }
         }
+        self.lifecycle_notice([group, 2, 0, 0]);
         Some(())
     }
 
@@ -744,6 +753,15 @@ extern "C" fn kernel() -> ! {
     let image = find_image(|_, name| !name.is_empty()).unwrap();
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     assert!(scheduler.create(image, 0, 0).is_some());
+    // A private native driver is started alongside the initial application.
+    if let Some(driver) = find_image(|kind, name| kind == 0 && name.is_empty()) {
+        assert!(driver.device);
+        let base = scheduler.create(driver, 0, 0).unwrap();
+        unsafe { (*process(base)).frame.regs[0] = 1; } // host client
+    }
+    if let Some(image) = find_image(|kind, name| kind == 3 && name.is_empty()) {
+        scheduler.start_endpoint(1, image);
+    }
     let mut frame = Frame::initial();
     scheduler.expire_timers();
     scheduler.resume_next(&mut frame);

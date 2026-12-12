@@ -12,6 +12,7 @@ One AArch64 vCPU boots in EL1h with interrupts masked. The runner supplies 32 Mi
 | 0x20010000–0x2002FFFF | Private EL0 server's zero-initialized state (EL0 virtual addresses) |
 | 0x30000000–0x30003FFF | Optional device registers, mapped only to its native driver |
 | 0x30004000–0x30027FFF | Device DMA window, one queue page and 128 KiB of data |
+| 0x30028000–0x30047FFF | Optional 128 KiB transfer window shared by a private driver and its host client |
 | 0x40000000–0x4007FFFF | Kernel image, entered at its first byte (EL1 identity mapping) |
 | 0x40080000–0x40083FFF | EL1 stack growing down from 0x40084000 |
 | 0x40084000 | EL1 console buffer (4 KiB used) |
@@ -37,7 +38,7 @@ A syscall that names user memory asks the MMU (AT S1E0R or AT S1E0W) whether EL0
 
 ## Processes
 
-Native flat binaries are linked at 0x20000000 with the entry at byte zero. The runner records each one, up to 32 KiB, as a two-page region at 0x20000000 that allows reads, writes, and instruction fetches. Launch allocates a kernel-only bookkeeping page and a fresh address space from the pool, maps each catalog region on zeroed pages, and copies its bytes. A native app also gets one zeroed stack page at 0x20008000. Launch sets SP_EL0 to 0x2000C000, initializes general registers to zero (except x0 when passing a pipe), and enters EL0. If the pool runs out, the launch fails and frees what it allocated. Exit or fault frees the address space at once. The bookkeeping page lives until no one can collect the status. Available RAM bounds the catalog, the number of live processes, and the depth of nested launches.
+Native flat binaries are linked at 0x20000000 with the entry at byte zero. The runner records each one, up to 32 KiB, as a two-page region at 0x20000000 that allows reads, writes, and instruction fetches. Launch allocates a kernel-only bookkeeping page and a fresh address space from the pool, maps each catalog region on zeroed pages, and copies its bytes. A native app also gets one zeroed stack page at 0x20008000. Launch sets SP_EL0 to 0x2000C000, initializes general registers to zero (except x0 when passing a pipe or starting a private driver), and enters EL0. If the pool runs out, the launch fails and frees what it allocated. Exit or fault frees the address space at once. The bookkeeping page lives until no one can collect the status. Available RAM bounds the catalog, the number of live processes, and the depth of nested launches.
 
 A host catalog file with the extension `.nano` opts into the native static ELF loader. It accepts little-endian AArch64 ET_EXEC files with entry 0x20000000, no interpreter or dynamic loader, and ordered, nonoverlapping 16 KiB-aligned load segments below 0x40000000 clear of the native stack. Each segment becomes an ordinary catalog region with R, RX or RW access. The entry segment is RX. The experimental DiskFS worker starts there and places the rest of its code and state from 0x20010000 in its own address space.
 
@@ -81,6 +82,72 @@ For host messaging, the program launching the runner supplies a connected Unix d
 
 EL1 reuses the console scratch page at 0x40084000 while interrupts are masked. A 32-bit store to 0x1000000C sends the PID and payload in the page, using the store value as the payload length. The runner writes the syscall status to the first word. A 32-bit store to 0x10000010 polls input and returns a 64-bit length, destination PID, and payload in the page (usize::MAX length for no packet). A poll value of 1 retries the previous packet. The kernel polls up to eight times per interrupt, when SPI 33 fires, and on later interrupts while its last poll stopped early, for a full inbox or the budget. A full guest inbox holds up subsequent host input until that inbox drains or its process exits. Malformed datagrams and destinations that are no longer live are discarded. The wire protocol has no delivery acknowledgement.
 
+## Private driver port
+
+An anonymous native catalog record with bit 8 set starts a driver alongside
+the initial application. The driver receives x0 = 1 and has access to the
+transfer window at 0x30028000. The kernel gives it an ordinary process ID.
+It sends its initial greeting to HOST, which learns the ID from the message
+header. The private port consumes the runner's host datagram socket. Its
+shared pages lie outside the virtqueue DMA range and are inaccessible to
+other guest processes. Named block drivers retain their original mappings.
+
+With `--disk-el0 image:path[:ro|rw]` the runner loads
+`disk-el0/disk.nano` and passes two extra descriptors to the Linux service
+for control datagrams and shared memory. Catalog validation runs concurrently
+with the guest so the initial executable can live on the volume. The Linux
+service registers a flush hook before completing PID 1's exit. An abrupt VM
+stop can still require writable recovery.
+
+## Guest VFS
+
+`--guest-disk image:path[:ro|rw]` and `--guest-tmpfs path[:size=N]` start
+`disk-el0/files.nano` as a second EL0 mailbox for the file calls listed in
+`supervisor/routes.rs`. It owns every Linux descriptor number, each thread
+group's working directory and umask, and the DiskFS and tmpfs mounts, and
+serves them without the host. Host mounts and /proc stay in Python, which
+the VFS reaches by forwarding the call. The runner grants the VFS 512 MiB of
+the service's host window, mapped at EL0 0x80000000 and seen by Python at
+SERVICE_BASE plus the same offset:
+
+| Grant offset | Use |
+|---|---|
+| 0x00000000–0x0FFFFFFF | tmpfs data, up to its size |
+| 0x10000000–0x1047FFFF | Working directories and directory descriptor paths |
+| 0x10800000–0x147FFFFF | 4096 staging pages of 16 KiB, one per calling thread |
+| 0x14800000–0x1FFFFFFF | Page cache of mapped and executed guest files |
+
+The VFS resolves paths itself: relative paths, directory descriptors, `..`
+and symlinks inside guest mounts. A path that ends on a host mount or /proc
+reaches Python unchanged when Python could resolve it alone, and otherwise
+as an absolute path in the caller's staging page. Host symlinks are followed
+only by Python, so one that leads into a guest mount does not reach it.
+Python's chroot, pivot_root and mounts do not apply to guest mounts.
+
+A forwarded call carries continuation 0x5646 << 48 with the backend (1
+host, 2 /proc) in bits 44–45. Without bit 47, four 11-bit fields name the
+descriptor numbers the VFS reserved for the call, plus one. With bit 47,
+bits 0–11 name the staging page and bits 12–43 its sequence number. The
+page holds sixteen words (flags, argument indexes, reserved descriptors,
+cache entry, data size, run count, writability, sequence), page runs from
+byte 128, and paths at 4096 and 8192. Python stores a backend object under
+each reserved number it uses. Its reply adds notices for the VFS: a
+descriptor installed or released (op 4, with the staging page for a
+directory's path), a new working directory (op 5), and released cache
+holds (op 6).
+
+Reads and writes of guest files copy through the kernel's transfer calls.
+A mapping or exec of a guest file fills the VFS page cache from the file.
+Python maps those pages for MAP_SHARED, so descriptor reads and writes see
+the mapping and the reverse, and copies them for MAP_PRIVATE and exec. The
+VFS writes cached pages back on fsync, msync, sync, exit and the last
+release. Record locks, OFD locks and flock on guest files live in the VFS.
+A blocking wait keeps the caller's token. A check ends it, and Python
+answers a restart. Poll and select treat guest files as always ready.
+Extended attributes, inotify, special nodes, O_TMPFILE, sendfile, splice
+and copy_file_range are not supported on guest files, and passing a guest
+descriptor over a Unix socket is not supported.
+
 ## Block device
 
 `--virtio-blk driver=image[:ro|rw]` assigns one existing regular file to the
@@ -115,7 +182,7 @@ The kernel copies bytes to the console buffer, orders the writes, then stores a 
 
 ## Linux executables
 
-A file given to the runner that starts with the ELF magic is a Linux app; anything else is a native flat binary. The runner sends the Linux service each Linux app's name, host path, and argv at startup (see below), and the service reads each file and checks that it could start, so the runner exits with the service's message for a bad one before the guest boots. The service loads little-endian ELF64 AArch64 ET_EXEC and ET_DYN images, catalog apps and execve alike, after validating the program header bounds. Each PT_LOAD segment of an ET_EXEC image maps at its requested virtual address. An ET_DYN image (a position-independent executable) is moved so its lowest PT_LOAD page lands at 0x400000000; a static PIE relocates itself. The service covers each segment's pages, copies its file bytes, and zeros the balance. It then merges the permissions of segments that share a page. Runs of consecutive pages with equal flags become load operations with trailing zero bytes trimmed. Segments must stay inside the EL0 address rules above and below the mmap area at 0x1000000000. The aligned entry must lie in the file-backed part of an executable segment. A PT_INTERP header names a program interpreter, such as `/lib/ld-musl-aarch64.so.1`, which the service reads from the guest's root (relative to the working directory for execve, the root for catalog apps) and loads by the same rules with its lowest page at 0x800000000. The interpreter must be an ELF image without its own PT_INTERP, or the image fails with -ELIBBAD, and its pages must not overlap the program's, or with -ENOMEM. The process then starts at the interpreter's entry, which maps the program's libraries with file-backed mmap. `#!` scripts are unsupported in the catalog, since their path would mean nothing in the guest. Other program headers, including PT_TLS, PT_GNU_STACK, and PT_GNU_RELRO, are ignored. Each image gets an 8 MiB stack reservation at 0x7FFFFF800000–0x7FFFFFFFFFFF, of which the top 128 KiB is mapped with zeros (see Anonymous memory for its growth), and a read-execute vDSO page at 0x7FFFFF7FC000. The top of the stack holds argc, the argv pointers and their terminator, the envp pointers and their terminator, then the auxiliary vector: AT_PHDR (3), the program headers' address (from PT_PHDR, or the PT_LOAD segment whose file bytes hold the table, else 0), AT_PHENT (4) = 56, AT_PHNUM (5), AT_PAGESZ (6) = 16384, AT_BASE (7), the interpreter's base or 0 without one, AT_ENTRY (9), the program's entry, AT_UID, AT_EUID, AT_GID, and AT_EGID (11–14) = 0, AT_HWCAP (16) = 0xB3F7FB, AT_HWCAP2 (26) = 0, AT_CLKTCK (17) = 100, AT_SECURE (23) = 0, AT_RANDOM (25) pointing at 16 random bytes, AT_EXECFN (31) pointing at the program's path, AT_SYSINFO_EHDR (33) pointing at the vDSO ELF header, and AT_NULL. AT_HWCAP claims FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, FPHP, ASIMDHP, ASIMDRDM, JSCVT, FCMA, LRCPC, DCPOP, SHA3, ASIMDDP, SHA512, and ASIMDFHM, which every Apple silicon guest has. CPUID is absent: EL0 reads of ID registers trap and raise SIGILL. The random bytes and the NUL-terminated strings follow, with zero padding to a multiple of 16 bytes, and SP points at argc. The kernel launches a Linux app with an empty address space, its catalog name's guest-physical address and length in x0 and x1, and a pending check (see below). Python recognizes the check of a thread it has never seen as a launch, reads the name from guest RAM, and replies with the image as an exec: the process gets the environment `HOME=/` and `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, as Linux's init would set up, its catalog name as argv[0] and AT_EXECFN, and the name's first 15 bytes as its thread name. Launch replies are left out of the syscall trace. If the file can no longer start, the reply kills the process with SIGKILL. Linux images live in the host memory window, so they take no pool pages beyond their tables and bookkeeping. On the runner's command line, words between a lone `--` after an app and the next lone `--` (or the end) are that app's further arguments, so `nano kernel.bin cat=busybox -- /hello.txt` runs with argv `cat /hello.txt`. Native apps take no arguments.
+A file given to the runner that starts with the ELF magic is a Linux app; anything else is a native flat binary. The runner sends the Linux service each Linux app's name, host path, and argv at startup (see below), and the service reads each file and checks that it could start, so the runner reports a bad executable before starting it. The service loads little-endian ELF64 AArch64 ET_EXEC and ET_DYN images, catalog apps and execve alike, after validating the program header bounds. Each PT_LOAD segment of an ET_EXEC image maps at its requested virtual address. An ET_DYN image (a position-independent executable) is moved so its lowest PT_LOAD page lands at 0x400000000; a static PIE relocates itself. The service covers each segment's pages, copies its file bytes, and zeros the balance. It then merges the permissions of segments that share a page. Runs of consecutive pages with equal flags become load operations with trailing zero bytes trimmed. Segments must stay inside the EL0 address rules above and below the mmap area at 0x1000000000. The aligned entry must lie in the file-backed part of an executable segment. A PT_INTERP header names a program interpreter, such as `/lib/ld-musl-aarch64.so.1`, which the service reads from the guest's root (relative to the working directory for execve, the root for catalog apps) and loads by the same rules with its lowest page at 0x800000000. The interpreter must be an ELF image without its own PT_INTERP, or the image fails with -ELIBBAD, and its pages must not overlap the program's, or with -ENOMEM. The process then starts at the interpreter's entry, which maps the program's libraries with file-backed mmap. `#!` scripts are unsupported in the catalog, since their path would mean nothing in the guest. Other program headers, including PT_TLS, PT_GNU_STACK, and PT_GNU_RELRO, are ignored. Each image gets an 8 MiB stack reservation at 0x7FFFFF800000–0x7FFFFFFFFFFF, of which the top 128 KiB is mapped with zeros (see Anonymous memory for its growth), and a read-execute vDSO page at 0x7FFFFF7FC000. The top of the stack holds argc, the argv pointers and their terminator, the envp pointers and their terminator, then the auxiliary vector: AT_PHDR (3), the program headers' address (from PT_PHDR, or the PT_LOAD segment whose file bytes hold the table, else 0), AT_PHENT (4) = 56, AT_PHNUM (5), AT_PAGESZ (6) = 16384, AT_BASE (7), the interpreter's base or 0 without one, AT_ENTRY (9), the program's entry, AT_UID, AT_EUID, AT_GID, and AT_EGID (11–14) = 0, AT_HWCAP (16) = 0xB3F7FB, AT_HWCAP2 (26) = 0, AT_CLKTCK (17) = 100, AT_SECURE (23) = 0, AT_RANDOM (25) pointing at 16 random bytes, AT_EXECFN (31) pointing at the program's path, AT_SYSINFO_EHDR (33) pointing at the vDSO ELF header, and AT_NULL. AT_HWCAP claims FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, FPHP, ASIMDHP, ASIMDRDM, JSCVT, FCMA, LRCPC, DCPOP, SHA3, ASIMDDP, SHA512, and ASIMDFHM, which every Apple silicon guest has. CPUID is absent: EL0 reads of ID registers trap and raise SIGILL. The random bytes and the NUL-terminated strings follow, with zero padding to a multiple of 16 bytes, and SP points at argc. The kernel launches a Linux app with an empty address space, its catalog name's guest-physical address and length in x0 and x1, and a pending check (see below). Python recognizes the check of a thread it has never seen as a launch, reads the name from guest RAM, and replies with the image as an exec: the process gets the environment `HOME=/` and `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, as Linux's init would set up, its catalog name as argv[0] and AT_EXECFN, and the name's first 15 bytes as its thread name. Launch replies are left out of the syscall trace. If the file can no longer start, the reply kills the process with SIGKILL. Linux images live in the host memory window, so they take no pool pages beyond their tables and bookkeeping. On the runner's command line, words between a lone `--` after an app and the next lone `--` (or the end) are that app's further arguments, so `nano kernel.bin cat=busybox -- /hello.txt` runs with argv `cat /hello.txt`. Native apps take no arguments.
 
 For Linux processes, SVC #0 submits the syscall number from w8 and arguments from x0–x5. The Linux chain registers an EL0 endpoint for the numbers in `supervisor/routes.rs`. Other calls pass this endpoint without switching address spaces. The first registered call starts the private server. It has a separate address space and scheduler slot and consumes no public PID. Its entry point runs once. It receives requests in ticket order and can complete them in any order. Each caller waits on its own bookkeeping page, independently of the native datagram inbox. A waiting server receives a direct handoff, and an immediate reply can switch straight back to the caller. Timer preemption still applies.
 
@@ -125,7 +192,7 @@ The private server ABI is defined in `supervisor/ipc.rs` and `supervisor/abi.rs`
 |---|---|---|
 | SVC #0, reply and receive | x0 = token, x1 = result, x2 = completion page or zero | Reply and receive the next message. With token zero, just receive. |
 | SVC #1, forward and receive | x0 = token, x1 = optional continuation word (zero by default) | Resume the caller’s original chain after this endpoint and receive the next message. |
-| SVC #2 / #3, read / write | x0 = token, x1 = client address, x2 = server buffer, x3 = length up to 1024 bytes | Copy from / to the client. Return zero on success or all ones on failure. |
+| SVC #2 / #3, read / write | x0 = token, x1 = client address, x2 = server buffer, x3 = length up to 256 KiB | Copy from / to the client. Return zero on success or all ones on failure. |
 | SVC #4, reply | Same as #0 | Continue running the server. Return one if accepted, zero for an invalid token. |
 | SVC #5, query | x0 = token | Return one if the request is still live, zero otherwise. |
 | SVC #6, wait and receive | x0 = token, x1 = notification mask, x2 = absolute virtual counter deadline | Register a one-shot wait and receive the next message. |

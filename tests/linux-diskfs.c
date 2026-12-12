@@ -5,6 +5,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,6 +23,44 @@ static void die(const char *msg) {
 }
 
 #define CHECK(cond, msg) do { if (!(cond)) die(msg); } while (0)
+
+static void descriptions(void) {
+    static unsigned char data[2 * 131072 + 17], copy[sizeof data];
+    for (size_t i = 0; i < sizeof data; ++i) data[i] = (i % 251) + 1;
+    int fd = open("/data/Dir/bulk", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0 && write(fd, data, sizeof data) == sizeof data, "bulk write");
+    DIR *dir = opendir("/data/Dir");
+    CHECK(dir != NULL, "opendir");
+    int seen = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) if (!strcmp(entry->d_name, "bulk")) seen++;
+    CHECK(!closedir(dir) && seen == 1, "enumerate");
+    int second = open("/data/Dir/bulk", O_RDONLY), alias = dup(fd);
+    CHECK(second >= 0 && alias >= 0, "two descriptions");
+    CHECK(lseek(alias, 7, SEEK_SET) == 7, "seek alias");
+    CHECK(pread(fd, copy, 3, 1) == 3 && !memcmp(copy, data + 1, 3), "pread");
+    pid_t child = fork();
+    CHECK(child >= 0, "fork with dup");
+    if (!child) _exit(read(alias, copy, 4) == 4 && !memcmp(copy, data + 7, 4) ? 0 : 2);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0, "inherited offset");
+    CHECK(lseek(fd, 0, SEEK_CUR) == 11, "shared offset");
+    CHECK(read(second, copy, sizeof copy) == sizeof copy && !memcmp(copy, data, sizeof data),
+          "independent offset and bulk read");
+    close(alias);
+    close(second);
+    int other = open("/data/replaced", O_RDWR | O_CREAT | O_APPEND, 0600);
+    CHECK(other >= 0 && write(other, "a", 1) == 1 && lseek(other, 0, SEEK_SET) == 0 &&
+          write(other, "b", 1) == 1, "append");
+    CHECK(rename("/data/Dir/bulk", "/data/replaced") == 0, "replace");
+    CHECK(pread(other, copy, 2, 0) == 2 && !memcmp(copy, "ab", 2), "replaced handle");
+    close(other);
+    CHECK(ftruncate(fd, 5) == 0 && ftruncate(fd, 16385) == 0, "shrink and extend");
+    CHECK(pread(fd, copy, 16385, 0) == 16385 && !memcmp(copy, data, 5), "truncate prefix");
+    for (int i = 5; i < 16385; i++) CHECK(!copy[i], "zeroed tail");
+    close(fd);
+    CHECK(unlink("/data/replaced") == 0, "unlink moved file");
+}
 
 static void phase_write(void) {
     struct statvfs vfs;
@@ -78,6 +117,9 @@ static void phase_write(void) {
     char buf[16] = {0};
     CHECK(pread(mfd, buf, 9, 0) == 9 && memcmp(buf, "INITCHILD", 9) == 0, "pread coherent with MAP_SHARED");
     CHECK(pread(mfd, buf, 12, 16384 + 100) == 12 && memcmp(buf, "HOLE_WRITTEN", 12) == 0, "pread hole coherent");
+    memcpy(shared + 20, "dirty", 5);
+    CHECK(pwrite(mfd, "added", 5, 25) == 5 && !memcmp(shared + 20, "dirtyadded", 10), "mapped write coherence");
+    CHECK(pread(mfd, buf, 10, 20) == 10 && !memcmp(buf, "dirtyadded", 10), "mapped read coherence");
     CHECK(munmap(priv, 16384) == 0, "munmap priv");
     CHECK(munmap(shared, 32768) == 0, "munmap shared");
     CHECK(fsync(mfd) == 0, "fsync mapped.bin");
@@ -97,6 +139,14 @@ static void phase_write(void) {
     CHECK(fsync(dfd) == 0, "fsync /data dir");
     close(dfd);
 
+    descriptions();
+    /* The VM must write back a live mapping before PID 1 stops the worker. */
+    int last = open("/data/last", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(last >= 0 && ftruncate(last, 16384) == 0, "live mapping size");
+    char *live = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, last, 0);
+    CHECK(live != MAP_FAILED, "live mapping");
+    close(last);
+    memcpy(live, "exit", 4);
     puts("diskfs write phase passed");
 }
 
@@ -137,6 +187,9 @@ static void phase_verify(void) {
     CHECK(mkdir("/data/ro-dir", 0755) == -1 && errno == EROFS, "ro mkdir EROFS");
     CHECK(unlink("/data/sparse.bin") == -1 && errno == EROFS, "ro unlink EROFS");
 
+    int last = open("/data/last", O_RDONLY);
+    CHECK(last >= 0 && read(last, buf, 4) == 4 && !memcmp(buf, "exit", 4), "exit flush");
+    close(last);
     puts("diskfs verify phase passed");
 }
 

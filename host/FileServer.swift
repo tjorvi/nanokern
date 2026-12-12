@@ -1,0 +1,43 @@
+import Foundation
+
+// An optional second mailbox with its own address space and backing memory.
+// Only mount names and capacity go into the worker's read-only startup page.
+func fileServer(disk: MountSpec?, tmp: MountSpec?, other: [MountSpec]) -> App {
+    let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+    guard let bytes = try? Data(contentsOf: directory.appendingPathComponent("disk-el0/files.nano")) else {
+        fail("run ./diskfs/build before using guest mounts")
+    }
+    var server = nativeELF(bytes)
+    var config = Data()
+    func put(_ value: UInt64) {
+        withUnsafeBytes(of: value.littleEndian) { config.append(contentsOf: $0) }
+    }
+    var size = UInt64(256 << 20)
+    if let text = tmp?.source, !text.isEmpty {
+        var s = text.lowercased()
+        if s.hasPrefix("size=") { s.removeFirst(5) }
+        let scale: UInt64 = s.hasSuffix("m") ? 1048576 : s.hasSuffix("k") ? 1024 : 1
+        if scale != 1 { s.removeLast() }
+        guard let n = UInt64(s), n > 0, n <= size / scale else { fail("invalid guest tmpfs size") }
+        size = n * scale
+    }
+    put(size)
+    put(tmp?.readOnly == true ? 1 : 0)
+    put(UInt64(Date().timeIntervalSince1970 * 1e9))
+    for mount in [disk, tmp] {
+        guard let m = mount else { put(0); continue }
+        let target = m.target
+        guard target.utf8.count <= 1024, target != "/", !target.hasSuffix("/"),
+              !target.contains("//"), !target.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+              !other.contains(where: { $0.target == target || $0.target.hasPrefix(target + "/") })
+        else { fail("guest mount requires a distinct canonical subtree") }
+        put(UInt64(target.utf8.count))
+        config.append(contentsOf: target.utf8)
+    }
+    if let a = disk?.target, let b = tmp?.target,
+       a == b || a.hasPrefix(b + "/") || b.hasPrefix(a + "/") { fail("overlapping guest mounts") }
+    server.regions.append(Region(address: 0x2fff_c000, pages: 1, flags: 4, bytes: config))
+    let grant = withUnsafeBytes(of: sharedMemoryBase.littleEndian) { Data($0) }
+    server.regions.append(Region(address: 0x8000_0000, pages: 32768, flags: 8, bytes: grant))
+    return server
+}

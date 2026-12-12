@@ -46,7 +46,7 @@ final class LinuxService: @unchecked Sendable {
         var ops: [ServiceOp]
     }
 
-    init(ram: Int32, apps: [LinuxApp], mounts: [MountSpec] = [], interactive: Bool = false,
+    init(ram: Int32, port: DriverPort?, guestFiles: Bool, apps: [LinuxApp], mounts: [MountSpec] = [], interactive: Bool = false,
          timerOffset: UInt64, realtimeOffsetNs: UInt64) {
         var pair = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { fail("Linux service socketpair failed") }
@@ -65,7 +65,7 @@ final class LinuxService: @unchecked Sendable {
             try child.close()
         } catch { fail("starting Linux service: \(error)") }
         // First message: guest RAM, the host memory window, stdin, and copyout acknowledgments.
-        let shared = [ram, memory.descriptor, FileHandle.standardInput.fileDescriptor, ack[0]]
+        let shared = [ram, memory.descriptor, FileHandle.standardInput.fileDescriptor, ack[0]] + (port?.descriptors ?? [])
         guard nano_send_fds(pair[0], shared, Int32(shared.count)) == 0 else { fail("sending guest memory to the Linux service") }
         // Second message: the Linux apps as a u32 length and JSON. The service
         // checks each file and answers with a u32 length and an error message,
@@ -74,18 +74,29 @@ final class LinuxService: @unchecked Sendable {
         var payload: [String: Any] = ["apps": table, "timer_offset": timerOffset,
                                       "realtime_offset_ns": realtimeOffsetNs]
         if !mounts.isEmpty { payload["mounts"] = mounts.map(\.json) }
+        if guestFiles { payload["guest_files"] = true }
         if interactive { payload["tty"] = true }
         let json = try! JSONSerialization.data(withJSONObject: payload)
         do {
             try channel.write(contentsOf: withUnsafeBytes(of: UInt32(json.count).littleEndian) { Data($0) } + json)
         } catch { fail("sending the Linux apps to the service: \(error)") }
+        // A mounted guest service can be needed to validate the initial
+        // executable. Let the vCPU run it while the catalog is being read.
+        if port != nil {
+            DispatchQueue.global().async { self.acceptCatalog(); self.readReplies() }
+        } else {
+            acceptCatalog()
+            DispatchQueue.global().async { self.readReplies() }
+        }
+    }
+
+    private func acceptCatalog() {
         guard let head = readExactly(4) else { fail("Linux service disconnected") }
         let length = head.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
         if length > 0 {
             guard let message = readExactly(length) else { fail("Linux service disconnected") }
             fail(String(decoding: message, as: UTF8.self))
         }
-        DispatchQueue.global().async { self.readReplies() }
     }
 
     func stop() {

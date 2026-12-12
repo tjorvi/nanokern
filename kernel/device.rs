@@ -4,7 +4,8 @@ use super::*;
 
 pub const GRANT: usize = 1 << 8; // catalog kind bit
 pub const BASE: usize = 0x3000_0000;
-pub const END: usize = BASE + 10 * PAGE;
+pub const WINDOW: usize = BASE + 10 * PAGE;
+pub const END: usize = WINDOW + 8 * PAGE;
 
 impl Scheduler {
     pub fn wait_device(&mut self, frame: &mut Frame) {

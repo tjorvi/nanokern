@@ -38,6 +38,7 @@ const CONTEXT: usize = 10;
 // Posts a one-way notice to the private EL0 server: the caller's group, then
 // the VA word, the pages word and the flags.
 const NOTIFY: usize = 11;
+const NOTIFY_SECOND: usize = 12;
 // Request ID of a reply that only asks to check the thread in its result.
 const NUDGE: usize = usize::MAX;
 // Release status for a forked child that never ran.
@@ -112,9 +113,11 @@ impl Scheduler {
                         unsafe { (*process(member)).hooks[calls::CONTEXT] = pages; }
                     }
                 }
-                NOTIFY => {
+                NOTIFY | NOTIFY_SECOND => {
                     let group = unsafe { (*process(caller)).group };
-                    self.post_notice([group, va, pages, flags as usize]);
+                    let words = [group, va, pages, flags as usize];
+                    if word as u32 as usize == NOTIFY { self.post_notice(words); }
+                    else { self.lifecycle_notice(words); }
                 }
                 KILL => return Some(Err(FAULT + (va & 127))),
                 _ => return None,

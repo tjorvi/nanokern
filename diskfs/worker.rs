@@ -1,12 +1,19 @@
 #![no_std]
 #![no_main]
+#![cfg_attr(fileserver, allow(dead_code))]
+#[cfg(fileserver)]
+#[path = "../supervisor/abi.rs"]
+mod abi;
+#[cfg(not(fileserver))]
 #[allow(dead_code)]
 #[path = "../guest/user.rs"]
 mod user;
 
+#[cfg(not(fileserver))]
 use user::{HOST, MESSAGE_LIMIT, receive, send};
 #[path = "../guest/block.rs"]
 mod block;
+mod service;
 use core::arch::global_asm;
 
 global_asm!(r#"
@@ -15,7 +22,8 @@ global_asm!(r#"
 worker_start:
     ldr x9, =stack_top
     mov sp, x9
-    b _start
+    bl user_main
+    svc #1
 "#);
 
 unsafe extern "C" {
@@ -36,7 +44,18 @@ unsafe extern "C" {
 // operation, never across a call back into SQLite.
 static mut DEVICE: Option<block::Disk> = None;
 
+static mut RAM_LIMIT: u64 = 0;
+
+fn ram(offset: u64, len: usize) -> Option<*mut u8> {
+    (offset.checked_add(len as u64)? <= unsafe { RAM_LIMIT })
+        .then(|| (0x8000_0000 + offset) as *mut u8)
+}
+
 fn read_at(offset: u64, out: &mut [u8]) -> Option<usize> {
+    if unsafe { RAM_LIMIT } != 0 {
+        unsafe { out.copy_from_slice(core::slice::from_raw_parts(ram(offset, out.len())?, out.len())) }
+        return Some(out.len())
+    }
     let disk = unsafe { (*(&raw mut DEVICE)).as_mut()? };
     out.copy_from_slice(disk.read(offset, out.len())?);
     Some(out.len())
@@ -52,6 +71,10 @@ unsafe extern "C" fn storage_read(offset: u64, dst: *mut u8, n: i32) -> i32 {
 }
 
 fn write_at(offset: u64, data: &[u8]) -> Option<()> {
+    if unsafe { RAM_LIMIT } != 0 {
+        unsafe { ram(offset, data.len())?.copy_from_nonoverlapping(data.as_ptr(), data.len()) }
+        return Some(())
+    }
     unsafe { (*(&raw mut DEVICE)).as_mut()? }.write(offset, data)
 }
 
@@ -63,6 +86,7 @@ unsafe extern "C" fn storage_write(offset: u64, src: *const u8, n: i32) -> i32 {
 
 #[unsafe(no_mangle)]
 extern "C" fn storage_flush() -> i32 {
+    if unsafe { RAM_LIMIT } != 0 { return 1 }
     unsafe { (*(&raw mut DEVICE)).as_mut() }.and_then(|disk| disk.flush()).is_some() as i32
 }
 
@@ -143,14 +167,22 @@ fn handle(req: &[u8], out: &mut [u8]) -> Option<usize> {
     }
 }
 
+#[cfg(fileserver)]
 #[unsafe(no_mangle)]
-extern "C" fn user_main() -> usize {
-    let mut buf = [0; MESSAGE_LIMIT];
-    let (client, mut req) = receive(&mut buf);
+extern "C" fn user_main() -> ! { service::linux::run() }
+
+#[cfg(not(fileserver))]
+#[unsafe(no_mangle)]
+extern "C" fn user_main(host_client: usize) -> usize {
     let Some(disk) = (unsafe { block::Disk::open() }) else { return 1 };
     let writable = disk.writable;
     unsafe { DEVICE = Some(disk); }
-    if client == HOST || unsafe { mount_db(writable as i32) } == 0 { return 1 }
+    let mounted = unsafe { mount_db(writable as i32) } != 0;
+    if host_client == 1 { return service::serve(mounted, writable) }
+    if !mounted { return 1 }
+    let mut buf = [0; MESSAGE_LIMIT];
+    let (client, mut req) = receive(&mut buf);
+    if client == HOST { return 1 }
     while !req.is_empty() {
         let mut reply = [0; MESSAGE_LIMIT];
         let n = handle(req, &mut reply[1..]).unwrap_or_else(|| { reply[0] = 1; 0 });

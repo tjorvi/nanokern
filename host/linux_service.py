@@ -1078,7 +1078,7 @@ class Group:
         if parent is None:
             self.space = AddressSpace()
             self.actions = {}
-            self.files = linux_files.Files(standard)
+            self.files = linux_files.Files(standard, tgid)
             self.ns = root_ns
             self.parent, self.pgid, self.sid = 0, tgid, tgid
             self.ctty = linux_tty.console
@@ -1094,7 +1094,7 @@ class Group:
             with parent.lock, linux_shared.LOCK, records_lock:
                 self.space = parent.space.copy()
                 self.actions = dict(parent.actions)
-            self.files = parent.files.fork()
+            self.files = parent.files.fork(tgid)
             self.ns = parent.ns
             self.parent, self.pgid, self.sid = parent.tgid, parent.pgid, parent.sid
             self.ctty = parent.ctty
@@ -3659,6 +3659,8 @@ def map_call(call, space, files, args, ns=None):
     addr, length, prot, flags, fd, offset = args
     if flags & MAP_ANONYMOUS:
         return space.mmap(addr, length, prot, flags)
+    if getattr(call, "guest_map", None):
+        return linux_files.descriptor_client.map_guest(call, space, addr, length, prot, flags, offset)
     if length == 0 or offset % PAGE:
         return -EINVAL
     source = linux_files.Calls(call, files, ns=ns).map_source(
@@ -3695,7 +3697,9 @@ def msync(group, addr, length, flags):
         covered = sum(min(b, end) - max(a, addr) for a, b, *_ in areas)
         for *_, shared in areas:
             if shared and hasattr(shared[0], "flush"):
-                shared[0].flush()
+                error = shared[0].flush()
+                if isinstance(error, int) and error < 0:
+                    return error
     return 0 if covered == end - addr else -ENOMEM
 
 
@@ -3767,6 +3771,12 @@ class Call:
                 return
             self.done = True
         result, ops = on_return(self, result, ops)
+        if self.tgid == 1 and (self.number in (93, 94) or any(op[0] == KILL for op in ops)):
+            for flush in before_stop:
+                if flush() < 0:
+                    raise OSError("could not flush guest storage")
+        if linux_files.descriptor_client:
+            linux_files.descriptor_client.complete(self, result)
         ops = [*ops, *self.notices]
         run(self.actions)
         trace_env = os.environ.get("NANO_TRACE")
@@ -3801,7 +3811,11 @@ LAUNCH_ERRORS = {linux_exec.ENOEXEC: "not a static AArch64 Linux executable",
                  linux_files.ENOENT: "no such file, or its interpreter is missing from NANO_ROOT", linux_exec.EACCES: "permission denied"}
 
 
-def load_catalog(channel, stdin_fd):
+# Backends that depend on the running guest must flush before PID 1 exits.
+before_stop = []
+
+
+def load_catalog(channel, stdin_fd, driver):
     """Reads the runner's startup payload (root mount config, tty flag, and
     Linux apps), mounts the root filesystem, and checks that each app can start.
     Returns an error message, empty if all can."""
@@ -3817,6 +3831,16 @@ def load_catalog(channel, stdin_fd):
     payload = json.loads(exactly(length))
     apps = payload["apps"]
     mount_specs = payload.get("mounts", [])
+    if payload.get("guest_files"):
+        # Reserve the worker's memory grant before other pool users.
+        pages = linux_shared.pool.take(32768)
+        if not pages or pages[0] != linux_shared.SERVICE_BASE:
+            return "could not reserve filesystem memory"
+        import linux_proxy
+        error = linux_proxy.start(driver[0])
+        if error:
+            return error
+        linux_files.descriptor_client = linux_proxy
     interactive = bool(payload.get("tty", False))
     linux_exec.load_vdso(os.path.join(os.path.dirname(sys.argv[0]), "vdso.so"),
                          payload["timer_offset"], payload["realtime_offset_ns"])
@@ -3831,7 +3855,13 @@ def load_catalog(channel, stdin_fd):
         table = linux_fs.MountTable()
         for spec in mount_specs:
             try:
-                table.apply_spec(spec)
+                if spec["op"] == "disk-el0":
+                    from linux_worker import WorkerFS
+                    backend = WorkerFS(*driver, read_only=spec["ro"])
+                    table.mount(spec["target"], backend)
+                    before_stop.append(backend.sync)
+                else:
+                    table.apply_spec(spec)
             except Exception as error:
                 table.close()
                 return f"{spec.get('op', 'mount')} {spec.get('source', '')}:{spec.get('target', '')}: {error}"
@@ -3910,8 +3940,8 @@ def current_creds(call):
 
 def serve(channel):
     global memory, timers
-    _, fds, _, _ = socket.recv_fds(channel, 1, 4)
-    if len(fds) != 4:
+    _, fds, _, _ = socket.recv_fds(channel, 1, 6)
+    if len(fds) not in (4, 5, 6):
         raise RuntimeError("expected guest RAM, host memory, stdin and copyout descriptors")
     memory = linux_files.memory = GuestMemory(fds[0], fds[1], fds[3])
     memory.lazy = lazy_flags
@@ -3944,7 +3974,7 @@ def serve(channel):
     linux_locks.block = block
     standard.extend(linux_files.standard_descriptions(fds[2]))
     timers = Timers()
-    error = load_catalog(channel, fds[2])
+    error = load_catalog(channel, fds[2], fds[4:])
     channel.sendall(struct.pack("<I", len(error.encode())) + error.encode())
     if error:
         return
@@ -3962,6 +3992,12 @@ def serve(channel):
             with records_lock:
                 thread.call = call
             linux_proc.caller.call = call
+            if linux_files.descriptor_client:
+                linux_files.descriptor_client.prepare(call)
+                result = linux_files.descriptor_client.intercept(call, thread)
+                if result is not None:
+                    call.reply(result)
+                    return
             if call.number < CHECK and grow_for_call(call, thread):
                 return
             result = dispatch(call)

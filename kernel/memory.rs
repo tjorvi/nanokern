@@ -190,9 +190,10 @@ pub fn map(root: usize, va: usize, flags: u32) -> Option<usize> {
 
 // The first page is device-nGnRnE. The other pages are normal shared
 // memory. Neither is part of the EL1 page pool.
-pub fn map_device(root: usize) -> Option<()> {
+pub fn map_device(root: usize, private: bool) -> Option<()> {
     use super::device::{BASE, END};
-    for va in (BASE..END).step_by(PAGE) {
+    let end = if private { END } else { super::device::WINDOW };
+    for va in (BASE..end).step_by(PAGE) {
         let (l3, i) = slot(root, va, true)?;
         if unsafe { table(l3).add(i).read() } != 0 { return None }
         let attr = if va == BASE { 4 } else { SHARED };
@@ -369,7 +370,7 @@ pub fn kernel_space() {
 
 // Translates an EL0 access in the active address space to the kernel's
 // physical alias, or None if EL0 could not perform it.
-fn translate(va: usize, write: bool) -> Option<usize> {
+pub fn translate(va: usize, write: bool) -> Option<usize> {
     let par: usize;
     unsafe {
         if write {

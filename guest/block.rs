@@ -30,7 +30,7 @@ fn descriptor(i: usize, address: usize, len: usize, flags: u16, next: u16) {
 
 pub struct Disk {
     index: u16,
-    capacity: u64,
+    pub capacity: u64,
     pub writable: bool,
 }
 
