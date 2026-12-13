@@ -113,7 +113,7 @@ const MOUNT_RO: u32 = 1;      // Mounted read-only
 const BACKEND_RO: u32 = 2;    // The backend itself cannot write
 const STACKED: u32 = 1;       // pivot_root(".", ".") left the old root beneath
 const DETACHED: u32 = 2;
-const CACHE_PAGES: usize = (0x2000_0000 - CACHE_OFFSET) / PAGE_SIZE;
+const CACHE_PAGES: usize = (ipc::BUFFERS - CACHE_OFFSET) / PAGE_SIZE;
 const ENTRIES: usize = 64;
 const EXTENTS: usize = 32;
 const RUNS: usize = 240;
@@ -163,7 +163,7 @@ unsafe extern "C" {
 
 #[repr(u8)]
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Backend { Disk, Tmp(u16), Host, Proc, Notify, Remote(u32) }
+enum Backend { Disk, Tmp(u16), Host, Proc, Notify, Remote(u32), Ipc }
 
 // A backend-local object. Inode zero is reserved for unused slots.
 #[derive(Clone,Copy)]
@@ -186,6 +186,7 @@ const EMPTY_ROOT:Location=Location{fs:Backend::Disk,ino:0};
 #[path = "cache.rs"] mod cache;          // Page cache for mappings and exec
 #[path = "locks.rs"] mod locks;          // Record locks and flock
 #[path = "inotify.rs"] mod inotify;      // inotify
+#[path = "ipc.rs"] mod ipc;              // Pipes, socketpairs, poll and epoll without the service
 use {mount::*, inotify::*};
 
 impl Backend {
@@ -298,6 +299,8 @@ struct Vfs {
     caller:(usize,usize), // The request's descriptor table and filesystem table
     mount_id:u32,
     init_group:usize,     // The initial process, whose exit ends the VM
+    alone:bool,           // No host service: local IPC is served here
+    ipc:ipc::State,
     // A redirect Python left for this call's path arguments: canonical
     // base, then the rest to walk, and the mode it found.
     rbuf:[[u8;PATH];2],
@@ -478,4 +481,4 @@ impl Node {
 struct Resolved { fs:Backend, view:Option<overlay::View>, mount:Option<usize>, len:usize, trusted:usize, parent:i64, node:Option<Node>, raw:bool, slash:bool, ro:bool, mode:i64 }
 const NOWHERE: Resolved = Resolved{fs:Backend::Host,view:None,mount:None,len:0,trusted:0,parent:0,node:None,raw:true,slash:false,ro:false,mode:0};
 
-enum Step { Reply(i64), Proxy(Backend,Option<usize>), Wait }
+enum Step { Reply(i64), Proxy(Backend,Option<usize>), Wait, Until(usize) }

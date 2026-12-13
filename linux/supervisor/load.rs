@@ -247,7 +247,7 @@ pub struct Stack { pub sp: usize, pub low: usize }
 // and the addresses each string got.
 // AT_BASE is `loader`: where the program's loader is, if it has one.
 pub fn stack(ops: &mut Ops, strings: &Strings, argc: usize, envc: usize, program: &Loaded, loader: usize,
-             execfn: usize, seed: usize, below: usize) -> Option<(Stack, &'static [usize])> {
+             execfn: usize, random_bytes: [usize; 2], below: usize) -> Option<(Stack, &'static [usize])> {
     let image = (&raw mut STACK_IMAGE) as usize;
     let floor = STACK_TOP - IMAGE;
     let at = |va: usize| image + va - floor;
@@ -263,9 +263,7 @@ pub fn stack(ops: &mut Ops, strings: &Strings, argc: usize, envc: usize, program
         string += strings.bytes[string - base..].iter().position(|&b| b == 0)? + 1;
     }
     let random = base - 16;
-    let ticks: usize;
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nostack)); }
-    unsafe { (at(random) as *mut [usize; 2]).write([ticks.rotate_left(17) ^ seed, ticks]); }
+    unsafe { (at(random) as *mut [usize; 2]).write(random_bytes); }
     let execfn = pointers.get(execfn).copied().unwrap_or(0);
     let auxv = [3, program.phdr, 4, 56, 5, program.phnum, 6, PAGE, 7, loader, 9, program.entry,
                 11, 0, 12, 0, 13, 0, 14, 0, 17, 100, 23, 0, 25, random, 31, execfn, 0, 0];

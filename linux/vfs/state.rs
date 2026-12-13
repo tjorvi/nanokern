@@ -19,6 +19,7 @@ impl Vfs {
             let n=word(&mut p) as usize;
             unsafe { *root=core::slice::from_raw_parts(p,n); p=p.add(n); }
         }
+        self.alone=word(&mut p)!=0;
         self.files[1].backend=Backend::Host;
         self.files[2].backend=Backend::Proc;
         if !self.roots[0].is_empty() {
@@ -195,6 +196,7 @@ impl Vfs {
         }
         if f.refs>1 { return Ok(0) }
         if f.backend==Backend::Notify { self.free_notifier(f.ino as usize); return Ok(0) }
+        if f.backend==Backend::Ipc { self.ipc_release(i); return Ok(0) }
         if !f.backend.proxy() && f.flags&O_PATH==0 {
             self.fd_event(i,if f.flags&3!=0 {IN_CLOSE_WRITE} else {IN_CLOSE_NOWRITE});
         }

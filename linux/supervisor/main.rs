@@ -7,6 +7,7 @@ pub mod abi;
 pub mod routes;
 mod futex;
 mod load;
+mod random;
 mod sleep;
 mod standalone;
 
@@ -16,6 +17,8 @@ fn handle(futexes: &mut futex::Futexes, req: abi::Request) -> abi::Message {
     match req.number {
         routes::GETPID if req.context != 0 => req.token.reply_and_receive(req.context, &[]),
         routes::NANOSLEEP if req.context != 0 || req.event != 0 => sleep::handle(req),
+        // Not routed here in the service's chain: only when the server runs alone.
+        sleep::CLOCK_NANOSLEEP => sleep::handle(req),
         routes::FUTEX if req.context != 0 || req.event != 0 => futexes.handle(req),
         _ => standalone::handle(req),
     }

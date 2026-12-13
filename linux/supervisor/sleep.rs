@@ -3,6 +3,9 @@ use core::arch::asm;
 
 const SECOND: usize = 1_000_000_000;
 const EINVAL: usize = (-22isize) as usize;
+const EFAULT: usize = (-14isize) as usize;
+pub const CLOCK_NANOSLEEP: usize = 115;
+const TIMER_ABSTIME: usize = 1;
 
 fn now() -> usize {
     let ticks;
@@ -16,6 +19,11 @@ pub fn handle(req: Request) -> Message {
 
     let hz: usize;
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nostack)); }
+    let alone = crate::standalone::alone();
+    if req.event == CHECK && alone {
+        // No signals without the service: keep waiting.
+        return token.wait_and_receive(TIMER | CHECK, req.deadline)
+    }
     if req.event == CHECK {
         // Python decides whether a pending signal actually interrupts the
         // wait. Preserve the original remainder pointer and never reread
@@ -26,21 +34,49 @@ pub fn handle(req: Request) -> Message {
         return token.forward_with(ns.min(usize::MAX as u128) as usize)
     }
 
+    // clock_nanosleep reaches this server only when it runs alone. Every
+    // clock it accepts reads the same counter, as clock_gettime does.
+    let (address, absolute) = if req.number == CLOCK_NANOSLEEP {
+        let [clock, flags, address, ..] = req.args;
+        if ![0, 1, 7].contains(&clock) || flags & !TIMER_ABSTIME != 0 {
+            return token.reply_and_receive(EINVAL, &[])
+        }
+        (address, flags & TIMER_ABSTIME != 0)
+    } else {
+        (req.args[0], false)
+    };
+    // An absolute CLOCK_REALTIME deadline, in the counter's nanoseconds.
+    let wall = if absolute && req.args[0] == 0 && req.number == CLOCK_NANOSLEEP {
+        crate::standalone::wall_offset() as i64
+    } else { 0 };
     let mut bytes = [0; 16];
-    if !token.read(req.args[0], &mut bytes) {
+    if !token.read(address, &mut bytes) {
+        if alone { return token.reply_and_receive(EFAULT, &[]) }
         // The mapping owner can populate missing pages or return EFAULT.
         return token.forward_and_receive()
     }
-    let seconds = i64::from_le_bytes(bytes[..8].try_into().unwrap());
-    let nanos = i64::from_le_bytes(bytes[8..].try_into().unwrap());
+    let mut seconds = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let mut nanos = i64::from_le_bytes(bytes[8..].try_into().unwrap());
     if seconds < 0 || !(0..SECOND as i64).contains(&nanos) {
         return token.reply_and_receive(EINVAL, &[])
+    }
+    if wall != 0 {
+        // Already past if it lies before the counter started.
+        let total = (seconds as i128 * SECOND as i128 + nanos as i128) - wall as i128;
+        if total <= 0 { return token.reply_and_receive(0, &[]) }
+        seconds = (total / SECOND as i128).min(i64::MAX as i128) as i64;
+        nanos = (total % SECOND as i128) as i64;
     }
     let ticks = seconds as u128 * hz as u128
         + (nanos as usize * hz).div_ceil(SECOND) as u128;
     if ticks == 0 { return token.reply_and_receive(0, &[]) }
-    let Some(deadline) = usize::try_from(ticks).ok().and_then(|t| now().checked_add(t)) else {
-        return token.forward_and_receive()
+    let start = if absolute { 0 } else { now() };
+    let deadline = match usize::try_from(ticks).ok().and_then(|t| start.checked_add(t)) {
+        Some(deadline) => deadline,
+        // Past the counter's range: wait for good.
+        None if alone => usize::MAX,
+        None => return token.forward_and_receive(),
     };
+    if absolute && deadline <= now() { return token.reply_and_receive(0, &[]) }
     token.wait_and_receive(TIMER | CHECK, deadline)
 }

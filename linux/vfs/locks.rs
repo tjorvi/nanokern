@@ -196,6 +196,7 @@ impl Vfs {
     }
 
     pub(super) fn revoke(&mut self) {
+        self.ipc_revoke();
         let mut kept=0;
         for i in 0..self.nwaits {
             if self.waits[i].token.live() { self.waits[kept]=self.waits[i]; kept+=1; }

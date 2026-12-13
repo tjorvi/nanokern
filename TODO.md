@@ -51,12 +51,13 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 
 ## Linux without the service
 
-`--no-linux-service` runs static and dynamically linked programs with no Python. They can use files on `--guest-disk` and `--guest-tmpfs` volumes, either of which can be the root `/`, live on those volumes (`./diskfs/pack` fills an image) and execve each other there, and they get memory back from munmap and a shrinking brk. The goal is CPython running purely in the guest. Next, roughly in order:
+`--no-linux-service` runs static and dynamically linked programs, threads included, with no host Python service; Alpine's CPython runs scripts in the guest. They can use files on `--guest-disk` and `--guest-tmpfs` volumes, either of which can be the root `/`, live on those volumes (`./diskfs/pack` fills an image) and execve each other there, and they get memory back from munmap and a shrinking brk. The goal is CPython running purely in the guest. Next, roughly in order:
 
-- **CPython's startup calls.** Build a musl CPython (Alpine's is dynamically linked), put it and its standard library on a root image, and fill in what `python -c 'print(1)'` and then `import os, json` ask for: getrandom, fcntl, getcwd, readlinkat of `/proc/self/exe`, prlimit64, sysinfo, lseek and fstat on the console, and whatever else the trace shows.
+- **More on channels.** Alpine's CPython runs scripts from a root image (`examples/build-python`, `tests/python-el0.py`), asyncio included, on the VFS's channels (`linux/vfs/ipc.rs`). The same channels and waiting calls should next carry named FIFOs (a channel on an inode), Unix socket names (bind, listen, connect and accept handing out channel pairs), descriptor passing with SCM_RIGHTS, and eventfd. A channel holds 64 KiB, less than a Linux Unix socket's buffer, so a program that writes more than that before it reads blocks where Linux would not. Console input on descriptor 0 is missing, and subprocess needs fork or posix_spawn. musl's realloc also falls back to copying without mremap.
 - **Share one loader.** The EL0 loader in `linux/supervisor/load.rs` and Python's `linux/service/process/loader.py` now duplicate ELF loading and stack layout. Python's should go once EL0 can read files from Python mounts.
-- **vDSO and clone.** Map the vDSO, then threads with CLONE_VM, which need SPAWN and the reserved child ID. Then fork, and `#!` scripts, whose interpreter the VFS could stage as it does a PT_INTERP loader.
-- **Forwards from shared modules.** The futex and sleep modules forward unusual cases (shared futexes, unreadable words, CLOCK_REALTIME deadlines) to the next handler, which kills the caller in this mode.
+- **vDSO, fork and scripts.** Map the vDSO. Fork needs FORK, per-process state in the server and the VFS, and wait4. `#!` scripts need their interpreter, which the VFS could stage as it does a PT_INTERP loader.
+- **Threads across exec and kills.** execve should end a group's other threads, as Linux does. A group killed by a fault leaves its threads' clear-child-TID entries in the server's table.
+- **PROT_NONE reservations.** Large ones stay unbacked, and mprotect cannot open them up: track them in the server and map pages on mprotect, or demand-page them as the service does.
 - **More of the filesystem.** The VFS runs in this mode but serves only its own volumes. Still missing: writable shared file mappings, `/proc` and `/dev`, and console input on descriptor 0.
 
 ## Service internals

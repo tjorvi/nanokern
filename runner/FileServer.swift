@@ -34,6 +34,8 @@ func fileServer(disk: MountSpec?, tmp: MountSpec?, other: [MountSpec]) -> App {
         put(UInt64(target.utf8.count))
         config.append(contentsOf: target.utf8)
     }
+    // Without the service, the VFS serves pipes, socketpairs and polling itself.
+    put(noLinuxService ? 1 : 0)
     // One volume may be the root and hold the other; otherwise they are apart.
     if let a = disk?.target, let b = tmp?.target,
        a == b || (a != "/" && b != "/" && (a.hasPrefix(b + "/") || b.hasPrefix(a + "/"))) {

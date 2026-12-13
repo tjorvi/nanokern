@@ -1,10 +1,11 @@
 // A dynamically linked program with no host service: musl's loader, which
 // the EL0 server starts through PT_INTERP, maps it and libnano-dynamic.so
 // from the guest root with mmap of guest files. It also maps a file of its
-// own, on a tmpfs at /tmp, privately and shared. No threads yet.
+// own, on a tmpfs at /tmp, privately and shared, and runs a thread.
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/auxv.h>
@@ -19,11 +20,21 @@ static int failures;
 #define CHECK(cond) do { if (!(cond)) { \
     printf("FAIL line %d: %s (errno %d)\n", __LINE__, #cond, errno); failures++; } } while (0)
 
+static void *other(void *unused) {
+    (void)unused;
+    *thread_value() += 2;
+    return (void *)(long)*thread_value();
+}
+
 int main(void) {
     CHECK(getauxval(AT_BASE) == 0x800000000);
     CHECK(!strcmp(greeting(), "from the library"));
     CHECK(count() == 1 && count() == 2);
-    CHECK(*thread_value() == 40); // The library's TLS.
+    // Each thread has its own copy of the library's TLS.
+    pthread_t thread;
+    void *theirs;
+    CHECK(pthread_create(&thread, 0, other, 0) == 0 && pthread_join(thread, &theirs) == 0);
+    CHECK((long)theirs == 42 && *thread_value() == 40);
     void *handle = dlopen("libnano-dynamic.so", RTLD_NOW);
     CHECK(handle != NULL);
     int (*counter)(void) = handle ? (int (*)(void))dlsym(handle, "count") : 0;

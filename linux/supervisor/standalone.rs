@@ -9,12 +9,14 @@
 // bytes from this server into them, and UNMAP gives them back. There is one
 // console.
 use crate::abi::{self, Message, Request};
+use crate::random;
 use crate::load::{self, map, File, Loaded, PAGE, PROTECT, RESERVED, STACK_PAGES, STACK_TOP, UNMAP};
 use core::arch::{asm, global_asm};
 
 // The window in the server's address space (el0WindowAddress in the runner).
 const WINDOW: usize = 0x10_0000_0000;
 const MMAP_BASE: usize = 0x20_0000_0000;
+const RESERVATION: usize = 64 << 20;
 // The program break grows from here, as with the host service, clear of the
 // kernel's own ranges below.
 const BRK_BASE: usize = 0x10_0000_0000;
@@ -23,6 +25,8 @@ const BRK_BASE: usize = 0x10_0000_0000;
 const CHECK: usize = 0x1000;
 const FAULTED: usize = 0x1001;
 // Completion operations (kernel/chain/supervisor.rs), besides the loader's.
+const SPAWN: usize = 4;
+const SET_TLS: usize = 1;
 const KILL: usize = 8;
 const CONTEXT: usize = 10;
 const NOTIFY_SECOND: usize = 12;
@@ -35,6 +39,13 @@ const SLOT_OFFSET: usize = 0x1100_0000;
 const SLOT_SIZE: usize = 16384;
 const HEAD: usize = 256;
 const RUNS: usize = 240;
+// The runner's 32 random bytes, at the end of the window's first page, and
+// before them the wall clock and the counter at the same moment.
+const SEED: usize = PAGE - 32;
+const WALL: usize = PAGE - 48;
+// Nanoseconds to add to the counter's to get the wall clock.
+static mut WALL_OFFSET: u64 = 0;
+pub fn wall_offset() -> u64 { unsafe { WALL_OFFSET } }
 const STAGE_EXEC: i64 = 4;
 const STAGE_MAP: i64 = 8;
 const TAG: usize = 0x5646;
@@ -53,6 +64,8 @@ const ENODEV: usize = (-19isize) as usize;
 const EINVAL: usize = (-22isize) as usize;
 const ENOTTY: usize = (-25isize) as usize;
 const ENOSYS: usize = (-38isize) as usize;
+const ESPIPE: usize = (-29isize) as usize;
+const AT_EMPTY_PATH: usize = 0x1000;
 
 #[derive(Clone, Copy)]
 struct Group { id: usize, brk_start: usize, brk: usize, brk_mapped: usize, mmap_next: usize }
@@ -60,6 +73,31 @@ struct Group { id: usize, brk_start: usize, brk: usize, brk_mapped: usize, mmap_
 // Zero-initialized, so they live in the server's state region.
 static mut ACTIVE: bool = false;
 static mut GROUPS: [Group; 16] = [Group { id: 0, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: 0 }; 16];
+
+// Whether this server ends the chain: no host service follows it.
+pub fn alone() -> bool { unsafe { ACTIVE } }
+
+// Threads with an address to clear and wake when they exit
+// (CLONE_CHILD_CLEARTID, set_tid_address), by thread and group ID.
+#[derive(Clone, Copy)]
+struct Thread { tid: usize, group: usize, clear: usize }
+const THREADS: usize = 1024;
+static mut CLEARS: [Thread; THREADS] = [Thread { tid: 0, group: 0, clear: 0 }; THREADS];
+
+fn clears() -> &'static mut [Thread; THREADS] { unsafe { &mut *(&raw mut CLEARS) } }
+
+// Records (or with address 0 forgets) the thread's address to clear.
+fn set_clear(tid: usize, group: usize, address: usize) -> bool {
+    let table = clears();
+    if let Some(t) = table.iter_mut().find(|t| t.tid == tid) {
+        *t = Thread { tid: if address == 0 { 0 } else { tid }, group, clear: address };
+        return true
+    }
+    if address == 0 { return true }
+    let Some(t) = table.iter_mut().find(|t| t.tid == 0) else { return false };
+    *t = Thread { tid, group, clear: address };
+    true
+}
 
 fn word(address: usize) -> usize { unsafe { (address as *const usize).read_unaligned() } }
 fn page_up(n: usize) -> usize { n.next_multiple_of(PAGE) }
@@ -83,7 +121,7 @@ pub fn handle(req: Request) -> Message {
     if req.number == CHECK && req.context == 0 { return launch(req) }
     if !unsafe { ACTIVE } { return req.token.forward_and_receive() }
     let token = req.token;
-    let [a, b, c, d, _, f] = req.args;
+    let [a, b, c, d, e, f] = req.args;
     let result = match req.number {
         CHECK => a, // Nothing to deliver: keep the thread's x0.
         FAULTED => {
@@ -92,13 +130,29 @@ pub fn handle(req: Request) -> Message {
         }
         64 => write(&req, a, b, c),
         66 => writev(&req, a, b, c),
-        29 => ENOTTY, // ioctl: the console is not a terminal.
+        29 => if a <= 2 { ENOTTY } else { EBADF }, // ioctl: the console is not a terminal.
+        25 => fcntl(a, b),
+        62 => if a <= 2 { ESPIPE } else { EBADF }, // lseek
+        63 => if a == 0 { 0 } else { EBADF }, // read: no console input yet.
+        80 => console_stat(&req, a, b),
+        79 if a <= 2 && d & AT_EMPTY_PATH != 0 && empty(&req, b) => console_stat(&req, a, c),
         // Path lookups the guest VFS passed on: no volume holds the path.
         // (faccessat, readlinkat, openat, newfstatat, statx, faccessat2)
         48 | 78 | 56 | 79 | 291 | 439 => ENOENT,
-        93 | 94 => 0, // exit and exit_group: the kernel ends the thread or group.
-        96 | 178 => req.tid, // set_tid_address, gettid
-        113 => clock_gettime(&req, b),
+        // exit and exit_group: the kernel ends the thread or group once a
+        // leaving thread's address is cleared.
+        93 => exit(&req),
+        94 => {
+            clears().iter_mut().filter(|t| t.group == req.group).for_each(|t| t.tid = 0);
+            0
+        }
+        96 => if set_clear(req.tid, req.group, a) { req.tid } else { ENOMEM }, // set_tid_address
+        178 => req.tid, // gettid
+        278 => getrandom(&req, a, b, c),
+        124 => 0, // sched_yield: the kernel switches at the reply anyway.
+        220 => return clone(req, a, b, c, d, e),
+        113 => clock_gettime(&req, a, b),
+        114 => clock_getres(&req, a, b),
         134 | 135 => 0, // rt_sigaction, rt_sigprocmask: no signals yet.
         160 => uname(&req, a),
         221 => return execve(req, a, b, c),
@@ -139,11 +193,78 @@ fn writev(req: &Request, fd: usize, iov: usize, count: usize) -> usize {
     total
 }
 
-// Every clock reads the virtual counter. There is no wall-clock offset yet.
-fn clock_gettime(req: &Request, address: usize) -> usize {
-    let (ticks, hz): (usize, usize);
-    unsafe { asm!("isb", "mrs {}, cntvct_el0", "mrs {}, cntfrq_el0", out(reg) ticks, out(reg) hz, options(nostack)); }
-    let ns = (ticks as u128 * 1_000_000_000 / hz as u128) as usize;
+// Descriptors 0 to 2 are the console; the guest VFS keeps every other
+// descriptor, so any other that arrives here is not open.
+fn fcntl(fd: usize, command: usize) -> usize {
+    if fd > 2 { return EBADF }
+    match command {
+        1 | 2 | 4 => 0, // F_GETFD, F_SETFD, F_SETFL: no flags are kept.
+        3 => 2,         // F_GETFL: O_RDWR
+        _ => EINVAL,
+    }
+}
+
+fn empty(req: &Request, path: usize) -> bool {
+    let mut byte = [1u8];
+    req.token.read(path, &mut byte) && byte[0] == 0
+}
+
+// A character device: /dev/console's numbers, mode 0620 and a 1 KiB block.
+fn console_stat(req: &Request, fd: usize, address: usize) -> usize {
+    if fd > 2 { return EBADF }
+    let mut stat = [0u8; 128];
+    let mut put = |at: usize, bytes: &[u8]| stat[at..at + bytes.len()].copy_from_slice(bytes);
+    put(16, &0o20620u32.to_le_bytes()); // st_mode
+    put(20, &1u32.to_le_bytes()); // st_nlink
+    put(32, &(5usize << 8 | 1).to_le_bytes()); // st_rdev
+    put(56, &1024u32.to_le_bytes()); // st_blksize
+    if req.token.write(address, &stat) { 0 } else { EFAULT }
+}
+
+// The flags are GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE: the
+// generator is seeded before any app starts, so none of them changes what
+// comes back. Like Linux, one call returns at most 32 MiB - 1.
+fn getrandom(req: &Request, address: usize, len: usize, flags: usize) -> usize {
+    if flags & !7 != 0 || flags & 6 == 6 { return EINVAL }
+    let len = len.min((32 << 20) - 1);
+    let mut done = 0;
+    let mut failed = false;
+    random::fill(|bytes| {
+        let n = (len - done).min(64);
+        if n == 0 { return false }
+        if !req.token.write(address + done, &bytes[..n]) { failed = true; return false }
+        done += n;
+        true
+    });
+    if failed && done == 0 { EFAULT } else { done }
+}
+
+// Every clock reads the virtual counter; the realtime ones add the wall
+// clock's offset, which nothing changes yet.
+const REALTIME_CLOCKS: [usize; 4] = [0, 5, 8, 11]; // REALTIME, _COARSE, _ALARM, TAI
+const CLOCKS: [usize; 9] = [0, 1, 4, 5, 6, 7, 8, 9, 11];
+
+pub fn nanoseconds(ticks: usize) -> usize {
+    let hz: usize;
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nostack)); }
+    (ticks as u128 * 1_000_000_000 / hz as u128) as usize
+}
+
+fn clock_gettime(req: &Request, clock: usize, address: usize) -> usize {
+    if !CLOCKS.contains(&clock) { return EINVAL }
+    let ticks: usize;
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) ticks, options(nostack)); }
+    let mut ns = nanoseconds(ticks);
+    if REALTIME_CLOCKS.contains(&clock) { ns = ns.wrapping_add(wall_offset() as usize) }
+    timespec(req, address, ns)
+}
+
+fn clock_getres(req: &Request, clock: usize, address: usize) -> usize {
+    if !CLOCKS.contains(&clock) { return EINVAL }
+    if address == 0 { 0 } else { timespec(req, address, 1) }
+}
+
+fn timespec(req: &Request, address: usize, ns: usize) -> usize {
     let out = [ns / 1_000_000_000, ns % 1_000_000_000];
     let bytes = unsafe { core::slice::from_raw_parts(out.as_ptr().cast::<u8>(), 16) };
     if req.token.write(address, bytes) { 0 } else { EFAULT }
@@ -202,7 +323,10 @@ fn mmap(req: Request, address: usize, len: usize, prot: usize, flags: usize, off
         va
     };
     let Some(slot) = slot else {
-        if prot == 0 { return token.reply_and_receive(va, &[]) }
+        // A large PROT_NONE reservation stays unbacked; mprotect cannot
+        // open it up yet. A small one, as for a thread stack's guard page and
+        // the stack mprotect makes of the rest, gets pages without access.
+        if prot == 0 && pages * PAGE >= RESERVATION { return token.reply_and_receive(va, &[]) }
         return token.reply_and_receive(va, &[map(va, pages, protection(prot))])
     };
     let (ops, data) = (ops(), file());
@@ -235,6 +359,56 @@ fn staged_file(file: &mut File, slot: usize, first: usize, size: usize, count: u
     })
 }
 
+
+const CLONE_VM: usize = 0x100;
+const CLONE_FS: usize = 0x200;
+const CLONE_FILES: usize = 0x400;
+const CLONE_SIGHAND: usize = 0x800;
+const CLONE_THREAD: usize = 0x10000;
+const CLONE_SYSVSEM: usize = 0x40000;
+const CLONE_SETTLS: usize = 0x80000;
+const CLONE_PARENT_SETTID: usize = 0x100000;
+const CLONE_CHILD_CLEARTID: usize = 0x200000;
+const CLONE_DETACHED: usize = 0x400000;
+const CLONE_CHILD_SETTID: usize = 0x1000000;
+const THREAD: usize = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+const THREAD_EXTRAS: usize = CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID
+    | CLONE_DETACHED | CLONE_CHILD_SETTID;
+
+// clone(flags, stack, parent_tid, tls, child_tid) of a thread, as
+// pthread_create makes one: the kernel reserved its ID, and SPAWN starts
+// it on the caller's address space with the stack and thread pointer.
+// Processes (fork) are not supported yet.
+fn clone(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize, child_tid: usize) -> Message {
+    let token = req.token;
+    if flags & THREAD != THREAD || flags & 0xff != 0 || flags & !(THREAD | THREAD_EXTRAS) != 0 {
+        return token.reply_and_receive(ENOSYS, &[])
+    }
+    let tid = req.reserved;
+    if tid == 0 { return token.reply_and_receive(EAGAIN, &[]) }
+    let id = (tid as u32).to_le_bytes();
+    if flags & CLONE_PARENT_SETTID != 0 && !token.write(parent_tid, &id)
+        || flags & CLONE_CHILD_SETTID != 0 && !token.write(child_tid, &id) {
+        return token.reply_and_receive(EFAULT, &[])
+    }
+    if flags & CLONE_CHILD_CLEARTID != 0 && !set_clear(tid, req.group, child_tid) {
+        return token.reply_and_receive(EAGAIN, &[])
+    }
+    let tls_flag = if flags & CLONE_SETTLS != 0 { SET_TLS } else { 0 };
+    token.reply_and_receive(tid, &[[SPAWN | tls_flag << 32, stack, tls, 0]])
+}
+
+// A leaving thread's clear address gets zero and one futex wake, which is
+// how pthread_join and musl's thread list lock learn that it is gone.
+fn exit(req: &Request) -> usize {
+    let Some(t) = clears().iter_mut().find(|t| t.tid == req.tid) else { return 0 };
+    let address = t.clear;
+    t.tid = 0;
+    if req.token.write(address, &[0; 4]) {
+        unsafe { (*(&raw mut crate::futex::FUTEXES)).wake(req.group, address, 1, u32::MAX); }
+    }
+    0
+}
 
 // Where an app named by a guest path starts: it calls execve(path, argv,
 // envp) with the words below its stack, so the guest VFS finds and stages
@@ -279,6 +453,10 @@ fn interp() -> &'static mut File { unsafe { &mut *(&raw mut INTERP) } }
 // arguments and its environment.
 fn launch(req: Request) -> Message {
     let kill = |token: abi::Token| token.reply_and_receive(0, &[[KILL, 9, 0, 0]]);
+    if !random::seed(WINDOW + SEED) {
+        let [wall, counter] = [word(WINDOW + WALL), word(WINDOW + WALL + 8)];
+        unsafe { WALL_OFFSET = (wall as u64).wrapping_sub(nanoseconds(counter) as u64); }
+    }
     let count = word(WINDOW);
     let Some(entry) = (0..count).map(|i| WINDOW + 16 + 80 * i).find(|&e| word(e) == req.args[0]) else {
         return kill(req.token)
@@ -317,7 +495,7 @@ fn launch(req: Request) -> Message {
     };
     let below = if guest { 5 } else { 0 };
     let execfn = if guest { argc + envc } else { 0 };
-    let Some((stack, pointers)) = load::stack(ops, strings, argc, envc, &program, 0, execfn, req.group, below) else {
+    let Some((stack, pointers)) = load::stack(ops, strings, argc, envc, &program, 0, execfn, random::words(), below) else {
         return kill(req.token)
     };
     let mut sp = stack.sp;
@@ -378,7 +556,7 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
     } else {
         (program.entry, 0)
     };
-    let Some((stack, _)) = load::stack(ops, strings, argc, envc, &program, base, argc + envc, req.group, 0) else {
+    let Some((stack, _)) = load::stack(ops, strings, argc, envc, &program, base, argc + envc, random::words(), 0) else {
         return fail(E2BIG)
     };
     if releases.iter().any(|&r| ops.push(r).is_err()) || !begin(req.group, entry, program.end, stack.sp) {

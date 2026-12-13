@@ -207,7 +207,7 @@ let privateDriver = blockSpec?.driver == "" && guestDisk == nil
 if privateDriver && (guestDisk != nil || guestTmp != nil) { fail("choose one filesystem worker") }
 // The guest VFS owns descriptors, mounts and namespaces for Linux apps.
 // The older private --disk-el0 worker keeps them in Python.
-let guestFiles = guestDisk != nil || guestTmp != nil || (initialLinux && !privateDriver && !noLinuxService)
+let guestFiles = guestDisk != nil || guestTmp != nil || (initialLinux && !privateDriver)
 if privateDriver {
     guard initialLinux else { fail("--disk-el0 needs a Linux initial application") }
     let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
@@ -291,7 +291,8 @@ var initialVtimerOffset: UInt64 = 0
 check(hv_vcpu_get_vtimer_offset(cpu, &initialVtimerOffset), "read initial virtual timer offset")
 var initialTimebase = mach_timebase_info_data_t()
 mach_timebase_info(&initialTimebase)
-let initialMonoFull = mach_absolute_time().multipliedFullWidth(by: UInt64(initialTimebase.numer))
+let initialMach = mach_absolute_time()
+let initialMonoFull = initialMach.multipliedFullWidth(by: UInt64(initialTimebase.numer))
 let initialMonoNs = UInt64(initialTimebase.denom).dividingFullWidth(initialMonoFull).quotient
 var initialWall = timespec()
 clock_gettime(CLOCK_REALTIME, &initialWall)
@@ -328,7 +329,8 @@ watchProfileSignal(ram: ram)
 // finds nothing left.
 let wake = DispatchSemaphore(value: 0)
 let hostMemory = linuxApps.isEmpty ? nil : HostMemory()
-if let hostMemory, noLinuxService { writeEL0Window(hostMemory.at(sharedMemoryBase), el0Apps) }
+if let hostMemory, noLinuxService { writeEL0Window(hostMemory.at(sharedMemoryBase), el0Apps,
+                                                     wallNs: initialWallNs, counter: initialMach &- initialVtimerOffset) }
 let linuxService = linuxApps.isEmpty || noLinuxService ? nil : LinuxService(
     ram: ramFD, memory: hostMemory!, port: port, guestFiles: guestFiles, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)

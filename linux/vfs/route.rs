@@ -83,7 +83,10 @@ impl Vfs {
         if due() { let _=self.sync(Backend::Disk,SYNC_COMMIT,0); }
         let t=self.table(r.group);
         self.caller=(t,self.fs_of(t,r.tid as usize));
-        if r.event!=0 { return self.woken(t,r) }
+        if r.event!=0 {
+            if let Some(m)=self.ipc_event(&r) { return m }
+            return self.woken(t,r)
+        }
         if let Err(e)=self.take_redirect(&r) { return r.token.reply_and_receive(e as usize,&[]) }
         let result=self.route(t,&r);
         if matches!(result,Err(hostfs::DEFER)) {return self.defer_query(r)}
@@ -92,6 +95,7 @@ impl Vfs {
             Ok(Step::Reply(n))=>r.token.reply_and_receive(n as usize,&[]),
             Ok(Step::Proxy(backend,slot))=>self.proxy(t,&r,backend,slot),
             Ok(Step::Wait)=>r.token.wait_and_receive(CHECK,0),
+            Ok(Step::Until(deadline))=>r.token.wait_and_receive(ipc::mask(deadline),deadline),
             Err(e)=>r.token.reply_and_receive(e as usize,&[]),
         }
     }
@@ -126,6 +130,9 @@ impl Vfs {
             291=>Some((Some(0),1,c&AT_SYMLINK_NOFOLLOW==0)),
             _=>None,
         };
+        if self.alone {
+            if let Some(step)=self.ipc_route(t,r)? { return Ok(step) }
+        }
         if matches!(n,40|41) { return self.mount_call(t,r) }
         if matches!(n,200|203|206|211) {
             if let Some(step)=self.guest_socket(t,r)? { return Ok(step) }
@@ -154,6 +161,7 @@ impl Vfs {
                 let i=self.tables[t].index(fd as usize)?;
                 let f=self.files[i];
                 if n==37 { return self.link_fd(t,r,f) }
+                if n==281 && f.backend==Backend::Ipc { return Err(EACCES) }
                 if n==281 && !f.backend.proxy() && f.backend!=Backend::Notify { return self.exec_fd(t,r,i,f) }
                 if f.handle==hostfs::FILE {
                     if let Some(step)=self.host_fd(r)? {return Ok(step)}
@@ -414,6 +422,9 @@ impl Vfs {
         if f.view.is_some_and(|v|v.lower()) && matches!(r.number,54|88|452) {return Err(EOPNOTSUPP)}
         if f.backend==Backend::Notify {
             return match r.number { 79=>self.anon_stat(f,r.token,c), 78=>Err(ENOENT), _=>Err(-22) }
+        }
+        if f.backend==Backend::Ipc {
+            return match r.number { 79=>self.ipc_stat(f,r.token,c), 78=>Err(ENOENT), _=>Err(-22) }
         }
         match r.number {
             79=>self.stat(f.backend,f.ino,r.token,c),

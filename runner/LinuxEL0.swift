@@ -11,14 +11,17 @@ import Foundation
 // words per app: its catalog name address, file offset and size, arguments
 // offset and size (NUL-terminated strings) and count, the same three for its
 // environment, and flags. Flag 1 means the file is the program's path on a
-// guest volume rather than its bytes.
+// guest volume rather than its bytes. The page's last 32 bytes seed the
+// server's random generator; it wipes them once read. The two words before
+// them are the wall clock in nanoseconds since 1970 and the guest's virtual
+// counter at the same moment.
 let el0WindowPages = 32768
 let el0WindowAddress: UInt64 = 0x10_0000_0000
 // What the service's loader starts apps with (linux/service/process/loader.py).
 let el0Environment = ["HOME=/", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
 
-func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, app: LinuxApp)]) {
-    guard 16 + apps.count * 80 <= pageSize else { fail("too many Linux apps without a service") }
+func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, app: LinuxApp)], wallNs: UInt64, counter: UInt64) {
+    guard 16 + apps.count * 80 <= pageSize - 48 else { fail("too many Linux apps without a service") }
     var offset = pageSize
     func place(_ bytes: Data) -> (UInt64, UInt64) {
         let start = offset
@@ -48,4 +51,7 @@ func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, a
         for (j, value) in fields.enumerated() { words[2 + 10 * i + j] = value }
     }
     words[1] = UInt64(offset)
+    words[pageSize / 8 - 6] = wallNs
+    words[pageSize / 8 - 5] = counter
+    arc4random_buf(window.advanced(by: pageSize - 32), 32)
 }

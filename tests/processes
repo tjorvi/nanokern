@@ -145,6 +145,24 @@ if [ -f "$build_dir/alpine/lib/ld-musl-aarch64.so.1" ]; then
         diff -u - "$tmp/el0-dynamic"
 fi
 
+# Pipes, socketpairs, poll, select and epoll, which the guest VFS serves
+# from its channels when there is no service.
+BUILD_DIR="$tmp" ./examples/build-linux linux-el0-ipc
+perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --no-linux-service "$build_dir/kernel.bin" "$tmp/linux-el0-ipc" \
+    > "$tmp/el0-ipc"
+printf '%s\n' 'ipc checks passed' | diff -u - "$tmp/el0-ipc"
+
+# Alpine's CPython, when examples/build-python has collected it: its
+# libraries, standard library and extension modules all come from the
+# guest volume.
+if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
+    ./diskfs/pack "$tmp/python-volume" --size 256M "$build_dir/python-root:/" tests/python-el0.py:/test.py
+    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+        --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
+    tail -n 1 "$tmp/el0-python" > "$tmp/el0-python-last"
+    printf '%s\n' 'python checks passed' | diff -u - "$tmp/el0-python-last" || { cat "$tmp/el0-python"; exit 1; }
+fi
+
 # EL1 hands out, counts and takes back the host window's private pages, so
 # 7 GiB of mmap and then of brk churn fit in its 6 GiB, with or without the
 # host service.
@@ -206,6 +224,11 @@ if grep -E ' (getpid\[172\]|nanosleep\[101\])' "$tmp/threads-trace"; then exit 1
 # So do private futex waits, wakes and requeues (ops 128, 129, 131, 132,
 # 137 and 138), which musl's mutexes and condition variables use.
 if grep -E ' futex\[98\]\([0-9]+,(128|129|131|132|137|138),' "$tmp/threads-trace"; then exit 1; fi
+# The same threads with no host service: the EL0 server answers clone with
+# SPAWN and clears and wakes each exiting thread's child TID itself.
+perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --no-linux-service "$build_dir/kernel.bin" "$tmp/linux-threads" \
+    > "$tmp/threads-el0" 2>&1
+diff -u "$tmp/expected" "$tmp/threads-el0"
 
 # File syscalls in a NANO_ROOT tree, with arguments and piped stdin. The
 # symlinks must resolve inside the root.
