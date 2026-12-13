@@ -45,38 +45,54 @@ assert resource.getrlimit(nofile) == (soft, hard)
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
     assert list(pool.map(lambda _: os.getpriority(os.PRIO_PROCESS, 0), range(64))) == [7] * 64
 
-# The binding stops at this process.
+# A fork copies priority and limits, but shares the UTS namespace.
+# The next fork and exec must keep the child's own values.
 pid = os.fork()
 if not pid:
-    os._exit(0 if libc.syscall(141, 0, 0) == -1 and ctypes.get_errno() == errno.ENOSYS else 1)
+    assert os.getpriority(0, 0) == 7
+    assert os.uname().nodename == "guest"
+    os.setpriority(0, 0, 9)
+    resource.setrlimit(nofile, (soft - 2, hard))
+    assert libc.syscall(161, b"shared", 6) == 0
+    grandchild = os.fork()
+    if not grandchild:
+        os.execl("/usr/bin/python3.12", "python3", "-c",
+                 "import os, resource; assert os.getpriority(0, 0) == 9; "
+                 f"assert resource.getrlimit({nofile}) == {(soft - 2, hard)}; "
+                 "assert os.uname().nodename == 'shared'")
+    assert os.waitpid(grandchild, 0) == (grandchild, 0)
+    os._exit(0)
 assert os.waitpid(pid, 0) == (pid, 0)
+assert os.getpriority(0, 0) == 7
+assert resource.getrlimit(nofile) == (soft, hard)
+assert os.uname().nodename == "shared"
+try:
+    os.getpriority(0, pid)
+except ProcessLookupError:
+    pass
+else:
+    raise AssertionError("exited process still present")
+# Leave a zombie behind for PID 1 to adopt when this parent exits.
+zombie = os.fork()
+if not zombie:
+    os._exit(23)
+assert os.waitid(os.P_PID, zombie, os.WEXITED | os.WNOWAIT).si_status == 23
 
-# Bind a new child directly and exercise the supervisor's copy checks
-# independently of the dispatcher. Never give the parent a raw token.
-pr_nano = 0x4e414e4f
+# The dispatcher stays alive after the original child exits. A pipe EOF
+# makes the orphan issue its first delegated call after that exit.
 read, write = os.pipe()
-pid = os.fork()
-if not pid:
+if not os.fork():
     os.close(write)
-    assert os.read(read, 1)
-    os._exit(0 if libc.syscall(161, b"test", 4) == 0 else 1)
+    assert os.read(read, 1) == b""
+    assert os.getpriority(0, 0) == 7
+    try:
+        os.getpgid(zombie)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError("adopted zombie was not reaped")
+    assert os.uname().nodename == "shared"
+    print("guest service checks passed", flush=True)
+    os._exit(0)
 os.close(read)
-assert libc.syscall(167, pr_nano, 1, pid) == 0
-os.write(write, b"!")
-os.close(write)
-packet = (ctypes.c_ulong * 9)()
-assert libc.syscall(167, pr_nano, 2, pid, packet) == 1
-sequence = ctypes.c_ulong(packet[0])
-assert packet[2] == 161 and packet[5:] == [0] * 4
-buffer = ctypes.create_string_buffer(5)
-for op, size in ((5, 4), (4, 5), (4, 3)):
-    assert libc.syscall(167, pr_nano, op, pid, sequence, buffer, size) == -1
-    assert ctypes.get_errno() == errno.EINVAL
-assert libc.syscall(167, pr_nano, 4, pid, sequence, buffer, 4) == 0
-assert buffer.value == b"test"
-assert libc.syscall(167, pr_nano, 3, pid, sequence, 0) == 0
-assert libc.syscall(167, pr_nano, 4, pid, sequence, buffer, 4) == -1
-assert ctypes.get_errno() == errno.ESRCH
-assert os.waitpid(pid, 0) == (pid, 0)
-print("guest service checks passed")
 raise SystemExit(17)

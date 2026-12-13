@@ -501,7 +501,7 @@ fn fork(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize,
     let (table, vfork) = (processes(), flags & process::CLONE_VFORK != 0);
     if !table.add(pid, req.group) || vfork && !table.add_vfork(pid, req.tid, req.group)
         || flags & CLONE_CHILD_CLEARTID != 0 && !set_clear(pid, pid, child_tid)
-        || !signal::forked(req.tid, req.group, pid) {
+        || !signal::forked(req.tid, req.group, pid) || !delegate::forked(req.group, pid) {
         exited(pid, usize::MAX);
         return token.reply_and_receive(EAGAIN, &[])
     }

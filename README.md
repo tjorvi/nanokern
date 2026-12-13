@@ -34,7 +34,7 @@ The boot script builds the example apps and kernel with mise, compiles the runne
 
 ## Python without the host service
 
-After `./boot`, collect Alpine's Python with a running Docker daemon and pack a fresh image. The first interpreter runs the Linux dispatcher for the second. The example prints `7` using the Python priority handlers. Guest Python also handles resource limits, usage and UTS names for the child. Rust serves the remaining calls.
+After `./boot`, collect Alpine's Python with a running Docker daemon and pack a fresh image. The first interpreter runs the Linux dispatcher for the second. The example prints `7` using the Python priority handlers. Guest Python also handles resource limits, usage and UTS names for the child and its descendants. Rust serves the remaining calls.
 
 ```sh
 ./examples/build-python

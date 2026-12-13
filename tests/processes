@@ -177,11 +177,16 @@ printf '%s\n' 'signal checks passed' | diff -u - "$tmp/el0-signals"
 # guest volume.
 if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     ./diskfs/pack "$tmp/python-volume" --size 256M "$build_dir/python-root:/" tests/python-el0.py:/test.py \
-        linux/service:/linux/service diskfs/image.py:/diskfs/image.py tests/python-service.py:/service-test.py
+        linux/service:/linux/service diskfs/image.py:/diskfs/image.py tests/python-service.py:/service-test.py \
+        tests/python-delegate.py:/delegate-test.py
     perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
     tail -n 1 "$tmp/el0-python" > "$tmp/el0-python-last"
     printf '%s\n' 'python checks passed' | diff -u - "$tmp/el0-python-last" || { cat "$tmp/el0-python"; exit 1; }
+
+    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+        --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /delegate-test.py > "$tmp/delegate"
+    printf '%s\n' 'delegate checks passed' | diff -u - "$tmp/delegate"
 
     # The dispatcher itself runs under guest Python, serving a second
     # interpreter. Check that the launcher returns its child's status.

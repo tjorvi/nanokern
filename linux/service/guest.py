@@ -1,7 +1,7 @@
 """Run one program under the Python dispatcher inside --no-linux-service.
 
 The Rust supervisor boots this interpreter and continues to handle its
-own syscalls. Only the direct child's selected calls reach this loop.
+own syscalls. Selected calls from the entire child tree reach this loop.
 """
 import ctypes
 import os
@@ -15,7 +15,8 @@ import main as service
 _syscall = ctypes.CDLL(None, use_errno=True).syscall
 _syscall.restype = ctypes.c_long
 PR_NANO = 0x4e414e4f
-BIND, RECEIVE, REPLY, READ, WRITE = range(1, 6)
+BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE = range(1, 7)
+CALL, FORK, EXIT = range(1, 4)
 
 
 def control(op, pid, *args):
@@ -56,17 +57,41 @@ class CallMemory:
 
 def serve(pid):
     service.root_ns = service.linux_ns.Namespaces()
-    packet = (ctypes.c_ulong * 9)()
+    service.groups[pid] = service.Group(pid)
+    status = None
+    packet = (ctypes.c_ulong * 10)()
     while True:
         try:
-            if not control(RECEIVE, pid, ctypes.addressof(packet)):
-                return
+            kind = control(RECEIVE, pid, ctypes.addressof(packet))
         except InterruptedError:
             continue
         except ProcessLookupError:
-            return  # Child exited between receives.
-        sequence, tid, number, *args = packet
-        call = service.Call(sequence, tid, number, args, 0, pid, 0, 0)
+            return status  # The last exit notice closed the binding.
+        if kind == FORK:
+            child, parent = packet[1:3]
+            service.groups[child] = service.Group(child, service.groups[parent])
+            continue
+        if kind == EXIT:
+            group = service.groups.pop(packet[1])
+            for thread in service.members(group):
+                del service.threads[thread.tid]
+            group.files.close_all()
+            # PID 1 can adopt children that were already zombies at
+            # their parent's exit. Drain all waitable statuses each time.
+            while True:
+                try:
+                    child, result = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if not child:
+                    break
+                if child == pid:
+                    status = result
+            continue
+        if kind != CALL:
+            raise RuntimeError(f"unexpected supervisor message {kind}")
+        sequence, tid, number, *args, tgid = packet
+        call = service.Call(sequence, tid, number, args, 0, tgid, 0, 0)
         service.memory = CallMemory(pid, sequence)
         result = service.dispatch(call)
         try:
@@ -87,12 +112,12 @@ def run(argv):
         os.execvp(argv[0], argv)
     os.close(read)
     try:
-        control(BIND, pid)
+        control(BIND_TREE, pid)
         os.write(write, b'!')
     finally:
         os.close(write)
-    serve(pid)
-    status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    result = serve(pid)
+    status = os.waitstatus_to_exitcode(result if result is not None else os.waitpid(pid, 0)[1])
     return status if status >= 0 else 128 - status
 
 
