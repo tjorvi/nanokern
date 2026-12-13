@@ -236,9 +236,9 @@ if !linuxApps.isEmpty {
                    Region(address: serverStateBase, pages: serverStatePages, flags: 6, bytes: Data())]
     }
     if noLinuxService {
-        // The server's own window of host memory, starting with the apps'
+        // The server's part of the host window, starting with the apps'
         // table and files (runner/LinuxEL0.swift).
-        let grant = withUnsafeBytes(of: hostMemoryBase.littleEndian) { Data($0) }
+        let grant = withUnsafeBytes(of: sharedMemoryBase.littleEndian) { Data($0) }
         regions.append(Region(address: el0WindowAddress, pages: el0WindowPages, flags: 8, bytes: grant))
     }
     appendImage(Data(), App(linux: false, regions: regions), kind: 2)
@@ -321,10 +321,10 @@ watchProfileSignal(ram: ram)
 // and the kernel polls for them only then. The line stays up until a poll
 // finds nothing left.
 let wake = DispatchSemaphore(value: 0)
-let el0Memory = noLinuxService && !el0Apps.isEmpty ? HostMemory() : nil
-if let el0Memory { writeEL0Window(el0Memory.window, el0Apps) }
+let hostMemory = linuxApps.isEmpty ? nil : HostMemory()
+if let hostMemory, noLinuxService { writeEL0Window(hostMemory.at(sharedMemoryBase), el0Apps) }
 let linuxService = linuxApps.isEmpty || noLinuxService ? nil : LinuxService(
-    ram: ramFD, port: port, guestFiles: guestFiles, apps: linuxApps, mounts: mounts, interactive: interactive,
+    ram: ramFD, memory: hostMemory!, port: port, guestFiles: guestFiles, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
 let runnerLines = RunnerLines()
 let block = blockSpec.map { spec in
@@ -446,13 +446,14 @@ while true {
         runnerLines.refresh()
     case (0x1000_001c, 4):
         linuxService?.released(ram.advanced(by: logOffset))
-    case (0x1000_0020, 4):
-        guard let linuxService else { fail("fork without a Linux service") }
-        linuxService.inherit(ram.advanced(by: logOffset))
-    case (0x1000_0024, 4):
-        linuxService?.split(ram.advanced(by: logOffset))
     case (0x1000_0028, 4):
         linuxService?.acknowledge(UInt8(truncatingIfNeeded: value))
+    case (0x1000_002c, 4):
+        guard let hostMemory else { fail("discard without host memory") }
+        hostMemory.discard(Int(UInt32(truncatingIfNeeded: value)))
+    case (0x1000_0030, 4):
+        guard let linuxService else { fail("fill without a Linux service") }
+        linuxService.stage(UInt32(truncatingIfNeeded: value))
     default:
         fail("unhandled guest write at \(String(fault.physical_address, radix: 16))")
     }

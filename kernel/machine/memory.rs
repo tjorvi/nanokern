@@ -3,6 +3,7 @@
 // own root table. Kernel mappings come from the shared tables below, which a
 // process copies only where it needs a private table to map its own pages.
 use core::arch::asm;
+use super::frames;
 
 pub const PAGE: usize = 16 * 1024;
 pub const CATALOG: usize = 0x4020_0000;
@@ -42,7 +43,9 @@ const OWNED: usize = 1 << 55;
 // COW_WRITE records logical writability while the hardware sees read-only.
 const COW: usize = 1 << 56;
 const COW_WRITE: usize = 1 << 57;
-const SHARED_MEMORY: usize = 0x2_8000_0000; // sharedMemoryBase in HostMemory.swift
+// Pages from here up belong to the supervisor, for memory processes share;
+// the private part below is EL1's (frames.rs).
+pub const SHARED_MEMORY: usize = 0x2_8000_0000; // sharedMemoryBase in HostMemory.swift
 const UXN: usize = 1 << 54;
 const ADDRESS: usize = 0x0000_ffff_ffff_c000;
 const ENTRIES: usize = PAGE / 8;
@@ -157,10 +160,12 @@ fn leaf(page: usize, flags: u32) -> usize {
     descriptor
 }
 
-// Returns a pool page to the allocator. Host memory belongs to the runner.
+// Returns a pool page or a private window page. The supervisor's shared
+// pages are its own to count.
 fn release_leaf(descriptor: usize) {
+    if descriptor & OWNED == 0 { return }
     let page = descriptor & ADDRESS;
-    if descriptor & OWNED != 0 && (RAM_BASE..RAM_END).contains(&page) { free_page(page) }
+    if (RAM_BASE..RAM_END).contains(&page) { free_page(page) } else { frames::release(page) }
 }
 
 // The L3 table and index for va, creating private tables when asked.
@@ -202,16 +207,93 @@ pub fn map_device(root: usize, private: bool) -> Option<()> {
     Some(())
 }
 
-// Points pages at runner-provided host memory, replacing any owned page.
-pub fn install(root: usize, va: usize, pages: usize, flags: u32, physical: usize) -> Option<()> {
+// Points pages at consecutive pages of the supervisor's part of the host
+// window, replacing any owned page.
+pub fn share(root: usize, va: usize, pages: usize, flags: u32, physical: usize) -> Option<()> {
     for i in 0..pages {
         let page = physical.checked_add(i * PAGE)?;
-        if !(HOST_MEMORY..HOST_MEMORY_END).contains(&page) { return None }
-        let (l3, index) = slot(root, va.checked_add(i * PAGE)?, true)?;
-        let old = unsafe { table(l3).add(index).read() };
-        if old != 0 && old & OWNED == 0 { return None } // A kernel mapping.
-        release_leaf(old);
-        entry(l3, index, leaf(page, flags));
+        if !(SHARED_MEMORY..HOST_MEMORY_END).contains(&page) { return None }
+        replace(root, va.checked_add(i * PAGE)?, leaf(page, flags))?;
+    }
+    Some(())
+}
+
+// Backs pages with fresh zeroed private window pages, replacing any owned page.
+pub fn map_window(root: usize, va: usize, pages: usize, flags: u32) -> Option<()> {
+    for i in 0..pages {
+        let at = va.checked_add(i * PAGE)?;
+        slot(root, at, true)?;
+        let page = frames::alloc()?;
+        if replace(root, at, leaf(page, flags)).is_none() {
+            frames::release(page);
+            return None
+        }
+    }
+    Some(())
+}
+
+fn replace(root: usize, va: usize, new: usize) -> Option<()> {
+    let (l3, index) = slot(root, va, true)?;
+    let old = unsafe { table(l3).add(index).read() };
+    if old != 0 && old & OWNED == 0 { return None } // A kernel mapping.
+    release_leaf(old);
+    entry(l3, index, new);
+    Some(())
+}
+
+// Gives the leaf at va a page of its own, copying a page that fork left
+// shared. Permissions and copy-on-write bits stay. None for a VA without
+// one of the process's pages.
+fn private_page(root: usize, va: usize) -> Option<(usize, usize, usize)> {
+    let (l3, index) = slot(root, va, false)?;
+    let old = unsafe { table(l3).add(index).read() };
+    if old & OWNED == 0 { return None }
+    let page = old & ADDRESS;
+    if !frames::shared(page) { return Some((l3, index, old)) }
+    let copy = frames::alloc()?;
+    unsafe { (copy as *mut u8).copy_from_nonoverlapping(page as *const u8, PAGE); }
+    if old & UXN == 0 { clean_for_execution(copy); }
+    frames::release(page);
+    let new = (old & !ADDRESS) | copy;
+    // Break before make. Keep the software bits so a concurrent
+    // service walk can distinguish this interval from an unmapped VA.
+    entry(l3, index, old & !VALID);
+    flush();
+    entry(l3, index, new);
+    Some((l3, index, new))
+}
+
+// Copies length bytes into the process's own pages from va, whatever their
+// permissions, as a loader does. source fills each piece, given its offset.
+pub fn write_pages(root: usize, va: usize, length: usize, mut source: impl FnMut(&mut [u8], usize) -> Option<()>) -> Option<()> {
+    let end = va.checked_add(length)?;
+    let mut at = va;
+    while at < end {
+        let n = (end - at).min(PAGE - at % PAGE);
+        let (_, _, descriptor) = private_page(root, at & !(PAGE - 1))?;
+        let page = descriptor & ADDRESS;
+        let piece = unsafe { core::slice::from_raw_parts_mut((page + at % PAGE) as *mut u8, n) };
+        source(piece, at - va)?;
+        if descriptor & UXN == 0 { clean_for_execution(page); }
+        at += n;
+    }
+    Some(())
+}
+
+// The kernel alias of length bytes at va that EL0 may read in the given
+// address space, one page at a time.
+pub fn read_user(root: usize, va: usize, length: usize, mut sink: impl FnMut(&[u8], usize) -> Option<()>) -> Option<()> {
+    let end = va.checked_add(length)?;
+    let mut at = va;
+    while at < end {
+        let n = (end - at).min(PAGE - at % PAGE);
+        let (l3, index) = slot(root, at, false)?;
+        let descriptor = unsafe { table(l3).add(index).read() };
+        if descriptor & (VALID | USER) != VALID | USER { return None }
+        let page = descriptor & ADDRESS;
+        if (super::device::BASE..super::device::END).contains(&page) { return None }
+        sink(unsafe { core::slice::from_raw_parts((page + at % PAGE) as *const u8, n) }, at - va)?;
+        at += n;
     }
     Some(())
 }
@@ -273,41 +355,33 @@ fn inherited(descriptor: usize) -> usize {
 
 // Both EL0 stores and service copyouts go through this path on the vCPU.
 // A sibling may already have resolved the fault before a copyout is polled.
-pub fn make_writable(root: usize, pid: usize, va: usize) -> bool {
+pub fn make_writable(root: usize, va: usize) -> bool {
     let Some((l3, index)) = slot(root, va, false) else { return false };
     let old = unsafe { table(l3).add(index).read() };
     if old & COW_WRITE == 0 { return old & (OWNED | USER | READ_ONLY) == OWNED | USER }
-    let page = super::supervisor::split(pid, va & !(PAGE - 1), old & ADDRESS);
-    if !(HOST_MEMORY..SHARED_MEMORY).contains(&page) || page % PAGE != 0 { return false }
-    let new = (old & !(ADDRESS | READ_ONLY | COW | COW_WRITE)) | page;
-    if page != (old & ADDRESS) {
-        // Break before make. Keep the software bits so a concurrent
-        // service walk can distinguish this interval from an unmapped VA.
-        entry(l3, index, old & !VALID);
-        flush();
-    }
-    entry(l3, index, new);
+    let Some((_, _, private)) = private_page(root, va & !(PAGE - 1)) else { return false };
+    entry(l3, index, private & !(READ_ONLY | COW | COW_WRITE));
     flush();
     true
 }
 
-// Backs one empty page of a demand-paged mapping with a zeroed runner page,
+// Backs one empty page of a demand-paged mapping with a zeroed window page,
 // for a service copyout or a guest fault. A page already present (a sibling
 // filled it first) counts as done.
-pub fn fill(root: usize, pid: usize, va: usize, flags: u32) -> bool {
+pub fn fill(root: usize, va: usize, flags: u32) -> bool {
     if va % PAGE != 0 || flags & (READ | WRITE | EXECUTE) == 0 { return false }
     let Some((l3, index)) = slot(root, va, true) else { return false };
     let old = unsafe { table(l3).add(index).read() };
     if old != 0 { return old & OWNED != 0 }
-    let page = super::supervisor::split(pid, va, 0);
-    if !(HOST_MEMORY..SHARED_MEMORY).contains(&page) || page % PAGE != 0 { return false }
+    let Some(page) = frames::alloc() else { return false };
     entry(l3, index, leaf(page, flags));
     flush();
     true
 }
 
-// Supervised images, stacks and private mappings live in the runner's window.
-// Copy the tables and downgrade both sides before either can resume.
+// Supervised images, stacks and private mappings live in the host window.
+// Copy the tables, count the second owner of each private window page, and
+// downgrade both sides before either can resume.
 // The caller flushes even on failure; leftover COW leaves upgrade in place.
 pub fn copy_space(source: usize) -> Option<usize> {
     let root = new_space()?;
@@ -331,7 +405,8 @@ pub fn copy_space(source: usize) -> Option<usize> {
                         entry(l3, index, (leaf & !ADDRESS) | copy);
                     } else {
                         let (l3, index) = slot(root, va, true)?;
-                        let child = if page < SHARED_MEMORY {
+                        let child = if frames::owned(page) {
+                            frames::retain(page);
                             let shared = inherited(leaf);
                             entry(d2 & ADDRESS, k, shared);
                             shared

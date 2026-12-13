@@ -8,15 +8,18 @@ use calls::lifecycle;
 const SUBMIT: *mut u32 = 0x1000_0014 as *mut u32;
 const POLL: *mut u32 = 0x1000_0018 as *mut u32;
 const RELEASED: *mut u32 = 0x1000_001c as *mut u32;
-const INHERIT: *mut u32 = 0x1000_0020 as *mut u32;
-const SPLIT: *mut u32 = 0x1000_0024 as *mut u32;
 const ACK: *mut u32 = 0x1000_0028 as *mut u32;
+// Asks the runner for a piece of a FILL operation's bytes in the staging
+// area: the operation's index in the completion, then the piece's index.
+const STAGE: *mut u32 = 0x1000_0030 as *mut u32;
+const STAGE_BYTES: usize = frames::STAGING_PAGES * PAGE;
 const COPYOUT: usize = usize::MAX - 1;
 const OPS: usize = 3; // Completion word index of the operation count.
 
-// Address-space operations the runner attaches to a completion.
+// Address-space operations a supervisor attaches to a completion.
 const UNMAP: usize = 1;
-const INSTALL: usize = 2;
+// Backs pages with fresh zeroed memory that EL1 owns and counts.
+const MAP: usize = 2;
 const PROTECT: usize = 3;
 // Starts a thread on the caller's tables: stack in the VA word, thread
 // pointer in the pages word, SET_TLS in flags.
@@ -27,12 +30,20 @@ pub const VFORK_WAIT: u32 = 2;
 // same stack and thread pointer words as SPAWN.
 const FORK: usize = 5;
 // Replaces the caller's address space with an empty one and restarts it at
-// the entry in the VA word with SP from the pages word. INSTALL operations
+// the entry in the VA word with SP from the pages word. MAP, FILL and SHARE
 // after it fill the new space.
 const EXEC: usize = 6;
+// Copies bytes into the caller's own pages whatever their permissions, as a
+// loader does: the VA, a byte count in the pages word, and the source in the
+// physical word. An EL0 server names an address it can read; the runner,
+// the operation's index, and stages the bytes when asked.
+const FILL: usize = 7;
 // Ends the caller's thread group, as killed by a signal: FAULT plus the
 // signal number in the VA word.
 const KILL: usize = 8;
+// Maps the supervisor's own pages from the physical word on, which must lie
+// in its part of the host window.
+const SHARE: usize = 9;
 // Opaque context supplied by the host to a group's EL0 handler.
 const CONTEXT: usize = 10;
 // Posts a one-way notice to the private EL0 server: the caller's group, then
@@ -50,9 +61,15 @@ const NUDGE: usize = usize::MAX;
 // Release status for a forked child that never ran.
 pub const NOT_STARTED: usize = usize::MAX;
 const EAGAIN: usize = (-11isize) as usize;
+// The result when a completion's maps would not fit in the window.
+const ENOMEM: usize = (-12isize) as usize;
 
-// Tells the runner a supervised process's address space is gone, so it can
-// reclaim the host memory behind it, and the service its exit status.
+// Where a completion came from, which is where FILL reads its bytes.
+#[derive(Clone, Copy)]
+pub enum Source { Runner, Server(usize) }
+
+// Tells the service a supervised process's address space is gone, and its
+// exit status. EL1 has already reclaimed its pages.
 pub fn released(id: usize, status: usize) {
     unsafe {
         let page = (&raw mut __log_buffer).cast::<usize>();
@@ -62,23 +79,36 @@ pub fn released(id: usize, status: usize) {
     }
 }
 
-pub fn inherit(parent: usize, child: usize) {
-    unsafe {
-        let page = (&raw mut __log_buffer).cast::<usize>();
-        page.write(parent);
-        page.add(1).write(child);
-        messages::exchange(INHERIT, 0);
-    }
-}
-
-pub fn split(pid: usize, va: usize, source: usize) -> usize {
-    unsafe {
-        let page = (&raw mut __log_buffer).cast::<usize>();
-        page.write(pid);
-        page.add(1).write(va);
-        page.add(2).write(source);
-        messages::exchange(SPLIT, 0);
-        page.read_volatile()
+// A FILL's bytes, from the server's memory or the runner's staging area.
+// The staging area holds one piece of the bytes at a time.
+fn fill(root: usize, va: usize, length: usize, source: Source, word: usize, index: usize) -> Option<()> {
+    match source {
+        Source::Server(from) => memory::read_user(from, word, length, |bytes, offset| {
+            memory::write_pages(root, va + offset, bytes.len(), |piece, at| {
+                piece.copy_from_slice(&bytes[at..at + piece.len()]);
+                Some(())
+            })
+        }),
+        Source::Runner => {
+            if index >= 1 << 10 || length / STAGE_BYTES >= 1 << 22 { return None }
+            let mut staged = usize::MAX;
+            memory::write_pages(root, va, length, |piece, offset| {
+                let mut done = 0;
+                while done < piece.len() {
+                    let at = offset + done;
+                    if at / STAGE_BYTES != staged {
+                        staged = at / STAGE_BYTES;
+                        messages::exchange(STAGE, (index << 22 | staged) as u32);
+                    }
+                    let within = at % STAGE_BYTES;
+                    let n = (piece.len() - done).min(STAGE_BYTES - within);
+                    let from = (frames::STAGING + within) as *const u8;
+                    unsafe { piece[done..done + n].as_mut_ptr().copy_from_nonoverlapping(from, n); }
+                    done += n;
+                }
+                Some(())
+            })
+        }
     }
 }
 
@@ -124,7 +154,7 @@ impl Scheduler {
     // is four words: kind | flags << 32, va, pages, physical. Ok(false)
     // means a requested thread or child could not be started, Err a status
     // to end the thread group with.
-    unsafe fn apply(&mut self, caller: usize, page: *const usize) -> Option<Result<bool, usize>> {
+    unsafe fn apply(&mut self, caller: usize, page: *const usize, source: Source) -> Option<Result<bool, usize>> {
         let count = unsafe { page.add(OPS - 1).read_volatile() };
         if count > (PAGE - 8 * OPS) / 32 { return None }
         let mut spawned = true;
@@ -136,7 +166,9 @@ impl Scheduler {
             let root = unsafe { (*process(caller)).root };
             match word as u32 as usize {
                 UNMAP => memory::unmap(root, va, pages),
-                INSTALL => memory::install(root, va, pages, flags, physical)?,
+                MAP => memory::map_window(root, va, pages, flags)?,
+                FILL => fill(root, va, pages, source, physical, i)?,
+                SHARE => memory::share(root, va, pages, flags, physical)?,
                 PROTECT => memory::protect(root, va, pages, flags),
                 SPAWN => spawned &= self.spawn(caller, va, pages, flags).is_some(),
                 FORK => spawned &= self.fork(caller, va, pages, flags).is_some(),
@@ -212,7 +244,7 @@ impl Scheduler {
     // supervisor may also reply with just a result (no operations).
     // Return the runnable caller, if any. The transport can either hand
     // off to it directly or enqueue it alongside other ready processes.
-    pub unsafe fn complete_request(&mut self, base: usize, mut result: usize, page: *const usize) -> Option<usize> {
+    pub unsafe fn complete_request(&mut self, base: usize, mut result: usize, mut page: *const usize, source: Source) -> Option<usize> {
         unsafe {
             let p = &mut *process(base);
             p.request = 0;
@@ -223,8 +255,19 @@ impl Scheduler {
                 return Some(base);
             }
             calls::complete(base, p.call);
+            // Fail the call before changing anything when its maps cannot
+            // fit. An exec is past the point of no return, so it kills.
+            let (needed, exec) = if page.is_null() { (0, false) } else { demand(page) };
+            if needed > frames::available() {
+                if exec {
+                    self.exit_thread(base, FAULT + 9, true);
+                    return None
+                }
+                result = ENOMEM;
+                page = core::ptr::null();
+            }
             let applied = if page.is_null() { Some(Ok(true)) } else {
-                let outcome = self.apply(base, page);
+                let outcome = self.apply(base, page, source);
                 memory::flush();
                 outcome
             };
@@ -261,20 +304,19 @@ impl Scheduler {
                 let result = page.add(1).read_volatile();
                 if request == COPYOUT {
                     // Root zero is a barrier after fork. Otherwise the third
-                    // word is the VA, saved before split reuses the scratch page.
-                    // A VA with bit 0 set asks to fill a demand-paged page,
+                    // word is the VA, which must belong to a live supervised
+                    // process's tables. A VA with bit 0 set asks to fill a demand-paged page,
                     // with its page flags in bits 1-3.
                     let va = page.add(2).read_volatile();
                     let started = now();
                     let ok = result == 0 || self.processes().find(|&base| {
                         let p = &*process(base);
                         lifecycle(p).is_some() && p.root == result
-                    }).is_some_and(|base| {
-                        let group = (*process(base)).group;
+                    }).is_some_and(|_| {
                         if va & 1 != 0 {
-                            memory::fill(result, group, va & !(PAGE - 1), ((va >> 1) & 7) as u32)
+                            memory::fill(result, va & !(PAGE - 1), ((va >> 1) & 7) as u32)
                         } else {
-                            memory::make_writable(result, group, va)
+                            memory::make_writable(result, va)
                         }
                     });
                     profile::record(if va & 1 != 0 { profile::FILL } else { profile::COPYOUT }, started);
@@ -294,10 +336,24 @@ impl Scheduler {
                 for base in self.processes() {
                     let p = &mut *process(base);
                     if p.id == 0 || p.request != request { continue }
-                    if let Some(ready) = self.complete_request(base, result, page) { self.enqueue(ready); }
+                    if let Some(ready) = self.complete_request(base, result, page, Source::Runner) { self.enqueue(ready); }
                     break;
                 }
             }
         }
     }
+}
+
+// The pages a completion's maps take, and whether it holds an exec.
+unsafe fn demand(page: *const usize) -> (usize, bool) {
+    let count = unsafe { page.add(OPS - 1).read_volatile() }.min((PAGE - 8 * OPS) / 32);
+    (0..count).fold((0, false), |(needed, exec), i| {
+        let op = unsafe { page.add(OPS + 4 * i) };
+        let [word, pages] = unsafe { [op.read_volatile(), op.add(2).read_volatile()] };
+        match word as u32 as usize {
+            MAP => (needed.saturating_add(pages), exec),
+            EXEC => (needed, true),
+            _ => (needed, exec),
+        }
+    })
 }

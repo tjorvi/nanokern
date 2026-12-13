@@ -1,11 +1,11 @@
 import Foundation
 
 // With --no-linux-service the private EL0 server runs Linux apps by itself.
-// It sees this window of host memory, which starts at hostMemoryBase in guest
-// physical memory, at el0WindowAddress in its own address space. The kernel
-// maps low guest addresses itself, so the two differ. The runner writes the
-// apps' table into the first page and the files and arguments after it. The
-// server takes pages for its clients from the first free offset upwards.
+// It sees the start of the supervisor's part of the host window, at
+// sharedMemoryBase in guest physical memory, at el0WindowAddress in its own
+// address space. The kernel maps low guest addresses itself, so the two
+// differ. The runner writes the apps' table into the first page and the files
+// and arguments after it. The server asks the kernel for its clients' memory.
 //
 // Window header (u64 words): app count, first free byte offset, then per app
 // its catalog name address, file offset and size, arguments offset and size

@@ -1,31 +1,35 @@
 // Linux without the host service (--no-linux-service). The personality's
 // chain ends at this server, so it answers every call, the check that starts
 // an app and its faults included. It loads static executables that the
-// runner put in its window of host memory (runner/LinuxEL0.swift) and backs
-// their memory from the same window: a page the server fills here is
-// installed in a client by its physical address. Memory is never reused,
-// and there is one console.
+// runner put in its window of host memory (runner/LinuxEL0.swift). The
+// kernel backs its clients' memory: MAP asks for fresh pages, FILL copies
+// bytes from this server into them, and UNMAP gives them back. There is one
+// console.
 use crate::abi::{self, Message, Request};
 use core::arch::asm;
 
-// The window in the server's address space, and where it lies in guest
-// physical memory (el0WindowAddress and hostMemoryBase in the runner).
+// The window in the server's address space (el0WindowAddress in the runner).
 const WINDOW: usize = 0x10_0000_0000;
-const PHYSICAL: usize = 0x1_0000_0000;
-const WINDOW_END: usize = WINDOW + 32768 * PAGE; // el0WindowPages in runner/LinuxEL0.swift
 const PAGE: usize = 16384;
 const STACK_TOP: usize = 1 << 47;
 const STACK_PAGES: usize = 8;
 const MMAP_BASE: usize = 0x20_0000_0000;
+// The program break grows from here, as with the host service, clear of the
+// kernel's own ranges below.
+const BRK_BASE: usize = 0x10_0000_0000;
+// Ranges no process can map (SPEC.md): MMIO, the kernel's RAM, the host window.
+const RESERVED: [(usize, usize); 3] = [(0x1000_0000, 0x1600_0000), (0x4000_0000, 0x4200_0000),
+                                       (0x1_0000_0000, 0x3_0000_0000)];
 
 // Pseudo calls (kernel/chain/calls.rs).
 const CHECK: usize = 0x1000;
 const FAULTED: usize = 0x1001;
 // Completion operations (kernel/chain/supervisor.rs).
 const UNMAP: usize = 1;
-const INSTALL: usize = 2;
+const MAP: usize = 2;
 const PROTECT: usize = 3;
 const EXEC: usize = 6;
+const FILL: usize = 7;
 const KILL: usize = 8;
 const CONTEXT: usize = 10;
 
@@ -43,24 +47,11 @@ struct Group { id: usize, brk_start: usize, brk: usize, brk_mapped: usize, mmap_
 
 // Zero-initialized, so they live in the server's state region.
 static mut ACTIVE: bool = false;
-static mut NEXT_FREE: usize = 0;
 static mut GROUPS: [Group; 16] = [Group { id: 0, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: 0 }; 16];
 
 fn word(address: usize) -> usize { unsafe { (address as *const usize).read_unaligned() } }
 fn half(address: usize) -> usize { unsafe { (address as *const u16).read_unaligned() as usize } }
 fn page_up(n: usize) -> usize { n.next_multiple_of(PAGE) }
-
-// Zeroed pages from the window. They start zero because nothing reuses them.
-fn alloc(pages: usize) -> Option<usize> {
-    unsafe {
-        if NEXT_FREE == 0 { NEXT_FREE = WINDOW + word(WINDOW + 8); }
-        let start = NEXT_FREE;
-        let end = start.checked_add(pages.checked_mul(PAGE)?)?;
-        if end > WINDOW_END { return None }
-        NEXT_FREE = end;
-        Some(start)
-    }
-}
 
 fn group(id: usize) -> Option<&'static mut Group> {
     let groups = unsafe { &mut *(&raw mut GROUPS) };
@@ -70,9 +61,14 @@ fn group(id: usize) -> Option<&'static mut Group> {
     Some(g)
 }
 
-// Maps pages the server filled at `local` into the client at `va`.
-fn install(va: usize, pages: usize, flags: usize, local: usize) -> [usize; 4] {
-    [INSTALL | flags << 32, va, pages, local - WINDOW + PHYSICAL]
+// Fresh zeroed pages in the client at `va`.
+fn map(va: usize, pages: usize, flags: usize) -> [usize; 4] {
+    [MAP | flags << 32, va, pages, 0]
+}
+
+// Copies `len` bytes from this server's `from` into the client at `va`.
+fn fill(va: usize, len: usize, from: usize) -> [usize; 4] {
+    [FILL, va, len, from]
 }
 
 // Linux PROT_READ, PROT_WRITE and PROT_EXEC as the kernel's R, W and X bits.
@@ -157,16 +153,17 @@ fn uname(req: &Request, address: usize) -> usize {
     if ok { 0 } else { EFAULT }
 }
 
+// The kernel answers -ENOMEM in place of the result if the pages run out.
 fn brk(req: Request, address: usize) -> Message {
     let Some(g) = group(req.group) else { return req.token.reply_and_receive(ENOMEM, &[]) };
-    if address <= g.brk_mapped {
-        if address >= g.brk_start { g.brk = address; }
-        return req.token.reply_and_receive(g.brk, &[]);
-    }
-    let pages = (page_up(address) - g.brk_mapped) / PAGE;
-    let Some(physical) = alloc(pages) else { return req.token.reply_and_receive(g.brk, &[]) };
-    let op = install(g.brk_mapped, pages, 6, physical);
-    g.brk_mapped = page_up(address);
+    if address < g.brk_start || address > MMAP_BASE { return req.token.reply_and_receive(g.brk, &[]) }
+    let end = page_up(address);
+    let op = if end > g.brk_mapped {
+        map(g.brk_mapped, (end - g.brk_mapped) / PAGE, 6)
+    } else {
+        [UNMAP, end, (g.brk_mapped - end) / PAGE, 0]
+    };
+    g.brk_mapped = end;
     g.brk = address;
     req.token.reply_and_receive(address, &[op])
 }
@@ -179,6 +176,10 @@ fn mmap(req: Request, address: usize, len: usize, prot: usize, flags: usize) -> 
     let pages = len.div_ceil(PAGE);
     let va = if flags & 0x10 != 0 { // MAP_FIXED
         if address % PAGE != 0 { return token.reply_and_receive(EINVAL, &[]) }
+        let Some(top) = address.checked_add(pages * PAGE).filter(|&top| top <= STACK_TOP - STACK_PAGES * PAGE) else {
+            return token.reply_and_receive(ENOMEM, &[])
+        };
+        if RESERVED.iter().any(|&(low, high)| address < high && low < top) { return token.reply_and_receive(ENOMEM, &[]) }
         address
     } else {
         let va = g.mmap_next;
@@ -186,21 +187,12 @@ fn mmap(req: Request, address: usize, len: usize, prot: usize, flags: usize) -> 
         va
     };
     if prot == 0 { return token.reply_and_receive(va, &[]) }
-    let Some(physical) = alloc(pages) else { return token.reply_and_receive(ENOMEM, &[]) };
-    token.reply_and_receive(va, &[install(va, pages, protection(prot), physical)])
+    token.reply_and_receive(va, &[map(va, pages, protection(prot))])
 }
 
-// Makes code written through the data side visible to instruction fetch.
-fn sync_code(start: usize, len: usize) {
-    for line in (start & !63..start + len).step_by(64) {
-        unsafe { asm!("dc cvau, {}", in(reg) line, options(nostack)); }
-    }
-    unsafe { asm!("dsb ish", options(nostack)); }
-    for line in (start & !63..start + len).step_by(64) {
-        unsafe { asm!("ic ivau, {}", in(reg) line, options(nostack)); }
-    }
-    unsafe { asm!("dsb ish", "isb", options(nostack)); }
-}
+// The top of a new stack, built here and copied into the client.
+const IMAGE: usize = 16384;
+static mut STACK_IMAGE: [u8; IMAGE] = [0; IMAGE];
 
 // The first check of an app the kernel launched: x0 is its catalog name
 // address, which the runner's table maps to its file and arguments.
@@ -221,39 +213,48 @@ fn launch(req: Request) -> Message {
     let (start, phoff, phnum) = (word(file + 24), word(file + 32), half(file + 56));
     if phoff + 56 * phnum > size { return kill(req.token) }
 
-    let mut ops = [[0usize; 4]; 32];
+    let mut ops = [[0usize; 4]; 40];
     let mut n = 1; // ops[0] becomes the exec once the stack is built.
     let (mut phdr, mut end) = (0, 0);
-    let mut last: Option<(usize, usize, usize)> = None; // Last page: VA, physical, flags.
+    let mut last: Option<(usize, usize)> = None; // The last mapped page and its flags.
     for i in 0..phnum {
         let ph = file + phoff + 56 * i;
         if word(ph) as u32 != 1 { continue } // PT_LOAD
         let flags = word(ph) >> 32 & 7;
         let [offset, va, _, filesz, memsz] = [8, 16, 24, 32, 40].map(|o| word(ph + o));
-        if filesz > memsz || offset + filesz > size || n == ops.len() - 2 { return kill(req.token) }
+        if filesz > memsz || offset + filesz > size || memsz == 0 || n + 3 > ops.len() - 3 { return kill(req.token) }
         let first = va & !(PAGE - 1);
-        let pages = (page_up(va + memsz) - first) / PAGE;
-        let Some(physical) = alloc(pages) else { return kill(req.token) };
-        let mut merged = flags;
+        let top = page_up(va + memsz);
+        let mut from = first;
+        let mut first_flags = flags;
         // Segments sharing a page share its contents and permissions.
-        if let Some((page, previous, f)) = last && page == first {
-            unsafe { core::ptr::copy_nonoverlapping(previous as *const u8, physical as *mut u8, PAGE); }
-            merged |= f;
+        if let Some((page, f)) = last && page == first {
+            first_flags |= f;
+            ops[n] = [PROTECT | first_flags << 32, first, 1, 0];
+            n += 1;
+            from += PAGE;
         }
-        unsafe { core::ptr::copy_nonoverlapping((file + offset) as *const u8, (physical + va - first) as *mut u8, filesz); }
-        if merged & 1 != 0 { sync_code(physical, pages * PAGE); }
-        ops[n] = install(first, pages, merged, physical);
-        n += 1;
-        last = Some((first + (pages - 1) * PAGE, physical + (pages - 1) * PAGE, merged));
+        if top > from {
+            ops[n] = map(from, (top - from) / PAGE, flags);
+            n += 1;
+        }
+        if filesz > 0 {
+            ops[n] = fill(va, filesz, file + offset);
+            n += 1;
+        }
+        last = Some((top - PAGE, if top - PAGE == first { first_flags } else { flags }));
         if (offset..offset + filesz).contains(&phoff) { phdr = va + phoff - offset; }
         end = end.max(va + memsz);
     }
 
     // The initial stack: argc, argv, an empty environment and the auxiliary
     // vector, with the argument strings and AT_RANDOM's bytes above them.
-    let Some(stack) = alloc(STACK_PAGES) else { return kill(req.token) };
-    let base = STACK_TOP - STACK_PAGES * PAGE;
-    let at = |va: usize| stack + va - base;
+    // Only its top is built here; the pages below start zero.
+    let image = (&raw mut STACK_IMAGE) as usize;
+    let floor = STACK_TOP - IMAGE;
+    let at = |va: usize| image + va - floor;
+    unsafe { (image as *mut u8).write_bytes(0, IMAGE); } // Left over from the last launch.
+    if args_size > IMAGE / 2 { return kill(req.token) }
     let strings = (STACK_TOP - args_size - 16) & !15;
     unsafe { core::ptr::copy_nonoverlapping((WINDOW + args) as *const u8, at(strings) as *mut u8, args_size); }
     let random = strings - 16;
@@ -262,8 +263,9 @@ fn launch(req: Request) -> Message {
     unsafe { (at(random) as *mut [usize; 2]).write([ticks.rotate_left(17) ^ req.group, ticks]); }
     let auxv = [3, phdr, 4, 56, 5, phnum, 6, PAGE, 9, start, 11, 0, 12, 0, 13, 0, 14, 0, 23, 0, 25, random, 0, 0];
     let words = 1 + argc + 1 + 1 + auxv.len();
-    if argc > 64 || words * 8 + 32 + args_size > STACK_PAGES * PAGE { return kill(req.token) }
+    if argc > 64 { return kill(req.token) }
     let sp = (random - words * 8) & !15;
+    if sp < floor { return kill(req.token) }
     let mut cursor = sp;
     let mut push = |value: usize| { unsafe { (at(cursor) as *mut usize).write(value); } cursor += 8; };
     push(argc);
@@ -278,11 +280,13 @@ fn launch(req: Request) -> Message {
     auxv.iter().for_each(|&w| push(w));
 
     ops[0] = [EXEC, start, sp, 0];
-    ops[n] = install(base, STACK_PAGES, 6, stack);
-    ops[n + 1] = [CONTEXT, req.group, req.group, 0]; // getpid answers the group.
+    let base = STACK_TOP - STACK_PAGES * PAGE;
+    ops[n] = map(base, STACK_PAGES, 6);
+    ops[n + 1] = fill(sp, STACK_TOP - sp, at(sp));
+    ops[n + 2] = [CONTEXT, req.group, req.group, 0]; // getpid answers the group.
     let Some(g) = group(req.group) else { return kill(req.token) };
-    let heap = page_up(end);
-    *g = Group { id: req.group, brk_start: heap, brk: heap, brk_mapped: heap, mmap_next: MMAP_BASE };
+    if end > BRK_BASE { return kill(req.token) }
+    *g = Group { id: req.group, brk_start: BRK_BASE, brk: BRK_BASE, brk_mapped: BRK_BASE, mmap_next: MMAP_BASE };
     unsafe { ACTIVE = true; }
-    req.token.reply_and_receive(0, &ops[..n + 2])
+    req.token.reply_and_receive(0, &ops[..n + 3])
 }

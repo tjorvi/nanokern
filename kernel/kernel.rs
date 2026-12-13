@@ -15,6 +15,7 @@ use core::ptr::write_volatile;
 #[path = "machine/gic.rs"] mod gic;
 #[path = "machine/device.rs"] mod device;
 #[path = "machine/memory.rs"] mod memory;
+#[path = "machine/frames.rs"] mod frames;
 #[path = "sched/waits.rs"] mod waits;
 #[path = "sched/messages.rs"] mod messages;
 #[path = "sched/pipes.rs"] mod pipes;
@@ -139,9 +140,10 @@ fn load_image(image: Image) -> Option<usize> {
             let flags = read_u32(cursor + 12) as u32;
             let length = read_u32(cursor + 16);
             cursor += 20;
-            // An anonymous server can receive a runner-backed memory grant.
+            // An anonymous server can receive a grant of the supervisor's part of
+            // the host window.
             if flags == 8 && image.name_len == 0 && length == 8 {
-                memory::install(root, va, pages, memory::READ | memory::WRITE, read_u64(cursor))?;
+                memory::share(root, va, pages, memory::READ | memory::WRITE, read_u64(cursor))?;
                 cursor += length;
                 continue;
             }
@@ -586,7 +588,6 @@ impl Scheduler {
             return None;
         };
         unsafe {
-            supervisor::inherit((*process(parent)).group, id);
             if parent == self.current { save_fp(&raw mut (*process(parent)).fp); }
             let mut child = *process(parent);
             child.frame.regs[0] = 0;

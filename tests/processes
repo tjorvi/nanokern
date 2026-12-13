@@ -91,6 +91,16 @@ done
 printf '%s\n' '/data passed' '/ram passed' 'paths passed' | diff -u - "$tmp/el0-files-write"
 printf '%s\n' 'persisted' | diff -u - "$tmp/el0-files-read"
 
+# EL1 hands out, counts and takes back the host window's private pages, so
+# 7 GiB of mmap and then of brk churn fit in its 6 GiB, with or without the
+# host service.
+BUILD_DIR="$tmp" ./examples/build-linux linux-reuse
+for flag in --no-linux-service ""; do
+    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" $flag "$build_dir/kernel.bin" "$tmp/linux-reuse" \
+        > "$tmp/reuse-out" 2> "$tmp/reuse-trace"
+    printf '%s\n' 'mmap passed' 'brk passed' | diff -u - "$tmp/reuse-out"
+done
+
 # Anonymous memory comes from the runner's host window. The last step
 # touches an unmapped page, so SIGSEGV ends the VM with status 128 + 11.
 BUILD_DIR="$tmp" ./examples/build-linux linux-mmap

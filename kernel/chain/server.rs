@@ -245,7 +245,7 @@ fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> bool {
     memory::activate(p.root);
     let ok = (0..pages).all(|i| {
         let va = (address & !(PAGE - 1)) + i * PAGE;
-        if write && !memory::make_writable(p.root, p.group, va.max(address)) { return false }
+        if write && !memory::make_writable(p.root, va.max(address)) { return false }
         memory::translate(va.max(address), write).map(|pa| physical[i] = pa & !(PAGE - 1)).is_some()
     });
     memory::activate(unsafe { (*process(server)).root });
@@ -326,7 +326,8 @@ impl Handler for Mailbox {
                 unsafe { (*process(base)).hooks[HANDOFF] = result; }
                 return Some(base)
             }
-            unsafe { scheduler.complete_request(base, result, completion(address)) }
+            let server = unsafe { (*process(call.caller)).root };
+            unsafe { scheduler.complete_request(base, result, completion(address), supervisor::Source::Server(server)) }
         });
         if call.number == ipc::REPLY {
             // Standalone reply leaves the server running.

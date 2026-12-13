@@ -136,7 +136,7 @@ impl Handler for CopyOnWrite {
             return Verdict::Next;
         }
         let p = unsafe { &*process(call.caller) };
-        if !memory::make_writable(p.root, p.group, address) { return Verdict::Next }
+        if !memory::make_writable(p.root, address) { return Verdict::Next }
         call.number = WRITE_FAULT;
         Verdict::Done
     }

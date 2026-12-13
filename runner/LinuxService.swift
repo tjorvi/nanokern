@@ -28,7 +28,9 @@ final class LinuxService: @unchecked Sendable {
     private let sends = DispatchQueue(label: "nano.linux.requests")
     private let lock = NSLock()
     private var completed: [Completion] = []
-    private let memory = HostMemory()
+    private let memory: HostMemory
+    // The bytes of the last completion's FILL operations, by operation index.
+    private var staged: [Int: Data] = [:]
     // Called on the reader thread after each reply is queued, so the runner
     // can interrupt the guest instead of waiting for the next tick.
     var onReply: (() -> Void)?
@@ -46,8 +48,9 @@ final class LinuxService: @unchecked Sendable {
         var ops: [ServiceOp]
     }
 
-    init(ram: Int32, port: DriverPort?, guestFiles: Bool, apps: [LinuxApp], mounts: [MountSpec] = [], interactive: Bool = false,
+    init(ram: Int32, memory: HostMemory, port: DriverPort?, guestFiles: Bool, apps: [LinuxApp], mounts: [MountSpec] = [], interactive: Bool = false,
          timerOffset: UInt64, realtimeOffsetNs: UInt64) {
+        self.memory = memory
         var pair = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { fail("Linux service socketpair failed") }
         channel = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
@@ -223,16 +226,8 @@ final class LinuxService: @unchecked Sendable {
             page.storeBytes(of: reply.pid, toByteOffset: 16, as: UInt64.self)
             return
         }
-        var result = reply?.result ?? 0
-        var ops: [KernelOp] = []
-        if let reply, !reply.ops.isEmpty {
-            if let translated = memory.translate(reply.pid, reply.ops) { ops = translated }
-            else if reply.ops.contains(where: { $0.kind == 6 }) {
-                // EXEC ran out of window memory past the point of no return: kill with SIGKILL, as Linux does.
-                ops = [KernelOp(kind: 8, flags: 0, address: 9, pages: 0, physical: 0)]
-            }
-            else { result = -12 } // ENOMEM: the host memory window is full.
-        }
+        let result = reply?.result ?? 0
+        let ops = translate(reply?.ops ?? [])
         guard 24 + ops.count * 32 <= pageSize else { fail("too many memory operations in one reply") }
         page.storeBytes(of: reply?.request ?? 0, as: UInt64.self)
         page.storeBytes(of: result, toByteOffset: 8, as: Int64.self)
@@ -246,15 +241,35 @@ final class LinuxService: @unchecked Sendable {
         }
     }
 
-    func inherit(_ page: UnsafeRawPointer) {
-        memory.inherit(page.load(as: UInt64.self), page.load(fromByteOffset: 8, as: UInt64.self))
+    // The kernel is applying the last completion and wants a piece of a FILL's bytes.
+    func stage(_ value: UInt32) {
+        guard let data = staged[Int(value >> 22)] else { fail("staging an unknown fill") }
+        memory.stage(data, piece: Int(value & 0x3f_ffff))
     }
 
-    func split(_ page: UnsafeMutableRawPointer) {
-        let physical = memory.split(page.load(as: UInt64.self),
-                                    page.load(fromByteOffset: 8, as: UInt64.self),
-                                    page.load(fromByteOffset: 16, as: UInt64.self))
-        page.storeBytes(of: physical, as: UInt64.self)
+    // The kernel chooses and counts the pages. A load becomes a map and a
+    // fill of its bytes; a share keeps the service's physical address.
+    private func translate(_ ops: [ServiceOp]) -> [KernelOp] {
+        staged = [:]
+        var result: [KernelOp] = []
+        for op in ops {
+            switch MemoryOp(rawValue: op.kind) {
+            case .load:
+                result.append(KernelOp(kind: MemoryOp.map.rawValue, flags: op.flags, address: op.address, pages: op.pages, physical: 0))
+                if !op.data.isEmpty {
+                    staged[result.count] = op.data
+                    result.append(KernelOp(kind: kernelFill, flags: 0, address: op.address + UInt64(op.offset),
+                                           pages: UInt64(op.data.count), physical: UInt64(result.count)))
+                }
+            case .share:
+                result.append(KernelOp(kind: op.kind, flags: op.flags, address: op.address, pages: op.pages, physical: op.physical))
+            case nil:
+                fail("unknown memory operation \(op.kind)")
+            default:
+                result.append(KernelOp(kind: op.kind, flags: op.flags, address: op.address, pages: op.pages, physical: 0))
+            }
+        }
+        return result
     }
 
     func acknowledge(_ value: UInt8) {
@@ -262,14 +277,13 @@ final class LinuxService: @unchecked Sendable {
         catch { fail("acknowledging Linux copyout: \(error)") }
     }
 
-    // The kernel has torn down a Linux address space. Reclaim its host pages
-    // and let the service forget its mappings.
+    // The kernel has torn down a Linux address space and reclaimed its
+    // pages. Let the service forget its mappings.
     // The page holds the PID and its exit status, which the notice carries
     // in the first argument word.
     func released(_ page: UnsafeRawPointer) {
         let pid = page.load(as: UInt64.self)
         let status = page.load(fromByteOffset: 8, as: UInt64.self)
-        memory.release(pid)
         var notice = Data(count: Self.requestSize)
         notice.withUnsafeMutableBytes {
             $0.storeBytes(of: pid.littleEndian, toByteOffset: 8, as: UInt64.self)
