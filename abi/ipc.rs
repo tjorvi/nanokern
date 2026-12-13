@@ -11,3 +11,4 @@ pub const LOG: usize = 7; // Console output: x0 address, x1 length in the server
 pub const REVOKED: usize = 0; // Recheck retained tokens.
 pub const NOTICE: usize = 1;  // A supervisor's notice in x5-x8.
 pub const LOST: usize = 2;    // Notices overflowed and some were dropped.
+pub const EXITED: usize = 3;  // A supervised process is gone: ID and status in x5-x6.

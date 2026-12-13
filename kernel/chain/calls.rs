@@ -38,7 +38,14 @@ pub const WRITE_FAULT: usize = 0x1002; // A fault resolved at EL1 by copying a p
 // The call numbers a supervisor's completions act on: clone learns the
 // new thread's ID before it exists, and exit and exit_group end the caller
 // or its whole thread group once applied.
-pub struct Lifecycle { pub clone: usize, pub exit: usize, pub exit_group: usize }
+pub struct Lifecycle {
+    pub clone: usize,
+    pub exit: usize,
+    pub exit_group: usize,
+    // Whether the private EL0 server supervises alone, and so hears of
+    // exits with their status, as the runner does for the host's service.
+    pub server_exits: bool,
+}
 
 pub struct Personality {
     // The call number and arguments of a trap that is not a fault: the ESR

@@ -10,6 +10,7 @@
 // console.
 use crate::abi::{self, Message, Request};
 use crate::random;
+use crate::process::{self, processes};
 use crate::load::{self, map, File, Loaded, PAGE, PROTECT, RESERVED, STACK_PAGES, STACK_TOP, UNMAP};
 use core::arch::{asm, global_asm};
 
@@ -27,6 +28,8 @@ const FAULTED: usize = 0x1001;
 // Completion operations (kernel/chain/supervisor.rs), besides the loader's.
 const SPAWN: usize = 4;
 const SET_TLS: usize = 1;
+const FORK: usize = 5;
+const VFORK_WAIT: usize = 2; // The parent's next check waits for the child.
 const KILL: usize = 8;
 const CONTEXT: usize = 10;
 const NOTIFY_SECOND: usize = 12;
@@ -53,7 +56,6 @@ const TAG: usize = 0x5646;
 const NOTE_RELEASE: usize = 6;
 
 const ENOEXEC: usize = (-8isize) as usize;
-const EBADF: usize = (-9isize) as usize;
 const EAGAIN: usize = (-11isize) as usize;
 const E2BIG: usize = (-7isize) as usize;
 const ENOENT: usize = (-2isize) as usize;
@@ -64,6 +66,8 @@ const ENODEV: usize = (-19isize) as usize;
 const EINVAL: usize = (-22isize) as usize;
 const ENOTTY: usize = (-25isize) as usize;
 const ENOSYS: usize = (-38isize) as usize;
+const EPERM: usize = (-1isize) as usize;
+const ESRCH: usize = (-3isize) as usize;
 const ESPIPE: usize = (-29isize) as usize;
 const AT_EMPTY_PATH: usize = 0x1000;
 
@@ -72,7 +76,7 @@ struct Group { id: usize, brk_start: usize, brk: usize, brk_mapped: usize, mmap_
 
 // Zero-initialized, so they live in the server's state region.
 static mut ACTIVE: bool = false;
-static mut GROUPS: [Group; 16] = [Group { id: 0, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: 0 }; 16];
+static mut GROUPS: [Group; 1024] = [Group { id: 0, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: 0 }; 1024];
 
 // Whether this server ends the chain: no host service follows it.
 pub fn alone() -> bool { unsafe { ACTIVE } }
@@ -110,6 +114,15 @@ fn group(id: usize) -> Option<&'static mut Group> {
     Some(g)
 }
 
+// A process's address space is gone: forget its memory layout and its
+// threads' clear addresses, and let its parent collect the status.
+pub fn exited(pid: usize, status: usize) {
+    let groups = unsafe { &mut *(&raw mut GROUPS) };
+    groups.iter_mut().filter(|g| g.id == pid).for_each(|g| g.id = 0);
+    clears().iter_mut().filter(|t| t.group == pid).for_each(|t| t.tid = 0);
+    processes().exited(pid, status);
+}
+
 // Linux PROT_READ, PROT_WRITE and PROT_EXEC as the kernel's R, W and X bits.
 fn protection(prot: usize) -> usize {
     (prot & 1) << 2 | prot & 2 | (prot & 4) >> 2
@@ -123,19 +136,22 @@ pub fn handle(req: Request) -> Message {
     let token = req.token;
     let [a, b, c, d, e, f] = req.args;
     let result = match req.number {
-        CHECK => a, // Nothing to deliver: keep the thread's x0.
+        CHECK => match processes().check(&req) {
+            Some(message) => return message,
+            None => a, // Nothing to deliver: keep the thread's x0.
+        },
         FAULTED => {
             abi::log(b"nano: Linux app faulted\n");
             return token.reply_and_receive(0, &[[KILL, 11, 0, 0]])
         }
         64 => write(&req, a, b, c),
         66 => writev(&req, a, b, c),
-        29 => if a <= 2 { ENOTTY } else { EBADF }, // ioctl: the console is not a terminal.
+        29 => ENOTTY, // ioctl: the console is not a terminal.
         25 => fcntl(a, b),
-        62 => if a <= 2 { ESPIPE } else { EBADF }, // lseek
-        63 => if a == 0 { 0 } else { EBADF }, // read: no console input yet.
+        62 => ESPIPE, // lseek
+        63 => 0, // read: no console input yet.
         80 => console_stat(&req, a, b),
-        79 if a <= 2 && d & AT_EMPTY_PATH != 0 && empty(&req, b) => console_stat(&req, a, c),
+        79 if d & AT_EMPTY_PATH != 0 && empty(&req, b) => console_stat(&req, a, c),
         // Path lookups the guest VFS passed on: no volume holds the path.
         // (faccessat, readlinkat, openat, newfstatat, statx, faccessat2)
         48 | 78 | 56 | 79 | 291 | 439 => ENOENT,
@@ -148,8 +164,15 @@ pub fn handle(req: Request) -> Message {
         }
         96 => if set_clear(req.tid, req.group, a) { req.tid } else { ENOMEM }, // set_tid_address
         178 => req.tid, // gettid
+        173 => processes().parent(req.group), // getppid
+        260 => return processes().wait4(req),
         278 => getrandom(&req, a, b, c),
         124 => 0, // sched_yield: the kernel switches at the reply anyway.
+        123 => sched_getaffinity(&req, b, c),
+        163 => rlimit(&req, a, 0, b),  // getrlimit
+        164 => rlimit(&req, a, b, 0),  // setrlimit
+        261 if a == 0 || a == req.group => rlimit(&req, b, c, d), // prlimit64 on itself
+        261 => ESRCH,
         220 => return clone(req, a, b, c, d, e),
         113 => clock_gettime(&req, a, b),
         114 => clock_getres(&req, a, b),
@@ -167,8 +190,9 @@ pub fn handle(req: Request) -> Message {
     token.reply_and_receive(result, &[])
 }
 
-fn write(req: &Request, fd: usize, address: usize, len: usize) -> usize {
-    if fd != 1 && fd != 2 { return EBADF }
+// The guest VFS hands on only calls on the console's descriptors, which
+// it keeps, so any descriptor here is the console.
+fn write(req: &Request, _fd: usize, address: usize, len: usize) -> usize {
     let mut buffer = [0u8; 1024];
     let mut done = 0;
     while done < len {
@@ -195,8 +219,7 @@ fn writev(req: &Request, fd: usize, iov: usize, count: usize) -> usize {
 
 // Descriptors 0 to 2 are the console; the guest VFS keeps every other
 // descriptor, so any other that arrives here is not open.
-fn fcntl(fd: usize, command: usize) -> usize {
-    if fd > 2 { return EBADF }
+fn fcntl(_fd: usize, command: usize) -> usize {
     match command {
         1 | 2 | 4 => 0, // F_GETFD, F_SETFD, F_SETFL: no flags are kept.
         3 => 2,         // F_GETFL: O_RDWR
@@ -210,8 +233,7 @@ fn empty(req: &Request, path: usize) -> bool {
 }
 
 // A character device: /dev/console's numbers, mode 0620 and a 1 KiB block.
-fn console_stat(req: &Request, fd: usize, address: usize) -> usize {
-    if fd > 2 { return EBADF }
+fn console_stat(req: &Request, _fd: usize, address: usize) -> usize {
     let mut stat = [0u8; 128];
     let mut put = |at: usize, bytes: &[u8]| stat[at..at + bytes.len()].copy_from_slice(bytes);
     put(16, &0o20620u32.to_le_bytes()); // st_mode
@@ -224,6 +246,40 @@ fn console_stat(req: &Request, fd: usize, address: usize) -> usize {
 // The flags are GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE: the
 // generator is seeded before any app starts, so none of them changes what
 // comes back. Like Linux, one call returns at most 32 MiB - 1.
+// Linux's default limits, soft and hard, for each resource. Nothing
+// enforces them, and a new limit is checked but not kept. The descriptor
+// limit is the size of the guest VFS's tables.
+const INFINITY: u64 = u64::MAX;
+const LIMITS: [[u64; 2]; 16] = [
+    [INFINITY; 2], [INFINITY; 2], [INFINITY; 2], [8 << 20, INFINITY], // CPU, FSIZE, DATA, STACK
+    [0, INFINITY], [INFINITY; 2], [INFINITY; 2], [1024, 1024],         // CORE, RSS, NPROC, NOFILE
+    [8 << 20, 8 << 20], [INFINITY; 2], [INFINITY; 2], [INFINITY; 2],   // MEMLOCK, AS, LOCKS, SIGPENDING
+    [819200, 819200], [0, 0], [0, 0], [INFINITY; 2],                   // MSGQUEUE, NICE, RTPRIO, RTTIME
+];
+
+fn rlimit(req: &Request, resource: usize, new: usize, old: usize) -> usize {
+    let Some(&limit) = LIMITS.get(resource) else { return EINVAL };
+    if new != 0 {
+        let mut bytes = [0u8; 16];
+        if !req.token.read(new, &mut bytes) { return EFAULT }
+        let [soft, hard] = [0, 8].map(|i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()));
+        if soft > hard { return EINVAL }
+        if hard > limit[1] { return EPERM }
+    }
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&limit[0].to_le_bytes());
+    bytes[8..].copy_from_slice(&limit[1].to_le_bytes());
+    if old != 0 && !req.token.write(old, &bytes) { return EFAULT }
+    0
+}
+
+// One CPU: the mask is the first byte of a CPU set, as many bytes of it
+// as a long holds, which Linux returns the length of.
+fn sched_getaffinity(req: &Request, len: usize, address: usize) -> usize {
+    if len < 8 || len % 8 != 0 { return EINVAL }
+    if req.token.write(address, &1u64.to_le_bytes()) { 8 } else { EFAULT }
+}
+
 fn getrandom(req: &Request, address: usize, len: usize, flags: usize) -> usize {
     if flags & !7 != 0 || flags & 6 == 6 { return EINVAL }
     let len = len.min((32 << 20) - 1);
@@ -378,9 +434,10 @@ const THREAD_EXTRAS: usize = CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID 
 // clone(flags, stack, parent_tid, tls, child_tid) of a thread, as
 // pthread_create makes one: the kernel reserved its ID, and SPAWN starts
 // it on the caller's address space with the stack and thread pointer.
-// Processes (fork) are not supported yet.
+// Without CLONE_THREAD it forks.
 fn clone(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize, child_tid: usize) -> Message {
     let token = req.token;
+    if flags & CLONE_THREAD == 0 { return fork(req, flags, stack, parent_tid, tls, child_tid) }
     if flags & THREAD != THREAD || flags & 0xff != 0 || flags & !(THREAD | THREAD_EXTRAS) != 0 {
         return token.reply_and_receive(ENOSYS, &[])
     }
@@ -396,6 +453,50 @@ fn clone(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize
     }
     let tls_flag = if flags & CLONE_SETTLS != 0 { SET_TLS } else { 0 };
     token.reply_and_receive(tid, &[[SPAWN | tls_flag << 32, stack, tls, 0]])
+}
+
+// The child's thread ID word, and what the parent had there, as the bytes
+// of the fills that put it only in the child.
+static mut CHILD_TID: [[u8; 4]; 2] = [[0; 4]; 2];
+
+// fork, vfork and posix_spawn's clone. The kernel reserved the child's ID
+// and FORK starts it on a copy of the caller's address space, with x0 zero
+// and the stack and thread pointer as asked. The child gets its own PID as
+// its binding. A vfork's child gets a copy too, and its parent waits at its
+// next check until the child execs or exits.
+fn fork(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize, child_tid: usize) -> Message {
+    let token = req.token;
+    if let Some(error) = process::unsupported(flags) { return token.reply_and_receive(error, &[]) }
+    let pid = req.reserved;
+    if pid == 0 { return token.reply_and_receive(EAGAIN, &[]) }
+    let id = (pid as u32).to_le_bytes();
+    if flags & CLONE_PARENT_SETTID != 0 && !token.write(parent_tid, &id) { return token.reply_and_receive(EFAULT, &[]) }
+    // The child's word is set in the parent's memory just before the copy
+    // and put back just after it.
+    let ids = unsafe { &mut *(&raw mut CHILD_TID) };
+    if flags & CLONE_CHILD_SETTID != 0 {
+        ids[0] = id;
+        if !token.read(child_tid, &mut ids[1]) { return token.reply_and_receive(EFAULT, &[]) }
+    }
+    let Some(parent) = group(req.group).map(|g| *g) else { return token.reply_and_receive(ENOMEM, &[]) };
+    let Some(child) = group(pid) else { return token.reply_and_receive(EAGAIN, &[]) };
+    *child = Group { id: pid, ..parent };
+    let (table, vfork) = (processes(), flags & process::CLONE_VFORK != 0);
+    if !table.add(pid, req.group) || vfork && !table.add_vfork(pid, req.tid, req.group)
+        || flags & CLONE_CHILD_CLEARTID != 0 && !set_clear(pid, pid, child_tid) {
+        exited(pid, usize::MAX);
+        return token.reply_and_receive(EAGAIN, &[])
+    }
+    let mut fork_flags = if vfork { VFORK_WAIT } else { 0 };
+    if flags & CLONE_SETTLS != 0 { fork_flags |= SET_TLS; }
+    let fork = [FORK | fork_flags << 32, stack, tls, 0];
+    let context = [CONTEXT, pid, pid, 0];
+    if flags & CLONE_CHILD_SETTID != 0 {
+        let (set, old) = (ids[0].as_ptr() as usize, ids[1].as_ptr() as usize);
+        token.reply_and_receive(pid, &[load::fill(child_tid, 4, set), fork, load::fill(child_tid, 4, old), context])
+    } else {
+        token.reply_and_receive(pid, &[fork, context])
+    }
 }
 
 // A leaving thread's clear address gets zero and one futex wake, which is
@@ -562,6 +663,7 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
     if releases.iter().any(|&r| ops.push(r).is_err()) || !begin(req.group, entry, program.end, stack.sp) {
         return fail(ENOEXEC)
     }
+    processes().released(req.group);
     token.reply_and_receive(0, &ops.list[..ops.n])
 }
 

@@ -19,7 +19,7 @@ extern "C" fn _start() -> ! {
         let req = match message {
             abi::Message::Request(req) => req,
             // Python's futex notices do not concern this stand-in.
-            abi::Message::Notice(_) | abi::Message::Lost => {
+            abi::Message::Notice(_) | abi::Message::Lost | abi::Message::Exited(_) => {
                 message = abi::receive();
                 continue;
             }

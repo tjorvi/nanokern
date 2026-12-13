@@ -293,6 +293,11 @@ impl Vfs {
         self.ipc.npending=kept;
     }
 
+    // Wakes waiting calls that a change outside a call allows to finish.
+    pub(super) fn ipc_settle(&mut self) {
+        if self.ipc.changed { self.ipc_wake(); }
+    }
+
     // Tries every waiting call again until none can finish.
     fn ipc_wake(&mut self) {
         while self.ipc.changed {

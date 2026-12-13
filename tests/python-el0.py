@@ -1,7 +1,8 @@
 # Alpine's CPython with no host service (tests/processes): the standard
 # library, extension modules and their libraries come from a guest volume,
 # and this exercises files on a guest tmpfs, threads, sleeps, random bytes,
-# the wall clock, and pipes, socketpairs and epoll under asyncio.
+# the wall clock, pipes, socketpairs and epoll under asyncio, and fork,
+# subprocess and asyncio's subprocesses.
 import asyncio
 import datetime
 import hashlib
@@ -9,6 +10,7 @@ import json
 import os
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -65,4 +67,24 @@ async def main():
 
 
 print(asyncio.run(main()))
+
+# Processes: fork and wait, subprocess with pipes, another interpreter,
+# and BusyBox's shell.
+pid = os.fork()
+if pid == 0:
+    os._exit(3)
+print("forked", os.waitpid(pid, 0) == (pid, 3 << 8))
+child = subprocess.run([sys.executable, "-c", "import os; print(os.getppid())"], capture_output=True, text=True)
+print("interpreter", child.returncode, child.stdout.strip() == str(os.getpid()))
+shell = subprocess.run("echo from sh; exit 4", shell=True, capture_output=True, text=True)
+print("shell", shell.returncode, shell.stdout.strip())
+
+
+async def spawn():
+    process = await asyncio.create_subprocess_exec("/bin/busybox", "cat", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    out, _ = await process.communicate(b"through asyncio")
+    return out, await process.wait()
+
+
+print(asyncio.run(spawn()))
 print("python checks passed")

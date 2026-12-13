@@ -13,6 +13,10 @@ pub enum Message {
     // words of its own. It needs no reply.
     Notice([usize; 4]),
     Lost, // Notices overflowed: assume any of them might have arrived.
+    // A supervised process's address space is gone: its ID and exit status
+    // (0-255, 256 for a fault, 256 plus a signal number, or u64::MAX for a
+    // forked child that never ran).
+    Exited([usize; 2]),
 }
 
 pub struct Request {
@@ -114,6 +118,7 @@ fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Messag
         return match number {
             ipc::NOTICE => Message::Notice([a, b, c, d]),
             ipc::LOST => Message::Lost,
+            ipc::EXITED => Message::Exited([a, b]),
             _ => {
                 debug_assert_eq!(number, ipc::REVOKED);
                 Message::Revoked

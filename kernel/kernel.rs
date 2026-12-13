@@ -585,6 +585,9 @@ impl Scheduler {
         let (Some(base), Some(root)) = (base, root) else {
             if let Some(base) = base { memory::free_page(base); }
             supervisor::released(id, supervisor::NOT_STARTED);
+            if calls::lifecycle(unsafe { &*process(parent) }).is_some_and(|l| l.server_exits) {
+                self.exit_notice(id, supervisor::NOT_STARTED);
+            }
             return None;
         };
         unsafe {
@@ -681,7 +684,10 @@ impl Scheduler {
             // No current process means a thread of this group was running.
             if exiting_base == self.current || self.current == 0 { memory::kernel_space(); }
             memory::destroy(core::mem::take(&mut (*exiting).root));
-            if calls::lifecycle(&*exiting).is_some() { supervisor::released((*exiting).id, status); }
+            if let Some(lifecycle) = calls::lifecycle(&*exiting) {
+                supervisor::released((*exiting).id, status);
+                if lifecycle.server_exits { self.exit_notice((*exiting).id, status); }
+            }
             // Orphan live children and release uncollected completions
             // before this parent's page can be reused.
             for base in self.processes() {

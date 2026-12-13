@@ -420,9 +420,15 @@ pub fn run()->! {
         msg=match msg {
             Message::Request(r) if r.context!=0 => fs.dispatch(r),
             Message::Request(r)=>r.token.forward_and_receive(),
-            Message::Notice(words)=>{ fs.notice(words); abi::receive() }
+            Message::Notice(words)=>{
+                fs.notice(words);
+                // An exit or exec may have closed a channel's last end.
+                fs.ipc_settle();
+                abi::receive()
+            }
             Message::Revoked=>{ fs.revoke(); abi::receive() }
             Message::Lost=>panic!("VFS lifecycle notice lost"),
+            Message::Exited(_)=>abi::receive(),
         }
     }
 }

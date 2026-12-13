@@ -12,9 +12,10 @@ pub static SERVER: Personality = Personality {
     supervised: None,
 };
 
-// One-way notices from a supervisor wait here until the server receives.
-// They carry no token. A full ring drops the rest and reports the loss.
-const NOTICES: usize = 32;
+// One-way notices wait here until the server receives: a supervisor's, the
+// kernel's lifecycle notices and exits. They carry no token. A full ring
+// drops the rest and reports the loss.
+const NOTICES: usize = 64;
 
 pub struct Endpoint {
     pub(super) base: usize,
@@ -22,7 +23,7 @@ pub struct Endpoint {
     receiving: bool,
     queued: usize,
     revoked: bool,
-    notices: [[usize; 4]; NOTICES],
+    notices: [(usize, [usize; 4]); NOTICES],
     first_notice: usize,
     pending_notices: usize,
     lost: bool,
@@ -34,7 +35,7 @@ pub struct Endpoint {
 impl Endpoint {
     pub const fn new() -> Self {
         Self { base: 0, serial: 0, receiving: false, queued: 0, revoked: false,
-               notices: [[0; 4]; NOTICES], first_notice: 0, pending_notices: 0, lost: false, recent: None }
+               notices: [(0, [0; 4]); NOTICES], first_notice: 0, pending_notices: 0, lost: false, recent: None }
     }
 
     // Token zero with a kind in x1: a revocation, a notice or a loss.
@@ -50,10 +51,10 @@ impl Endpoint {
         if core::mem::take(&mut self.lost) {
             self.deliver_tokenless(ipc::LOST, [0; 4]);
         } else if self.pending_notices != 0 {
-            let words = self.notices[self.first_notice];
+            let (kind, words) = self.notices[self.first_notice];
             self.first_notice = (self.first_notice + 1) % NOTICES;
             self.pending_notices -= 1;
-            self.deliver_tokenless(ipc::NOTICE, words);
+            self.deliver_tokenless(kind, words);
         } else {
             return false;
         }
@@ -141,11 +142,17 @@ impl Scheduler {
     // A notice for a server that has not started yet concerns nothing it
     // holds, so it is dropped.
     pub fn post_notice(&mut self, words: [usize; 4]) {
-        self.notice(0, words);
+        self.notice(0, ipc::NOTICE, words);
     }
 
     pub fn lifecycle_notice(&mut self, words: [usize; 4]) {
-        self.notice(1, words);
+        self.notice(1, ipc::NOTICE, words);
+    }
+
+    // Tells the private supervisor that a supervised process's address
+    // space is gone, with its exit status, as the runner tells the host.
+    pub fn exit_notice(&mut self, id: usize, status: usize) {
+        self.notice(0, ipc::EXITED, [id, status, 0, 0]);
     }
 
     pub fn start_endpoint(&mut self, index: usize, image: Image) {
@@ -158,13 +165,13 @@ impl Scheduler {
         self.enqueue(base);
     }
 
-    fn notice(&mut self, index: usize, words: [usize; 4]) {
+    fn notice(&mut self, index: usize, kind: usize, words: [usize; 4]) {
         let server = &mut self.servers[index];
         if server.base == 0 { return }
         if server.pending_notices == NOTICES {
             server.lost = true;
         } else {
-            server.notices[(server.first_notice + server.pending_notices) % NOTICES] = words;
+            server.notices[(server.first_notice + server.pending_notices) % NOTICES] = (kind, words);
             server.pending_notices += 1;
         }
         if server.receiving {

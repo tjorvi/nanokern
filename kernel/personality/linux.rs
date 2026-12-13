@@ -11,7 +11,7 @@ pub static LINUX: Personality = Personality {
     decode,
     handlers: &[&profile::Profile, &supervisor::Filter, &Yield, &calls::CopyOnWrite,
                 &server::Forward(0, Listed(routes::ROUTES)), &server::Forward(1, Listed(routes::FILES)), &supervisor::Supervisor],
-    supervised: LIFECYCLE,
+    supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94, server_exits: false }),
 };
 
 // Linux with no host service: the guest VFS, when the runner started one,
@@ -19,11 +19,10 @@ pub static LINUX: Personality = Personality {
 // answers every other call, including the check that starts an app and its faults.
 pub static LINUX_EL0: Personality = Personality {
     decode,
-    handlers: &[&profile::Profile, &Yield, &server::Forward(1, Listed(routes::FILES)), &server::Forward(0, All)],
-    supervised: LIFECYCLE,
+    handlers: &[&profile::Profile, &Yield, &calls::CopyOnWrite, &server::Forward(1, Listed(routes::FILES)),
+                &server::Forward(0, All)],
+    supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94, server_exits: true }),
 };
-
-const LIFECYCLE: Option<Lifecycle> = Some(Lifecycle { clone: 220, exit: 93, exit_group: 94 });
 
 // Linux calls are SVC #0 with the number in x8. Any other SVC is a fault.
 fn decode(syndrome: usize, frame: &Frame) -> Option<(usize, [usize; 2])> {

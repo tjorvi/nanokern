@@ -7,6 +7,7 @@ pub mod abi;
 pub mod routes;
 mod futex;
 mod load;
+mod process;
 mod random;
 mod sleep;
 mod standalone;
@@ -44,10 +45,15 @@ fn serve() -> ! {
             // but the futex queues keep tokens of their own.
             abi::Message::Revoked => {
                 futexes.revoke();
+                process::processes().revoke();
                 abi::receive()
             }
             abi::Message::Notice(words) => {
                 futexes.notice(words);
+                abi::receive()
+            }
+            abi::Message::Exited([pid, status]) => {
+                standalone::exited(pid, status);
                 abi::receive()
             }
             abi::Message::Lost => {

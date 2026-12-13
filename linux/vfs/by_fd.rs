@@ -12,7 +12,7 @@ impl Vfs {
             23|24|25 if r.number!=25 || b==0 || b==1030=>{
                 let new=if r.number==24 {
                     if b>=FDS || b==fd || c & !0o2000000!=0 {return Err(-22)}
-                    if matches!(self.tables[t].slots[b]&!CLOEXEC,1|2) {
+                    if !self.alone && matches!(self.tables[t].slots[b]&!CLOEXEC,1|2) {
                         // Python's descriptor at the target closes there.
                         self.files[i].refs+=1;
                         self.tables[t].slots[b]=i as u16|if c!=0{CLOEXEC}else{0};

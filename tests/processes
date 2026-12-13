@@ -152,6 +152,17 @@ perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --no-linux-service "$build_dir/
     > "$tmp/el0-ipc"
 printf '%s\n' 'ipc checks passed' | diff -u - "$tmp/el0-ipc"
 
+# fork, vfork, posix_spawn and wait4 without the service: EL1 copies the
+# address space, the VFS the descriptor table, and the server keeps exit
+# statuses. The test execs itself, so it runs from a guest volume.
+BUILD_DIR="$tmp" ./examples/build-linux linux-el0-fork
+./diskfs/pack "$tmp/fork-volume" --size 64M "$tmp/linux-el0-fork:/bin/fork"
+perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/fork-volume:/:ro" \
+    "$build_dir/kernel.bin" /bin/fork > "$tmp/el0-fork"
+# The child that faults on purpose is reported on the console first.
+tail -n 1 "$tmp/el0-fork" > "$tmp/el0-fork-last"
+printf '%s\n' 'fork checks passed' | diff -u - "$tmp/el0-fork-last" || { cat "$tmp/el0-fork"; exit 1; }
+
 # Alpine's CPython, when examples/build-python has collected it: its
 # libraries, standard library and extension modules all come from the
 # guest volume.

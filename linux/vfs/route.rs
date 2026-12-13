@@ -46,6 +46,8 @@ impl Vfs {
             _=>(0,0),
         };
         if backend==Backend::Proc { self.publish_tables(); }
+        // Without the service nothing past this server opens descriptors.
+        let count=if self.alone {0} else {count};
         let mut handoff=0x5646usize<<48 | backend.continuation()<<44;
         let mut fds=[0usize;4];
         for fd in fds.iter_mut().take(count) {
@@ -100,6 +102,35 @@ impl Vfs {
         }
     }
 
+    // Without the service the console's descriptors are placeholders for
+    // the supervisor's: they dup, close and keep close-on-exec here, and
+    // their other calls go on to the supervisor, which takes any
+    // descriptor it is handed for the console.
+    fn console_fd(&mut self,t:usize,r:&Request)->Result<Option<Step>,i64> {
+        let [a,b,c,..]=r.args;
+        let n=r.number;
+        if !matches!(n,23|24|25|57) { return Ok(None) }
+        let fd=a as u32 as usize;
+        let Some(&slot)=self.tables[t].slots.get(fd) else { return Ok(None) };
+        if slot&!CLOEXEC!=1 { return Ok(None) }
+        let new=match (n,b) {
+            (57,_)=>{ self.tables[t].slots[fd]=0; return Ok(Some(Step::Reply(0))) }
+            (25,1)=>return Ok(Some(Step::Reply((slot&CLOEXEC!=0) as i64))),
+            (25,2)=>{ self.tables[t].slots[fd]=1|if c&1!=0 {CLOEXEC} else {0}; return Ok(Some(Step::Reply(0))) }
+            (25,0|1030)=>self.tables[t].free(c)?,
+            (23,_)=>self.tables[t].free(0)?,
+            (24,_)=>{
+                if b>=FDS || b==fd || c & !0o2000000!=0 { return Err(-22) }
+                let _=self.close(t,b);
+                b
+            }
+            _=>return Ok(None),
+        };
+        let cloexec=n==24 && c!=0 || n==25 && b==1030;
+        self.tables[t].slots[new]=1|if cloexec {CLOEXEC} else {0};
+        Ok(Some(Step::Reply(new as i64)))
+    }
+
     pub(super) fn guest_fd(&self,t:usize,fd:usize)->Option<usize> {
         let i=self.tables[t].index(fd).ok()?;
         (!self.files[i].backend.proxy()).then_some(i)
@@ -132,6 +163,7 @@ impl Vfs {
         };
         if self.alone {
             if let Some(step)=self.ipc_route(t,r)? { return Ok(step) }
+            if let Some(step)=self.console_fd(t,r)? { return Ok(step) }
         }
         if matches!(n,40|41) { return self.mount_call(t,r) }
         if matches!(n,200|203|206|211) {
@@ -228,6 +260,16 @@ impl Vfs {
                     return Err(if n==285 {EXDEV} else {-22})
                 }
                 Ok(Step::Proxy(Backend::Host,None))
+            }
+            // close_range without the service: every descriptor is here.
+            436 if self.alone=>{
+                let (first,last)=(a as u32 as usize,b as u32 as usize);
+                if first>last || c & !6 !=0 { return Err(-22) }
+                for fd in first..=last.min(FDS-1) {
+                    if self.tables[t].slots[fd]==0 { continue }
+                    if c&4!=0 { self.tables[t].slots[fd]|=CLOEXEC; } else { let _=self.close(t,fd); }
+                }
+                Ok(Step::Reply(0))
             }
             436=>{
                 // close_range: guest descriptors here, Python's by proxy.
