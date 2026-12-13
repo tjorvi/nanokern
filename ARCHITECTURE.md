@@ -38,7 +38,7 @@ The tree is split by system, and each system by subsystem. A directory names who
 | Kernel core | `kernel/` | EL1 | `machine/` (GIC, device slot, page tables), `sched/` (selective waits, messages, pipes), `chain/` (the call chain, profiler, supervisor and EL0 server endpoints), `personality/` (native and Linux trap decoding) |
 | Server ABI | `abi/` | EL1 and EL0 | `ipc.rs` and `events.rs`: the call numbers and wait kinds the kernel and EL0 servers share. It depends on nothing. |
 | Native runtime | `guest/` | EL0 | `user.rs` (native app calls), `server.rs` (the EL0 server side of `abi/`), `block.rs` (virtio-blk driver) |
-| Linux personality | `linux/` | EL0 and host | `routes.rs` (which calls each EL0 endpoint owns), `supervisor/` (the Rust EL0 server: getpid, sleep, private futexes), `vfs/` (the EL0 file server), `vdso/`, `service/` (the Python host service) |
+| Linux personality | `linux/` | EL0 and host | `routes.rs` (which calls each EL0 endpoint owns), `supervisor/` (the Rust EL0 server: getpid, sleep, private futexes, and with `--no-linux-service` a static loader and minimal calls), `vfs/` (the EL0 file server), `vdso/`, `service/` (the Python host service) |
 | Storage | `diskfs/` | EL0 and host | the DiskFS image format, its SQLite glue, the private disk worker, and the host's SQLite VFS |
 | Runner | `runner/` | macOS | the Hypervisor.framework VM, host memory, interrupts, the block device and the Linux service channel |
 
@@ -55,6 +55,7 @@ Steps 1–3 have landed. The kernel core has no Linux personality: every process
 - Installing seccomp subscribes the group to the host filter. Python checks the calling thread’s policy against the original syscall and arguments. A denial completes the call immediately. An allow resumes the same call at the next handler, preserving its PID binding, guest descriptors and mount namespace. Filtered calls pay a host round trip for that decision, including calls that later reach the host endpoint. Unsubscribed groups skip it.
 - The EL0 endpoint (`kernel/chain/server.rs`) switches to the private Rust server only for calls registered in `linux/routes.rs`. The server (`linux/supervisor/main.rs`) answers getpid using the namespace-local PID supplied by Python. The sleep module handles nanosleep through a selective wait on the caller’s token. The futex module holds private futex waiters (see [Threads and futex](#threads-and-futex)).
 - The host endpoint (`kernel/chain/supervisor.rs`) forwards remaining calls to Python. Both endpoints use the same completion machinery. Python still owns address-space policy, PID namespaces, seccomp, and signals.
+- With `--no-linux-service` a second Linux personality (`LINUX_EL0`) ends its chain at the EL0 server, which loads static executables into runner memory and answers a minimal set of calls with no Python at all (see [SPEC.md](SPEC.md#linux-without-the-host-service)). It shows which parts of Linux work without the service. Each piece that moves to EL0 should work in this mode too.
 - Thread groups are plain kernel mechanism: threads sharing one address space.
 - Handlers keep per-call data in hook words on each process.
 

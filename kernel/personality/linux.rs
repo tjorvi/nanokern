@@ -5,13 +5,24 @@ mod routes;
 
 use super::*;
 use calls::{Call, Handler, Lifecycle, Personality, Verdict};
+use server::Routes::{All, Listed};
 
 pub static LINUX: Personality = Personality {
     decode,
     handlers: &[&profile::Profile, &supervisor::Filter, &Yield, &calls::CopyOnWrite,
-                &server::Forward(0, routes::ROUTES), &server::Forward(1, routes::FILES), &supervisor::Supervisor],
-    supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94 }),
+                &server::Forward(0, Listed(routes::ROUTES)), &server::Forward(1, Listed(routes::FILES)), &supervisor::Supervisor],
+    supervised: LIFECYCLE,
 };
+
+// Linux with no host service: the EL0 server ends the chain and answers
+// every call, including the check that starts an app and its faults.
+pub static LINUX_EL0: Personality = Personality {
+    decode,
+    handlers: &[&profile::Profile, &Yield, &server::Forward(0, All)],
+    supervised: LIFECYCLE,
+};
+
+const LIFECYCLE: Option<Lifecycle> = Some(Lifecycle { clone: 220, exit: 93, exit_group: 94 });
 
 // Linux calls are SVC #0 with the number in x8. Any other SVC is a fault.
 fn decode(syndrome: usize, frame: &Frame) -> Option<(usize, [usize; 2])> {

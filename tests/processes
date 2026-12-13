@@ -68,6 +68,18 @@ perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bi
     > "$tmp/pie-out" 2> "$tmp/pie-trace"
 diff -u "$tmp/expected" "$tmp/pie-out"
 
+# The same static programs with no host service: the EL0 server loads them
+# and answers every call.
+for app in linux-hello linux-checksum linux-snprintf; do
+    status=0
+    perl -e 'alarm 10; exec @ARGV' "$build_dir/nano" --no-linux-service "$build_dir/kernel.bin" "$tmp/$app" \
+        > "$tmp/$app-el0" 2>&1 || status=$?
+    test "$status" = "$([ "$app" = linux-hello ] && echo 42 || echo 0)"
+done
+printf '%s\n' 'hello' | diff -u - "$tmp/linux-hello-el0"
+diff -u "$tmp/checksum-out" "$tmp/linux-checksum-el0"
+diff -u "$tmp/expected" "$tmp/linux-snprintf-el0"
+
 # Anonymous memory comes from the runner's host window. The last step
 # touches an unmapped page, so SIGSEGV ends the VM with status 128 + 11.
 BUILD_DIR="$tmp" ./examples/build-linux linux-mmap

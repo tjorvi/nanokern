@@ -12,13 +12,14 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--guest-disk image:path[:ro|rw]] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --disk image:path[:ro|rw] | --disk-el0 image:path[:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--no-linux-service] [--guest-disk image:path[:ro|rw]] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --disk image:path[:ro|rw] | --disk-el0 image:path[:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
 var interactive = false
 var blockSpec: BlockSpec?
 var guestDisk: MountSpec?
 var guestTmp: MountSpec?
+var noLinuxService = false
 
 func takeValue(_ flag: String, _ inline: Substring?) -> String {
     if let inline = inline { return String(inline) }
@@ -76,6 +77,10 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     cliArgs.removeFirst()
     if arg == "-it" {
         interactive = true
+        continue
+    }
+    if arg == "--no-linux-service" {
+        noLinuxService = true
         continue
     }
     let eq = arg.firstIndex(of: "=")
@@ -140,6 +145,9 @@ sys_icache_invalidate(ram, image.count)
 
 var initialLinux = false
 var linuxApps: [LinuxApp] = []
+// With --no-linux-service, the catalog name address of each Linux app, which
+// the EL0 server receives with the app's first check.
+var el0Apps: [(name: UInt64, app: LinuxApp)] = []
 var cursor = catalogOffset + 8
 var names = Set<Data>()
 // Words between a lone "--" and the next "--" (or the end) are extra
@@ -177,14 +185,21 @@ for (argument, extra) in specs {
     if names.count == 1 { initialLinux = app.linux }
     let driver = label == blockSpec?.driver
     if driver && app.linux { fail("device requires a native driver") }
-    appendImage(name, app, kind: driver ? 0x100 : (app.linux ? 1 : 0))
+    if app.linux && noLinuxService {
+        if guestPath { fail("--no-linux-service runs host files only: " + argument) }
+        el0Apps.append((ramBase + UInt64(cursor + 12), linuxApps.last!))
+    }
+    appendImage(name, app, kind: driver ? 0x100 : (app.linux ? (noLinuxService ? 4 : 1) : 0))
+}
+if noLinuxService && (!mounts.isEmpty || guestDisk != nil || guestTmp != nil || blockSpec != nil) {
+    fail("--no-linux-service has no filesystems or devices yet")
 }
 
 let privateDriver = blockSpec?.driver == "" && guestDisk == nil
 if privateDriver && (guestDisk != nil || guestTmp != nil) { fail("choose one filesystem worker") }
 // The guest VFS owns descriptors, mounts and namespaces for Linux apps.
 // The older private --disk-el0 worker keeps them in Python.
-let guestFiles = guestDisk != nil || guestTmp != nil || (initialLinux && !privateDriver)
+let guestFiles = guestDisk != nil || guestTmp != nil || (initialLinux && !privateDriver && !noLinuxService)
 if privateDriver {
     guard initialLinux else { fail("--disk-el0 needs a Linux initial application") }
     let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
@@ -210,7 +225,14 @@ if !linuxApps.isEmpty {
     let replies = Region(address: nativeBase + UInt64(pageSize), pages: 1, flags: 6, bytes: Data())
     // Zeroed state the server keeps between requests, such as futex waiters.
     let state = Region(address: serverStateBase, pages: serverStatePages, flags: 6, bytes: Data())
-    appendImage(Data(), App(linux: false, regions: [code, replies, state]), kind: 2)
+    var regions = [code, replies, state]
+    if noLinuxService {
+        // The server's own window of host memory, starting with the apps'
+        // table and files (runner/LinuxEL0.swift).
+        let grant = withUnsafeBytes(of: hostMemoryBase.littleEndian) { Data($0) }
+        regions.append(Region(address: el0WindowAddress, pages: el0WindowPages, flags: 8, bytes: grant))
+    }
+    appendImage(Data(), App(linux: false, regions: regions), kind: 2)
 }
 
 func appendImage(_ name: Data, _ app: App, kind: UInt32) {
@@ -290,7 +312,9 @@ watchProfileSignal(ram: ram)
 // and the kernel polls for them only then. The line stays up until a poll
 // finds nothing left.
 let wake = DispatchSemaphore(value: 0)
-let linuxService = linuxApps.isEmpty ? nil : LinuxService(
+let el0Memory = noLinuxService && !el0Apps.isEmpty ? HostMemory() : nil
+if let el0Memory { writeEL0Window(el0Memory.window, el0Apps) }
+let linuxService = linuxApps.isEmpty || noLinuxService ? nil : LinuxService(
     ram: ramFD, port: port, guestFiles: guestFiles, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
 let runnerLines = RunnerLines()

@@ -11,5 +11,7 @@ SECTIONS {
     .rodata : { *(.rodata .rodata.*) } > code
     .data : { *(.data .data.*) } > code
     .bss (NOLOAD) : { *(.bss .bss.*) } > state
+    /* panic=abort never unwinds. */
+    /DISCARD/ : { *(.eh_frame .eh_frame_hdr) }
 }
 ASSERT(SIZEOF(.data) == 0, "the server's code page is not writable: keep statics zero-initialized")

@@ -64,6 +64,9 @@ final class HostMemory {
                         UInt64(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)), "map Linux host memory")
     }
 
+    // The host's view of the window, for a runner that fills it directly.
+    var window: UnsafeMutableRawPointer { host }
+
     private func physical(_ page: Int) -> UInt64 { hostMemoryBase + UInt64(page * pageSize) }
 
     private func free(_ page: Int) {

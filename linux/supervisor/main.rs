@@ -7,6 +7,7 @@ pub mod abi;
 pub mod routes;
 mod futex;
 mod sleep;
+mod standalone;
 
 fn handle(futexes: &mut futex::Futexes, req: abi::Request) -> abi::Message {
     // Python supplies the namespace-local PID as the binding.
@@ -15,7 +16,7 @@ fn handle(futexes: &mut futex::Futexes, req: abi::Request) -> abi::Message {
         routes::GETPID if req.context != 0 => req.token.reply_and_receive(req.context, &[]),
         routes::NANOSLEEP if req.context != 0 || req.event != 0 => sleep::handle(req),
         routes::FUTEX if req.context != 0 || req.event != 0 => futexes.handle(req),
-        _ => req.token.forward_and_receive(),
+        _ => standalone::handle(req),
     }
 }
 

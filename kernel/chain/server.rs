@@ -173,11 +173,15 @@ impl Scheduler {
     }
 }
 
-pub struct Forward(pub usize, pub &'static [usize]);
+// Which calls a Forward endpoint sends to its server: the listed ones, or
+// every call, checks and faults included, for a chain the server ends.
+pub enum Routes { Listed(&'static [usize]), All }
+
+pub struct Forward(pub usize, pub Routes);
 impl Handler for Forward {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
         if self.0 != 0 && scheduler.servers[self.0].base == 0 { return Verdict::Next }
-        if !self.1.contains(&call.number) { return Verdict::Next }
+        if let Routes::Listed(numbers) = self.1 && !numbers.contains(&call.number) { return Verdict::Next }
         scheduler.reserve_child(call.number);
         if scheduler.servers[self.0].base == 0 {
             let image = find_image(|kind, name| kind == 2 && name.is_empty()).unwrap();
@@ -282,6 +286,13 @@ impl Handler for Mailbox {
         }
         if call.number == 16 {
             scheduler.wait_device(frame);
+            return Verdict::Done;
+        }
+        if call.number == ipc::LOG {
+            frame.regs[0] = match memory::user_chunks(frame.regs[0], frame.regs[1], false) {
+                Some(chunks) => { chunks.for_each(|chunk| log(chunk)); 0 }
+                None => usize::MAX,
+            };
             return Verdict::Done;
         }
         let index = unsafe { (*process(call.caller)).personality as usize } - 2;

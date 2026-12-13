@@ -91,6 +91,14 @@ impl Token {
     }
 }
 
+// Writes to the console, as a native app's log call does.
+pub fn log(bytes: &[u8]) {
+    unsafe {
+        asm!("svc {op}", op = const ipc::LOG, inlateout("x0") bytes.as_ptr() => _,
+             in("x1") bytes.len(), options(nostack));
+    }
+}
+
 fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Message {
     let (id, number, context, tid, group, a, b, c, d, e, f, reserved, event, deadline);
     unsafe {
