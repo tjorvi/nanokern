@@ -15,7 +15,7 @@ import main as service
 _syscall = ctypes.CDLL(None, use_errno=True).syscall
 _syscall.restype = ctypes.c_long
 PR_NANO = 0x4e414e4f
-BIND, RECEIVE, REPLY = 1, 2, 3
+BIND, RECEIVE, REPLY, READ, WRITE = range(1, 6)
 
 
 def control(op, pid, *args):
@@ -26,12 +26,32 @@ def control(op, pid, *args):
     return result
 
 
-class Output:
-    """Stage getrusage's result. Rust checks the destination at reply."""
+class CallMemory:
+    """Each supported call has at most one buffer in each direction.
+
+    Rust selects the child's buffer from the original arguments. Copy
+    immediately so handlers can check for faults before changing state.
+    """
+
+    def __init__(self, pid, sequence):
+        self.pid = pid
+        self.sequence = sequence
+
+    def copy(self, op, buffer):
+        try:
+            control(op, self.pid, self.sequence, ctypes.addressof(buffer), len(buffer))
+        except OSError as error:
+            if error.errno not in (service.EFAULT, service.ESRCH):
+                raise
+            return False
+        return True
+
+    def read(self, root, address, length):
+        buffer = ctypes.create_string_buffer(length)
+        return buffer.raw if self.copy(READ, buffer) else None
 
     def write(self, root, address, data):
-        self.buffer = ctypes.create_string_buffer(data)
-        return True
+        return self.copy(WRITE, ctypes.create_string_buffer(data, len(data)))
 
 
 def serve(pid):
@@ -47,11 +67,10 @@ def serve(pid):
             return  # Child exited between receives.
         sequence, tid, number, *args = packet
         call = service.Call(sequence, tid, number, args, 0, pid, 0, 0)
-        service.memory = Output()
+        service.memory = CallMemory(pid, sequence)
         result = service.dispatch(call)
-        data = ctypes.addressof(service.memory.buffer) if number == 165 and result == 0 else 0
         try:
-            control(REPLY, pid, sequence, result, data)
+            control(REPLY, pid, sequence, result)
         except ProcessLookupError:
             continue  # A signal cancelled the call or the child exited.
 

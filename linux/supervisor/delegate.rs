@@ -1,6 +1,6 @@
 // An opt-in second supervisor in a Linux parent (linux/service/guest.py).
 // Keep the kernel tokens here. A parent can only answer a selected call
-// from its own child, and copy out to that call's designated result buffer.
+// from its own child, and access only that call's declared input and output buffers.
 use crate::abi::{self, Message, Request, Token, events::CHECK};
 use crate::{process::processes, signal, standalone::ENOSYS};
 
@@ -8,6 +8,8 @@ pub const PR_NANO: usize = 0x4e414e4f;
 const BIND: usize = 1;
 const RECEIVE: usize = 2;
 const REPLY: usize = 3;
+const READ: usize = 4;
+const WRITE: usize = 5;
 const EFAULT: usize = (-14isize) as usize;
 const EBUSY: usize = (-16isize) as usize;
 const EINVAL: usize = (-22isize) as usize;
@@ -54,22 +56,45 @@ impl Link {
         true
     }
 
-    fn complete(&mut self, req: &Request) -> usize {
-        let [_, _, _, sequence, mut result, data] = req.args;
+    fn respond(&mut self, req: &Request) -> usize {
+        let [_, op, _, sequence, value, length] = req.args;
         if sequence == 0 || self.delivered != sequence { return ESRCH }
-        self.delivered = 0;
         let Some(slot) = calls().iter_mut().find(|c| c.child == self.child && c.packet[0] == sequence)
             else { return ESRCH };
-        let call = core::mem::replace(slot, FREE);
-        if result == 0 && call.packet[2] == 165 { // getrusage
-            let mut usage = [0; 144];
-            if !req.token.read(data, &mut usage) || !call.caller.write(call.packet[4], &usage) {
-                result = EFAULT;
-            }
+        if op == REPLY {
+            self.delivered = 0;
+            let call = core::mem::replace(slot, FREE);
+            call.caller.reply(value, &[]);
+            return 0
         }
-        call.caller.reply(result, &[]);
-        0
+        // Only the parent's address comes from the control call. Derive
+        // the child's address and exact byte count from the saved request.
+        let [_, _, number, a, b, c, d, ..] = slot.packet;
+        let (address, size) = match (op, number) {
+            (WRITE, 160) => (a, 6 * 65), // uname
+            (READ, 161 | 162) if b <= 64 => (a, b), // hostname, domainname
+            (WRITE, 163) | (READ, 164) => (b, 16), // get/setrlimit
+            (WRITE, 165) => (b, 144), // getrusage
+            (READ, 261) => (c, 16), // prlimit64 new
+            (WRITE, 261) => (d, 16), // prlimit64 old
+            _ => return EINVAL,
+        };
+        if length != size { return EINVAL }
+        if size == 0 { return 0 }
+        if address == 0 { return EFAULT }
+        let mut buffer = [0; 6 * 65];
+        let bytes = &mut buffer[..size];
+        let ok = if op == READ {
+            slot.caller.read(address, bytes) && req.token.write(value, bytes)
+        } else {
+            req.token.read(value, bytes) && slot.caller.write(address, bytes)
+        };
+        if ok { 0 } else { EFAULT }
     }
+}
+
+pub fn bound(group: usize) -> bool {
+    links().iter().any(|l| l.child == group)
 }
 
 pub fn control(req: Request) -> Message {
@@ -95,7 +120,7 @@ pub fn control(req: Request) -> Message {
                 if link.deliver() { return abi::receive() }
                 return token.wait_and_receive(CHECK, 0)
             }
-            REPLY => link.complete(&req),
+            REPLY | READ | WRITE => link.respond(&req),
             _ => EINVAL,
         }
     } else { ESRCH };
@@ -123,7 +148,7 @@ pub fn forward(req: Request) -> Message {
     call.packet[1] = req.tid;
     call.packet[2] = req.number;
     // Never expose unrelated register contents to the parent.
-    let count = if req.number == 140 { 3 } else { 2 };
+    let count = match req.number { 160 => 1, 140 => 3, 261 => 4, _ => 2 };
     call.packet[3..3 + count].copy_from_slice(&req.args[..count]);
     link.deliver();
     token.wait_and_receive(CHECK, 0)

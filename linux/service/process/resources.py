@@ -56,6 +56,8 @@ def limits(call, group):
     resource &= 0xFFFFFFFF
     if resource not in DEFAULT_LIMITS:
         return -EINVAL
+    if number != 261 and not args[1]:
+        return -EFAULT
     value = None
     if new:
         data = service.memory.read(root, new, RLIMIT.size)
