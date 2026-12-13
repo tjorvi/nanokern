@@ -5,8 +5,8 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path("host").resolve()))
-import linux_diskfs as disk
+sys.path.insert(0, str(Path("linux/service").resolve()))
+from fs import diskfs as disk
 from test_overlay import make_tar_bytes, write_docker_layout
 
 with tempfile.TemporaryDirectory() as tmp:

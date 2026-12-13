@@ -7,8 +7,8 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
-import linux_diskfs as disk
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux" / "service"))
+from fs import diskfs as disk
 
 
 def write(path):

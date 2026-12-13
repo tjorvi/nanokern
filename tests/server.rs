@@ -3,9 +3,9 @@
 #![no_std]
 #![no_main]
 
-#[path = "../supervisor/abi.rs"]
+#[path = "../guest/server.rs"]
 pub mod abi;
-#[path = "../supervisor/routes.rs"]
+#[path = "../linux/routes.rs"]
 pub mod routes;
 
 #[unsafe(no_mangle)]

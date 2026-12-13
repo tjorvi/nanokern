@@ -1,0 +1,133 @@
+// The server keeps its own stack across receives. A token names a blocked
+// caller, never a pointer into the kernel or a reusable thread ID.
+use core::arch::asm;
+#[path = "../kernel/abi/ipc.rs"]
+mod ipc;
+#[path = "../kernel/abi/events.rs"]
+pub mod events;
+
+pub enum Message {
+    Request(Request),
+    Revoked, // Recheck retained tokens. Notifications may coalesce.
+    // A supervisor's one-way notice: the group it concerns, then three
+    // words of its own. It needs no reply.
+    Notice([usize; 4]),
+    Lost, // Notices overflowed: assume any of them might have arrived.
+}
+
+pub struct Request {
+    pub token: Token,
+    pub number: usize,
+    pub context: usize,
+    pub tid: usize,
+    pub group: usize,
+    pub args: [usize; 6],
+    pub reserved: usize,
+    pub event: usize, // Zero for a new request.
+    pub deadline: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Token(usize);
+
+impl Token {
+    pub const NONE: Token = Token(0); // Never names a caller.
+}
+
+pub fn receive() -> Message {
+    exchange::<{ ipc::REPLY_RECEIVE }>(0, 0, 0)
+}
+
+impl Token {
+    pub fn reply_and_receive(self, result: usize, ops: &[[usize; 4]]) -> Message {
+        exchange::<{ ipc::REPLY_RECEIVE }>(self.0, result, completion(ops))
+    }
+
+    pub fn forward_and_receive(self) -> Message {
+        self.forward_with(0)
+    }
+
+    pub fn forward_with(self, continuation: usize) -> Message {
+        exchange::<{ ipc::FORWARD_RECEIVE }>(self.0, continuation, 0)
+    }
+
+    pub fn wait_and_receive(self, mask: usize, deadline: usize) -> Message {
+        exchange::<{ ipc::WAIT_RECEIVE }>(self.0, mask, deadline)
+    }
+
+    pub fn reply(self, result: usize, ops: &[[usize; 4]]) -> bool {
+        let accepted: usize;
+        unsafe {
+            asm!("svc {op}", op = const ipc::REPLY, inlateout("x0") self.0 => accepted,
+                 in("x1") result, in("x2") completion(ops), options(nostack));
+        }
+        accepted != 0
+    }
+
+    pub fn live(self) -> bool {
+        let live: usize;
+        unsafe {
+            asm!("svc {op}", op = const ipc::LIVE, inlateout("x0") self.0 => live, options(nostack));
+        }
+        live != 0
+    }
+
+    pub fn read(self, address: usize, out: &mut [u8]) -> bool {
+        let status: usize;
+        unsafe {
+            asm!("svc {op}", op = const ipc::READ, inlateout("x0") self.0 => status,
+                 in("x1") address, in("x2") out.as_mut_ptr(), in("x3") out.len(), options(nostack));
+        }
+        status == 0
+    }
+
+    pub fn write(self, address: usize, data: &[u8]) -> bool {
+        let status: usize;
+        unsafe {
+            asm!("svc {op}", op = const ipc::WRITE, inlateout("x0") self.0 => status,
+                 in("x1") address, in("x2") data.as_ptr(), in("x3") data.len(), options(nostack));
+        }
+        status == 0
+    }
+}
+
+fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Message {
+    let (id, number, context, tid, group, a, b, c, d, e, f, reserved, event, deadline);
+    unsafe {
+        asm!("svc {op}", op = const OP,
+             inlateout("x0") token => id, inlateout("x1") result => number,
+             inlateout("x2") page => context, lateout("x3") tid, lateout("x4") group,
+             lateout("x5") a, lateout("x6") b, lateout("x7") c, lateout("x8") d,
+             lateout("x9") e, lateout("x10") f, lateout("x11") reserved,
+             lateout("x12") event, lateout("x13") deadline, options(nostack));
+    }
+    if id == 0 {
+        return match number {
+            ipc::NOTICE => Message::Notice([a, b, c, d]),
+            ipc::LOST => Message::Lost,
+            _ => {
+                debug_assert_eq!(number, ipc::REVOKED);
+                Message::Revoked
+            }
+        }
+    }
+    Message::Request(Request { token: Token(id), number, context, tid, group,
+                               args: [a, b, c, d, e, f], reserved, event, deadline })
+}
+
+// The runner reserves the second 16 KiB page for completion operations.
+fn completion(ops: &[[usize; 4]]) -> usize {
+    if ops.is_empty() { return 0 }
+    assert!(ops.len() <= (16384 - 24) / 32);
+    let page = 0x2000_4000 as *mut usize;
+    unsafe {
+        page.add(2).write(ops.len());
+        page.add(3).cast::<[usize; 4]>().copy_from_nonoverlapping(ops.as_ptr(), ops.len());
+    }
+    page as usize
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    unsafe { asm!("brk #0", options(noreturn)) }
+}

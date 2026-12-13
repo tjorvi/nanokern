@@ -1,4 +1,4 @@
-"""Unit tests for host/linux_nftables.py: nat chains written as iptables-nft
+"""Unit tests for linux/service/net/nftables.py: nat chains written as iptables-nft
 writes kube-proxy's and Docker's rules, and as nft writes maps, intervals
 and numgen."""
 import os
@@ -6,12 +6,12 @@ import socket
 import struct
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "host"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "linux", "service"))
 
-import linux_ns
-import linux_nfnetlink as nf
-import linux_nftables as nft
-from linux_nfnetlink import attr, be32, nested
+from process import namespaces as linux_ns
+from net import nfnetlink as nf
+from net import nftables as nft
+from net.nfnetlink import attr, be32, nested
 
 IP = 2
 REQUEST, ACK, CREATE, APPEND = 1, 4, 0x400, 0x800

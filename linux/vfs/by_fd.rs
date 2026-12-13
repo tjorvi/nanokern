@@ -1,0 +1,214 @@
+// Calls on a guest descriptor: I/O, directory listing, fd metadata.
+
+use super::*;
+
+impl Vfs {
+    pub(super) fn by_fd(&mut self,t:usize,r:&Request,i:usize)->Result<Step,i64> {
+        let [a,b,c,d,_,_]=r.args;
+        let fd=a as u32 as usize;
+        let f=self.files[i];
+        let fs=f.backend;
+        let result=match r.number {
+            23|24|25 if r.number!=25 || b==0 || b==1030=>{
+                let new=if r.number==24 {
+                    if b>=FDS || b==fd || c & !0o2000000!=0 {return Err(-22)}
+                    if matches!(self.tables[t].slots[b]&!CLOEXEC,1|2) {
+                        // Python's descriptor at the target closes there.
+                        self.files[i].refs+=1;
+                        self.tables[t].slots[b]=i as u16|if c!=0{CLOEXEC}else{0};
+                        let s=self.stage(r)?;
+                        head(s)[0]|=STAGE_DUP;
+                        return Ok(Step::Proxy(Backend::Host,Some(s)))
+                    }
+                    let _=self.close(t,b);
+                    b
+                }else{self.tables[t].free(if r.number==25{c}else{0})?};
+                self.files[i].refs+=1;
+                self.tables[t].slots[new]=i as u16|if (r.number==24&&c!=0)||(r.number==25&&b==1030){CLOEXEC}else{0};
+                Ok(new as i64)
+            }
+            25=>match b {
+                1=>Ok((self.tables[t].slots[fd]&CLOEXEC!=0) as i64),
+                2=>{self.tables[t].slots[fd]=i as u16 | ((c&1) as u16)*CLOEXEC;Ok(0)}
+                3=>Ok((f.flags&!0o2001700&!VIA_RO) as i64),
+                4=>{self.files[i].flags=(f.flags&!0o6000)|(c&0o6000);Ok(0)}
+                5|6|7|36|37|38=>return self.fcntl_lock(t,r,i),
+                _=>Err(-22)
+            },
+            57=>self.close(t,fd),
+            44=>self.statfs(fs,r.token,b,f.view.is_some(),f.flags&VIA_RO!=0),
+            50=>{
+                if !self.node(fs,f.ino)?.dir() || f.dir==0 { return Err(ENOTDIR) }
+                store(cwd(self.fx(t)),stored(dir_path(f.dir)));
+                Ok(0)
+            }
+            7|10|13|16=>Err(EOPNOTSUPP),
+            32=>return self.flock(t,r,i),
+            // An O_PATH descriptor still answers fstat, as on Linux.
+            80=>self.stat(fs,f.ino,r.token,b),
+            _ if f.flags&O_PATH!=0=>Err(EBADF),
+            46 if f.flags&3==0=>Err(-22),
+            46=>{
+                let n=self.call(fs,RESIZE,f.ino,b as i64,0,0)?;
+                self.truncated(fs,f.ino,b as u64);
+                self.fd_event(i,IN_MODIFY);
+                Ok(n)
+            }
+            52|55 if f.view.is_some_and(|v|v.lower())=>Err(EOPNOTSUPP),
+            52|55=>{
+                let n=if r.number==52 {self.call(fs,ATTR,f.ino,0,b as i64,0)} else {self.call(fs,ATTR,f.ino,1,b as u32 as i64,c as u32 as i64)}?;
+                self.fd_event(i,IN_ATTRIB);
+                Ok(n)
+            }
+            61 if f.handle<0=>self.list(r,i),
+            62 if f.handle<0 && b==0 && c==0=>{self.files[i].cursor=0;Ok(0)}
+            62=>self.call(fs,SEEK,f.handle,b as i64,c as i64,0),
+            63..=70=>{
+                let write=r.number%2==0;
+                if f.handle<0{return Err(EISDIR)}
+                if f.flags&3==if write{0}else{1} {return Err(EBADF)}
+                let pos=if r.number>=67 {
+                    if (d as i64) < 0 {return Err(-22)}
+                    d as i64
+                }else if write && f.flags&0o2000!=0 {-2} else {-1};
+                if matches!(r.number,63|64|67|68){
+                    let n=self.io(f,r.token,b,c,pos,write)?;
+                    if n>0 { self.fd_event(i,if write {IN_MODIFY} else {IN_ACCESS}); }
+                    if n>0 && write { self.write_through(f)?; }
+                    return Ok(Step::Reply(n))
+                }
+                if c>1024{return Err(-22)}
+                let mut done=0;
+                for j in 0..c {
+                    let mut v=[0;16];
+                    if !r.token.read(b.wrapping_add(j*16),&mut v){return if done>0 {Ok(Step::Reply(done))}else{Err(EFAULT)}}
+                    let len=word(&v,1) as usize;
+                    let off=if pos<0 {pos}else{pos.checked_add(done).ok_or(-22)?};
+                    match self.io(f,r.token,word(&v,0) as usize,len,off,write) {
+                        Ok(n)=>{done+=n;if n as usize!=len {break}}
+                        Err(_) if done>0=>break,
+                        Err(e)=>return Err(e),
+                    }
+                }
+                if done>0 { self.fd_event(i,if write {IN_MODIFY} else {IN_ACCESS}); }
+                if done>0 && write { self.write_through(f)?; }
+                Ok(done)
+            }
+            82|83=>{
+                if let Some(e)=self.entry_for(fs,f.ino) { self.write_back(e); }
+                if r.number==82 { self.sync(fs,SYNC_COMMIT,0) } else { self.sync(fs,SYNC_DATA,f.ino) }
+            }
+            223=>Ok(0),
+            29=>Err(ENOTTY),
+            _=>Err(EOPNOTSUPP)
+        };
+        Ok(Step::Reply(result?))
+    }
+
+    pub(super) fn io(&mut self,f:Description,token:Token,addr:usize,len:usize,pos:i64,write:bool)->Reply{
+        if let Some(e)=self.entry_for(f.backend,f.ino) { return self.cached_io(e,f,token,addr,len,pos,write) }
+        let mut done=0;
+        let len=len.min(0x7ffff000);
+        while done<len {
+            let size=(len-done).min(block::MAX);
+            let off=if pos<0 {pos}else{pos.checked_add(done as i64).ok_or(-22)?};
+            let part=(||{
+                let p=addr.checked_add(done).ok_or(EFAULT)?;
+                if write {copy(token,p,&mut self.buf.0[..size],false)?;}
+                let n=self.call(f.backend,if write{WRITE}else{READ},f.handle,off,size as i64,0)?;
+                if !write && copy(token,p,&mut self.buf.0[..n as usize],true).is_err(){
+                    if off<0 {self.call(f.backend,SEEK,f.handle,-n,1,0)?;}
+                    return Err(EFAULT)
+                }
+                Ok(n)
+            })();
+            match part {
+                Ok(n)=>{done+=n as usize;if n as usize!=size{break}}
+                Err(_) if done>0=>break,
+                Err(e)=>return Err(e),
+            }
+        }
+        Ok(done as i64)
+    }
+
+    // Reads and writes of a file with cached pages. The cache holds what
+    // mappings see, so reads come from it and writes go through to both.
+    pub(super) fn cached_io(&mut self,e:usize,f:Description,token:Token,addr:usize,len:usize,pos:i64,write:bool)->Reply {
+        let fs=f.backend;
+        let start=match pos { -1=>self.call(fs,SEEK,f.handle,0,1,0)?, -2=>self.size(fs,f.ino)?, n=>n } as u64;
+        let size=if write {0} else {self.size(fs,f.ino)? as u64};
+        let len=len.min(0x7ffff000);
+        let (mut off,mut done)=(start,0usize);
+        let result=loop {
+            if done==len { break Ok(()) }
+            let within=(off%PAGE) as usize;
+            let piece=(len-done).min(PAGE_SIZE-within);
+            let Some(p)=addr.checked_add(done) else { break Err(EFAULT) };
+            let cached=self.page_of(e,(off/PAGE) as u32);
+            if write {
+                if let Err(x)=copy(token,p,&mut self.buf.0[..piece],false) { break Err(x) }
+                let n=match self.call(fs,WRITE,f.handle,off as i64,piece as i64,0) { Ok(n)=>n as usize, Err(x)=>break Err(x) };
+                if let Some(page)=cached { page_bytes(page)[within..within+n].copy_from_slice(&self.buf.0[..n]); }
+                done+=n; off+=n as u64;
+                if n<piece { break Ok(()) }
+            } else {
+                if off>=size { break Ok(()) }
+                let piece=piece.min((size-off) as usize);
+                match cached {
+                    Some(page)=>if let Err(x)=copy_out(token,p,&page_bytes(page)[within..within+piece]) { break Err(x) },
+                    None=>{
+                        let n=match self.call(fs,READ,f.handle,off as i64,piece as i64,0) { Ok(n)=>n as usize, Err(x)=>break Err(x) };
+                        if let Err(x)=copy(token,p,&mut self.buf.0[..n],true) { break Err(x) }
+                        if n<piece { done+=n; break Ok(()) }
+                    }
+                }
+                done+=piece; off+=piece as u64;
+            }
+        };
+        if write && done>0 { self.extend_cache(e,start,start+done as u64); }
+        if pos<0 && done>0 { self.call(fs,SEEK,f.handle,(start+done as u64) as i64,0,0)?; }
+        match result { Err(x) if done==0=>Err(x), _=>Ok(done as i64) }
+    }
+
+    pub(super) fn list(&mut self,r:&Request,i:usize)->Reply {
+        let f=self.files[i];
+        let limit=r.args[2];
+        let mut used=0;
+        let mut index=0;
+        let mut key=0;
+        loop {
+            let size=match f.view {
+                Some(view)=>self.merged_list(view,key)?,
+                None=>self.call(f.backend,LIST,f.ino,key,0,0)?,
+            } as usize;
+            if size==0 {break}
+            let mut p=0;
+            while p<size {
+                let n=self.buf.0[p+9] as usize;
+                if index>=f.cursor {
+                    let len=(20+n).next_multiple_of(8);
+                    if used+len>limit {
+                        if used==0 {return Err(EINVAL)}
+                        self.files[i].cursor=index;
+                        return Ok(used as i64)
+                    }
+                    let mut entry=[0u8;280];
+                    entry[..8].copy_from_slice(&self.buf.0[p..p+8]);
+                    entry[8..16].copy_from_slice(&(index+1).to_le_bytes());
+                    entry[16..18].copy_from_slice(&(len as u16).to_le_bytes());
+                    entry[18]=self.buf.0[p+8];
+                    entry[19..19+n].copy_from_slice(&self.buf.0[p+10..p+10+n]);
+                    put(r.token,r.args[1].wrapping_add(used),&entry[..len])?;
+                    used+=len;
+
+                }
+                p+=10+n;
+                index+=1;
+                key=n as i64;
+            }
+            self.buf.0.copy_within(size-key as usize..size,0);
+        }
+        self.files[i].cursor=index;
+        Ok(used as i64)
+    }
+}

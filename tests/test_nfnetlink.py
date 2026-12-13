@@ -1,14 +1,14 @@
-"""Unit tests for host/linux_nfnetlink.py, with messages shaped as nft,
+"""Unit tests for linux/service/net/nfnetlink.py, with messages shaped as nft,
 iptables-nft, kube-proxy's nfacct client and nfqueue users send them."""
 import os
 import struct
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "host"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "linux", "service"))
 
-import linux_ns
-import linux_nfnetlink as nf
-from linux_nfnetlink import attr, be32, be64, nested
+from process import namespaces as linux_ns
+from net import nfnetlink as nf
+from net.nfnetlink import attr, be32, be64, nested
 
 INET = 1
 REQUEST, ACK, ECHO, CREATE, EXCL, APPEND, DUMP = 1, 4, 8, 0x400, 0x200, 0x800, 0x300

@@ -1,12 +1,12 @@
-"""Unit tests for host/linux_vnet.py (topology, routing, NAT, port isolation)."""
+"""Unit tests for linux/service/net/vnet.py (topology, routing, NAT, port isolation)."""
 import os
 import socket
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "host"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "linux", "service"))
 
-import linux_ns
-import linux_vnet
+from process import namespaces as linux_ns
+from net import vnet as linux_vnet
 
 
 def test_veth_bridge_and_routing():

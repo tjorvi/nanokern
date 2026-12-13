@@ -27,7 +27,8 @@ mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-soft
     -C opt-level=s -C panic=abort -C link-arg=-Tdiskfs/worker.ld \
     -C link-arg="$out/runtime.o" -C link-arg="$out/vfs.o" -C link-arg="$out/sqlite.o" \
     diskfs/worker.rs -o "$out/disk.nano"
+# The Linux VFS file server links the same storage library.
 mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-softfloat \
     -C opt-level=s -C panic=abort -C link-arg=-Tdiskfs/worker.ld \
     -C link-arg="$out/runtime.o" -C link-arg="$out/vfs.o" -C link-arg="$out/sqlite.o" \
-    --cfg fileserver diskfs/worker.rs -o "$out/files.nano"
+    linux/vfs/main.rs -o "$out/files.nano"

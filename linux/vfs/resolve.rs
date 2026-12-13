@@ -1,0 +1,305 @@
+use super::*;
+
+// Path resolution. Canonical paths are namespace-absolute. Inside guest
+// mounts each component is looked up. Elsewhere the walk is lexical, and
+// only trusted (known canonical) up to a mount point or a directory above
+// one: past that, a `..` or a guest mount could hide behind a host
+// symlink, so Python walks the rest from the trusted prefix.
+impl Vfs {
+    pub(super) fn resolve(&mut self,t:usize,dirfd:usize,raw:&[u8],follow:bool,out:&mut [u8;PATH])->Result<Resolved,i64> {
+        if raw.is_empty() { return Err(ENOENT) }
+        let base:&[u8]=if raw[0]==b'/' { stored(root_path(self.fx(t))) } else {
+            let fd=dirfd as u32 as i32;
+            if fd==AT_FDCWD { stored(cwd(self.fx(t))) } else {
+                if fd<0 { return Err(EBADF) }
+                let f=self.files[self.tables[t].index(fd as usize)?];
+                if f.dir==0 {
+                    // Python resolves against its own description.
+                    if f.backend.proxy() { return Ok(Resolved{raw:true,..NOWHERE}) }
+                    return Err(ENOTDIR)
+                }
+                stored(dir_path(f.dir))
+            }
+        };
+        let len=base.len();
+        out[..len].copy_from_slice(base);
+        self.resolve_at(t,out,len,false,raw,follow)
+    }
+
+    // Resolves `raw` from the canonical path in out[..len].
+    pub(super) fn resolve_at(&mut self,t:usize,out:&mut [u8;PATH],mut len:usize,mut touched:bool,raw:&[u8],follow:bool)->Result<Resolved,i64> {
+        let ns=self.tns[self.fx(t)] as usize;
+        let slash=raw.ends_with(b"/");
+        let mut work=[0u8;PATH];
+        work[..raw.len()].copy_from_slice(raw);
+        let (mut pos,mut end)=(0,raw.len());
+        let mut trusted=len;
+        let mut m=self.mount_of(ns,&out[..len]);
+        if self.guest(m) { touched=true; }
+        let mut view=None;
+        let mut node:Option<Node>=None; // Of out[..len], inside a guest mount
+        let (mut parent,mut found,mut exact)=(0,None,false);
+        let mut links=0;
+        let mut handoff=false;
+        loop {
+            while pos<end && work[pos]==b'/' { pos+=1 }
+            if pos==end { break }
+            let start=pos;
+            while pos<end && work[pos]!=b'/' { pos+=1 }
+            let n=pos-start;
+            if n>255 { return Err(ENAMETOOLONG) }
+            let mut name=[0u8;256];
+            name[..n].copy_from_slice(&work[start..pos]);
+            let name=&name[..n];
+            let last=work[pos..end].iter().all(|&b| b==b'/');
+            exact=false;
+            if name==b"." { continue }
+            let untrusted=trusted<len;
+            if name==b".." && !untrusted {
+                if &out[..len]==stored(root_path(self.fx(t))) { continue }
+                while len>1 && out[len-1]!=b'/' { len-=1 }
+                if len>1 { len-=1 }
+                trusted=len;
+                node=None;
+                m=self.mount_of(ns,&out[..len]);
+                if self.guest(m) { touched=true; }
+                continue
+            }
+            let before=len;
+            let prev=m;
+            if before+n+1>=PATH { return Err(ENAMETOOLONG) }
+            if before!=1 { out[len]=b'/'; len+=1; }
+            out[len..len+n].copy_from_slice(name);
+            len+=n;
+            m=self.mount_of(ns,&out[..len]);
+            if name==b".." || untrusted && (self.guest(m) || m!=prev) {
+                // Python walks the rest from what is known.
+                len=before;
+                let rest=&work[start..end];
+                if len+1+rest.len()>=PATH { return Err(ENAMETOOLONG) }
+                out[len]=b'/';
+                out[len+1..len+1+rest.len()].copy_from_slice(rest);
+                len+=1+rest.len();
+                handoff=true;
+                break
+            }
+            if !last && !untrusted && self.mount_ahead(ns,&out[..len],&work[pos..end]) {
+                trusted=len;
+                node=None;
+                view=None;
+                continue
+            }
+            // Synthetic devices have no directory entry in a layered root.
+            if last && &out[..before]==b"/dev" && self.guest(m)
+                && (name==b"ptmx" || DEVICES.iter().any(|d|d.2==name)) {
+                return Ok(Resolved{len,trusted:len,raw:false,slash,..NOWHERE})
+            }
+            if !self.guest(m) {
+                node=None;
+                if !untrusted && self.mount_related(ns,&out[..len]) { trusted=len; }
+                continue
+            }
+            touched=true;
+            let mi=m.unwrap();
+            let mut fs=self.backend_of(m);
+            if len==rec(mi).len as usize {
+                let root=self.node(fs,rec(mi).backend as i64)?;
+                view=self.view(mi);
+                node=Some(root);
+                (parent,found,exact)=(0,Some(root),true);
+                trusted=len;
+                continue
+            }
+            let dir=match node {
+                Some(p) if prev==m => p,
+                _=>{
+                    let (parent,at)=self.walk_mount(mi,&out[..before])?;
+                    view=at;
+                    parent
+                }
+            };
+            if !dir.dir() { return Err(ENOTDIR) }
+            let mut next=None;
+            let child=if let Some(parents)=view {
+                self.layer_child(parents,name).map(|(n,v)| {
+                    fs=v.backend();
+                    next=Some(v);
+                    n
+                })
+            } else {self.lookup_name(fs,dir.ino,name)};
+            match child {
+                Err(ENOENT) if last => { (parent,found,exact)=(dir.ino,None,true); node=None; trusted=len; }
+                Err(e) => return Err(e),
+                Ok(child) if child.link() && (!last || follow || slash) => {
+                    links+=1;
+                    if links>40 { return Err(ELOOP) }
+                    let size=self.call(fs,INFO,child.ino,0,0,0)? as usize;
+                    let rest=end-pos;
+                    if size==0 { return Err(ENOENT) }
+                    if size+1+rest>=PATH { return Err(ENAMETOOLONG) }
+                    let mut next=[0u8;PATH];
+                    next[..size].copy_from_slice(&self.buf.0[88..88+size]);
+                    next[size]=b'/';
+                    next[size+1..size+1+rest].copy_from_slice(&work[pos..end]);
+                    work=next;
+                    (pos,end)=(0,size+1+rest);
+                    if work[0]==b'/' {
+                        let root=stored(root_path(self.fx(t)));
+                        len=root.len();
+                        out[..len].copy_from_slice(root);
+                        node=None;
+                        m=self.mount_of(ns,&out[..len]);
+                    } else {
+                        len=before;
+                        node=Some(dir);
+                        m=Some(mi);
+                    }
+                    trusted=len;
+                }
+                Ok(child) => {
+                    view=next;
+                    node=Some(child);
+                    trusted=len;
+                    if last { (parent,found,exact)=(dir.ino,Some(child),true); }
+                }
+            }
+        }
+        if handoff || !self.guest(m) {
+            let fs=self.backend_of(self.mount_of(ns,&out[..trusted.min(len)]));
+            return Ok(Resolved{fs,mount:m,len,trusted,raw:!touched,slash,..NOWHERE})
+        }
+        let mi=m.unwrap();
+        let mut fs=self.backend_of(m);
+        if !exact {
+            let top=rec(mi).len as usize;
+            let (node,at)=self.walk_mount(mi,&out[..len])?;
+            found=Some(node);
+            view=at;
+            parent=if len==top {0} else {
+                let i=out[..len].iter().rposition(|&b|b==b'/').unwrap();
+                self.walk_mount(mi,&out[..i.max(1)])?.0.ino
+            };
+        }
+        if slash && found.is_some_and(|n| !n.dir()) { return Err(ENOTDIR) }
+        let ro=rec(mi).flags&MOUNT_RO!=0 || !self.writable(fs);
+        if found.is_none() {view=None}
+        if let Some(v)=view {fs=v.backend()}
+        Ok(Resolved{fs,view,mount:m,len,trusted:len,parent,node:found,raw:false,slash,ro,mode:0})
+    }
+
+    // A canonical path inside guest mount m.
+    pub(super) fn walk_mount(&mut self,m:usize,name:&[u8])->Result<(Node,Option<overlay::View>),i64> {
+        if self.view(m).is_some() {return self.overlay_walk(m,name,false).map(|(n,v)|(n,Some(v)))}
+        let fs=kind_backend(rec(m).kind);
+        let mut node=self.node(fs,rec(m).backend as i64)?;
+        let top=rec(m).len as usize;
+        for part in name[top.min(name.len())..].split(|&b|b==b'/') {
+            if part.is_empty() {continue}
+            if !node.dir(){return Err(ENOTDIR)}
+            node=self.lookup_name(fs,node.ino,part)?;
+        }
+        Ok((node,None))
+    }
+
+    // The path argument `arg`: Python's redirect for it if it left one,
+    // else the caller's string.
+    pub(super) fn user_path(&mut self,t:usize,r:&Request,arg:usize,dirfd:usize,follow:bool,out:&mut [u8;PATH])->Result<Resolved,i64> {
+        let addr=r.args[arg];
+        if let Some(k)=(0..2).find(|&k| self.rlen[k]>0 && self.rva[k]==addr) {
+            let (base,len)=(self.rbase[k],self.rlen[k]);
+            out[..base].copy_from_slice(&self.rbuf[k][..base]);
+            let mut rest=[0u8;PATH];
+            let n=len-base;
+            rest[..n].copy_from_slice(&self.rbuf[k][base..len]);
+            let mode=self.rmode[k];
+            self.rlen[k]=0;
+            let mut res=self.resolve_at(t,out,base,true,&rest[..n],follow)?;
+            res.mode=mode;
+            return Ok(res)
+        }
+        let mut raw=[0u8;PATH];
+        let len=path(r.token,addr,&mut raw)?;
+        if let Some(res)=self.magic_fd(t,&raw[..len],follow,out) { return res }
+        // Opening, running, inspecting or bind-mounting the program.
+        if matches!(r.number,40|48|56|79|221|281|291|439) {
+            if let Some(res)=self.magic_exe(t,&raw[..len],follow,out) { return res }
+        }
+        self.resolve(t,dirfd,&raw[..len],follow,out)
+    }
+
+    // /proc/self/fd/N and /proc/thread-self/fd/N name the file a guest
+    // descriptor opened, as the kernel follows that magic link. runc
+    // mounts onto such paths. Python cannot follow them into guest mounts.
+    pub(super) fn magic_fd(&mut self,t:usize,raw:&[u8],follow:bool,out:&mut [u8;PATH])->Option<Result<Resolved,i64>> {
+        let rest=raw.strip_prefix(b"/proc/self/fd/").or_else(|| raw.strip_prefix(b"/proc/thread-self/fd/"))?;
+        let end=rest.iter().position(|&b|b==b'/').unwrap_or(rest.len());
+        if end==0 || end>4 || !rest[..end].iter().all(u8::is_ascii_digit) { return None }
+        let fd=rest[..end].iter().fold(0usize,|n,&b|n*10+(b-b'0') as usize);
+        let i=self.guest_fd(t,fd)?;
+        let name=stored(fd_path(i));
+        if name.first()!=Some(&b'/') || name.len()>=PATH { return None }
+        let base=name.len();
+        out[..base].copy_from_slice(name);
+        let tail=&rest[end..];
+        // The link itself, without following, is Python's /proc entry.
+        if tail.is_empty() && !follow { return None }
+        let found=self.resolve_at(t,out,base,true,tail,follow);
+        if !tail.is_empty() { return Some(found) }
+        // The link leads to the descriptor's file even where its path no
+        // longer does, as after runc's pivot_root it reopens its exec FIFO.
+        let f=self.files[i];
+        if matches!(&found,Ok(res) if res.fs==f.backend && res.node.is_some_and(|n|n.ino==f.ino)) { return Some(found) }
+        if f.backend.proxy() || f.backend==Backend::Notify { return Some(found) }
+        let node=match self.node(f.backend,f.ino) { Ok(n)=>n, Err(_)=>return Some(found) };
+        let ns=self.tns[self.fx(t)] as usize;
+        let mount=self.mounts(ns).find(|&m| (rec(m).kind&255)<2 && kind_backend(rec(m).kind)==f.backend);
+        Some(Ok(Resolved{fs:f.backend,view:f.view,node:Some(node),mount,ro:f.flags&VIA_RO!=0,
+            len:base,trusted:base,raw:false,..NOWHERE}))
+    }
+
+    // /proc/self/exe names the program itself, even once its path is gone,
+    // as runc's cloned copy of itself relies on.
+    pub(super) fn magic_exe(&mut self,t:usize,raw:&[u8],follow:bool,out:&mut [u8;PATH])->Option<Result<Resolved,i64>> {
+        if raw!=b"/proc/self/exe" || !follow { return None }
+        let (fs,ino,ro)=self.exe[t];
+        if ino==0 { return None }
+        let node=match self.node(fs,ino) { Ok(n)=>n, Err(_)=>return None };
+        out[..raw.len()].copy_from_slice(raw);
+        // A bind mount takes its backend and flags from a mount of it.
+        let ns=self.tns[self.fx(t)] as usize;
+        let mount=self.mounts(ns).find(|&m| (rec(m).kind&255)<2 && kind_backend(rec(m).kind)==fs);
+        Some(Ok(Resolved{fs,node:Some(node),mount,ro,len:raw.len(),trusted:raw.len(),raw:false,..NOWHERE}))
+    }
+
+    // Python's redirects for this call, if they match it.
+    pub(super) fn take_redirect(&mut self,r:&Request)->Result<(),i64> {
+        self.rlen=[0;2];
+        self.redirect_lengths=[0;2];
+        let slot=self.slot_tids.iter().position(|&x| x==r.tid as u32);
+        self.start_query(r,slot);
+        let Some(s)=slot else {return Ok(())};
+        let h=head(s);
+        let flags=h[0];
+        if flags==hostfs::QUERY {return Ok(())}
+        h[0]&=!(REDIRECT0|REDIRECT1);
+        if flags&(REDIRECT0|REDIRECT1)==0 || h[9]!=r.number as i64 { self.rcount[s]=0; return Ok(()) }
+        self.rcount[s]+=1;
+        if self.rcount[s]>40 { self.rcount[s]=0; return Err(ELOOP) }
+        for k in 0..2 {
+            if flags&(REDIRECT0<<k)==0 { continue }
+            let at=slot_base(s)+(1+k)*PATH;
+            let a=area(at,PATH);
+            let base=a.iter().position(|&b| b==0).unwrap_or(0);
+            let rest=a[base+1..].iter().position(|&b| b==0).unwrap_or(0);
+            if base==0 || base+rest>=PATH { continue }
+            self.rbuf[k][..base].copy_from_slice(&a[..base]);
+            self.rbuf[k][base..base+rest].copy_from_slice(&a[base+1..base+1+rest]);
+            self.rbase[k]=base;
+            self.rlen[k]=base+rest;
+            self.redirect_lengths[k]=base+rest;
+            self.rva[k]=h[10+k] as usize;
+            self.rmode[k]=h[if k==0 {13} else {16}];
+        }
+        Ok(())
+    }
+}

@@ -1,7 +1,7 @@
 // Exercise the runner's descriptor validation independently of the driver.
 #include <assert.h>
 #include <stdio.h>
-#include "../host/VirtQueue.h"
+#include "../runner/VirtQueue.h"
 
 int main(void) {
     _Alignas(16) uint8_t mem[2048] = {0};

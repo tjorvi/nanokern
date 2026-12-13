@@ -29,15 +29,31 @@ Where nano is heading, and the principles that decide where code belongs. [SPEC.
 
 **Nothing moves into EL1 for speed without a measurement.** The kernel's profiler (`NANO_PROFILE`, `SIGUSR1`; see [SPEC.md](SPEC.md#processes)) provides the numbers. Prefer a fix that keeps Linux out of EL1 altogether, such as a vDSO, to an EL1 shortcut. If a Linux handler does need to run at EL1 for speed, it stays part of the Linux personality: it is a module in the Linux chain, never part of the kernel core.
 
+## Layout
+
+The tree is split by system, and each system by subsystem. A directory names who owns the code, so the principles above decide where a file goes.
+
+| System | Directory | Runs as | Subsystems |
+| --- | --- | --- | --- |
+| Kernel core | `kernel/` | EL1 | `machine/` (GIC, device slot, page tables), `sched/` (selective waits, messages, pipes), `chain/` (the call chain, profiler, supervisor and EL0 server endpoints), `personality/` (native and Linux trap decoding), `abi/` (the contract with EL0 servers) |
+| Native runtime | `guest/` | EL0 | `user.rs` (native app calls), `server.rs` (the EL0 server side of `kernel/abi/`), `block.rs` (virtio-blk driver) |
+| Linux personality | `linux/` | EL0 and host | `routes.rs` (which calls each EL0 endpoint owns), `supervisor/` (the Rust EL0 server: getpid, sleep, private futexes), `vfs/` (the EL0 file server), `vdso/`, `service/` (the Python host service) |
+| Storage | `diskfs/` | EL0 and host | the DiskFS image format, its SQLite glue, the private disk worker, and the host's SQLite VFS |
+| Runner | `runner/` | macOS | the Hypervisor.framework VM, host memory, interrupts, the block device and the Linux service channel |
+
+The Python service is organised the same way: `main.py` keeps the runner protocol, the thread and group records and dispatch, and each package owns one area: `abi.py`, `mm/`, `process/` (loading, signals, timers, futexes, lifecycle, credentials, seccomp, namespaces), `fs/`, `net/`, `ipc/` and `dev/`. A subsystem that needs the service's records reads them through its `service` reference, which `main.py` sets.
+
+Linux code never goes in `kernel/`. When a piece of the Python service moves to EL0 it moves from `linux/service/` to `linux/supervisor/` or `linux/vfs/`, and `linux/routes.rs` sends its calls there. Storage stays in `diskfs/`, which knows nothing of Linux: the VFS links it as a library.
+
 ## Where things stand
 
-Steps 1–3 have landed. The kernel core has no Linux personality: every process has a personality (`kernel/calls.rs`), chosen by its catalog record and inherited by its threads and children. The personality decodes the process's traps into calls and gives the handler chain they pass through.
+Steps 1–3 have landed. The kernel core has no Linux personality: every process has a personality (`kernel/chain/calls.rs`), chosen by its catalog record and inherited by its threads and children. The personality decodes the process's traps into calls and gives the handler chain they pass through.
 
-- The native personality (`kernel/native.rs`) runs nano's own apps.
-- The Linux personality (`kernel/linux.rs`) decodes Linux's ABI. Its chain is the profiler, an optional host filter, an EL1 endpoint for sched_yield, the generic copy-on-write endpoint, the EL0 server endpoint, and the host supervisor endpoint.
+- The native personality (`kernel/personality/native.rs`) runs nano's own apps.
+- The Linux personality (`kernel/personality/linux.rs`) decodes Linux's ABI. Its chain is the profiler, an optional host filter, an EL1 endpoint for sched_yield, the generic copy-on-write endpoint, the EL0 server endpoint, and the host supervisor endpoint.
 - Installing seccomp subscribes the group to the host filter. Python checks the calling thread’s policy against the original syscall and arguments. A denial completes the call immediately. An allow resumes the same call at the next handler, preserving its PID binding, guest descriptors and mount namespace. Filtered calls pay a host round trip for that decision, including calls that later reach the host endpoint. Unsubscribed groups skip it.
-- The EL0 endpoint (`kernel/server.rs`) switches to the private Rust server only for calls registered in `supervisor/routes.rs`. The server (`supervisor/linux.rs`) answers getpid using the namespace-local PID supplied by Python. The sleep module handles nanosleep through a selective wait on the caller’s token. The futex module holds private futex waiters (see [Threads and futex](#threads-and-futex)).
-- The host endpoint (`kernel/supervisor.rs`) forwards remaining calls to Python. Both endpoints use the same completion machinery. Python still owns address-space policy, PID namespaces, seccomp, and signals.
+- The EL0 endpoint (`kernel/chain/server.rs`) switches to the private Rust server only for calls registered in `linux/routes.rs`. The server (`linux/supervisor/main.rs`) answers getpid using the namespace-local PID supplied by Python. The sleep module handles nanosleep through a selective wait on the caller’s token. The futex module holds private futex waiters (see [Threads and futex](#threads-and-futex)).
+- The host endpoint (`kernel/chain/supervisor.rs`) forwards remaining calls to Python. Both endpoints use the same completion machinery. Python still owns address-space policy, PID namespaces, seccomp, and signals.
 - Thread groups are plain kernel mechanism: threads sharing one address space.
 - Handlers keep per-call data in hook words on each process.
 
@@ -53,9 +69,9 @@ What the old `linux` flag did, and where each job went:
 What remains:
 - The profiler's report names slots by Linux call number, so it only suits the Linux chain.
 - The runner supports one private EL0 server and one host service. The Rust server is a persistent event loop. It can retain multiple requests and receives a notification when a caller disappears. Host readiness events still go through Python.
-- The runner (`host/HostMemory.swift`) reserves the host memory window and allocates and reclaims private pages. Today Python (`host/linux_shared.py`) manages a dedicated part of that window for shared mappings and System V segments.
+- The runner (`runner/HostMemory.swift`) reserves the host memory window and allocates and reclaims private pages. Today Python (`linux/service/mm/shared.py`) manages a dedicated part of that window for shared mappings and System V segments.
 
-In a `kind` node run, clock_gettime made 3.8M of 6.0M calls. The Linux loader now maps a vDSO (`vdso/`) that answers clock_gettime and gettimeofday at EL0 using the virtual counter. Explicit syscalls still go to the supervisor. Copy-on-write fault handling is page-table mechanism rather than Linux, so it stays in the kernel.
+In a `kind` node run, clock_gettime made 3.8M of 6.0M calls. The Linux loader now maps a vDSO (`linux/vdso/`) that answers clock_gettime and gettimeofday at EL0 using the virtual counter. Explicit syscalls still go to the supervisor. Copy-on-write fault handling is page-table mechanism rather than Linux, so it stays in the kernel.
 
 ## Plan
 
@@ -78,7 +94,7 @@ In order:
    - letting that server reach its client's memory;
    - letting it send the address-space operations Python sends today.
 4. **Asynchronous EL0 supervision.** *(Done.)* The server can defer replies, copy data using a live token, and resume a caller directly. Pending requests live on the callers’ bookkeeping pages. The syscall chain owns forwarding and cancellation.
-   - The scheduler supports one selective wait per blocked thread (`kernel/waits.rs`). A handler chooses a set of notification kinds and a wake function. TIMER is an edge at the deadline; CHECK and MESSAGE are conditions, so a wait registered while one holds wakes at once. The first matching notification removes the wait, and exit always removes it. A server wait delivers the original request with the notification and deadline, so the server can keep receiving other calls. Native sleep and native message receive, with or without a timeout, are waits too. Private futex waits are server waits on TIMER and CHECK and needed no new kind. Readiness waits should join as further kinds when they move to EL0, not before.
+   - The scheduler supports one selective wait per blocked thread (`kernel/sched/waits.rs`). A handler chooses a set of notification kinds and a wake function. TIMER is an edge at the deadline; CHECK and MESSAGE are conditions, so a wait registered while one holds wakes at once. The first matching notification removes the wait, and exit always removes it. A server wait delivers the original request with the notification and deadline, so the server can keep receiving other calls. Native sleep and native message receive, with or without a timeout, are waits too. Private futex waits are server waits on TIMER and CHECK and needed no new kind. Readiness waits should join as further kinds when they move to EL0, not before.
    - A timer and a supervisor check are separate message kinds. Python still owns pending signals, masks and dispositions. When a check wakes nanosleep, EL0 forwards the remaining duration to Python for a decision. Normal expiry stays in the guest.
 5. **Move the core first:**
    - virtual memory policy (mmap, brk, mprotect, munmap), requesting backing pages from the runner;
@@ -95,7 +111,7 @@ Filesystem implementations opt in by registering with the Linux VFS. Mounts sele
 
 **A DiskFS volume is one sparse host file.** The image contains metadata, recovery journals and file contents, including while mounted. The storage backend only needs to address byte ranges in that image. DiskFS owns the layout and SQLite's view of it.
 
-Start DiskFS in a separate EL0 worker that owns SQLite and the volume. SQLite can make synchronous calls while the worker waits for storage completions from the runner. The Linux supervisor remains free to serve unrelated requests. The optional Linux `--disk-el0` mount registers a VFS adapter in `host/linux_worker.py`. The private worker in `diskfs/` owns SQLite, directory entries, inodes, allocation and the position of each open regular file. Python still routes Linux syscalls, resolves mount crossings and symlinks, manages descriptor numbers and shares descriptions across dup and fork. It also owns the shared mapping window. One worker handle lives as long as its description, and a shared mapping pins its own handle.
+Start DiskFS in a separate EL0 worker that owns SQLite and the volume. SQLite can make synchronous calls while the worker waits for storage completions from the runner. The Linux supervisor remains free to serve unrelated requests. The optional Linux `--disk-el0` mount registers a VFS adapter in `linux/service/fs/worker.py`. The private worker in `diskfs/` owns SQLite, directory entries, inodes, allocation and the position of each open regular file. Python still routes Linux syscalls, resolves mount crossings and symlinks, manages descriptor numbers and shares descriptions across dup and fork. It also owns the shared mapping window. One worker handle lives as long as its description, and a shared mapping pins its own handle.
 
 The private `--disk-el0` client crosses the host for every operation. Native datagrams transfer control and a separate 128 KiB shared window transfers payloads. Storage uses virtio-blk. Ordinary `--disk` mounts continue to use Python and share the same image format and SQLite VFS.
 
@@ -115,7 +131,7 @@ Revisit placement once we can measure the cost of the extra handoff against the 
 
 ### Threads and futex
 
-The first part of "threads and futex" moves private futex waits and wakes into the EL0 server (`supervisor/futex.rs`). In the `kind` profile futex is the most frequent call, at a p50 of 171 µs through Python.
+The first part of "threads and futex" moves private futex waits and wakes into the EL0 server (`linux/supervisor/futex.rs`). In the `kind` profile futex is the most frequent call, at a p50 of 171 µs through Python.
 
 - **What moves.** FUTEX_WAIT, FUTEX_WAKE, their bitset forms, FUTEX_REQUEUE and FUTEX_CMP_REQUEUE with FUTEX_PRIVATE_FLAG, from groups the server is bound to. musl hands a condition variable to the next waiter with a private requeue onto the mutex. Non-private ops, CLOCK_REALTIME deadlines and unreadable words go to Python. Python keeps its own queue for those.
 - **Wait queues.** The server keys a waiter by thread group and user address, and keeps the caller's token and the bitset in arrival order in a fixed table in its own data region. A requeue moves a waiter to the end, as Linux appends it to the target's queue. It reads the futex word with the token READ, compares, queues the token and registers a selective wait. The server handles one message at a time, so the check and the queueing are atomic against every wake that reaches it. A full table sends the wait to Python.

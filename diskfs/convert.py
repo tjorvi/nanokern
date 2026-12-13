@@ -7,9 +7,9 @@ import sqlite3
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
-from linux_disk_image import PAGE, connect, data_offset
-from linux_diskfs import DiskFS, VOLUME_VERSION
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux" / "service"))
+from fs.disk_image import PAGE, connect, data_offset
+from fs.diskfs import DiskFS, VOLUME_VERSION
 
 
 def convert(source, target):

@@ -7,8 +7,8 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path("host").resolve()))
-import linux_diskfs as disk
+sys.path.insert(0, str(Path("linux/service").resolve()))
+from fs import diskfs as disk
 
 
 def check_loader(path):

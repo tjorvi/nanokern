@@ -1,0 +1,355 @@
+// Per-call plumbing: backend operations, descriptor and fs tables per
+// group and thread, staging pages for Python, and notices it posts.
+
+use super::*;
+
+impl Vfs {
+    pub(super) fn mount(&mut self) -> bool {
+        let mut p = CONFIG as *const u8;
+        let word = |p:&mut *const u8| unsafe {
+            let n=(*p as *const u64).read_unaligned();
+            *p=p.add(8);
+            n
+        };
+        let size=word(&mut p);
+        let tmp_rw=word(&mut p)==0;
+        self.boot=word(&mut p) as i64;
+        self.ticks=counter();
+        for root in &mut self.roots {
+            let n=word(&mut p) as usize;
+            unsafe { *root=core::slice::from_raw_parts(p,n); p=p.add(n); }
+        }
+        self.files[1].backend=Backend::Host;
+        self.files[2].backend=Backend::Proc;
+        if !self.roots[0].is_empty() {
+            let Some(disk)=(unsafe { block::Disk::open() }) else { return false };
+            let rw=disk.writable;
+            self.disk_size=disk.capacity;
+            self.volumes[0].writable=rw;
+            unsafe { DEVICE=Some(disk); }
+            if unsafe { mount_db(rw as i32) }==0 { return false }
+            if rw && transaction(|| { check(unsafe { collect_orphans(0) })?; Ok(0) }).and(commit()).is_err() { return false }
+        }
+        if !self.roots[1].is_empty() {
+            self.tmp[0]=tmpfs::Instance::new(1,size,tmp_rw);
+            if unsafe { mount_tmp() }==0 { return false }
+        }
+        self.changing(0);
+        for kind in 0..2 {
+            let root=self.roots[kind];
+            if root.is_empty() { continue }
+            let ro=if self.writable(kind_backend(kind as u32)) {0} else {BACKEND_RO|MOUNT_RO};
+            if self.add_mount(0,root,kind as u32,1,ro).is_err() { return false }
+        }
+        self.changing(0);
+        true
+    }
+
+    pub(super) fn now(&self)->i64 {
+        let frequency:u64;
+        unsafe { asm!("mrs {}, cntfrq_el0",out(reg) frequency,options(nomem,nostack)); }
+        let t=counter()-self.ticks;
+        self.boot + ((t/frequency)*1_000_000_000 + (t%frequency)*1_000_000_000/frequency) as i64
+    }
+
+    pub(super) fn call(&mut self, fs:Backend, op:i64, key:i64, a:i64,b:i64,c:i64)->Reply {
+        let now=self.now();
+        let volume=match fs {
+            Backend::Remote(id)=>return self.remote(id,op,key,a,b),
+            Backend::Disk => {
+                unsafe { select_db(0); RAM_LIMIT=0; }
+                &mut self.volumes[0]
+            }
+            Backend::Tmp(id) => {
+                let instance=self.tmp[id as usize];
+                instance.select(&mut self.volumes[1]);
+                if op==USED { return instance.used() }
+                &mut self.volumes[1]
+            }
+            _ => return Err(EOPNOTSUPP),
+        };
+        let n=volume.request([op,key,a,b,c,now],&mut self.buf.0)?;
+        if n<0 { Err(n) } else { Ok(n) }
+    }
+
+    // Durability on a volume: SYNC_CLEAN also folds the WAL into the
+    // database, SYNC_COMMIT commits the running transaction, and
+    // SYNC_DATA does only what fdatasync on the inode needs.
+    pub(super) fn sync(&mut self,fs:Backend,mode:i64,ino:i64)->Reply {
+        if fs!=Backend::Disk || self.roots[0].is_empty() { return Ok(0) }
+        self.call(fs,SYNC,0,mode,ino,0)
+    }
+
+    // A write through an O_SYNC or O_DSYNC description is durable on return.
+    pub(super) fn write_through(&mut self,f:Description)->Result<(),i64> {
+        if f.flags&O_DSYNC==0 { return Ok(()) }
+        let mode=if f.flags&O_SYNC==O_SYNC {SYNC_COMMIT} else {SYNC_DATA};
+        self.sync(f.backend,mode,f.ino).map(|_|())
+    }
+
+    pub(super) fn size(&mut self,fs:Backend,ino:i64)->Reply {
+        self.call(fs,INFO,ino,0,0,0)?;
+        Ok(word(&self.buf.0,5))
+    }
+
+    // The filesystem table of thread tid in descriptor table t.
+    pub(super) fn fs_of(&self,t:usize,tid:usize)->usize {
+        if self.threads_fs==0 { return t }
+        self.tables.iter().position(|x| x.group==THREAD_FS|tid).unwrap_or(t)
+    }
+
+    // Table t's cwd, root and namespace, or the calling thread's own.
+    pub(super) fn fx(&self,t:usize)->usize { if t==self.caller.0 {self.caller.1} else {t} }
+
+    pub(super) fn thread_fs(&mut self,group:usize,tid:usize,create:bool) {
+        let key=THREAD_FS|tid;
+        if let Some(c)=self.tables.iter().position(|x| x.group==key) {
+            self.release_ns(self.tns[c] as usize);
+            self.tables[c]=UNUSED;
+            self.tns[c]=0;
+            self.owner[c]=0;
+            *grec(c)=[0,0];
+            self.threads_fs-=1;
+        }
+        if !create { return }
+        let t=self.table(group);
+        let c=self.table(key);
+        self.owner[c]=group as u32;
+        self.threads_fs+=1;
+        self.tables[c].slots[..3].fill(0);
+        store(cwd(c),stored(cwd(t)));
+        store(root_path(c),stored(root_path(t)));
+        self.set_ns(c,self.tns[t] as usize);
+    }
+
+    pub(super) fn table(&mut self,group:usize)->usize {
+        if let Some(t)=self.tables.iter().position(|t| t.group==group) { return t }
+        let t=self.tables.iter().position(|t| t.group==0).expect("VFS group limit");
+        // The initial process is the only one until it forks.
+        if self.init_group==0 { self.init_group=group; }
+        self.tables[t]=UNUSED;
+        self.tables[t].slots[..3].fill(1);
+        self.tables[t].group=group;
+        self.tables[t].mask=0o22;
+        store(cwd(t),b"/");
+        store(root_path(t),b"/");
+        self.tns[t]=0;
+        self.nsrefs[0]+=1;
+        *grec(t)=[group as u64,0];
+        t
+    }
+
+    pub(super) fn describe(&mut self,d:Description)->Result<usize,i64> {
+        let idx=(3..self.files.len()).find(|&i|self.files[i].refs==0).ok_or(ENFILE)?;
+        self.serial=self.serial.wrapping_add(1);
+        self.files[idx]=Description{serial:self.serial,..d};
+        store(fd_path(idx),match d.backend { Backend::Notify=>b"anon_inode:inotify" as &[u8], _=>b"" });
+        Ok(idx)
+    }
+
+    pub(super) fn keep_dir(&mut self,path:&[u8])->u16 {
+        let Some(i)=self.dirs.iter().position(|&u|!u) else { return 0 };
+        self.dirs[i]=true;
+        let d=(i+1) as u16;
+        store(dir_path(d),path);
+        d
+    }
+
+    pub(super) fn close(&mut self,t:usize,fd:usize)->Reply {
+        let i=self.tables[t].index(fd)?;
+        self.tables[t].slots[fd]=0;
+        if i<=2 { return Ok(0) }
+        let f=self.files[i];
+        if !f.backend.proxy() && self.nlocks>0 {
+            let group=self.tables[t].group;
+            self.unlock_owner(POSIX,group,Some((f.backend,f.ino)));
+        }
+        self.files[i].refs-=1;
+        if f.refs==1 {
+            self.check_detached(f.backend);
+            if f.dir!=0 && f.view.is_some() {self.reap=true}
+        }
+        if f.refs>1 { return Ok(0) }
+        if f.backend==Backend::Notify { self.free_notifier(f.ino as usize); return Ok(0) }
+        if !f.backend.proxy() && f.flags&O_PATH==0 {
+            self.fd_event(i,if f.flags&3!=0 {IN_CLOSE_WRITE} else {IN_CLOSE_NOWRITE});
+        }
+        if f.dir!=0 { self.dirs[f.dir as usize-1]=false; }
+        if !f.backend.proxy() && self.nlocks>0 {
+            self.unlock_owner(OFD,i<<32|f.serial as usize,None);
+            self.unlock_owner(FLOCK,i<<32|f.serial as usize,None);
+        }
+        if f.handle>=0 {
+            self.call(f.backend,CLOSE,f.handle,0,0,0)?;
+            if self.nwatch>0 && self.unlinked(f.backend,f.ino,false) {
+                self.notify(f.backend,f.ino,IN_DELETE_SELF,0,&[],0,0,false,true);
+            }
+        }
+        Ok(0)
+    }
+
+    // Staging pages are per thread: a thread has one call at a time.
+    pub(super) fn slot(&mut self,tid:usize,group:usize)->Option<usize> {
+        let tid=tid as u32;
+        let start=(tid as usize).wrapping_mul(2654435761)%SLOTS;
+        let mut free=None;
+        for k in 0..SLOTS {
+            let i=(start+k)%SLOTS;
+            match self.slot_tids[i] {
+                0=>{ free.get_or_insert(i); break }
+                u32::MAX=>{ free.get_or_insert(i); }
+                x if x==tid=>return Some(i),
+                _=>(),
+            }
+        }
+        let i=free?;
+        self.slot_tids[i]=tid;
+        self.slot_groups[i]=group as u32;
+        Some(i)
+    }
+
+    pub(super) fn drop_slot(&mut self,tid:usize) {
+        if let Some(i)=self.slot_tids.iter().position(|&x| x==tid as u32) { self.release_scratch(i); self.slot_tids[i]=u32::MAX; }
+    }
+
+    pub(super) fn stage(&mut self,r:&Request)->Result<usize,i64> {
+        let s=self.slot(r.tid,r.group).ok_or(EAGAIN)?;
+        self.seq=self.seq.wrapping_add(1);
+        *head(s)=[0;32];
+        head(s)[1]=-1;
+        head(s)[15]=self.seq as i64;
+        Ok(s)
+    }
+
+    // A path argument for Python: its canonical base, NUL, and the rest to
+    // walk from there. Python ignores the argument's dirfd.
+    pub(super) fn stage_path(&mut self,s:usize,which:usize,arg:usize,dirfd:Option<usize>,out:&[u8],res:&Resolved) {
+        let a=area(slot_base(s)+(1+which)*PATH,PATH);
+        let cut=res.trusted.clamp(1,res.len.max(1));
+        let base=&out[..cut];
+        let mut rest=&out[cut.min(res.len)..res.len];
+        while rest.first()==Some(&b'/') { rest=&rest[1..] }
+        a[..base.len()].copy_from_slice(base);
+        a[base.len()]=0;
+        let mut k=base.len()+1;
+        a[k..k+rest.len()].copy_from_slice(rest);
+        k+=rest.len();
+        if res.slash && k+3<PATH {
+            if rest.is_empty() { a[k]=b'.'; k+=1; }
+            a[k]=b'/';
+            k+=1;
+        }
+        a[k]=0;
+        let h=head(s);
+        h[0]|=if which==0 {STAGE_PATH0} else {STAGE_PATH1};
+        let shift=which*8;
+        h[1]&=!(0xff<<shift | 0xff<<(16+shift));
+        h[1]|=(arg as i64)<<shift | (dirfd.unwrap_or(0xff) as i64)<<(16+shift);
+    }
+
+    pub(super) fn notice(&mut self,[group,op,arg,kind]:[usize;4]) {
+        if op==3 && !self.tables.iter().any(|x|x.group==group) {return}
+        if op==NOTE_RELEASE { self.release_entry(arg,kind as u32); return }
+        let t=self.table(group);
+        match op {
+            1 => {
+                // A namespace Python already gave the child stays.
+                let named=self.tables.iter().any(|x| x.group==arg);
+                let child=self.table(arg);
+                self.tables[child]=self.tables[t];
+                self.tables[child].group=arg;
+                self.exe[child]=self.exe[t];
+                self.next_exe[child]=(Backend::Disk,0,false);
+                let here=stored(cwd(t));
+                store(cwd(child),here);
+                let root=stored(root_path(t));
+                store(root_path(child),root);
+                if !named { self.set_ns(child,self.tns[t] as usize); }
+                for &slot in &self.tables[t].slots {
+                    let i=(slot & !CLOEXEC) as usize;
+                    if i>2 { self.files[i].refs+=1; }
+                }
+            }
+            2|3 => {
+                // An exec's program is the one it staged, if any.
+                self.exe[t]=if op==2 {self.next_exe[t]} else {(Backend::Disk,0,false)};
+                self.next_exe[t]=(Backend::Disk,0,false);
+                for fd in 0..FDS {
+                    let slot=self.tables[t].slots[fd];
+                    if slot!=0 && (op==3 || slot&CLOEXEC!=0) { let _=self.close(t,fd); }
+                }
+                if op==3 {
+                    for c in 0..GROUPS {
+                        if self.owner[c]==group as u32 && self.tables[c].group&THREAD_FS!=0 {
+                            let tid=self.tables[c].group&!THREAD_FS;
+                            self.thread_fs(group,tid,false);
+                        }
+                    }
+                    self.unlock_owner(POSIX,group,None);
+                    self.tables[t]=UNUSED;
+                    self.release_ns(self.tns[t] as usize);
+                    self.tns[t]=0;
+                    *grec(t)=[0,0];
+                    for i in 0..SLOTS {
+                        if self.slot_groups[i]==group as u32 && !matches!(self.slot_tids[i],0|u32::MAX) {
+                            self.release_scratch(i);
+                            self.slot_tids[i]=u32::MAX;
+                        }
+                    }
+                }
+            }
+            // Proxy completions ride the original syscall reply. A failed
+            // open releases its reservation, a successful one records the
+            // backend and close-on-exec flag. A directory keeps the path the
+            // VFS staged for it. No callback to the host.
+            NOTE_FD => {
+                if arg<FDS {
+                    let _=self.close(t,arg);
+                    let value=(kind&0xffff) as u16;
+                    let s=kind>>16;
+                    if kind&hostfs::FD_FILE!=0 && kind&FD_DIR==0 {
+                        if let Ok(idx)=self.describe(Description{backend:Backend::Host,handle:hostfs::FILE,refs:1,..EMPTY}) {
+                            self.tables[t].slots[arg]=idx as u16 | (value&CLOEXEC);
+                            return
+                        }
+                    }
+                    if kind&FD_DIR!=0 && s!=0 && s<=SLOTS && !stored(pending(s-1)).is_empty() {
+                        let path=stored(pending(s-1));
+                        let backend=if value&3==2 {Backend::Proc} else {Backend::Host};
+                        let d=self.keep_dir(path);
+                        if d!=0 {
+                            let flags=0;
+                            if let Ok(idx)=self.describe(Description{view:None,backend,ino:0,handle:if kind&hostfs::FD_FILE!=0 {hostfs::FILE} else {-1},flags,refs:1,cursor:0,dir:d,serial:0,parent:0}) {
+                                self.tables[t].slots[arg]=idx as u16 | (value&CLOEXEC);
+                                return
+                            }
+                            self.dirs[d as usize-1]=false;
+                        }
+                    }
+                    self.tables[t].slots[arg]=value&(3|CLOEXEC);
+                }
+            }
+            NOTE_CWD|NOTE_ROOT => {
+                if arg<SLOTS {
+                    let c=self.fs_of(t,self.slot_tids[arg] as usize);
+                    let path=stored(pending(arg));
+                    if path.first()==Some(&b'/') { store(if op==NOTE_CWD {cwd(c)} else {root_path(c)},path); }
+                }
+            }
+            NOTE_FS => self.thread_fs(group,arg,kind!=0),
+            NOTE_INIT => self.init_mounts(),
+            NOTE_EVENTS => self.host_events(),
+            NOTE_MOUNT => if arg<SLOTS { let c=self.fs_of(t,self.slot_tids[arg] as usize); self.mounted(c,arg) },
+            NOTE_NS => {
+                let target=self.table(arg);
+                let id=kind as u64;
+                let n=match self.ns_index(id) {
+                    Some(n)=>Some(n),
+                    None=>self.copy_ns(self.tns[t] as usize,id),
+                };
+                if let Some(n)=n { self.set_ns(target,n); }
+            }
+            _ => (),
+        }
+    }
+}

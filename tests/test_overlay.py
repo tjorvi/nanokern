@@ -10,13 +10,13 @@ import sys
 import tarfile
 import tempfile
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "host"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "linux", "service"))
 
-import linux_diskfs
-import linux_files
-import linux_fs
-import linux_image
-import linux_ns
+from fs import diskfs as linux_diskfs
+from fs import files as linux_files
+from fs import vfs as linux_fs
+from fs import image as linux_image
+from process import namespaces as linux_ns
 
 try:
     from compression import zstd as _zstd
@@ -336,7 +336,7 @@ def test_classic_docker_layout_and_tar():
 
 
 def test_tmpfs():
-    import linux_tmpfs
+    from fs import tmpfs as linux_tmpfs
 
     table = linux_fs.MountTable()
     table.apply_spec({"op": "tmpfs", "source": "size=64K", "target": "/tmp", "ro": False})
