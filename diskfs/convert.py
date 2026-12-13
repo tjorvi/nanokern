@@ -7,9 +7,8 @@ import sqlite3
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux" / "service"))
-from fs.disk_image import PAGE, connect, data_offset
-from fs.diskfs import DiskFS, VOLUME_VERSION
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from diskfs.image import PAGE, VOLUME_VERSION, connect, data_offset
 
 
 def convert(source, target):
@@ -41,9 +40,16 @@ def convert(source, target):
             finally:
                 db.close()
                 os.close(fd)
-            with closing(DiskFS(image, read_only=True)) as volume:
-                if volume._conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            fd, db = connect(image, True)
+            try:
+                meta = dict(db.execute("SELECT key, value FROM meta"))
+                if meta.get("version") != VOLUME_VERSION or meta.get("page_size") != PAGE:
+                    raise ValueError("converted image has the wrong format")
+                if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     raise ValueError("metadata integrity check failed")
+            finally:
+                db.close()
+                os.close(fd)
             os.link(image, target)
 
 

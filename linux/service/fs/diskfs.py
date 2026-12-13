@@ -21,11 +21,10 @@ import threading
 import time
 
 from mm import shared as linux_shared
-from fs import disk_image as linux_disk_image
-from fs.disk_image import data_offset
+from diskfs import image as linux_disk_image
+from diskfs.image import VOLUME_VERSION, data_offset
 
 PAGE = linux_shared.PAGE  # 16384
-VOLUME_VERSION = 1
 EXT4_SUPER_MAGIC = 0xEF53
 
 F_FULLFSYNC = getattr(fcntl, "F_FULLFSYNC", 51)

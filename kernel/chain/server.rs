@@ -2,7 +2,7 @@
 // the server replies, forwards it or loses the caller. Only the server
 // personality can exercise a reply token.
 use super::*;
-#[path = "../abi/ipc.rs"]
+#[path = "../../abi/ipc.rs"]
 mod ipc;
 use calls::{Call, Handler, Personality, Verdict, ARG0, ARG1, CONTEXT, DEADLINE, DELIVERED, EVENT, HANDOFF, TICKET};
 

@@ -14,6 +14,7 @@ import os
 import stat
 import struct
 
+from abi import EXEC, LOAD
 from fs import files as linux_files
 from fs import proc as linux_proc
 
@@ -30,7 +31,6 @@ MMAP_BASE = 1 << 36
 # grow to 16 GiB.
 PROGRAM_BASE = 0x4_0000_0000
 INTERPRETER_BASE = 0x8_0000_0000
-EXEC, LOAD = 6, 7
 PF_X, PF_W, PF_R = 1, 2, 4
 START_LIMIT = 64 * 1024  # Arguments, environment, and their pointers.
 FILE_LIMIT = 256 << 20

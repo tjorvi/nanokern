@@ -2,7 +2,6 @@
 reply layout the runner forwards, completion operations and pseudo calls."""
 import struct
 
-from process import loader as linux_exec
 
 
 # Linux errno values. Python's errno module has the host's, which differ
@@ -31,9 +30,10 @@ FAULT_STATUS = 256  # Kernel exit statuses from here up are deaths by signal.
 UNMAP, MAP, PROTECT = 1, 2, 3
 # Starts the clone's thread: stack as the address, thread pointer as the page
 # count, and SET_TLS in the flags. FORK starts a child the same way on a copy
-# of the address space. EXEC and LOAD come from linux_exec.
+# of the address space. EXEC replaces the address space and LOAD fills it;
+# process/loader.py builds them.
 SPAWN, SET_TLS, FORK, VFORK_WAIT = 4, 1, 5, 2
-LOAD, EXEC = linux_exec.LOAD, linux_exec.EXEC
+EXEC, LOAD = 6, 7
 # Ends the thread group as killed by the signal in the address word.
 KILL = 8
 # The EL0 identity handler receives the PID visible in the group's namespace.

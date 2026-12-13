@@ -10,7 +10,8 @@ use core::ptr::write_volatile;
 //   sched/        selective waits, messages, pipes
 //   chain/        the per-process call chain and its generic endpoints
 //   personality/  how each kind of process's traps become calls
-//   abi/          the contract with EL0 servers, shared with guest/server.rs
+// The contract with EL0 servers lives in the top-level abi/, shared with
+// guest/server.rs.
 #[path = "machine/gic.rs"] mod gic;
 #[path = "machine/device.rs"] mod device;
 #[path = "machine/memory.rs"] mod memory;

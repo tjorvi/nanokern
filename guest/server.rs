@@ -1,9 +1,9 @@
 // The server keeps its own stack across receives. A token names a blocked
 // caller, never a pointer into the kernel or a reusable thread ID.
 use core::arch::asm;
-#[path = "../kernel/abi/ipc.rs"]
+#[path = "../abi/ipc.rs"]
 mod ipc;
-#[path = "../kernel/abi/events.rs"]
+#[path = "../abi/events.rs"]
 pub mod events;
 
 pub enum Message {

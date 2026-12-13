@@ -10,6 +10,7 @@ import threading
 HEADER = struct.Struct("<8sQQQ")
 MAGIC = b"NANODSK1"
 PAGE = 16384
+VOLUME_VERSION = 1  # The metadata schema inside an image.
 STRIPE = 256 * 1024
 DATA_PAGES = 13 * STRIPE // PAGE
 _register_lock = threading.Lock()
@@ -28,7 +29,7 @@ def _register():
     with _register_lock:
         if _registered:
             return
-        build = Path(os.environ.get("BUILD_DIR", Path(__file__).resolve().parents[3] / "build"))
+        build = Path(os.environ.get("BUILD_DIR", Path(__file__).resolve().parents[1] / "build"))
         conn = sqlite3.connect(":memory:")
         try:
             conn.enable_load_extension(True)

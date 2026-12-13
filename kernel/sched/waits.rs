@@ -1,7 +1,7 @@
 // One selective wait per blocked thread. Notifications are independent of
 // the bounded datagram inbox, so an unrelated message cannot steal a wake.
 use super::*;
-#[path = "../abi/events.rs"]
+#[path = "../../abi/events.rs"]
 pub mod events;
 use events::{CHECK, MESSAGE, TIMER};
 
