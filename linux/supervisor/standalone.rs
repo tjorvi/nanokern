@@ -30,6 +30,7 @@ const KILL: usize = 8;
 const CONTEXT: usize = 10;
 
 const EBADF: usize = (-9isize) as usize;
+const ENOENT: usize = (-2isize) as usize;
 const ENOMEM: usize = (-12isize) as usize;
 const EFAULT: usize = (-14isize) as usize;
 const ENODEV: usize = (-19isize) as usize;
@@ -95,6 +96,9 @@ pub fn handle(req: Request) -> Message {
         64 => write(&req, a, b, c),
         66 => writev(&req, a, b, c),
         29 => ENOTTY, // ioctl: the console is not a terminal.
+        // Path lookups the guest VFS passed on: no volume holds the path.
+        // (faccessat, readlinkat, openat, newfstatat, statx, faccessat2)
+        48 | 78 | 56 | 79 | 291 | 439 => ENOENT,
         93 | 94 => 0, // exit and exit_group: the kernel ends the thread or group.
         96 | 178 => req.tid, // set_tid_address, gettid
         113 => clock_gettime(&req, b),

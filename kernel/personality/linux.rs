@@ -14,11 +14,12 @@ pub static LINUX: Personality = Personality {
     supervised: LIFECYCLE,
 };
 
-// Linux with no host service: the EL0 server ends the chain and answers
-// every call, including the check that starts an app and its faults.
+// Linux with no host service: the guest VFS, when the runner started one,
+// takes its descriptors and mounts. The EL0 server ends the chain and
+// answers every other call, including the check that starts an app and its faults.
 pub static LINUX_EL0: Personality = Personality {
     decode,
-    handlers: &[&profile::Profile, &Yield, &server::Forward(0, All)],
+    handlers: &[&profile::Profile, &Yield, &server::Forward(1, Listed(routes::FILES)), &server::Forward(0, All)],
     supervised: LIFECYCLE,
 };
 

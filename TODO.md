@@ -51,14 +51,14 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 
 ## Linux without the service
 
-`--no-linux-service` runs static hello, checksum and snprintf programs with no Python. Next, roughly in order:
+`--no-linux-service` runs static hello, checksum and snprintf programs with no Python, and static programs can use files on `--guest-disk` and `--guest-tmpfs` volumes. Next, roughly in order:
 
 - **Share one loader.** The EL0 loader in `linux/supervisor/standalone.rs` and Python's `linux/service/process/loader.py` now duplicate ELF loading and stack layout. Python's should go once EL0 can read files from Python mounts.
 - **vDSO, PIE and clone.** Map the vDSO and support ET_DYN, then threads with CLONE_VM, which need SPAWN and the reserved child ID.
 - **Memory.** Window pages are never reused or returned, munmap leaks them, and brk never shrinks. Move `HostMemory`'s allocator behind a call the server can make, so the runner still allocates and reclaims memory.
 - **Forwards from shared modules.** The futex and sleep modules forward unusual cases (shared futexes, unreadable words, CLOCK_REALTIME deadlines) to the next handler, which kills the caller in this mode.
 - **The server's code page is nearly full.** It has about 1.7 KiB left of its 16 KiB page at 0x20000000, and the completion page at 0x20004000 blocks growth. Move the completion page or give the code a second region.
-- **Files.** Start the guest VFS in this mode, with descriptors 0–2 on the console.
+- **More of the filesystem.** The VFS runs in this mode but serves only its own volumes. Still missing: a root filesystem (a guest disk at `/`), loading the program itself from a volume rather than the runner's window, file-backed mmap, `/proc` and `/dev`, and console input on descriptor 0. The VFS's process notices (fork, exec, exit) come from Python, so they stay unsent here until the server takes over the lifecycle.
 
 ## Service internals
 

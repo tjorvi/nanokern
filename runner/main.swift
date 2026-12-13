@@ -191,8 +191,10 @@ for (argument, extra) in specs {
     }
     appendImage(name, app, kind: driver ? 0x100 : (app.linux ? (noLinuxService ? 4 : 1) : 0))
 }
-if noLinuxService && (!mounts.isEmpty || guestDisk != nil || guestTmp != nil || blockSpec != nil) {
-    fail("--no-linux-service has no filesystems or devices yet")
+// Without the service only the guest VFS's own volumes exist: host
+// directories, images and the older Python mounts all need Python.
+if noLinuxService && (!mounts.isEmpty || (blockSpec != nil && guestDisk == nil)) {
+    fail("--no-linux-service supports only --guest-disk and --guest-tmpfs")
 }
 
 let privateDriver = blockSpec?.driver == "" && guestDisk == nil
