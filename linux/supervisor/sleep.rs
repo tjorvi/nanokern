@@ -21,8 +21,19 @@ pub fn handle(req: Request) -> Message {
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nostack)); }
     let alone = crate::standalone::alone();
     if req.event == CHECK && alone {
-        // No signals without the service: keep waiting.
-        return token.wait_and_receive(TIMER | CHECK, req.deadline)
+        // A signal for the thread: a relative sleep reports the time left,
+        // and a handler ends it with -EINTR.
+        let remainder = if req.number == CLOCK_NANOSLEEP {
+            if req.args[1] & TIMER_ABSTIME != 0 { 0 } else { req.args[3] }
+        } else { req.args[1] };
+        if remainder != 0 && req.deadline != usize::MAX {
+            let left = req.deadline.saturating_sub(now());
+            let ns = ((left as u128 * SECOND as u128).div_ceil(hz as u128)).min(i64::MAX as u128) as usize;
+            let out = [ns / SECOND, ns % SECOND];
+            let bytes = unsafe { core::slice::from_raw_parts(out.as_ptr().cast::<u8>(), 16) };
+            token.write(remainder, bytes);
+        }
+        return crate::signal::interrupted(req, false)
     }
     if req.event == CHECK {
         // Python decides whether a pending signal actually interrupts the

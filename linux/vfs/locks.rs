@@ -189,6 +189,9 @@ impl Vfs {
             self.readers.copy_within(i+1..self.nreaders,i);
             self.nreaders-=1;
         }
+        // Without the service only a signal ends a lock wait: the server
+        // restarts the call or ends it with -EINTR.
+        if self.alone { return r.token.forward_with(ipc::INTERRUPTED_SYS) }
         match self.stage(&r) {
             Ok(s)=>{ head(s)[0]|=STAGE_RESTART; self.proxy(t,&r,Backend::Host,Some(s)) }
             Err(e)=>r.token.reply_and_receive(e as usize,&[]),

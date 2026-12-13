@@ -96,13 +96,15 @@ int main(int argc, char **argv) {
     CHECK(sum == 10 + 11 + 12 + 14);
     CHECK(wait(&status) == -1 && errno == ECHILD);
 
-    // A grandchild outlives its parent: nobody collects it.
+    // A grandchild outlives its parent: it goes to PID 1, this test, which
+    // collects it as init would.
     pid = fork();
     if (pid == 0) {
-        if (fork() == 0) _exit(0);
+        if (fork() == 0) _exit(5);
         _exit(3);
     }
     CHECK(waitpid(pid, &status, 0) == pid && WEXITSTATUS(status) == 3);
+    CHECK(wait(&status) > pid && WEXITSTATUS(status) == 5);
     CHECK(wait(&status) == -1 && errno == ECHILD);
 
     // vfork and exec: the parent goes on once the child has its program.

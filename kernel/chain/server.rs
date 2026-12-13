@@ -279,6 +279,47 @@ fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> bool {
     true
 }
 
+// A blocked caller's saved state as the server sees it: the frame, eight
+// bytes of padding, then the FP state, as in the caller's bookkeeping page.
+// The caller is not running, so its FP state is in the page. A write keeps
+// the thread pointer and all of PSTATE but the condition flags, so EL0
+// cannot raise its level or unmask interrupts.
+fn context(client: usize, buffer: usize, write: bool) -> bool {
+    const FRAME: usize = size_of::<Frame>();
+    const FP: usize = 288;
+    const _: () = assert!(FP + size_of::<FpState>() == ipc::CONTEXT_BYTES);
+    let p = unsafe { &mut *process(client) };
+    let mut bytes = [0u8; ipc::CONTEXT_BYTES];
+    if !write {
+        unsafe {
+            core::ptr::copy_nonoverlapping((&raw const p.frame).cast::<u8>(), bytes.as_mut_ptr(), FRAME);
+            core::ptr::copy_nonoverlapping((&raw const p.fp).cast::<u8>(), bytes[FP..].as_mut_ptr(), size_of::<FpState>());
+        }
+        return copy_to_user(buffer, &bytes);
+    }
+    if !copy_from_user(&mut bytes, buffer) { return false }
+    let mut frame: Frame = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
+    frame.thread_pointer = p.frame.thread_pointer;
+    frame.status = frame.status & 0xf000_0000 | p.frame.status & !0xf000_0000;
+    p.frame = frame;
+    p.fp = unsafe { core::ptr::read_unaligned(bytes[FP..].as_ptr().cast()) };
+    true
+}
+
+impl Scheduler {
+    // Flags a thread supervised by the EL0 server alone, so it checks in
+    // before it next enters EL0, and ends any wait it registered for that.
+    fn nudge(&mut self, id: usize) -> bool {
+        let Some(base) = self.processes().find(|&base| {
+            let p = unsafe { &*process(base) };
+            p.id == id && p.root != 0 && !p.zombie && calls::lifecycle(p).is_some_and(|l| l.server_exits)
+        }) else { return false };
+        unsafe { (*process(base)).check = true; }
+        self.notify(base, waits::events::CHECK);
+        true
+    }
+}
+
 fn completion(address: usize) -> *const usize {
     if address == 0 { return core::ptr::null() }
     if address % PAGE != 0 { stop_guest(1) }
@@ -305,10 +346,19 @@ impl Handler for Mailbox {
             return Verdict::Done;
         }
         let index = unsafe { (*process(call.caller)).personality as usize } - 2;
+        if call.number == ipc::NUDGE {
+            frame.regs[0] = (index == 0 && scheduler.nudge(token)) as usize;
+            return Verdict::Done;
+        }
         let client = scheduler.servers[index].client(token, scheduler.processes());
         match call.number {
             ipc::READ | ipc::WRITE => {
                 let ok = client.is_some_and(|b| transfer(b, call.caller, frame, call.number == ipc::WRITE));
+                frame.regs[0] = if ok { 0 } else { usize::MAX };
+                return Verdict::Done;
+            }
+            ipc::CONTEXT => {
+                let ok = client.is_some_and(|b| context(b, frame.regs[1], frame.regs[2] != 0));
                 frame.regs[0] = if ok { 0 } else { usize::MAX };
                 return Verdict::Done;
             }

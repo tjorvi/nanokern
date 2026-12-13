@@ -98,7 +98,10 @@ impl Vfs {
             Ok(Step::Proxy(backend,slot))=>self.proxy(t,&r,backend,slot),
             Ok(Step::Wait)=>r.token.wait_and_receive(CHECK,0),
             Ok(Step::Until(deadline))=>r.token.wait_and_receive(ipc::mask(deadline),deadline),
-            Err(e)=>r.token.reply_and_receive(e as usize,&[]),
+            Err(e)=>{
+                let signal=if self.alone {ipc::sigpipe(r.number,&r.args,r.tid,e)} else {&[]};
+                r.token.reply_and_receive(e as usize,signal)
+            }
         }
     }
 

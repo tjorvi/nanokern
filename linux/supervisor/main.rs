@@ -5,10 +5,12 @@
 pub mod abi;
 #[path = "../routes.rs"]
 pub mod routes;
+mod delegate;
 mod futex;
 mod load;
 mod process;
 mod random;
+mod signal;
 mod sleep;
 mod standalone;
 
@@ -48,8 +50,9 @@ fn serve() -> ! {
                 process::processes().revoke();
                 abi::receive()
             }
+            // Without the service only the guest VFS posts notices: signals.
             abi::Message::Notice(words) => {
-                futexes.notice(words);
+                if standalone::alone() { signal::notice(words) } else { futexes.notice(words) }
                 abi::receive()
             }
             abi::Message::Exited([pid, status]) => {

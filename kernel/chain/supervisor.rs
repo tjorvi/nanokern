@@ -54,6 +54,10 @@ const NOTIFY_SECOND: usize = 12;
 const FILTER: usize = 13;
 // The filter passed this call on. No result or other operations apply yet.
 const CONTINUE: usize = 14;
+// Has the caller check in with its supervisor before it returns to EL0, as
+// a nudge does. Coming after a NOTIFY, the check reaches the EL0 server
+// after the notice.
+const CHECK: usize = 15;
 const FILTER_PENDING: usize = 1;
 const FILTER_PASSED: usize = 2;
 // Request ID of a reply that only asks to check the thread in its result.
@@ -185,6 +189,7 @@ impl Scheduler {
                     if word as u32 as usize == NOTIFY { self.post_notice(words); }
                     else { self.lifecycle_notice(words); }
                 }
+                CHECK => unsafe { (*process(caller)).check = true },
                 KILL => return Some(Err(FAULT + (va & 127))),
                 _ => return None,
             }

@@ -10,7 +10,9 @@
 // console.
 use crate::abi::{self, Message, Request};
 use crate::random;
+use crate::delegate;
 use crate::process::{self, processes};
+use crate::signal;
 use crate::load::{self, map, File, Loaded, PAGE, PROTECT, RESERVED, STACK_PAGES, STACK_TOP, UNMAP};
 use core::arch::{asm, global_asm};
 
@@ -23,14 +25,14 @@ const RESERVATION: usize = 64 << 20;
 const BRK_BASE: usize = 0x10_0000_0000;
 
 // Pseudo calls (kernel/chain/calls.rs).
-const CHECK: usize = 0x1000;
+pub const CHECK: usize = 0x1000;
 const FAULTED: usize = 0x1001;
 // Completion operations (kernel/chain/supervisor.rs), besides the loader's.
 const SPAWN: usize = 4;
 const SET_TLS: usize = 1;
 const FORK: usize = 5;
 const VFORK_WAIT: usize = 2; // The parent's next check waits for the child.
-const KILL: usize = 8;
+pub const KILL: usize = 8;
 const CONTEXT: usize = 10;
 const NOTIFY_SECOND: usize = 12;
 
@@ -65,7 +67,7 @@ const EFAULT: usize = (-14isize) as usize;
 const ENODEV: usize = (-19isize) as usize;
 const EINVAL: usize = (-22isize) as usize;
 const ENOTTY: usize = (-25isize) as usize;
-const ENOSYS: usize = (-38isize) as usize;
+pub const ENOSYS: usize = (-38isize) as usize;
 const EPERM: usize = (-1isize) as usize;
 const ESRCH: usize = (-3isize) as usize;
 const ESPIPE: usize = (-29isize) as usize;
@@ -117,10 +119,12 @@ fn group(id: usize) -> Option<&'static mut Group> {
 // A process's address space is gone: forget its memory layout and its
 // threads' clear addresses, and let its parent collect the status.
 pub fn exited(pid: usize, status: usize) {
+    delegate::exited(pid);
     let groups = unsafe { &mut *(&raw mut GROUPS) };
     groups.iter_mut().filter(|g| g.id == pid).for_each(|g| g.id = 0);
     clears().iter_mut().filter(|t| t.group == pid).for_each(|t| t.tid = 0);
     processes().exited(pid, status);
+    signal::exited(pid);
 }
 
 // Linux PROT_READ, PROT_WRITE and PROT_EXEC as the kernel's R, W and X bits.
@@ -133,17 +137,27 @@ pub fn handle(req: Request) -> Message {
     // check, so a check is the first sign that it runs alone.
     if req.number == CHECK && req.context == 0 { return launch(req) }
     if !unsafe { ACTIVE } { return req.token.forward_and_receive() }
+    // A call the guest VFS ended early for a signal.
+    if signal::interrupted_call(req.handoff) {
+        let restartable = req.handoff & 1 == 0;
+        return signal::interrupted(req, restartable)
+    }
     let token = req.token;
     let [a, b, c, d, e, f] = req.args;
     let result = match req.number {
         CHECK => match processes().check(&req) {
             Some(message) => return message,
-            None => a, // Nothing to deliver: keep the thread's x0.
+            None => return signal::check(req),
         },
-        FAULTED => {
-            abi::log(b"nano: Linux app faulted\n");
-            return token.reply_and_receive(0, &[[KILL, 11, 0, 0]])
-        }
+        FAULTED => return signal::fault(req),
+        167 if a == delegate::PR_NANO => return delegate::control(req),
+        140 | 141 | 165 => return delegate::forward(req),
+        129..=139 | 240 => return signal::handle(req),
+        95 => return processes().waitid(req),
+        154 => processes().setpgid(req.group, a, b),
+        155 => processes().getpgid(req.group, a),
+        156 => processes().getsid(req.group, a),
+        157 => processes().setsid(req.group),
         64 => write(&req, a, b, c),
         66 => writev(&req, a, b, c),
         29 => ENOTTY, // ioctl: the console is not a terminal.
@@ -176,7 +190,6 @@ pub fn handle(req: Request) -> Message {
         220 => return clone(req, a, b, c, d, e),
         113 => clock_gettime(&req, a, b),
         114 => clock_getres(&req, a, b),
-        134 | 135 => 0, // rt_sigaction, rt_sigprocmask: no signals yet.
         160 => uname(&req, a),
         221 => return execve(req, a, b, c),
         281 => return execve(req, b, c, d), // execveat: the VFS resolved dirfd and flags.
@@ -451,6 +464,10 @@ fn clone(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize
     if flags & CLONE_CHILD_CLEARTID != 0 && !set_clear(tid, req.group, child_tid) {
         return token.reply_and_receive(EAGAIN, &[])
     }
+    if !signal::cloned(req.tid, tid, req.group) {
+        set_clear(tid, req.group, 0);
+        return token.reply_and_receive(EAGAIN, &[])
+    }
     let tls_flag = if flags & CLONE_SETTLS != 0 { SET_TLS } else { 0 };
     token.reply_and_receive(tid, &[[SPAWN | tls_flag << 32, stack, tls, 0]])
 }
@@ -483,7 +500,8 @@ fn fork(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize,
     *child = Group { id: pid, ..parent };
     let (table, vfork) = (processes(), flags & process::CLONE_VFORK != 0);
     if !table.add(pid, req.group) || vfork && !table.add_vfork(pid, req.tid, req.group)
-        || flags & CLONE_CHILD_CLEARTID != 0 && !set_clear(pid, pid, child_tid) {
+        || flags & CLONE_CHILD_CLEARTID != 0 && !set_clear(pid, pid, child_tid)
+        || !signal::forked(req.tid, req.group, pid) {
         exited(pid, usize::MAX);
         return token.reply_and_receive(EAGAIN, &[])
     }
@@ -502,6 +520,7 @@ fn fork(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize,
 // A leaving thread's clear address gets zero and one futex wake, which is
 // how pthread_join and musl's thread list lock learn that it is gone.
 fn exit(req: &Request) -> usize {
+    signal::thread_exited(req.tid);
     let Some(t) = clears().iter_mut().find(|t| t.tid == req.tid) else { return 0 };
     let address = t.clear;
     t.tid = 0;
@@ -611,7 +630,8 @@ fn launch(req: Request) -> Message {
             return kill(req.token)
         }
     }
-    if ops.push([CONTEXT, req.group, req.group, 0]).is_err() || !begin(req.group, program.entry, program.end, sp) {
+    if ops.push([CONTEXT, req.group, req.group, 0]).is_err() || !begin(req.group, program.entry, program.end, sp)
+        || !processes().launched(req.group) || !signal::launched(req.group) {
         return kill(req.token)
     }
     unsafe { ACTIVE = true; }
@@ -664,6 +684,7 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
         return fail(ENOEXEC)
     }
     processes().released(req.group);
+    signal::executed(req.tid, req.group);
     token.reply_and_receive(0, &ops.list[..ops.n])
 }
 

@@ -32,6 +32,22 @@ build/nano build/kernel.bin init=my-init.bin worker=my-worker.bin helper=my-help
 
 The boot script builds the example apps and kernel with mise, compiles the runner with Apple's Swift compiler, and signs it with the hypervisor entitlement. Set `BUILD_DIR` to choose a build directory. Run `./tests/processes` on Apple silicon to check nested launches, memory isolation, child fault handling, progress alongside a worker that spins forever, idle wakeup, child completion waits, blocking pipe I/O, host messages, Linux executables at their requested load addresses, Linux file syscalls inside a `NANO_ROOT` tree, Linux `fork`, `execve`, `wait4`, `/proc`, eventfd, epoll, and sockets. [Machine layout and syscall ABI](SPEC.md) · [Known gaps](TODO.md) · [Architecture and direction](ARCHITECTURE.md)
 
+## Python without the host service
+
+After `./boot`, collect Alpine's Python with a running Docker daemon and pack a fresh image. The first interpreter runs the Linux dispatcher for the second. The example prints `7` using the Python priority handlers. Rust serves both interpreters' other calls.
+
+```sh
+./examples/build-python
+./diskfs/pack build/python-service-volume --size 256M build/python-root:/ \
+    linux/service:/linux/service diskfs/image.py:/diskfs/image.py
+build/nano --no-linux-service --guest-disk build/python-service-volume:/:ro \
+    --guest-tmpfs /tmp build/kernel.bin python3=/usr/bin/python3.12 -- \
+    /linux/service/guest.py /usr/bin/python3.12 -c \
+    'import os; os.setpriority(0, 0, 7); print(os.getpriority(0, 0))'
+```
+
+To run Python directly under Rust, omit `/linux/service/guest.py /usr/bin/python3.12` and supply your own script or `-c` command. See [Linux without the host service](SPEC.md#linux-without-the-host-service) for the calls available in each mode.
+
 ## Interactive Alpine shell
 
 After `./boot`, start Docker on arm64 and run these commands from a terminal.

@@ -88,11 +88,15 @@ impl Futexes {
                 return token.reply_and_receive(ETIMEDOUT, &[])
             }
             CHECK => {
-                // Python owns signals. Continuation 1 asks it to answer the
-                // restart code for a deliverable signal and zero otherwise.
-                // Without it there are none: the check ends the wait early.
+                // A signal for the thread. Python owns signals with the
+                // service: continuation 1 asks it to answer the restart code
+                // for a deliverable signal and zero otherwise. Without it a
+                // wait with no timeout restarts under SA_RESTART.
                 self.remove(token);
-                if crate::standalone::alone() { return token.reply_and_receive(0, &[]) }
+                if crate::standalone::alone() {
+                    let timed = req.args[3] != 0;
+                    return crate::signal::interrupted(req, !timed)
+                }
                 return token.forward_with(1)
             }
             _ => {}

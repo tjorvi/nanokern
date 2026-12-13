@@ -1,13 +1,15 @@
 # Alpine's CPython with no host service (tests/processes): the standard
 # library, extension modules and their libraries come from a guest volume,
 # and this exercises files on a guest tmpfs, threads, sleeps, random bytes,
-# the wall clock, pipes, socketpairs and epoll under asyncio, and fork,
-# subprocess and asyncio's subprocesses.
+# the wall clock, pipes, socketpairs and epoll under asyncio, fork,
+# subprocess and asyncio's subprocesses, and signals: handlers, timeouts
+# and kills, SIGPIPE in a pipeline, and process groups.
 import asyncio
 import datetime
 import hashlib
 import json
 import os
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -87,4 +89,33 @@ async def spawn():
 
 
 print(asyncio.run(spawn()))
+
+# Signals: a Python handler, a timeout that kills its child, kill and
+# terminate, a pipeline whose writer dies of SIGPIPE, and a process group.
+caught = []
+signal.signal(signal.SIGUSR1, lambda number, frame: caught.append(number))
+os.kill(os.getpid(), signal.SIGUSR1)
+signal.raise_signal(signal.SIGUSR1)
+print("handled", caught == [signal.SIGUSR1] * 2)
+try:
+    subprocess.run(["/bin/busybox", "sleep", "10"], timeout=0.2)
+    print("timeout missed")
+except subprocess.TimeoutExpired:
+    print("timeout", True)
+sleeper = subprocess.Popen(["/bin/busybox", "sleep", "10"])
+sleeper.kill()
+terminated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+time.sleep(0.2)
+terminated.terminate()
+print("killed", sleeper.wait(), terminated.wait())
+writer = subprocess.Popen(["/bin/busybox", "yes"], stdout=subprocess.PIPE)
+writer.stdout.read(10)
+writer.stdout.close()
+pipeline = subprocess.run("/bin/busybox yes | /bin/busybox head -n 2", shell=True, capture_output=True, text=True)
+print("pipe", writer.wait(), pipeline.stdout.split())
+group = subprocess.Popen(["/bin/busybox", "sh", "-c", "/bin/busybox sleep 10 | /bin/busybox sleep 10"],
+                         start_new_session=True)
+time.sleep(0.2)
+os.killpg(group.pid, signal.SIGTERM)
+print("group", os.getpgid(group.pid) == group.pid, group.wait())
 print("python checks passed")

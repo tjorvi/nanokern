@@ -79,7 +79,7 @@ pub(super) struct Epoll { used:bool, n:usize, list:[Interest;INTERESTS] }
 // A call the VFS may have to try again. The deadline is in counter ticks:
 // zero to answer at once, usize::MAX for none.
 #[derive(Clone,Copy)]
-pub(super) struct Call { token:Token, t:usize, number:usize, args:[usize;6], deadline:usize }
+pub(super) struct Call { token:Token, t:usize, tid:usize, number:usize, args:[usize;6], deadline:usize }
 
 pub(super) struct State {
     channels:[Channel;CHANNELS],
@@ -249,7 +249,7 @@ impl Vfs {
             441=>timespec(r.token,r.args[3])?,
             _=>-1,
         };
-        let call=Call{token:r.token,t,number:n,args:r.args,deadline:deadline(timeout)};
+        let call=Call{token:r.token,t,tid:r.tid,number:n,args:r.args,deadline:deadline(timeout)};
         let result=match n {
             59=>self.pipe(t,r.token,a,b),
             199=>self.socketpair(t,r),
@@ -273,16 +273,21 @@ impl Vfs {
         }
     }
 
-    // A waiting call's timer or check. With no signals there is nothing
-    // to check: the wait goes on.
+    // A waiting call's timer or check. A check means the supervisor has a
+    // signal for the thread: the call goes to it as interrupted, and it
+    // restarts the call or ends it with -EINTR as the signal's action says.
+    // Reads and writes restart under SA_RESTART; waits for readiness never.
     pub(super) fn ipc_event(&mut self,r:&Request)->Option<Message> {
         let k=self.ipc.pending[..self.ipc.npending].iter().position(|w|w.token==r.token)?;
         let w=self.ipc.pending[k];
-        if r.event&TIMER==0 { return Some(r.token.wait_and_receive(mask(w.deadline),w.deadline)) }
         self.ipc.pending.copy_within(k+1..self.ipc.npending,k);
         self.ipc.npending-=1;
-        let result=self.attempt(&Call{deadline:0,..w});
-        Some(r.token.reply_and_receive(match result { Ok(v)=>v, Err(BLOCK)=>0, Err(e)=>e } as usize,&[]))
+        if r.event&TIMER==0 {
+            let kind=if matches!(w.number,22|441|72|73) {INTERRUPTED_NOHAND} else {INTERRUPTED_SYS};
+            return Some(r.token.forward_with(kind))
+        }
+        let result=match self.attempt(&Call{deadline:0,..w}) { Ok(v)=>v, Err(BLOCK)=>0, Err(e)=>e };
+        Some(r.token.reply_and_receive(result as usize,sigpipe(w.number,&w.args,w.tid,result)))
     }
 
     pub(super) fn ipc_revoke(&mut self) {
@@ -310,7 +315,8 @@ impl Vfs {
                     result=>{
                         self.ipc.pending.copy_within(k+1..self.ipc.npending,k);
                         self.ipc.npending-=1;
-                        w.token.reply(match result { Ok(v)=>v, Err(e)=>e } as usize,&[]);
+                        let result=match result { Ok(v)=>v, Err(e)=>e };
+                        w.token.reply(result as usize,sigpipe(w.number,&w.args,w.tid,result));
                     }
                 }
             }
@@ -718,6 +724,30 @@ impl Vfs {
         }
         if count==0 && c.deadline!=0 { return Err(BLOCK) }
         Ok(count as i64)
+    }
+}
+
+// The handoff words of a call handed to the supervisor because a signal
+// ended its wait (linux/supervisor/signal.rs): one restarts under
+// SA_RESTART, the other never restarts once a handler runs.
+pub(super) const INTERRUPTED_SYS:usize=0x5349<<48;
+pub(super) const INTERRUPTED_NOHAND:usize=INTERRUPTED_SYS|1;
+
+// A write that found no reader raises SIGPIPE for the writing thread,
+// unless a send asked for MSG_NOSIGNAL: the reply posts the supervisor a
+// notice naming the signal and the thread, and has the thread check in
+// with it before it runs again, by when the notice has arrived.
+const NOTIFY:usize=11;
+const CHECK_IN:usize=15;
+const SIGPIPE:usize=13;
+const MSG_NOSIGNAL:usize=0x4000;
+pub(super) fn sigpipe(number:usize,args:&[usize;6],tid:usize,result:i64)->&'static [[usize;4]] {
+    static mut OPS:[[usize;4];2]=[[0;4];2];
+    let flags=match number { 206=>args[3], 211=>args[2], 64|66=>0, _=>return &[] };
+    if result!=EPIPE || flags&MSG_NOSIGNAL!=0 { return &[] }
+    unsafe {
+        OPS=[[NOTIFY,SIGPIPE,tid,0],[CHECK_IN,0,0,0]];
+        &*(&raw const OPS)
     }
 }
 

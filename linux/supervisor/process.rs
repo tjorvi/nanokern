@@ -1,11 +1,15 @@
 // Processes when the server runs alone: fork and vfork through clone, who
-// is whose child, exit statuses until wait4 collects them, and the callers
-// waiting in wait4 or for a vforked child to exec or exit. EL1 copies the
-// address space and tells the server when a process's address space is
-// gone, with its status (Message::Exited).
+// is whose child, process groups and sessions, exit statuses until wait4
+// or waitid collects them, and the callers waiting in those or for a
+// vforked child to exec or exit. EL1 copies the address space and tells the
+// server when a process's address space is gone, with its status
+// (Message::Exited).
 use crate::abi::{Message, Request, Token};
 use crate::abi::events::CHECK;
+use crate::signal;
 
+const EPERM: usize = (-1isize) as usize;
+const ESRCH: usize = (-3isize) as usize;
 const ECHILD: usize = (-10isize) as usize;
 const EFAULT: usize = (-14isize) as usize;
 const EINVAL: usize = (-22isize) as usize;
@@ -19,19 +23,32 @@ const NOT_STARTED: usize = usize::MAX;
 const SIGSEGV: usize = 11;
 
 const WNOHANG: usize = 1;
-// WUNTRACED, WCONTINUED, __WNOTHREAD, __WALL and __WCLONE change nothing
-// without signals or stops.
-const WAIT_FLAGS: usize = WNOHANG | 2 | 8 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+const WSTOPPED: usize = 2; // WUNTRACED for wait4
+const WEXITED: usize = 4;
+const WCONTINUED: usize = 8;
+const WNOWAIT: usize = 0x0100_0000;
+// __WNOTHREAD, __WALL and __WCLONE change nothing here.
+const THREAD_FLAGS: usize = 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+const WAIT4_FLAGS: usize = WNOHANG | WSTOPPED | WCONTINUED | THREAD_FLAGS;
+const WAITID_FLAGS: usize = WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT | THREAD_FLAGS;
 const RUSAGE: usize = 144;
 
+// A process that is alive, or has exited and waits for its parent to
+// collect it. The first process has no parent; an orphan's goes to PID 1.
 #[derive(Clone, Copy)]
-struct Child { pid: usize, parent: usize, status: usize, exited: bool }
-const NO_CHILD: Child = Child { pid: 0, parent: 0, status: 0, exited: false };
+struct Process { pid: usize, parent: usize, pgid: usize, sid: usize, status: usize, exited: bool }
+const NO_PROCESS: Process = Process { pid: 0, parent: 0, pgid: 0, sid: 0, status: 0, exited: false };
 
-// A wait4 caller parked until one of its children exits.
+// Which children a wait takes. Nothing is a waitid for stops or
+// continuations alone, which never happen here.
+#[derive(Clone, Copy, PartialEq)]
+enum Wanted { Any, Pid(usize), Group(usize), Nothing }
+
+// A wait4 or waitid caller parked until a child it wants exits. out is the
+// status word or the siginfo; keep is WNOWAIT.
 #[derive(Clone, Copy)]
-struct Waiter { token: Token, group: usize, pid: isize, status: usize, rusage: usize }
-const NO_WAITER: Waiter = Waiter { token: Token::NONE, group: 0, pid: 0, status: 0, rusage: 0 };
+struct Waiter { token: Token, group: usize, wanted: Wanted, waitid: bool, keep: bool, out: usize, rusage: usize }
+const NO_WAITER: Waiter = Waiter { token: Token::NONE, group: 0, wanted: Wanted::Any, waitid: false, keep: false, out: 0, rusage: 0 };
 
 // A vfork parent thread: it waits at its first check after the clone until
 // the child execs or exits. result is the child's PID, its clone result.
@@ -39,24 +56,24 @@ const NO_WAITER: Waiter = Waiter { token: Token::NONE, group: 0, pid: 0, status:
 struct Vfork { child: usize, tid: usize, group: usize, token: Token, result: usize, done: bool }
 const NO_VFORK: Vfork = Vfork { child: 0, tid: 0, group: 0, token: Token::NONE, result: 0, done: false };
 
-const CHILDREN: usize = 1024;
+const PROCESSES: usize = 1024;
 const WAITERS: usize = 256;
 const VFORKS: usize = 64;
 
 pub struct Processes {
-    children: [Child; CHILDREN],
+    table: [Process; PROCESSES],
     waiters: [Waiter; WAITERS],
     vforks: [Vfork; VFORKS],
 }
 
 // Zero-initialized, so it lives in the server's state region.
-pub static mut PROCESSES: Processes = Processes {
-    children: [NO_CHILD; CHILDREN],
+pub static mut PROCESSES_STATE: Processes = Processes {
+    table: [NO_PROCESS; PROCESSES],
     waiters: [NO_WAITER; WAITERS],
     vforks: [NO_VFORK; VFORKS],
 };
 
-pub fn processes() -> &'static mut Processes { unsafe { &mut *(&raw mut PROCESSES) } }
+pub fn processes() -> &'static mut Processes { unsafe { &mut *(&raw mut PROCESSES_STATE) } }
 
 // Linux's wait status for a kernel exit status.
 fn wait_status(status: usize) -> u32 {
@@ -67,11 +84,34 @@ fn wait_status(status: usize) -> u32 {
     }
 }
 
+// SIGCHLD's code and status for a kernel exit status.
+fn child_status(status: usize) -> (i32, usize) {
+    match status {
+        0..=255 => (signal::CLD_EXITED, status),
+        FAULT => (signal::CLD_KILLED, SIGSEGV),
+        s => (signal::CLD_KILLED, (s - FAULT) & 0x7f),
+    }
+}
+
 impl Processes {
-    // Records a child about to be forked. False if the table is full.
+    fn find(&self, pid: usize) -> Option<usize> {
+        self.table.iter().position(|p| p.pid == pid && pid != 0)
+    }
+
+    // The process the kernel launched: its own group and session.
+    pub fn launched(&mut self, pid: usize) -> bool {
+        if self.find(pid).is_some() { return true }
+        let Some(p) = self.table.iter_mut().find(|p| p.pid == 0) else { return false };
+        *p = Process { pid, parent: 0, pgid: pid, sid: pid, status: 0, exited: false };
+        true
+    }
+
+    // Records a child about to be forked, in its parent's group and
+    // session. False if the table is full.
     pub fn add(&mut self, pid: usize, parent: usize) -> bool {
-        let Some(c) = self.children.iter_mut().find(|c| c.pid == 0) else { return false };
-        *c = Child { pid, parent, status: 0, exited: false };
+        let (pgid, sid) = self.find(parent).map_or((parent, parent), |i| (self.table[i].pgid, self.table[i].sid));
+        let Some(p) = self.table.iter_mut().find(|p| p.pid == 0) else { return false };
+        *p = Process { pid, parent, pgid, sid, status: 0, exited: false };
         true
     }
 
@@ -84,11 +124,22 @@ impl Processes {
     }
 
     pub fn parent(&self, pid: usize) -> usize {
-        self.children.iter().find(|c| c.pid == pid).map_or(0, |c| c.parent)
+        self.find(pid).map_or(0, |i| self.table[i].parent)
+    }
+
+    pub fn pgid(&self, pid: usize) -> Option<usize> { self.find(pid).map(|i| self.table[i].pgid) }
+
+    // Whether the process is alive or waits to be collected.
+    pub fn known(&self, pid: usize) -> bool { self.find(pid).is_some() }
+
+    // The processes of a process group, or with zero all of them.
+    pub fn members(&self, pgid: usize) -> impl Iterator<Item = usize> + '_ {
+        self.table.iter().filter(move |p| p.pid != 0 && (pgid == 0 || p.pgid == pgid)).map(|p| p.pid)
     }
 
     // A check from a vfork parent waits for its child. None if the thread
-    // is not one.
+    // is not one. A signal does not end the wait, so it registers for no
+    // event: the check after it acts on the signal.
     pub fn check(&mut self, req: &Request) -> Option<Message> {
         let i = self.vforks.iter().position(|v| v.child != 0 && v.tid == req.tid)?;
         let v = &mut self.vforks[i];
@@ -98,7 +149,7 @@ impl Processes {
             return Some(req.token.reply_and_receive(result, &[]))
         }
         v.token = req.token;
-        Some(req.token.wait_and_receive(CHECK, 0))
+        Some(req.token.wait_and_receive(0, 0))
     }
 
     // The process has a new program, or is gone: its vfork parent goes on.
@@ -113,32 +164,74 @@ impl Processes {
         }
     }
 
-    // A process is gone. Its parent can collect the status, its children
-    // become orphans that nobody collects, and its callers were revoked.
+    // A process is gone. Its live children go to PID 1, and its parent
+    // gets SIGCHLD and can collect the status, unless it ignores SIGCHLD.
+    // Its callers were revoked.
     pub fn exited(&mut self, pid: usize, status: usize) {
         self.released(pid);
-        for c in self.children.iter_mut().filter(|c| c.pid != 0 && c.parent == pid) {
-            if c.exited { *c = NO_CHILD } else { c.parent = 0 }
+        let init = pid != 1 && self.find(1).is_some_and(|i| !self.table[i].exited);
+        // Children that had already exited go to PID 1 too, which hears of
+        // each as of a child's exit.
+        for i in 0..PROCESSES {
+            let c = self.table[i];
+            if c.pid == 0 || c.parent != pid { continue }
+            if !init {
+                self.table[i] = if c.exited { NO_PROCESS } else { Process { parent: 0, ..c } };
+                continue
+            }
+            self.table[i].parent = 1;
+            if !c.exited { continue }
+            if signal::reaps_children(1) {
+                self.table[i] = NO_PROCESS;
+                self.settle(1);
+            } else {
+                self.wake(1, c.pid);
+            }
+            let (code, value) = child_status(c.status);
+            signal::child_exited(1, c.pid, code, value);
         }
         for w in self.waiters.iter_mut().filter(|w| w.group == pid) { *w = NO_WAITER; }
         for v in self.vforks.iter_mut().filter(|v| v.child != 0 && v.group == pid) { *v = NO_VFORK; }
-        let Some(i) = self.children.iter().position(|c| c.pid == pid) else { return };
-        let parent = self.children[i].parent;
+        let Some(i) = self.find(pid) else { return };
+        let parent = self.table[i].parent;
         if parent == 0 || status == NOT_STARTED {
-            self.children[i] = NO_CHILD;
+            self.table[i] = NO_PROCESS;
             return
         }
-        self.children[i].exited = true;
-        self.children[i].status = status;
-        // The oldest waiter that this child satisfies collects it.
+        if signal::reaps_children(parent) {
+            self.table[i] = NO_PROCESS;
+            self.settle(parent);
+        } else {
+            self.table[i].exited = true;
+            self.table[i].status = status;
+            self.wake(parent, pid);
+        }
+        let (code, value) = child_status(status);
+        signal::child_exited(parent, pid, code, value);
+    }
+
+    // The oldest waiter that this child satisfies collects it. Waiters
+    // that only look (WNOWAIT) leave it for the next.
+    fn wake(&mut self, parent: usize, pid: usize) {
         for w in 0..WAITERS {
             let waiter = self.waiters[w];
-            if waiter.group != parent || !matches(waiter.pid, pid) { continue }
+            if waiter.token == Token::NONE || waiter.group != parent || !self.wants(waiter.wanted, pid) { continue }
             self.waiters[w] = NO_WAITER;
             if !waiter.token.live() { continue }
-            if let Some(result) = self.collect(waiter.token, parent, waiter.pid, waiter.status, waiter.rusage) {
-                if waiter.token.reply(result, &[]) { break }
+            if let Some(result) = self.collect(&waiter) {
+                if waiter.token.reply(result, &[]) && !waiter.keep { break }
             }
+        }
+    }
+
+    // Waiters that no child left can satisfy fail with ECHILD, as for a
+    // parent that ignores SIGCHLD once its children are gone.
+    fn settle(&mut self, parent: usize) {
+        for w in 0..WAITERS {
+            let waiter = self.waiters[w];
+            if waiter.token == Token::NONE || waiter.group != parent || self.has(parent, waiter.wanted) { continue }
+            self.waiters[w] = NO_WAITER;
+            waiter.token.reply(ECHILD, &[]);
         }
     }
 
@@ -148,47 +241,140 @@ impl Processes {
         for v in self.vforks.iter_mut().filter(|v| v.token != Token::NONE && !v.token.live()) { *v = NO_VFORK; }
     }
 
-    // wait4(pid, status, options, rusage). A process group (0 or below -1)
-    // means any child: there are no process groups yet.
-    pub fn wait4(&mut self, req: Request) -> Message {
-        let token = req.token;
-        let [pid, status, options, rusage, ..] = req.args;
-        let pid = pid as i32 as isize;
-        if options & !WAIT_FLAGS != 0 {
-            return token.reply_and_receive(EINVAL, &[])
+    fn wants(&self, wanted: Wanted, pid: usize) -> bool {
+        match wanted {
+            Wanted::Any => true,
+            Wanted::Pid(p) => p == pid,
+            Wanted::Group(g) => self.pgid(pid) == Some(g),
+            Wanted::Nothing => false,
         }
-        // A check delivers a waiting call again: look afresh.
+    }
+
+    // Whether the parent has a child, alive or not, that the wait wants.
+    fn has(&self, parent: usize, wanted: Wanted) -> bool {
+        let wanted = if wanted == Wanted::Nothing { Wanted::Any } else { wanted };
+        self.table.iter().any(|c| c.pid != 0 && c.parent == parent && self.wants(wanted, c.pid))
+    }
+
+    // wait4(pid, status, options, rusage): a PID, any child (-1), the
+    // caller's process group (0), or a process group (below -1).
+    pub fn wait4(&mut self, req: Request) -> Message {
+        let [pid, status, options, rusage, ..] = req.args;
+        if options & !WAIT4_FLAGS != 0 { return req.token.reply_and_receive(EINVAL, &[]) }
+        let wanted = match pid as i32 {
+            -1 => Wanted::Any,
+            0 => Wanted::Group(self.pgid(req.group).unwrap_or(req.group)),
+            p if p < 0 => Wanted::Group(p.unsigned_abs() as usize),
+            p => Wanted::Pid(p as usize),
+        };
+        let waiter = Waiter { token: req.token, group: req.group, wanted, waitid: false, keep: false, out: status, rusage };
+        self.wait(req, waiter, options & WNOHANG != 0)
+    }
+
+    // waitid(idtype, id, infop, options, rusage): P_ALL, P_PID, or P_PGID
+    // (the caller's own for zero). Only exits are reported.
+    pub fn waitid(&mut self, req: Request) -> Message {
+        let [kind, id, info, options, rusage, ..] = req.args;
+        if options & !WAITID_FLAGS != 0 || options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
+            return req.token.reply_and_receive(EINVAL, &[])
+        }
+        let wanted = match (kind, id as i32) {
+            _ if options & WEXITED == 0 => Wanted::Nothing,
+            (0, _) => Wanted::Any,
+            (1, p) if p > 0 => Wanted::Pid(p as usize),
+            (2, 0) => Wanted::Group(self.pgid(req.group).unwrap_or(req.group)),
+            (2, g) if g > 0 => Wanted::Group(g as usize),
+            _ => return req.token.reply_and_receive(EINVAL, &[]),
+        };
+        let waiter = Waiter { token: req.token, group: req.group, wanted, waitid: true,
+                              keep: options & WNOWAIT != 0, out: info, rusage };
+        self.wait(req, waiter, options & WNOHANG != 0)
+    }
+
+    fn wait(&mut self, req: Request, waiter: Waiter, nohang: bool) -> Message {
+        let token = req.token;
+        // A check ended the wait: a signal is to be acted on, unless a
+        // child is ready to collect after all.
         if req.event != 0 {
             if let Some(w) = self.waiters.iter_mut().find(|w| w.token == token) { *w = NO_WAITER; }
+            if let Some(result) = self.collect(&waiter) { return token.reply_and_receive(result, &[]) }
+            return signal::interrupted(req, true)
         }
-        if !self.children.iter().any(|c| c.pid != 0 && c.parent == req.group && matches(pid, c.pid)) {
-            return token.reply_and_receive(ECHILD, &[])
+        if !self.has(req.group, waiter.wanted) { return token.reply_and_receive(ECHILD, &[]) }
+        if let Some(result) = self.collect(&waiter) { return token.reply_and_receive(result, &[]) }
+        if nohang {
+            // waitid reports no child with a zeroed siginfo.
+            if waiter.waitid && waiter.out != 0 && !token.write(waiter.out, &[0; 32]) {
+                return token.reply_and_receive(EFAULT, &[])
+            }
+            return token.reply_and_receive(0, &[])
         }
-        if let Some(result) = self.collect(token, req.group, pid, status, rusage) {
-            return token.reply_and_receive(result, &[])
-        }
-        if options & WNOHANG != 0 { return token.reply_and_receive(0, &[]) }
         let Some(w) = self.waiters.iter_mut().find(|w| w.token == Token::NONE) else {
             return token.reply_and_receive(EAGAIN, &[])
         };
-        *w = Waiter { token, group: req.group, pid, status, rusage };
+        *w = waiter;
         token.wait_and_receive(CHECK, 0)
     }
 
-    // Collects an exited child of the group, writing its status and zero
-    // usage. None if none has exited yet.
-    fn collect(&mut self, token: Token, group: usize, pid: isize, status: usize, rusage: usize) -> Option<usize> {
-        let i = self.children.iter().position(|c| c.pid != 0 && c.exited && c.parent == group && matches(pid, c.pid))?;
-        let c = self.children[i];
-        if status != 0 && !token.write(status, &wait_status(c.status).to_le_bytes()) { return Some(EFAULT) }
-        if rusage != 0 && !token.write(rusage, &[0; RUSAGE]) { return Some(EFAULT) }
-        self.children[i] = NO_CHILD;
-        Some(c.pid)
+    // Collects an exited child the waiter wants, writing its wait status,
+    // or its siginfo for waitid, and zero usage. None if none has exited.
+    fn collect(&mut self, w: &Waiter) -> Option<usize> {
+        let i = self.table.iter().position(|c| c.pid != 0 && c.exited && c.parent == w.group && self.wants(w.wanted, c.pid))?;
+        let c = self.table[i];
+        if w.waitid {
+            if w.out != 0 {
+                let (code, value) = child_status(c.status);
+                let mut info = [0u8; 32];
+                info[0..4].copy_from_slice(&(signal::SIGCHLD as i32).to_le_bytes());
+                info[8..12].copy_from_slice(&code.to_le_bytes());
+                info[16..20].copy_from_slice(&(c.pid as i32).to_le_bytes());
+                info[24..28].copy_from_slice(&(value as i32).to_le_bytes());
+                if !w.token.write(w.out, &info) { return Some(EFAULT) }
+            }
+        } else if w.out != 0 && !w.token.write(w.out, &wait_status(c.status).to_le_bytes()) {
+            return Some(EFAULT)
+        }
+        if w.rusage != 0 && !w.token.write(w.rusage, &[0; RUSAGE]) { return Some(EFAULT) }
+        if !w.keep { self.table[i] = NO_PROCESS; }
+        Some(if w.waitid { 0 } else { c.pid })
     }
-}
 
-fn matches(wanted: isize, pid: usize) -> bool {
-    wanted <= 0 || wanted as usize == pid
+    // setpgid(pid, pgid): the caller or a child of it, not a session
+    // leader, joins a group of its session or starts one under its own ID.
+    pub fn setpgid(&mut self, caller: usize, pid: usize, pgid: usize) -> usize {
+        let (pid, pgid) = (pid as i32, pgid as i32);
+        if pid < 0 || pgid < 0 { return EINVAL }
+        let pid = if pid == 0 { caller } else { pid as usize };
+        let pgid = if pgid == 0 { pid } else { pgid as usize };
+        let Some(i) = self.find(pid).filter(|&i| pid == caller || self.table[i].parent == caller) else { return ESRCH };
+        let Some(me) = self.find(caller) else { return ESRCH };
+        let (sid, target) = (self.table[me].sid, self.table[i]);
+        if target.sid == target.pid || target.sid != sid { return EPERM }
+        if pgid != pid && !self.table.iter().any(|p| p.pid != 0 && !p.exited && p.pgid == pgid && p.sid == sid) {
+            return EPERM
+        }
+        self.table[i].pgid = pgid;
+        0
+    }
+
+    pub fn getpgid(&self, caller: usize, pid: usize) -> usize {
+        let pid = if pid as i32 == 0 { caller } else { pid as i32 as usize };
+        self.find(pid).map_or(ESRCH, |i| self.table[i].pgid)
+    }
+
+    pub fn getsid(&self, caller: usize, pid: usize) -> usize {
+        let pid = if pid as i32 == 0 { caller } else { pid as i32 as usize };
+        self.find(pid).map_or(ESRCH, |i| self.table[i].sid)
+    }
+
+    // A process that leads no group starts a session and a group.
+    pub fn setsid(&mut self, caller: usize) -> usize {
+        if self.table.iter().any(|p| p.pid != 0 && p.pgid == caller) { return EPERM }
+        let Some(i) = self.find(caller) else { return ESRCH };
+        self.table[i].pgid = caller;
+        self.table[i].sid = caller;
+        caller
+    }
 }
 
 // What a clone that is not a thread may ask for: an exit signal, a vfork

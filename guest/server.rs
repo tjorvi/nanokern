@@ -96,6 +96,40 @@ impl Token {
     }
 }
 
+// A caller's saved state: x0-x30, SP, PC, PSTATE and the thread pointer,
+// then at byte 288 the vector registers, FPCR and FPSR.
+pub const CONTEXT_BYTES: usize = ipc::CONTEXT_BYTES;
+
+impl Token {
+    pub fn context(self, out: &mut [u8; CONTEXT_BYTES]) -> bool {
+        self.exchange_context(out.as_mut_ptr() as usize, 0)
+    }
+
+    // Only the condition flags of PSTATE change, and the thread pointer stays.
+    pub fn set_context(self, state: &[u8; CONTEXT_BYTES]) -> bool {
+        self.exchange_context(state.as_ptr() as usize, 1)
+    }
+
+    fn exchange_context(self, address: usize, write: usize) -> bool {
+        let status: usize;
+        unsafe {
+            asm!("svc {op}", op = const ipc::CONTEXT, inlateout("x0") self.0 => status,
+                 in("x1") address, in("x2") write, options(nostack));
+        }
+        status == 0
+    }
+}
+
+// Asks the kernel to hand the thread to this server before it next runs in
+// EL0, ending a wait it registered with CHECK. False if no such thread.
+pub fn nudge(tid: usize) -> bool {
+    let found: usize;
+    unsafe {
+        asm!("svc {op}", op = const ipc::NUDGE, inlateout("x0") tid => found, options(nostack));
+    }
+    found != 0
+}
+
 // Writes to the console, as a native app's log call does.
 pub fn log(bytes: &[u8]) {
     unsafe {

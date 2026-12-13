@@ -7,6 +7,13 @@ pub const REPLY: usize = 4;
 pub const LIVE: usize = 5;
 pub const WAIT_RECEIVE: usize = 6;
 pub const LOG: usize = 7; // Console output: x0 address, x1 length in the server's memory.
+// A delivered caller's saved registers and FP state, as CONTEXT_BYTES at x1
+// in the server's memory: read with x2 zero, replaced otherwise.
+pub const CONTEXT: usize = 8;
+pub const CONTEXT_BYTES: usize = 816;
+// Asks to see the thread with ID x0 before it next returns to EL0: a
+// check call, and any wait it registered with CHECK ends.
+pub const NUDGE: usize = 9;
 // With token zero, x1 says what a receive returned instead of a request.
 pub const REVOKED: usize = 0; // Recheck retained tokens.
 pub const NOTICE: usize = 1;  // A supervisor's notice in x5-x8.

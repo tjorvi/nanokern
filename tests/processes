@@ -163,15 +163,34 @@ perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk
 tail -n 1 "$tmp/el0-fork" > "$tmp/el0-fork-last"
 printf '%s\n' 'fork checks passed' | diff -u - "$tmp/el0-fork-last" || { cat "$tmp/el0-fork"; exit 1; }
 
+# Signals without the service: the server keeps actions, masks and pending
+# signals, builds handler frames, and ends blocked calls, here and in the
+# guest VFS. Runs from a guest volume for its pipes.
+BUILD_DIR="$tmp" ./examples/build-linux linux-el0-signals
+./diskfs/pack "$tmp/signals-volume" --size 64M "$tmp/linux-el0-signals:/bin/signals"
+perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/signals-volume:/:ro" \
+    "$build_dir/kernel.bin" /bin/signals > "$tmp/el0-signals"
+printf '%s\n' 'signal checks passed' | diff -u - "$tmp/el0-signals"
+
 # Alpine's CPython, when examples/build-python has collected it: its
 # libraries, standard library and extension modules all come from the
 # guest volume.
 if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
-    ./diskfs/pack "$tmp/python-volume" --size 256M "$build_dir/python-root:/" tests/python-el0.py:/test.py
+    ./diskfs/pack "$tmp/python-volume" --size 256M "$build_dir/python-root:/" tests/python-el0.py:/test.py \
+        linux/service:/linux/service diskfs/image.py:/diskfs/image.py tests/python-service.py:/service-test.py
     perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
     tail -n 1 "$tmp/el0-python" > "$tmp/el0-python-last"
     printf '%s\n' 'python checks passed' | diff -u - "$tmp/el0-python-last" || { cat "$tmp/el0-python"; exit 1; }
+
+    # The dispatcher itself runs under guest Python, serving a second
+    # interpreter. Check that the launcher returns its child's status.
+    status=0
+    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+        --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
+        /linux/service/guest.py /usr/bin/python3.12 /service-test.py > "$tmp/guest-service" || status=$?
+    test "$status" = 17
+    printf '%s\n' 'guest service checks passed' | diff -u - "$tmp/guest-service"
 fi
 
 # EL1 hands out, counts and takes back the host window's private pages, so
@@ -194,12 +213,15 @@ test "$status" = 139
 printf '%s\n' 'mmap checks passed' 'touching unmapped page' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/mmap-out"
 
-# Signal setup calls, with the service reading and writing guest memory.
+# Signal setup calls, with the service reading and writing guest memory,
+# and again without it.
 BUILD_DIR="$tmp" ./examples/build-linux linux-signals
-perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-signals" \
-    > "$tmp/signals-out" 2> "$tmp/signals-trace"
 printf '%s\n' 'signal checks passed' > "$tmp/expected"
-diff -u "$tmp/expected" "$tmp/signals-out"
+for flag in "" --no-linux-service; do
+    perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" $flag "$build_dir/kernel.bin" "$tmp/linux-signals" \
+        > "$tmp/signals-out" 2> "$tmp/signals-trace"
+    diff -u "$tmp/expected" "$tmp/signals-out"
+done
 
 # Only the two reference syscalls should reach the service.
 BUILD_DIR="$tmp" ./examples/build-linux linux-vdso
