@@ -91,6 +91,20 @@ done
 printf '%s\n' '/data passed' '/ram passed' 'paths passed' | diff -u - "$tmp/el0-files-write"
 printf '%s\n' 'persisted' | diff -u - "$tmp/el0-files-read"
 
+# A guest volume can be the whole root: a tmpfs, or a DiskFS image that
+# holds a tmpfs at /tmp and keeps its files, read back read-only.
+BUILD_DIR="$tmp" ./examples/build-linux linux-el0-root
+perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-tmpfs / \
+    "$build_dir/kernel.bin" "$tmp/linux-el0-root" -- write > "$tmp/el0-root-tmpfs" 2>&1
+printf '%s\n' 'root passed' | diff -u - "$tmp/el0-root-tmpfs"
+PYTHONPATH=linux/service python3 -c "import os, sys; from fs import diskfs; diskfs.DiskFS(sys.argv[1]).close(); os.truncate(sys.argv[1], 64 << 20)" "$tmp/root-volume"
+for mode in write:rw read:ro; do
+    perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/root-volume:/:${mode#*:}" \
+        --guest-tmpfs /tmp "$build_dir/kernel.bin" "$tmp/linux-el0-root" -- "${mode%:*}" tmp > "$tmp/el0-root-${mode%:*}" 2>&1
+done
+printf '%s\n' 'root passed' | diff -u - "$tmp/el0-root-write"
+printf '%s\n' 'persisted' | diff -u - "$tmp/el0-root-read"
+
 # EL1 hands out, counts and takes back the host window's private pages, so
 # 7 GiB of mmap and then of brk churn fit in its 6 GiB, with or without the
 # host service.

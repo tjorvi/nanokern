@@ -196,6 +196,10 @@ for (argument, extra) in specs {
 if noLinuxService && (!mounts.isEmpty || (blockSpec != nil && guestDisk == nil)) {
     fail("--no-linux-service supports only --guest-disk and --guest-tmpfs")
 }
+// The host service keeps its own root; only the EL0 server can stand on a guest one.
+if !noLinuxService && (guestDisk?.target == "/" || guestTmp?.target == "/") {
+    fail("a guest volume at / requires --no-linux-service")
+}
 
 let privateDriver = blockSpec?.driver == "" && guestDisk == nil
 if privateDriver && (guestDisk != nil || guestTmp != nil) { fail("choose one filesystem worker") }

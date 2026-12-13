@@ -27,15 +27,18 @@ func fileServer(disk: MountSpec?, tmp: MountSpec?, other: [MountSpec]) -> App {
     for mount in [disk, tmp] {
         guard let m = mount else { put(0); continue }
         let target = m.target
-        guard target.utf8.count <= 1024, target != "/", !target.hasSuffix("/"),
+        guard target.utf8.count <= 1024, target == "/" || !target.hasSuffix("/"),
               !target.contains("//"), !target.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
               !other.contains(where: { $0.target == target || $0.target.hasPrefix(target + "/") })
         else { fail("guest mount requires a distinct canonical subtree") }
         put(UInt64(target.utf8.count))
         config.append(contentsOf: target.utf8)
     }
+    // One volume may be the root and hold the other; otherwise they are apart.
     if let a = disk?.target, let b = tmp?.target,
-       a == b || a.hasPrefix(b + "/") || b.hasPrefix(a + "/") { fail("overlapping guest mounts") }
+       a == b || (a != "/" && b != "/" && (a.hasPrefix(b + "/") || b.hasPrefix(a + "/"))) {
+        fail("overlapping guest mounts")
+    }
     server.regions.append(Region(address: 0x2fff_c000, pages: 1, flags: 4, bytes: config))
     let grant = withUnsafeBytes(of: sharedMemoryBase.littleEndian) { Data($0) }
     server.regions.append(Region(address: 0x8000_0000, pages: 32768, flags: 8, bytes: grant))

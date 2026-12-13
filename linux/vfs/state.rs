@@ -42,7 +42,31 @@ impl Vfs {
             if self.add_mount(0,root,kind as u32,1,ro).is_err() { return false }
         }
         self.changing(0);
+        // A volume at / holds the other one's mount point, as on Linux,
+        // so listings show it. A read-only root goes without.
+        for outer in 0..2 {
+            let inner=self.roots[1-outer];
+            if self.roots[outer]!=b"/" || inner.is_empty() { continue }
+            let fs=kind_backend(outer as u32);
+            if self.writable(fs) && self.mount_point(fs,inner).is_err() { return false }
+        }
         true
+    }
+
+    fn mount_point(&mut self,fs:Backend,path:&[u8])->Result<(),i64> {
+        let mut dir=1;
+        for name in path.split(|&b| b==b'/').filter(|n| !n.is_empty()) {
+            dir=match self.lookup_name(fs,dir,name) {
+                Ok(node) if node.dir()=>node.ino,
+                Ok(_)=>return Err(ENOTDIR),
+                Err(ENOENT)=>{
+                    self.buf.0[..name.len()].copy_from_slice(name);
+                    self.call(fs,ADD,dir,name.len() as i64,DIR|0o755,0)?
+                }
+                Err(e)=>return Err(e),
+            };
+        }
+        self.sync(fs,SYNC_COMMIT,0).map(|_| ())
     }
 
     pub(super) fn now(&self)->i64 {
