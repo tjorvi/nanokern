@@ -47,9 +47,13 @@ class CallMemory:
             return False
         return True
 
-    def read(self, root, address, length):
+    def read(self, root, address, length, partial=False):
         buffer = ctypes.create_string_buffer(length)
-        return buffer.raw if self.copy(READ, root, buffer) else None
+        if self.copy(READ, root, buffer):
+            return buffer.raw
+        # The supervisor pads a terminated PR_SET_NAME input. A fault
+        # before the terminator leaves no usable prefix.
+        return b"" if partial else None
 
     def write(self, root, address, data):
         return self.copy(WRITE, root, ctypes.create_string_buffer(data, len(data)))

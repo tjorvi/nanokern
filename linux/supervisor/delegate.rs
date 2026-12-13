@@ -4,6 +4,8 @@
 use crate::abi::{self, Message, Request, Token, events::{CHECK, TIMER}};
 use crate::{process::processes, signal, standalone::ENOSYS};
 
+const PR_SET_NAME: u32 = 15;
+const PR_GET_NAME: u32 = 16;
 pub const PR_NANO: usize = 0x4e414e4f;
 const BIND: usize = 1;
 const RECEIVE: usize = 2;
@@ -206,6 +208,8 @@ impl Link {
             (READ, 161 | 162) if b <= 64 => (a, b), // hostname, domainname
             (WRITE, 163) | (READ, 164) => (b, 16), // get/setrlimit
             (WRITE, 165) => (b, 144), // getrusage
+            (READ, 167) if a as u32 == PR_SET_NAME => (b, 15),
+            (WRITE, 167) if a as u32 == PR_GET_NAME => (b, 16),
             (READ, 261) => (c, 16), // prlimit64 new
             (WRITE, 261) => (d, 16), // prlimit64 old
             _ => return EINVAL,
@@ -215,7 +219,18 @@ impl Link {
         if address == 0 { return EFAULT }
         let mut buffer = [0; 6 * 65];
         let bytes = &mut buffer[..size];
-        let ok = if op == READ {
+        let ok = if op == READ && number == 167 {
+            // A short name can end just before an unmapped page. Never
+            // expose bytes following its terminator to the dispatcher.
+            let first = size.min(crate::load::PAGE - address % crate::load::PAGE);
+            if !slot.caller.read(address, &mut bytes[..first]) { return EFAULT }
+            if first < size && !bytes[..first].contains(&0) {
+                let Some(next) = address.checked_add(first) else { return EFAULT };
+                if !slot.caller.read(next, &mut bytes[first..]) { return EFAULT }
+            }
+            if let Some(end) = bytes.iter().position(|&b| b == 0) { bytes[end..].fill(0); }
+            req.token.write(value, bytes)
+        } else if op == READ {
             slot.caller.read(address, bytes) && req.token.write(value, bytes)
         } else {
             req.token.read(value, bytes) && slot.caller.write(address, bytes)
@@ -231,6 +246,12 @@ fn root(pid: usize) -> usize {
 pub fn bound(group: usize) -> bool {
     let child = root(group);
     links().iter().any(|l| l.child == child)
+}
+
+pub fn thread_name(group: usize, option: usize) -> bool {
+    if !matches!(option as u32, PR_SET_NAME | PR_GET_NAME) { return false }
+    let child = root(group);
+    links().iter().any(|l| l.child == child && l.lifecycle)
 }
 
 pub fn asynchronous(group: usize) -> bool {
@@ -352,6 +373,7 @@ pub fn forward(req: Request) -> Message {
     // Never expose unrelated register contents to the parent.
     let count = match req.number { 160 => 1, 140 => 3, 115 | 261 => 4, _ => 2 };
     call.packet[3..3 + count].copy_from_slice(&req.args[..count]);
+    if req.number == 167 { call.packet[3] = req.args[0] as u32 as usize; }
     link.deliver();
     token.wait_and_receive(CHECK, 0)
 }

@@ -151,6 +151,7 @@ pub fn handle(req: Request) -> Message {
         },
         FAULTED => return signal::fault(req),
         167 if a == delegate::PR_NANO => return delegate::control(req),
+        167 if delegate::thread_name(req.group, a) => return delegate::forward(req),
         140 | 141 | 160..=165 | 261 if delegate::bound(req.group) => return delegate::forward(req),
         129..=139 | 240 => return signal::handle(req),
         95 => return processes().waitid(req),

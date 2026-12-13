@@ -41,6 +41,9 @@ pid = os.fork()
 if not pid:
     os.close(write)
     assert os.read(read, 1)
+    # Older bindings have no thread lifecycle information.
+    assert libc.syscall(167, 15, b"ignored") == -1 and ctypes.get_errno() == errno.ENOSYS
+
     def sleeper():
         if libc.syscall(101, (ctypes.c_long * 2)(60, 0), None) != 0:
             os._exit(2)
@@ -80,6 +83,9 @@ pid = os.fork()
 if not pid:
     os.close(write)
     assert os.read(read, 1)
+    assert libc.syscall(167, 15, b"abc\0hidden", 1, 2, 3) == 0
+    name = ctypes.create_string_buffer(16)
+    assert libc.syscall(167, 16, name, 1, 2, 3) == 0 and name.value == b"reply"
     worker = threading.Thread(target=lambda: None)
     worker.start()
     worker.join()
@@ -119,6 +125,19 @@ def receive(kind):
         assert packet[9] == pid
     return packet[1]
 
+
+# Only the declared direction and exact length are available for each option.
+for option, op, size in ((15, 4, 15), (16, 5, 16)):
+    assert receive(1) == pid and packet[2:4] == [167, option] and packet[5:9] == [0] * 4
+    sequence = ctypes.c_ulong(packet[0])
+    buffer = ctypes.create_string_buffer(b"reply", 16)
+    for wrong_op, length in ((9 - op, size), (op, size - 1), (op, size + 1)):
+        assert libc.syscall(167, pr_nano, wrong_op, pid, sequence, buffer, length) == -1
+        assert ctypes.get_errno() == errno.EINVAL
+    assert libc.syscall(167, pr_nano, op, pid, sequence, buffer, size) == 0
+    if option == 15:
+        assert buffer.raw[:size] == b"abc".ljust(size, b"\0")
+    assert libc.syscall(167, pr_nano, 3, pid, sequence, 0) == 0
 
 first = receive(6)
 assert first != pid and packet[2] == pid

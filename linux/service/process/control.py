@@ -124,10 +124,10 @@ def prctl(call, thread):
             return seccomp_op(call, thread, linux_seccomp.SECCOMP_SET_MODE_FILTER, 0, call.args[2])
         return -EINVAL
     if option == PR_SET_NAME:
-        data = service.memory.read(root, arg, 16, partial=True)
-        if not data and service.memory.read(root, arg, 1) is None:
+        data = service.memory.read(root, arg, 15, partial=True)
+        if len(data) < 15 and b"\0" not in data:
             return -EFAULT
-        thread.name = data.split(b"\0", 1)[0][:15]
+        thread.name = data.split(b"\0", 1)[0]
         return 0
     if option == PR_GET_NAME:
         return 0 if service.memory.write(root, arg, thread.name.ljust(16, b"\0")) else -EFAULT
