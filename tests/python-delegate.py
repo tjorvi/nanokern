@@ -3,6 +3,7 @@ import errno
 import os
 import threading
 import time
+import warnings
 
 libc = ctypes.CDLL(None, use_errno=True)
 # Bind a new child directly and exercise the supervisor's copy checks
@@ -70,5 +71,78 @@ assert tuple(duration) == (60, 0)
 assert libc.syscall(167, pr_nano, 3, pid, sleep_id, 0) == 0
 assert libc.syscall(167, pr_nano, 3, pid, sleep_id, 0) == -1 and ctypes.get_errno() == errno.ESRCH
 assert libc.syscall(167, pr_nano, 2, pid, packet, 0) == 3
+assert os.waitpid(pid, 0) == (pid, 0)
+
+# Lifecycle notices include threads that never make a delegated call.
+# Exec from a worker replaces the leader and invalidates its deferred sleep.
+read, write = os.pipe()
+pid = os.fork()
+if not pid:
+    os.close(write)
+    assert os.read(read, 1)
+    worker = threading.Thread(target=lambda: None)
+    worker.start()
+    worker.join()
+
+    def replace():
+        # Deliberately test fork from a worker. The child only calls _exit.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "This process .* is multi-threaded", DeprecationWarning)
+            child = os.fork()
+            if not child:
+                os._exit(0)
+        assert os.waitpid(child, 0) == (child, 0)
+        try:
+            os.execl("/missing", "missing")
+        except FileNotFoundError:
+            ready.set()
+        assert os.read(read, 1)
+        os.execl("/usr/bin/python3.12", "python3", "-c",
+                 "import os; assert os.getpriority(0, 0) == 7")
+
+    ready = threading.Event()
+    threading.Thread(target=replace).start()
+    ready.wait()
+    libc.syscall(101, (ctypes.c_long * 2)(60, 0), None)
+    os._exit(2)
+
+os.close(read)
+assert libc.syscall(167, pr_nano, 8, pid) == 0
+os.write(write, b"!")
+
+
+def receive(kind):
+    deadline = ctypes.c_ulong(time.monotonic_ns() + 5_000_000_000)
+    result = libc.syscall(167, pr_nano, 2, pid, packet, deadline)
+    assert result == kind, (kind, result, packet[:])
+    if kind not in (2, 3):
+        assert packet[9] == pid
+    return packet[1]
+
+
+first = receive(6)
+assert first != pid and packet[2] == pid
+assert receive(7) == first
+worker = receive(6)
+assert worker != pid and packet[2] == pid
+child = receive(2)
+assert packet[2:4] == [pid, worker]
+assert receive(3) == child
+assert receive(1) == pid and packet[2] == 101
+sleep_id = ctypes.c_ulong(packet[0])
+os.write(write, b"!")
+os.close(write)
+assert receive(8) == pid and packet[2] == worker
+assert bytes(packet)[24:40] == b"python3.12".ljust(16, b"\0")
+assert libc.syscall(167, pr_nano, 3, pid, sleep_id, 0) == -1 and ctypes.get_errno() == errno.ESRCH
+while True:
+    assert receive(1) == pid
+    number = packet[2]
+    assert number in (160, 163, 261, 141), number
+    value = 13 if number == 141 else -errno.ENOSYS
+    assert libc.syscall(167, pr_nano, 3, pid, ctypes.c_ulong(packet[0]), ctypes.c_long(value)) == 0
+    if number == 141:
+        break
+assert receive(3) == pid
 assert os.waitpid(pid, 0) == (pid, 0)
 print("delegate checks passed")

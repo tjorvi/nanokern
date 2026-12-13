@@ -468,6 +468,11 @@ fn clone(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize
         set_clear(tid, req.group, 0);
         return token.reply_and_receive(EAGAIN, &[])
     }
+    if !delegate::cloned(req.group, req.tid, tid) {
+        signal::thread_exited(tid);
+        set_clear(tid, req.group, 0);
+        return token.reply_and_receive(EAGAIN, &[])
+    }
     let tls_flag = if flags & CLONE_SETTLS != 0 { SET_TLS } else { 0 };
     token.reply_and_receive(tid, &[[SPAWN | tls_flag << 32, stack, tls, 0]])
 }
@@ -501,7 +506,7 @@ fn fork(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize,
     let (table, vfork) = (processes(), flags & process::CLONE_VFORK != 0);
     if !table.add(pid, req.group) || vfork && !table.add_vfork(pid, req.tid, req.group)
         || flags & CLONE_CHILD_CLEARTID != 0 && !set_clear(pid, pid, child_tid)
-        || !signal::forked(req.tid, req.group, pid) || !delegate::forked(req.group, pid) {
+        || !signal::forked(req.tid, req.group, pid) || !delegate::forked(req.group, req.tid, pid) {
         exited(pid, usize::MAX);
         return token.reply_and_receive(EAGAIN, &[])
     }
@@ -520,6 +525,7 @@ fn fork(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize,
 // A leaving thread's clear address gets zero and one futex wake, which is
 // how pthread_join and musl's thread list lock learn that it is gone.
 fn exit(req: &Request) -> usize {
+    delegate::thread_exited(req.tid);
     signal::thread_exited(req.tid);
     let Some(t) = clears().iter_mut().find(|t| t.tid == req.tid) else { return 0 };
     let address = t.clear;
@@ -630,7 +636,7 @@ fn launch(req: Request) -> Message {
             return kill(req.token)
         }
     }
-    if ops.push([CONTEXT, req.group, req.group, 0]).is_err() || !begin(req.group, program.entry, program.end, sp)
+    if ops.push([CONTEXT, req.group, req.group, 0]).is_err() || begin(req.group, program.entry, program.end, sp, None).is_err()
         || !processes().launched(req.group) || !signal::launched(req.group) {
         return kill(req.token)
     }
@@ -680,9 +686,11 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
     let Some((stack, _)) = load::stack(ops, strings, argc, envc, &program, base, argc + envc, random::words(), 0) else {
         return fail(E2BIG)
     };
-    if releases.iter().any(|&r| ops.push(r).is_err()) || !begin(req.group, entry, program.end, stack.sp) {
-        return fail(ENOEXEC)
+    if releases.iter().any(|&r| ops.push(r).is_err()) { return fail(ENOEXEC) }
+    if let Err(error) = begin(req.group, entry, program.end, stack.sp, Some((req.tid, strings.last_string()))) {
+        return fail(error)
     }
+    clears().iter_mut().filter(|t| t.group == req.group).for_each(|t| t.tid = 0);
     processes().released(req.group);
     signal::executed(req.tid, req.group);
     token.reply_and_receive(0, &ops.list[..ops.n])
@@ -690,10 +698,13 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
 
 // Starts the group's new program: the exec goes first, and the break
 // starts over above it.
-fn begin(id: usize, entry: usize, end: usize, sp: usize) -> bool {
-    let Some(g) = group(id) else { return false };
-    if end > BRK_BASE { return false }
+fn begin(id: usize, entry: usize, end: usize, sp: usize, exec: Option<(usize, &[u8])>) -> Result<(), usize> {
+    let g = group(id).ok_or(ENOEXEC)?;
+    if end > BRK_BASE { return Err(ENOEXEC) }
+    if let Some((tid, path)) = exec {
+        if !delegate::executed(id, tid, path) { return Err(EAGAIN) }
+    }
     *g = Group { id, brk_start: BRK_BASE, brk: BRK_BASE, brk_mapped: BRK_BASE, mmap_next: MMAP_BASE };
     ops().list[0] = [load::EXEC, entry, sp, 0];
-    true
+    Ok(())
 }

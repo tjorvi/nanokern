@@ -12,12 +12,16 @@ const READ: usize = 4;
 const WRITE: usize = 5;
 const BIND_TREE: usize = 6;
 const BIND_ASYNC: usize = 7;
+const BIND_LIFECYCLE: usize = 8;
 // RECEIVE results. Only CALL expects a reply.
 const CALL: usize = 1;
 const FORK: usize = 2;
 const EXIT: usize = 3;
 const CANCEL: usize = 4;
 const TIMEOUT: usize = 5;
+const THREAD: usize = 6;
+const THREAD_EXIT: usize = 7;
+const EXEC: usize = 8;
 const EFAULT: usize = (-14isize) as usize;
 const EBUSY: usize = (-16isize) as usize;
 const EINVAL: usize = (-22isize) as usize;
@@ -31,30 +35,78 @@ struct Link {
     receiver: Token,
     address: usize,
     asynchronous: bool,
+    lifecycle: bool,
 }
 
-const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false };
+const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false, lifecycle: false };
 static mut LINKS: [Link; 32] = [const { EMPTY }; 32];
 
 fn links() -> &'static mut [Link] { unsafe { &mut *(&raw mut LINKS) } }
 
-// Reserve space for both notices when the process joins. Exit must
-// always be reportable, even if every pending syscall slot is taken.
+// A process (FORK) or thread (THREAD, EXEC) reserves its exit notice
+// when it joins. Exec and group exit implicitly retire surviving threads,
+// but their earlier start notices must still reach the dispatcher.
 struct Member {
     root: usize,
-    pid: usize,
+    group: usize,
+    tid: usize,
     parent: usize,
-    fork: usize,
+    creator: usize,
+    kind: usize,
+    start: usize,
     exit: usize,
+    retired: bool,
+    name: [u8; 16],
 }
 impl Member {
     fn next(&self) -> usize {
-        if self.fork != 0 { self.fork } else { self.exit }
+        if self.start != 0 { self.start } else { self.exit }
+    }
+
+    fn notice(&self, lifecycle: bool) -> (usize, [usize; 10]) {
+        let mut packet = [0; 10];
+        packet[0] = self.next();
+        packet[1] = self.tid;
+        if self.kind == FORK {
+            packet[2] = self.parent;
+            if lifecycle && self.start != 0 { packet[3] = self.creator; }
+            (if self.start != 0 { FORK } else { EXIT }, packet)
+        } else {
+            packet[9] = self.group;
+            if self.kind == EXEC && self.start != 0 {
+                packet[3] = usize::from_le_bytes(self.name[..8].try_into().unwrap());
+                packet[4] = usize::from_le_bytes(self.name[8..].try_into().unwrap());
+            }
+            if self.start != 0 { packet[2] = self.creator; }
+            (if self.start != 0 { self.kind } else { THREAD_EXIT }, packet)
+        }
     }
 }
-const UNUSED: Member = Member { root: 0, pid: 0, parent: 0, fork: 0, exit: 0 };
+const UNUSED: Member = Member {
+    root: 0, group: 0, tid: 0, parent: 0, creator: 0, kind: 0, start: 0, exit: 0, retired: false, name: [0; 16],
+};
 static mut MEMBERS: [Member; 1024] = [const { UNUSED }; 1024];
 fn members() -> &'static mut [Member] { unsafe { &mut *(&raw mut MEMBERS) } }
+
+fn join(root: usize, group: usize, parent: usize, creator: usize, lifecycle: bool) -> bool {
+    let mut free = members().iter_mut().filter(|m| m.root == 0);
+    let Some(process) = free.next() else { return false };
+    if lifecycle {
+        let Some(leader) = free.next() else { return false };
+        *leader = Member { root, group, tid: group, kind: THREAD, ..UNUSED };
+    }
+    *process = Member {
+        root, group, tid: group, parent, creator, kind: FORK,
+        start: if parent == 0 { 0 } else { sequence() }, ..UNUSED
+    };
+    true
+}
+
+fn retire_threads(group: usize) {
+    for m in members().iter_mut().filter(|m| m.group == group && m.kind != FORK && m.exit == 0) {
+        if m.start == 0 { *m = UNUSED; } else { m.retired = true; }
+    }
+}
 
 fn sequence() -> usize {
     unsafe { let seq = NEXT; NEXT = seq.wrapping_add(1).max(1); seq }
@@ -111,10 +163,7 @@ impl Link {
             (Some(c), n) if n.is_none_or(|m| c.packet[0] < m.next()) => {
                 (if c.caller == Token::NONE { CANCEL } else { CALL }, c.packet)
             }
-            (_, Some(m)) => {
-                let kind = if m.fork != 0 { FORK } else { EXIT };
-                (kind, [m.next(), m.pid, m.parent, 0, 0, 0, 0, 0, 0, 0])
-            }
+            (_, Some(m)) => m.notice(self.lifecycle),
             _ => return false,
         };
         let receiver = core::mem::replace(&mut self.receiver, Token::NONE);
@@ -127,8 +176,8 @@ impl Link {
                 let slot = call.unwrap();
                 if kind == CALL { slot.delivered = true; } else { *slot = FREE; }
             } else if let Some(m) = notice {
-                if kind == FORK {
-                    m.fork = 0;
+                if m.start != 0 && !m.retired {
+                    m.start = 0;
                 } else {
                     *m = UNUSED;
                     if !members().iter().any(|m| m.root == self.child) { *self = EMPTY; }
@@ -176,7 +225,7 @@ impl Link {
 }
 
 fn root(pid: usize) -> usize {
-    members().iter().find(|m| m.pid == pid && m.exit == 0).map_or(pid, |m| m.root)
+    members().iter().find(|m| m.kind == FORK && m.group == pid && m.exit == 0).map_or(pid, |m| m.root)
 }
 
 pub fn bound(group: usize) -> bool {
@@ -189,11 +238,46 @@ pub fn asynchronous(group: usize) -> bool {
     links().iter().any(|l| l.child == child && l.asynchronous)
 }
 
-pub fn forked(parent: usize, pid: usize) -> bool {
+pub fn forked(parent: usize, creator: usize, pid: usize) -> bool {
     let child = root(parent);
     let Some(link) = links().iter_mut().find(|l| l.child == child && l.tree) else { return true };
-    let Some(m) = members().iter_mut().find(|m| m.pid == 0) else { return false };
-    *m = Member { root: child, pid, parent, fork: sequence(), exit: 0 };
+    if !join(child, pid, parent, creator, link.lifecycle) { return false }
+    link.deliver();
+    true
+}
+
+pub fn cloned(group: usize, creator: usize, tid: usize) -> bool {
+    let child = root(group);
+    let Some(link) = links().iter_mut().find(|l| l.child == child && l.lifecycle) else { return true };
+    let Some(m) = members().iter_mut().find(|m| m.root == 0) else { return false };
+    *m = Member { root: child, group, tid, creator, kind: THREAD, start: sequence(), ..UNUSED };
+    link.deliver();
+    true
+}
+
+pub fn thread_exited(tid: usize) {
+    let Some(m) = members().iter_mut().find(|m|
+        m.tid == tid && m.kind != FORK && !m.retired && m.exit == 0
+    ) else { return };
+    m.exit = sequence();
+    let child = m.root;
+    if let Some(link) = links().iter_mut().find(|l| l.child == child) { link.deliver(); }
+}
+
+pub fn executed(group: usize, creator: usize, path: &[u8]) -> bool {
+    let child = root(group);
+    let Some(link) = links().iter_mut().find(|l| l.child == child && l.lifecycle) else { return true };
+    // Reuse a live thread slot if its start has already been delivered.
+    let Some(slot) = members().iter().position(|m| m.root == 0 ||
+        (m.group == group && m.kind != FORK && m.next() == 0)) else { return false };
+    retire_threads(group);
+    let m = &mut members()[slot];
+    *m = Member { root: child, group, tid: group, creator, kind: EXEC, start: sequence(), ..UNUSED };
+    let name = path.rsplit(|&b| b == b'/').next().unwrap();
+    let n = name.len().min(15);
+    m.name[..n].copy_from_slice(&name[..n]);
+    // EXEC supersedes any outstanding work for the old address space.
+    for call in calls().iter_mut().filter(|c| c.packet[9] == group) { *call = FREE; }
     link.deliver();
     true
 }
@@ -206,18 +290,17 @@ pub fn control(req: Request) -> Message {
         if req.event == TIMER { return token.reply_and_receive(TIMEOUT, &[]) }
         return signal::interrupted(req, false)
     }
-    let result = if matches!(op, BIND | BIND_TREE | BIND_ASYNC) {
+    let result = if matches!(op, BIND | BIND_TREE | BIND_ASYNC | BIND_LIFECYCLE) {
         if processes().parent(child) != req.group || !signal::exists(child) { ESRCH }
-        else if bound(child) { EBUSY }
+        else if bound(child) || op == BIND_LIFECYCLE && !signal::leader_only(child) { EBUSY }
         else if let Some(link) = links().iter_mut().find(|l| l.child == 0) {
             let tree = op != BIND;
-            if tree {
-                let Some(m) = members().iter_mut().find(|m| m.pid == 0) else {
-                    return token.reply_and_receive(EAGAIN, &[])
-                };
-                *m = Member { root: child, pid: child, ..UNUSED };
+            let lifecycle = op == BIND_LIFECYCLE;
+            if tree && !join(child, child, 0, 0, lifecycle) {
+                return token.reply_and_receive(EAGAIN, &[])
             }
-            *link = Link { parent: req.group, child, tree, asynchronous: op == BIND_ASYNC, ..EMPTY };
+            *link = Link { parent: req.group, child, tree, asynchronous: op == BIND_ASYNC || lifecycle,
+                           lifecycle, ..EMPTY };
             0
         } else { EAGAIN }
     } else if let Some(link) = links().iter_mut().find(|l| l.parent == req.group && l.child == child) {
@@ -274,9 +357,10 @@ pub fn forward(req: Request) -> Message {
 }
 
 pub fn exited(pid: usize) {
-    if let Some(m) = members().iter_mut().find(|m| m.pid == pid && m.exit == 0) {
+    if let Some(m) = members().iter_mut().find(|m| m.kind == FORK && m.group == pid && m.exit == 0) {
         m.exit = sequence();
         let child = m.root;
+        retire_threads(pid);
         if let Some(link) = links().iter_mut().find(|l| l.child == child) {
             for call in calls().iter_mut().filter(|c| c.packet[9] == pid) {
                 *call = FREE;

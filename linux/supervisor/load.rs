@@ -215,6 +215,10 @@ impl Strings {
         }
     }
 
+    pub fn last_string(&self) -> &[u8] {
+        self.bytes[..self.len - 1].rsplit(|&b| b == 0).next().unwrap()
+    }
+
     // Adds the strings of a NULL-terminated pointer array in the client.
     pub fn read_vector(&mut self, token: Token, address: usize) -> Option<usize> {
         let mut count = 0;

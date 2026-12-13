@@ -104,16 +104,13 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
         return -EFAULT
     if child_ns.pid.parent is not None and child_ns.pid.init_tgid == pid:
         child.unkillable = True
-    leader = service.Thread(pid, child, thread.signals.mask, thread.name)
-    leader.signals.altstack = thread.signals.altstack
-    leader.no_new_privs = thread.no_new_privs
-    leader.seccomp_mode = thread.seccomp_mode
-    leader.seccomp_filters = list(thread.seccomp_filters)
-    leader.caps = (ALL_CAPS, ALL_CAPS, 0) if (ns_flags & CLONE_NEWUSER) else thread.caps
-    leader.cap_bset = ALL_CAPS if (ns_flags & CLONE_NEWUSER) else thread.cap_bset
-    leader.cap_ambient = 0 if (ns_flags & CLONE_NEWUSER) else thread.cap_ambient
-    leader.keepcaps = False if (ns_flags & CLONE_NEWUSER) else thread.keepcaps
-    leader.securebits = 0 if (ns_flags & CLONE_NEWUSER) else thread.securebits
+    leader = inherit_thread(thread, pid, child)
+    if ns_flags & CLONE_NEWUSER:
+        leader.caps = (ALL_CAPS, ALL_CAPS, 0)
+        leader.cap_bset = ALL_CAPS
+        leader.cap_ambient = 0
+        leader.keepcaps = False
+        leader.securebits = 0
     if flags & CLONE_CHILD_CLEARTID:
         leader.clear_child_tid = child_tid
     child.dumpable = parent.dumpable
@@ -166,16 +163,7 @@ def clone(call, thread):
         with service.records_lock:
             thread.group.ns.pid.unregister(tid)
         return -EFAULT
-    child = service.Thread(tid, thread.group, thread.signals.mask, thread.name)
-    child.ns = thread.ns
-    child.no_new_privs = thread.no_new_privs
-    child.seccomp_mode = thread.seccomp_mode
-    child.seccomp_filters = list(thread.seccomp_filters)
-    child.caps = thread.caps
-    child.cap_bset = thread.cap_bset
-    child.cap_ambient = thread.cap_ambient
-    child.keepcaps = thread.keepcaps
-    child.securebits = thread.securebits
+    child = inherit_thread(thread, tid, thread.group)
     if flags & CLONE_CHILD_CLEARTID:
         child.clear_child_tid = child_tid
     with service.records_lock:
@@ -309,48 +297,76 @@ def exit_thread(call, thread):
     return 0
 
 
-def _finish_execve(call, thread, path_bytes, program, exe_desc=None):
-    """Commits a prepared Program, replacing the caller's address space and threads."""
+def inherit_thread(thread, tid, group):
+    child = service.Thread(tid, group, thread.signals.mask, thread.name)
+    if group is thread.group:
+        child.ns = thread.ns
+    else:
+        child.signals.altstack = thread.signals.altstack
+    child.no_new_privs = thread.no_new_privs
+    child.seccomp_mode = thread.seccomp_mode
+    child.seccomp_filters = list(thread.seccomp_filters)
+    child.caps = thread.caps
+    child.cap_bset = thread.cap_bset
+    child.cap_ambient = thread.cap_ambient
+    child.keepcaps = thread.keepcaps
+    child.securebits = thread.securebits
+    return child
+
+
+def exec_threads(thread, call=None):
     group = thread.group
     # Past this point the old program is gone, as on Linux. The kernel ends
     # the group's other threads, and the caller takes over the leader's PID.
     with service.records_lock:
-        for tid in [t for t, other in service.threads.items() if other.group is group and t != call.tid]:
+        for tid in [t for t, other in service.threads.items() if other.group is group and t != thread.tid]:
             other = service.threads.pop(tid)
             other.dead = True
             if tid != group.tgid:
                 group.ns.pid.unregister(tid)
             if other.wake:
                 other.wake.ring()
-        if call.tid != group.tgid:
-            service.threads.pop(call.tid, None)
-            group.ns.pid.unregister(call.tid)
+        if thread.tid != group.tgid:
+            service.threads.pop(thread.tid, None)
+            group.ns.pid.unregister(thread.tid)
             thread.tid = group.tgid
             service.threads[group.tgid] = thread
         if thread.call is call:
             thread.call = thread.cancel = None
+
+
+def exec_state(thread, path_bytes):
+    """Reset image-specific state with the group, shared memory and records locked."""
+    group = thread.group
+    group.space.release()
+    linux_shared.settle()
+    group.space = AddressSpace()
+    # Handlers point into the old image; ignored signals stay ignored.
+    for sig in [sig for sig, action in group.actions.items() if SIGACTION.unpack(action)[0] != SIG_IGN]:
+        del group.actions[sig]
+    group.files.exec()
+    group.timers.clear()
+    thread.signals.altstack = STACK_T.pack(0, SS_DISABLE, 0, 0)
+    thread.signals.saved_mask = None
+    thread.clear_child_tid = 0
+    thread.name = path_bytes.rsplit(b"/", 1)[-1][:15]
+    if group.ns.user.view_uid(group.euid) == 0:
+        eff = thread.cap_bset & ALL_CAPS
+        thread.caps = (eff, eff, thread.caps[2])
+    else:
+        perm = thread.cap_ambient & thread.caps[2]
+        thread.caps = (perm, perm, thread.caps[2])
+    thread.keepcaps = False
+    group.dumpable = 1
+    group.ns = thread.ns
+
+
+def _finish_execve(call, thread, path_bytes, program, exe_desc=None):
+    """Commits a prepared Program, replacing the caller's address space and threads."""
+    group = thread.group
+    exec_threads(thread, call)
     with group.lock, linux_shared.LOCK, service.records_lock:
-        group.space.release()
-        linux_shared.settle()
-        group.space = AddressSpace()
-        # Handlers point into the old image; ignored signals stay ignored.
-        for sig in [sig for sig, action in group.actions.items() if SIGACTION.unpack(action)[0] != SIG_IGN]:
-            del group.actions[sig]
-        group.files.exec()
-        group.timers.clear()
-        thread.signals.altstack = STACK_T.pack(0, SS_DISABLE, 0, 0)
-        thread.signals.saved_mask = None
-        thread.clear_child_tid = 0
-        thread.name = path_bytes.rsplit(b"/", 1)[-1][:15]
-        if group.ns.user.view_uid(group.euid) == 0:
-            eff = thread.cap_bset & ALL_CAPS
-            thread.caps = (eff, eff, thread.caps[2])
-        else:
-            perm = thread.cap_ambient & thread.caps[2]
-            thread.caps = (perm, perm, thread.caps[2])
-        thread.keepcaps = False
-        group.dumpable = 1
-        group.ns = thread.ns
+        exec_state(thread, path_bytes)
         old_exe_desc = group.exe_desc
         group.exe_desc = exe_desc
         record(group, program)

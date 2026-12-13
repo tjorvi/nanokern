@@ -16,8 +16,8 @@ import main as service
 _syscall = ctypes.CDLL(None, use_errno=True).syscall
 _syscall.restype = ctypes.c_long
 PR_NANO = 0x4e414e4f
-BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC = range(1, 8)
-CALL, FORK, EXIT, CANCEL, TIMEOUT = range(1, 6)
+BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC, BIND_LIFECYCLE = range(1, 9)
+CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC = range(1, 9)
 
 
 def control(op, pid, *args):
@@ -98,6 +98,7 @@ class GuestTimers:
 def serve(pid):
     service.root_ns = service.linux_ns.Namespaces()
     service.groups[pid] = service.Group(pid)
+    service.threads[pid] = service.Thread(pid, service.groups[pid])
     service.memory = CallMemory(pid)
     timers = service.timers = GuestTimers()
     status = None
@@ -115,8 +116,25 @@ def serve(pid):
             timers.pending.pop(packet[0], None)
             continue
         if kind == FORK:
-            child, parent = packet[1:3]
-            service.groups[child] = service.Group(child, service.groups[parent])
+            child, parent, creator = packet[1:4]
+            group = service.groups[child] = service.Group(child, service.groups[parent], creator)
+            service.threads[child] = service.lifecycle.inherit_thread(service.threads[creator], child, group)
+            continue
+        if kind == THREAD:
+            tid, creator = packet[1:3]
+            service.threads[tid] = service.lifecycle.inherit_thread(
+                service.threads[creator], tid, service.groups[packet[9]])
+            continue
+        if kind == THREAD_EXIT:
+            service.threads.pop(packet[1]).dead = True
+            continue
+        if kind == EXEC:
+            thread = service.threads[packet[2]]
+            timers.exited(thread.group.tgid)
+            service.lifecycle.exec_threads(thread)
+            # The guest dispatcher is single-threaded. Rust owns the image
+            # and mappings, so only reset the Python bookkeeping here.
+            service.lifecycle.exec_state(thread, bytes(packet)[24:40].rstrip(b"\0"))
             continue
         if kind == EXIT:
             group = service.groups.pop(packet[1])
@@ -157,7 +175,7 @@ def run(argv):
         os.execvp(argv[0], argv)
     os.close(read)
     try:
-        control(BIND_ASYNC, pid)
+        control(BIND_LIFECYCLE, pid)
         os.write(write, b'!')
     finally:
         os.close(write)

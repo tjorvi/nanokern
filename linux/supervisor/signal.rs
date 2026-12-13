@@ -377,6 +377,12 @@ pub fn notice([_group, sig, tid, _]: [usize; 4]) {
     }
 }
 
+// Lifecycle delegation starts with a single known thread, the leader.
+pub fn leader_only(group: usize) -> bool {
+    let mut threads = state().threads.iter().filter(|t| t.group == group);
+    threads.next().is_some_and(|t| t.tid == group) && threads.next().is_none()
+}
+
 // Whether a process can be signalled: alive, with this server's records.
 pub fn exists(group: usize) -> bool { state().group(group).is_some() }
 

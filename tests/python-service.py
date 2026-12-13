@@ -5,6 +5,7 @@ import errno
 import os
 import resource
 import signal
+import threading
 import time
 
 assert os.getpriority(os.PRIO_PROCESS, 0) == 0
@@ -74,6 +75,21 @@ assert os.waitpid(pid, 0) == (pid, 0)
 deadline = time.monotonic_ns() + 10_000_000
 assert libc.syscall(115, 1, 1, timespec(*divmod(deadline, 10**9)), None) == 0
 assert time.monotonic_ns() >= deadline
+
+# A worker becomes the leader on exec. Its new image can clone again
+# and still sees the same process state.
+pid = os.fork()
+if not pid:
+    def replace():
+        os.execl("/usr/bin/python3.12", "python3", "-c",
+                 "import os, threading; assert threading.get_native_id() == os.getpid(); "
+                 "values = []; t = threading.Thread(target=lambda: values.append(os.getpriority(0, 0))); "
+                 "t.start(); t.join(); assert values == [7]")
+
+    threading.Thread(target=replace).start()
+    time.sleep(60)
+    os._exit(2)
+assert os.waitpid(pid, 0) == (pid, 0)
 
 # A fork copies priority and limits, but shares the UTS namespace.
 # The next fork and exec must keep the child's own values.
