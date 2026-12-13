@@ -23,6 +23,7 @@ import time
 
 import linux_files
 import linux_netfilter
+import linux_nfnetlink
 import linux_ns
 import linux_proc
 import linux_vnet
@@ -39,7 +40,7 @@ SOCK_STREAM, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET = 1, 2, 3, 5
 HOST_TYPES = {SOCK_STREAM: socket.SOCK_STREAM, SOCK_DGRAM: socket.SOCK_DGRAM, SOCK_SEQPACKET: socket.SOCK_SEQPACKET}
 SOCK_NONBLOCK, SOCK_CLOEXEC = O_NONBLOCK, O_CLOEXEC
 IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IPPROTO_IPV6, IPPROTO_RAW = 0, 6, 17, 41, 255
-NETLINK_ROUTE = 0
+NETLINK_ROUTE, NETLINK_NETFILTER = 0, 12
 NLMSG_ERROR, NLMSG_DONE, NLM_F_MULTI, NLM_F_ACK, NLM_F_DUMP = 2, 3, 2, 4, 0x300
 NLM_F_REPLACE, NLM_F_EXCL, NLM_F_CREATE = 0x100, 0x200, 0x400
 RTM_NEWLINK, RTM_DELLINK, RTM_GETLINK, RTM_SETLINK = 16, 17, 18, 19
@@ -1061,9 +1062,12 @@ def socket_call(calls, domain, kind, protocol):
     if domain == AF_NETLINK:
         if kind not in (SOCK_RAW, SOCK_DGRAM):
             return -ESOCKTNOSUPPORT
-        if protocol != NETLINK_ROUTE:
+        if protocol == NETLINK_NETFILTER:
+            nl = linux_nfnetlink.Socket(netns=calls.ns.net)
+        elif protocol == NETLINK_ROUTE:
+            nl = Netlink(netns=calls.ns.net)
+        else:
             return -EPROTONOSUPPORT
-        nl = Netlink(netns=calls.ns.net)
         description = Description(-1, O_RDWR | flags & SOCK_NONBLOCK, None, False, anon=nl)
         description.net = Socket(AF_NETLINK, kind, protocol, netns=calls.ns.net)
         return calls.files.install(description, bool(flags & SOCK_CLOEXEC))

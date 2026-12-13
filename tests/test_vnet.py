@@ -72,6 +72,17 @@ def test_veth_bridge_and_routing():
     r = linux_vnet.resolve_connect(ns_a, linux_vnet.IPPROTO_TCP, linux_vnet.AF_INET6, "::ffff:172.17.0.3", 80)
     assert r == ("virtual", ("::ffff:127.0.0.1", 40002, 0, 0), "::ffff:172.17.0.3", 80, "172.17.0.2"), r
 
+    # Connecting to 0.0.0.0 or :: reaches the namespace's own loopback, as Go's
+    # net.Dial(":80") does on Linux.
+    r = linux_vnet.resolve_connect(ns_a, linux_vnet.IPPROTO_TCP, linux_vnet.AF_INET, "0.0.0.0", 80)
+    assert r == ("virtual", ("127.0.0.1", 40001), "127.0.0.1", 80, "127.0.0.1"), r
+    r = linux_vnet.resolve_connect(ns_a, linux_vnet.IPPROTO_TCP, linux_vnet.AF_INET6, "::ffff:0.0.0.0", 80)
+    assert r == ("virtual", ("::ffff:127.0.0.1", 40001, 0, 0), "::ffff:127.0.0.1", 80, "127.0.0.1"), r
+    r = linux_vnet.resolve_connect(ns_a, linux_vnet.IPPROTO_TCP, linux_vnet.AF_INET6, "::", 80)
+    assert r == -linux_vnet.ECONNREFUSED, r
+    r = linux_vnet.resolve_connect(ns_none, linux_vnet.IPPROTO_TCP, linux_vnet.AF_INET, "0.0.0.0", 80)
+    assert r == -linux_vnet.ECONNREFUSED, r
+
     # Isolated --network=none container gets -ENETUNREACH for external IP.
     r = linux_vnet.resolve_connect(ns_none, linux_vnet.IPPROTO_TCP, linux_vnet.AF_INET, "1.1.1.1", 443)
     assert r == -linux_vnet.ENETUNREACH, r

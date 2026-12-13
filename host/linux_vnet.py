@@ -12,6 +12,7 @@ import struct
 import threading
 
 import linux_netfilter
+import linux_nftables
 
 AF_UNSPEC, AF_INET, AF_INET6 = 0, 2, 10
 IPPROTO_TCP, IPPROTO_UDP = 6, 17
@@ -841,8 +842,10 @@ def translated(family, host_addr, ip_str, port):
 
 
 def _translate(netns, proto, family, ip_str, port, hook):
-    """(ip_str, port) from nat DNAT, or None."""
-    if family not in (AF_INET, AF_INET6) or not getattr(netns, "xtables", None):
+    """(ip_str, port) from nat DNAT, in the legacy tables or nf_tables, or
+    None."""
+    if family not in (AF_INET, AF_INET6) or not (getattr(netns, "xtables", None)
+                                                  or getattr(netns, "nfnetlink", None)):
         return None
     try:
         address = socket.inet_pton(socket.AF_INET if family == AF_INET else socket.AF_INET6, ip_str)
@@ -856,6 +859,8 @@ def _translate(netns, proto, family, ip_str, port, hook):
 
     level = linux_netfilter.SOL_IP if family == AF_INET else linux_netfilter.SOL_IPV6
     result = linux_netfilter.dnat(netns, level, proto, None, address, port, hook, is_local)
+    if result is None:
+        result = linux_nftables.dnat(netns, family, proto, address, port, hook, is_local)
     if result is None or result == (address, port):
         return None
     return socket.inet_ntop(socket.AF_INET if family == AF_INET else socket.AF_INET6, result[0]), result[1]
@@ -901,11 +906,17 @@ def _resolve_connect(src_netns, proto, family, dst_ip_str, dst_port, _visited=No
                 return -ENETUNREACH
             _visited.add(src_netns.id)
 
-        # 0.0.0.0 / :: as connect target: on Linux, connects to loopback in same netns (or ENETUNREACH if none).
+        # 0.0.0.0 / :: as connect target: Linux connects to the namespace's
+        # own loopback address instead (Go dials ":8080" this way).
         if _is_unspec_bytes(eff_fam, eff_bytes):
-            if not is_root_netns(src_netns):
-                return -ENETUNREACH
-            return ("direct", _make_direct_addr(), dst_ip_str, dst_port, None)
+            if is_root_netns(src_netns):
+                return ("direct", _make_direct_addr(), dst_ip_str, dst_port, None)
+            if eff_fam == AF_INET:
+                eff_ip_str = "127.0.0.1"
+                dst_ip_str = "::ffff:127.0.0.1" if mapped_v6 else eff_ip_str
+            else:
+                eff_ip_str = dst_ip_str = "::1"
+            eff_bytes = _canonical_ip(eff_fam, eff_ip_str)[1]
 
         # 1. Loopback in src_netns.
         if _is_loopback_bytes(eff_fam, eff_bytes):
