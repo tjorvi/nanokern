@@ -1,7 +1,8 @@
-// Loading a static aarch64 executable into a client, for the EL0 server
-// that runs Linux without the host service. The file is a list of runs of
-// bytes this server can read: one run in the runner's window, or the guest
-// VFS's page cache, which this server sees through the same host pages.
+// Loading an aarch64 executable, and any dynamic loader it names, into a
+// client, for the EL0 server that runs Linux without the host service. A
+// file is a list of runs of bytes this server can read: one run in the
+// runner's window, or the guest VFS's page cache, which this server sees
+// through the same host pages.
 // The result is completion operations: the kernel maps fresh pages and
 // copies the file's bytes and the new stack into them.
 use crate::abi::Token;
@@ -11,9 +12,11 @@ pub const PAGE: usize = 16384;
 pub const STACK_TOP: usize = 1 << 47;
 // 8 MiB, Linux's default RLIMIT_STACK, mapped up front: nothing grows it.
 pub const STACK_PAGES: usize = 512;
-// Where a position-independent executable's lowest page goes, as the
-// service's loader puts it, below the program break.
-const PIE_BASE: usize = 0x4_0000_0000;
+// Where a position-independent executable's lowest page goes, and its
+// PT_INTERP loader's, as the service's loader puts them: below the program
+// break, far enough apart for either to grow to 16 GiB.
+pub const PIE_BASE: usize = 0x4_0000_0000;
+pub const INTERP_BASE: usize = 0x8_0000_0000;
 // Ranges no process can map (SPEC.md): MMIO, the kernel's RAM, the host window.
 pub const RESERVED: [(usize, usize); 3] = [(0x1000_0000, 0x1600_0000), (0x4000_0000, 0x4200_0000),
                                            (0x1_0000_0000, 0x3_0000_0000)];
@@ -85,7 +88,7 @@ impl File {
     }
 
     // Copies file bytes [offset, offset + len) to the client at `va`.
-    fn fill(&self, ops: &mut Ops, va: usize, offset: usize, len: usize) -> Result<(), &'static [u8]> {
+    pub fn fill(&self, ops: &mut Ops, va: usize, offset: usize, len: usize) -> Result<(), &'static [u8]> {
         let mut done = 0;
         while done < len {
             let (address, n) = self.piece(offset + done).ok_or(b"truncated file".as_slice())?;
@@ -97,7 +100,9 @@ impl File {
     }
 }
 
-pub struct Loaded { pub entry: usize, pub phdr: usize, pub phnum: usize, pub end: usize }
+// `interp` says the file names a loader (PT_INTERP) to start it, `bias`
+// how far a position-independent file moved.
+pub struct Loaded { pub entry: usize, pub phdr: usize, pub phnum: usize, pub end: usize, pub interp: bool, pub bias: usize }
 
 fn u16_at(b: &[u8], at: usize) -> usize { u16::from_le_bytes([b[at], b[at + 1]]) as usize }
 fn u32_at(b: &[u8], at: usize) -> usize { u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize }
@@ -106,9 +111,9 @@ fn u64_at(b: &[u8], at: usize) -> usize { u64::from_le_bytes(b[at..at + 8].try_i
 const PHDRS: usize = 64;
 static mut HEADERS: [u8; PHDRS * 56] = [0; PHDRS * 56];
 
-// Appends the operations that map and fill the program's segments. A
-// position-independent one (static-pie) moves to PIE_BASE.
-pub fn load(file: &File, ops: &mut Ops) -> Result<Loaded, &'static [u8]> {
+// Appends the operations that map and fill the file's segments. A
+// position-independent one moves its lowest page to `base`.
+pub fn load(file: &File, ops: &mut Ops, base: usize) -> Result<Loaded, &'static [u8]> {
     let mut eh = [0u8; 64];
     // ELF64, little-endian, version 1, EM_AARCH64, ET_EXEC or ET_DYN.
     if !file.copy(0, &mut eh) || eh[..7] != [0x7f, b'E', b'L', b'F', 2, 1, 1] || u16_at(&eh, 18) != 183 {
@@ -122,16 +127,16 @@ pub fn load(file: &File, ops: &mut Ops) -> Result<Loaded, &'static [u8]> {
     if !file.copy(phoff, headers) { return Err(b"bad program headers") }
     let ph = |i: usize| &headers[56 * i..56 * i + 56];
     let loads = || (0..phnum).map(ph).filter(|h| u32_at(h, 0) == 1);
-    if (0..phnum).any(|i| u32_at(ph(i), 0) == 3) { return Err(b"dynamically linked, which needs a loader") }
+    let interp = (0..phnum).any(|i| u32_at(ph(i), 0) == 3);
     let low = loads().map(|h| u64_at(h, 16)).min().ok_or(b"nothing to load".as_slice())?;
-    let bias = if kind == 3 { PIE_BASE - (low & !(PAGE - 1)) } else { 0 };
+    let bias = if kind == 3 { base.wrapping_sub(low & !(PAGE - 1)) } else { 0 };
 
     let (mut phdr, mut end) = (0, 0);
     let mut last: Option<(usize, usize)> = None; // The last mapped page and its flags.
     for h in loads() {
         let flags = u32_at(h, 4) & 7;
         let [offset, va, filesz, memsz] = [8, 16, 32, 40].map(|o| u64_at(h, o));
-        let va = va.checked_add(bias).ok_or(b"bad segment".as_slice())?;
+        let va = va.wrapping_add(bias); // At or above `base`: va is at least low.
         let top = va.checked_add(memsz).map(page_up).ok_or(b"bad segment".as_slice())?;
         if filesz > memsz || offset.checked_add(filesz).is_none_or(|e| e > file.size) || memsz == 0
             || va < PAGE || top > STACK_TOP - STACK_PAGES * PAGE
@@ -154,7 +159,7 @@ pub fn load(file: &File, ops: &mut Ops) -> Result<Loaded, &'static [u8]> {
         end = end.max(va + memsz);
     }
     if let Some(h) = (0..phnum).map(ph).find(|h| u32_at(h, 0) == 6) { phdr = u64_at(h, 16) + bias; } // PT_PHDR
-    Ok(Loaded { entry: entry + bias, phdr, phnum, end })
+    Ok(Loaded { entry: entry.wrapping_add(bias), phdr, phnum, end, interp, bias })
 }
 
 // The strings a new stack holds, each NUL-terminated: the arguments, then
@@ -240,7 +245,8 @@ pub struct Stack { pub sp: usize, pub low: usize }
 // strings and AT_RANDOM's bytes, then `below` words under it all, and
 // appends the operations that map and fill the stack. Returns the stack
 // and the addresses each string got.
-pub fn stack(ops: &mut Ops, strings: &Strings, argc: usize, envc: usize, program: &Loaded,
+// AT_BASE is `loader`: where the program's loader is, if it has one.
+pub fn stack(ops: &mut Ops, strings: &Strings, argc: usize, envc: usize, program: &Loaded, loader: usize,
              execfn: usize, seed: usize, below: usize) -> Option<(Stack, &'static [usize])> {
     let image = (&raw mut STACK_IMAGE) as usize;
     let floor = STACK_TOP - IMAGE;
@@ -261,7 +267,7 @@ pub fn stack(ops: &mut Ops, strings: &Strings, argc: usize, envc: usize, program
     unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nostack)); }
     unsafe { (at(random) as *mut [usize; 2]).write([ticks.rotate_left(17) ^ seed, ticks]); }
     let execfn = pointers.get(execfn).copied().unwrap_or(0);
-    let auxv = [3, program.phdr, 4, 56, 5, program.phnum, 6, PAGE, 7, 0, 9, program.entry,
+    let auxv = [3, program.phdr, 4, 56, 5, program.phnum, 6, PAGE, 7, loader, 9, program.entry,
                 11, 0, 12, 0, 13, 0, 14, 0, 17, 100, 23, 0, 25, random, 31, execfn, 0, 0];
     let words = 1 + argc + 1 + envc + 1 + auxv.len();
     let sp = (random - words * 8) & !15;

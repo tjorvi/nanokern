@@ -14,6 +14,14 @@ case "$name" in
         mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -fPIE -pie -static -Os -s \
             examples/linux-snprintf.c -o "$build/$name"
         exit ;;
+    linux-el0-dynamic)
+        # Dynamically linked against musl's libc.so and tests/libnano-dynamic.c,
+        # for musl's own loader (examples/build-alpine collects one).
+        mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -shared -fPIC -Os -s \
+            tests/libnano-dynamic.c -o "$build/libnano-dynamic.so"
+        mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -dynamic -Os -s \
+            tests/linux-el0-dynamic.c -L"$build" -lnano-dynamic -o "$build/$name"
+        exit ;;
     linux-snprintf|linux-vdso|linux-server|linux-threads|linux-files|linux-processes|linux-delivery|linux-events|linux-net|linux-shm|linux-locks|linux-pty|linux-tmpfs|linux-diskfs|linux-syscalls|linux-ns|linux-sleepbench|linux-el0-files|linux-el0-root|linux-el0-exec|linux-reuse|guest-io)
         # Zig bundles musl. Keep its default static layout and load addresses.
         source=examples/$name.c
@@ -21,7 +29,7 @@ case "$name" in
         mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -static -Os -s \
             "$source" -o "$build/$name"
         exit ;;
-    *) echo "expected linux-hello, linux-checksum, linux-mmap, linux-signals, linux-snprintf, linux-pie, linux-vdso, linux-server, linux-threads, linux-files, linux-processes, linux-delivery, linux-events, linux-net, linux-shm, linux-locks, linux-pty, linux-tmpfs, linux-diskfs, linux-el0-files, linux-el0-root, linux-el0-exec, linux-reuse, or guest-io" >&2; exit 2 ;;
+    *) echo "expected linux-hello, linux-checksum, linux-mmap, linux-signals, linux-snprintf, linux-pie, linux-vdso, linux-server, linux-threads, linux-files, linux-processes, linux-delivery, linux-events, linux-net, linux-shm, linux-locks, linux-pty, linux-tmpfs, linux-diskfs, linux-el0-files, linux-el0-root, linux-el0-exec, linux-el0-dynamic, linux-reuse, or guest-io" >&2; exit 2 ;;
 esac
 sysroot=$(mise exec rust@1.98.1 -- rustc --print sysroot)
 xcrun clang --target=aarch64-linux-gnu -Oz -ffreestanding -fno-stack-protector -mgeneral-regs-only -c "$source" -o "$build/$name.o"

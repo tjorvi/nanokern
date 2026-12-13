@@ -176,13 +176,21 @@ impl Vfs {
 
     // Stage pages [first, first + count) of an entry for Python.
     pub(super) fn stage_pages(&mut self,s:usize,e:usize,first:u32,count:u32,size:u64)->Result<(),i64> {
-        let en=&mut self.entries[e];
-        en.maps+=1;
+        self.entries[e].maps+=1;
         let h=head(s);
-        h[6]=e as i64|(en.generation as i64)<<32;
+        h[6]=self.key(e);
         h[7]=size as i64;
+        h[8]=self.runs(s,e,first,count,0)? as i64;
+        Ok(())
+    }
+
+    fn key(&self,e:usize)->i64 { e as i64|(self.entries[e].generation as i64)<<32 }
+
+    // Writes the runs of an entry's pages [first, first + count) from run
+    // `n` on, and returns the run count after them.
+    fn runs(&self,s:usize,e:usize,first:u32,count:u32,mut n:usize)->Result<usize,i64> {
+        let en=&self.entries[e];
         let runs=area(slot_base(s)+HEAD,RUNS*16);
-        let mut n=0;
         let mut i=first;
         while i<first+count {
             let x=en.ext[..en.n].iter().find(|x| (x.index..x.index+x.count).contains(&i)).unwrap();
@@ -194,8 +202,56 @@ impl Vfs {
             n+=1;
             i+=k;
         }
-        h[8]=n as i64;
-        Ok(())
+        Ok(n)
+    }
+
+    // Bytes of a cached entry's file from `offset`, if its pages are cached.
+    fn cached(&self,e:usize,offset:u64,out:&mut [u8])->bool {
+        let mut done=0;
+        while done<out.len() {
+            let at=offset+done as u64;
+            let Some(page)=self.page_of(e,(at/PAGE) as u32) else { return false };
+            let from=(at%PAGE) as usize;
+            let n=(PAGE_SIZE-from).min(out.len()-done);
+            out[done..done+n].copy_from_slice(&page_bytes(page)[from..from+n]);
+            done+=n;
+        }
+        true
+    }
+
+    // A dynamically linked program's PT_INTERP loader, when it lies on a
+    // guest volume: staged after the program in the same slot, its key,
+    // size and run count in words 26-28 and its runs after the program's,
+    // so a server that loads programs itself needs no second call.
+    fn stage_interpreter(&mut self,t:usize,s:usize,e:usize,size:u64) {
+        let mut eh=[0u8;64];
+        if size<64 || !self.cached(e,0,&mut eh) || eh[..5]!=*b"\x7fELF\x02" { return }
+        let at=|b:&[u8],i:usize,n:usize| b[i..i+n].iter().rev().fold(0u64,|v,&x| v<<8|x as u64);
+        let (phoff,phentsize,phnum)=(at(&eh,32,8),at(&eh,54,2),at(&eh,56,2));
+        if phentsize!=56 { return }
+        for i in 0..phnum.min(64) {
+            let mut ph=[0u8;56];
+            if !self.cached(e,phoff+56*i,&mut ph) { return }
+            if at(&ph,0,4)!=3 { continue }
+            let (offset,len)=(at(&ph,8,8),at(&ph,32,8) as usize);
+            let mut path=[0u8;PATH];
+            if !(2..PATH).contains(&len) || offset+len as u64>size || !self.cached(e,offset,&mut path[..len]) { return }
+            let len=path[..len].iter().position(|&b| b==0).unwrap_or(len);
+            let mut out=[0u8;PATH];
+            let Ok(res)=self.resolve(t,AT_FDCWD as usize,&path[..len],true,&mut out) else { return };
+            let Some(node)=res.node else { return };
+            if res.fs.proxy() || node.mode&TYPE!=REG { return }
+            let Ok(bytes)=self.size(res.fs,node.ino) else { return };
+            let count=(bytes as u64).div_ceil(PAGE) as u32;
+            let Ok(i)=self.cache(res.fs,node.ino,0,count) else { return };
+            self.entries[i].maps+=1;
+            let h=head(s);
+            match self.runs(s,i,0,count,h[8] as usize) {
+                Ok(n)=>{ h[26]=self.key(i); h[27]=bytes; h[28]=n as i64-h[8]; }
+                Err(_)=>{ self.entries[i].maps-=1; self.settle(i); }
+            }
+            return
+        }
     }
 
     pub(super) fn mmap(&mut self,t:usize,r:&Request)->Result<Step,i64> {
@@ -266,6 +322,7 @@ impl Vfs {
             self.settle(e);
             return Err(x)
         }
+        self.stage_interpreter(t,s,e,size);
         Ok(Step::Proxy(Backend::Host,Some(s)))
     }
 }

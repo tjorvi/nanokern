@@ -229,6 +229,8 @@ def prepare(call):
         else:
             data = b"".join(grant(offset, n * PAGE) for offset, n in runs)[:size]
             release(key, 1)
+            if head[0] & EXEC and head[28]:
+                release(head[26], 1)  # The interpreter, which Python reads itself.
             if head[0] & EXEC:
                 call.guest_program = data
             else:

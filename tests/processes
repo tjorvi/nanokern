@@ -123,6 +123,28 @@ perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk
 test "$status" = 127
 printf '%s\n' 'nano: cannot execute /usr/bin/missing' | diff -u - "$tmp/el0-missing"
 
+# Dynamically linked programs on the guest root, when examples/build-alpine
+# has collected musl's loader: the VFS stages a program's loader with it,
+# and the loader maps libraries with mmap of guest files. Alpine's BusyBox
+# needs only the loader, which is musl's libc too.
+if [ -f "$build_dir/alpine/lib/ld-musl-aarch64.so.1" ]; then
+    BUILD_DIR="$tmp" ./examples/build-linux linux-el0-dynamic
+    ./diskfs/pack "$tmp/dynamic-volume" --size 64M "$build_dir/alpine/lib/ld-musl-aarch64.so.1:/lib/ld-musl-aarch64.so.1" \
+        "$tmp/libnano-dynamic.so:/lib/libnano-dynamic.so" "$tmp/linux-el0-dynamic:/bin/dynamic" \
+        "$build_dir/alpine/bin/busybox:/bin/busybox"
+    # The same volume and tmpfs with the host service, which loads programs itself.
+    for volumes in "--no-linux-service --guest-disk $tmp/dynamic-volume:/:ro --guest-tmpfs /tmp" \
+                   "--disk-el0 $tmp/dynamic-volume:/:ro --tmpfs /tmp"; do
+        for app in /bin/dynamic "echo=/bin/busybox -- from busybox"; do
+            # shellcheck disable=SC2086 # Both lists split into words.
+            perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" $volumes "$build_dir/kernel.bin" $app \
+                >> "$tmp/el0-dynamic" 2>/dev/null
+        done
+    done
+    printf '%s\n' 'dynamic checks passed' 'from busybox' 'dynamic checks passed' 'from busybox' |
+        diff -u - "$tmp/el0-dynamic"
+fi
+
 # EL1 hands out, counts and takes back the host window's private pages, so
 # 7 GiB of mmap and then of brk churn fit in its 6 GiB, with or without the
 # host service.
