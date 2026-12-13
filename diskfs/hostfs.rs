@@ -36,7 +36,7 @@ impl Vfs {
         }
         // The synthetic device tree and proc entries have their own services.
         let name=&path0[..res.len];
-        if mount.path()==b"/" && (under(name,b"/dev") || under(name,b"/proc") || name==b"/etc/resolv.conf") {
+        if remote.is_none() && mount.path()==b"/" && (under(name,b"/dev") || under(name,b"/proc") || name==b"/etc/resolv.conf") {
             return Ok(None)
         }
         let [a,b,c,d,e,_]=r.args;
@@ -83,7 +83,7 @@ impl Vfs {
             36=>(Op::Symlink,0,0,0,false,true),
             37=>(Op::Link,0,0,0,e&0x400!=0,true),
             38|276=>{
-                if r.number==276 && e!=0 {return Err(EINVAL)}
+                if r.number==276 && e!=0 && remote.is_none() {return Err(EINVAL)}
                 (Op::Rename,0,0,0,false,true)
             }
             53|452=>(Op::Chmod,c&0o7777,0,0,r.number==53 || d&AT_SYMLINK_NOFOLLOW==0,true),
@@ -128,6 +128,7 @@ impl Vfs {
             if other.mount!=Some(m) {return Err(EXDEV)}
             if other.trusted<mount.len as usize || !under(&path1[..other.len],mount.path()) {return Ok(None)}
             h[16]=r.args[3] as i64;
+            if remote.is_some() {h[23]=other.parent}
             store(slot_base(s)+2*PATH,&path1[..other.len]);
         } else if r.number==36 {
             let mut target=[0;PATH];
@@ -187,18 +188,22 @@ impl Vfs {
 // VFS. Keep completed operations for this request to avoid reissuing them.
 // The staging page belongs to the calling thread. No VFS lock or mutable
 // volume state is held while another endpoint runs.
-const QUERY:i64=1<<18;
+pub(super) const QUERY:i64=1<<18;
 pub(super) const DEFER:i64=-4096;
 const RECORD:usize=48;
 
 #[derive(Clone,Copy,Default)]
 pub(super) struct Scratch { first:u32, count:u32, node:i64, backend:u32 }
 
+#[derive(Clone,Copy,Default)]
+pub(super) struct Journal { first:u32, count:u32 }
+
 impl Vfs {
     pub(super) fn start_query(&mut self,r:&Request,slot:Option<usize>) {
         self.query_tid=r.tid;
         self.query_group=r.group;
         self.query_slot=None;
+        self.query_cursor=0;
         if let Some(s)=slot {
             let h=head(s);
             if h[0]==QUERY && h[20]==r.number as i64 && h[21..27].iter().zip(r.args).all(|(&x,y)|x as usize==y) {
@@ -224,6 +229,12 @@ impl Vfs {
     }
 
     pub(super) fn release_scratch(&mut self,s:usize) {
+        let log=core::mem::take(&mut self.journals[s]);
+        for p in log.first..log.first+log.count {self.mark(p as usize,false)}
+        self.release_bulk(s);
+    }
+
+    fn release_bulk(&mut self,s:usize) {
         let tmp=core::mem::take(&mut self.scratch[s]);
         for p in tmp.first..tmp.first+tmp.count {self.mark(p as usize,false)}
     }
@@ -269,23 +280,50 @@ impl Vfs {
             }
         };
         let h=head(s);
-        let buf=area(slot_base(s)+HEAD,SLOT_SIZE-HEAD);
+        let log=self.journals[s];
+        let mut buf=if log.count==0 {area(slot_base(s)+HEAD,SLOT_SIZE-HEAD)}
+            else {area(GRANT+CACHE_OFFSET+log.first as usize*PAGE_SIZE,log.count as usize*PAGE_SIZE)};
         let used=h[18] as usize;
-        let mut p=h[19] as usize;
-        while p<used {
-            let row=&buf[p..];
-            let n=word(row,3) as usize;
-            let size=word(row,5) as usize;
-            if word(row,0)==id as i64 && word(row,1)==op && word(row,2)==key && n==len
-                && row[RECORD..RECORD+n]==self.buf.0[..len] {
-                let result=word(row,4);
-                if result<0 {return Err(result)}
-                self.buf.0[..size].copy_from_slice(&row[RECORD+n..RECORD+n+size]);
-                return Ok(result)
+        let begin=h[19] as usize;
+        // Restarts normally replay exactly the same sequence. Search the
+        // earlier records too when a path walk repeats a lookup.
+        let cursor=self.query_cursor.max(begin);
+        let mut p=cursor;
+        for limit in [used,cursor] {
+            while p<limit {
+                let row=&buf[p..];
+                let n=word(row,3) as usize;
+                let size=word(row,5) as usize;
+                if word(row,0)==id as i64 && word(row,1)==op && word(row,2)==key && n==len
+                    && row[RECORD..RECORD+n]==self.buf.0[..len] {
+                    if p>=cursor {self.query_cursor=p+RECORD+n+size}
+                    let result=word(row,4);
+                    if result<0 {return Err(result)}
+                    self.buf.0[..size].copy_from_slice(&row[RECORD+n..RECORD+n+size]);
+                    return Ok(result)
+                }
+                p+=RECORD+n+size;
             }
-            p+=RECORD+n+size;
+            p=begin;
         }
-        if used+RECORD+len>buf.len() {return Err(ENOMEM)}
+        // Spill a long walk into borrowed cache pages. Keep redirects in
+        // the slot, and reserve enough space for the largest reply.
+        if used+RECORD+len+PATH+88>buf.len() {
+            let want=(log.count*2).max(2);
+            let (first,count)=self.take(want).ok_or(ENOMEM)?;
+            if count<want {
+                for p in first..first+count {self.mark(p as usize,false)}
+                return Err(ENOMEM)
+            }
+            let offset=CACHE_OFFSET+first as usize*PAGE_SIZE;
+            let next=area(GRANT+offset,count as usize*PAGE_SIZE);
+            next[..used].copy_from_slice(&buf[..used]);
+            for p in log.first..log.first+log.count {self.mark(p as usize,false)}
+            self.journals[s]=Journal{first,count};
+            buf=next;
+            h[29]=offset as i64;
+            h[30]=buf.len() as i64;
+        }
         self.seq=self.seq.wrapping_add(1);
         h[15]=self.seq as i64;
         let row=&mut buf[used..];
@@ -298,7 +336,7 @@ impl Vfs {
 
     pub(super) fn host_layer(&mut self,res:&Resolved,name:&[u8])->Result<(Backend,i64),i64> {
         let mount=rec(res.mount.ok_or(EOPNOTSUPP)?);
-        if mount.kind!=MOUNT || res.trusted<mount.len as usize {return Err(EOPNOTSUPP)}
+        if !matches!(mount.kind,2|MOUNT) || res.trusted<mount.len as usize {return Err(EOPNOTSUPP)}
         let id=mount.backend as u32;
         let rel=&name[mount.len as usize..];
         self.buf.0[..rel.len()].copy_from_slice(rel);
@@ -324,7 +362,7 @@ impl Vfs {
         let s=self.query_slot.unwrap();
         let tmp=self.scratch[s];
         if tmp.node!=ino || tmp.backend!=id {
-            self.release_scratch(s);
+            self.release_bulk(s);
             let want=(size as usize).div_ceil(PAGE_SIZE) as u32;
             let (first,count)=self.take(want).ok_or(ENOMEM)?;
             self.scratch[s]=Scratch{first,count,node:ino,backend:id};

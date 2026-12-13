@@ -2164,7 +2164,10 @@ def execve(call, thread):
     mounts = linux_files.mounts_of(files, thread.ns)
     try:
         if how is None:
-            program = linux_exec.prepare(files.cwd, named, argv, envp, mounts=mounts, chroot=files.chroot)
+            # Linux names a script by the caller's string, not the file a
+            # symlink leads to: iptables-wrapper re-execs "$0" as iptables.
+            name = raw if named == os.fsencode(path) and isinstance(raw, bytes) else None
+            program = linux_exec.prepare(files.cwd, named, argv, envp, mounts=mounts, chroot=files.chroot, name=name)
         else:
             program = linux_exec.continued(files.cwd, named, argv, envp, how, mounts=mounts, chroot=files.chroot)
             if how[0] == "loader":  # The program, not its loader, is what ran.
@@ -3932,6 +3935,8 @@ def load_catalog(channel, stdin_fd, driver):
                     backend = WorkerFS(*driver, read_only=spec["ro"])
                     table.mount(spec["target"], backend)
                     before_stop.append(backend.sync)
+                elif linux_files.descriptor_client:
+                    table.apply_guest_spec(spec)
                 else:
                     table.apply_spec(spec)
             except Exception as error:
@@ -3953,7 +3958,10 @@ def load_catalog(channel, stdin_fd, driver):
     if linux_files.descriptor_client:
         # The guest VFS keeps the table. Python's tables name namespaces.
         root_ns = linux_ns.Namespaces(mnt=linux_files.fs or linux_fs.MountTable())
-        linux_files.descriptor_client.initialize(linux_files.fs, root_ns.mnt.id)
+        try:
+            linux_files.descriptor_client.initialize(linux_files.fs, root_ns.mnt.id)
+        except (OSError, ValueError) as error:
+            return f"initial mounts: {error}"
     else:
         root_ns = linux_ns.Namespaces(mnt=linux_files.fs)
     for app in apps:

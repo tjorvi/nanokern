@@ -884,6 +884,8 @@ def unix_target(calls, net, raw, binding):
     staged = client and client.staged_path(calls.call, "socket")
     if isinstance(staged, tuple) and staged[0] == "/.nano-socket":
         return guest_socket(staged[1], binding), None
+    if isinstance(staged, tuple) and staged[0] == "/.nano-remote":
+        return client.socket_target(calls.call, staged[1], binding)
     path = path.split(b"\0", 1)[0]
     if not path:
         return -EINVAL

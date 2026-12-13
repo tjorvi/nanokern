@@ -41,6 +41,8 @@ FD_DIR = 1 << 14
 GROUP_INFO, NS_INFO, MOUNT_TABLE, INIT = 0x1000_0000, 0x1001_0000, 0x1002_0000, 0x1030_0000
 CWDS, ROOTS = 0x1040_0000, 0x1080_0000
 FD_TABLES, FD_PATHS, FDS, CLOEXEC = 0x1500_0000, 0x1520_0000, 1024, 1 << 15
+# Per VFS cache entry: generation and whether used, extent count, extents.
+MAP_TABLE, MAP_RECORD, CACHE_OFFSET = 0x1570_0000, 1024, 0x1780_0000
 GROUPS, NSES, MOUNTS, MOUNT_PATH = 1024, 256, 4096, 480
 SLOT_BASE = linux_shared.SERVICE_BASE + 0x1100_0000
 SLOT_SIZE = 16384
@@ -52,9 +54,10 @@ CANON, MOUNT, CHROOT, GUEST_TARGET, NOTIFY = 256, 512, 1024, 2048, 4096
 NOTIFY_INFO, EVENT_RING, EVENT_RECS = 0x1031_0000, 0x1031_1000, 256
 WAKE, GONE = 0x4E57, 0x4E43
 FS_REQUEST = 8192
+REMOTE_EXEC = 1 << 19
 REDIRECT0 = 1 << 16
 MOUNT_RO, BACKEND_RO = 1, 2
-KIND_DISK, KIND_TMP, KIND_HOST, KIND_PROC, KIND_OVERLAY, KIND_DIRECTORY = range(6)
+KIND_DISK, KIND_TMP, KIND_HOST, KIND_PROC, KIND_OVERLAY, KIND_DIRECTORY, INIT_LAYER = range(7)
 HEAD = struct.Struct("<32q")
 HEAD_SIZE = 256
 RUN = struct.Struct("<QQ")
@@ -151,7 +154,13 @@ class GuestObject(linux_shared.Object):
         self.key, self.holds = key, 0
 
     def ensure(self, first, count):
-        return all(index in self.pages for index in range(first, first + count))
+        for index in range(first, first + count):
+            if index not in self.pages:
+                page = cached_page(self.key, index)
+                if page is None:
+                    return False
+                self.pages[index] = page
+        return True
 
     def flush(self):
         return 0  # The VFS writes back before it forwards msync.
@@ -160,6 +169,21 @@ class GuestObject(linux_shared.Object):
         objects.pop(self.key, None)
         self.pages = {}
         release(self.key, self.holds)
+
+
+def cached_page(key, index):
+    """The VFS cache page holding a file page, which it may have cached
+    since the file was mapped, or None."""
+    e, generation = key & 0xFFFFFFFF, key >> 32
+    at = linux_shared.SERVICE_BASE + MAP_TABLE + e * MAP_RECORD - linux_shared.HOST_BASE
+    tag, n = struct.unpack_from("<QQ", linux_shared.window, at)
+    if tag != generation | 1 << 32:
+        return None
+    for k in range(min(n, MAP_RECORD // 16 - 1)):
+        first, page, count, _ = struct.unpack_from("<IIII", linux_shared.window, at + 16 + 16 * k)
+        if first <= index < first + count:
+            return linux_shared.SERVICE_BASE + CACHE_OFFSET + (page + index - first) * PAGE
+    return None
 
 
 def prepare(call):
@@ -331,9 +355,15 @@ def staged_path(call, address):
     return staged.get(address) if staged else None
 
 
-def program(path):
+def program(path, limit):
     """The guest program the VFS staged for this execve, read once."""
     call = getattr(linux_proc.caller, "call", None)
+    if getattr(call, "stage", 0) & REMOTE_EXEC:
+        call.stage &= ~REMOTE_EXEC
+        backend, key = call.head[6:8]
+        table = node_tables[backend]
+        data = table.fs.read_program(list(table.paths[key]), limit)
+        return data if isinstance(data, int) else (data, os.fsdecode(path))
     data = getattr(call, "guest_program", None)
     if data is None:
         return None
@@ -597,13 +627,57 @@ def pack_records(records):
     return bytes(out)
 
 
+def initial_records(mp, fs):
+    """Layer records precede their mount. Only backend-local handles cross
+    the boundary, including for a hole into a stack at a subdirectory."""
+    prefix = ()
+    while isinstance(fs, linux_fs.SubtreeFS):
+        prefix = tuple(fs.prefix) + prefix
+        fs = fs.fs
+    if not isinstance(fs, linux_fs.LaunchStack):
+        yield record_for(mp, linux_fs.SubtreeFS(fs, prefix) if prefix else fs)
+        return
+    flags = MOUNT_RO | BACKEND_RO if fs.read_only else 0
+    have_root = False
+    for layer, path, markers in fs.layers(prefix):
+        if path:
+            info = layer.lstat(list(path))
+            if info is None:
+                if not have_root and not flags:
+                    # A writable hole through an upper must retain the
+                    # underlying writable directory, never write to a lower.
+                    for i in range(1, len(path)+1):
+                        parent = list(path[:i])
+                        if layer.lstat(parent) is None and layer.mkdir(parent, 0o755) < 0:
+                            raise ValueError("cannot create overlay subtree")
+                    info = layer.lstat(list(path))
+                else:
+                    continue
+            if not info or not stat.S_ISDIR(info.st_mode):
+                break
+        have_root = True
+        backend = register(layer)
+        nodes = node_tables.setdefault(backend, linux_backend.Nodes(layer))
+        nodes.whiteouts = markers
+        root = nodes.remember(path)
+        yield INIT_LAYER, int(markers), backend | root << 32, ()
+    if not have_root:
+        raise ValueError("overlay requires a directory beneath the mount")
+    yield KIND_OVERLAY, flags, 0, mp
+
+
 def initialize(table, ns_id):
     """Python's initial mounts become the VFS's first namespace."""
     records = []
     if table is not None:
-        records = [record_for(mp, fs) for mp, fs in table.mounts.items()]
+        for mp, fs in table.mounts.items():
+            records.extend(initial_records(mp, fs))
         records += [(KIND_PROC, 0, 0, mp) for mp in sorted(table.proc_mounts)]
+    if any(len(joined(mp)) > 480 for _, _, _, mp in records):
+        raise ValueError("mount path exceeds 480 bytes")
     data = struct.pack("<Q", ns_id) + pack_records(records)
+    if len(data) > 65536:
+        raise ValueError("initial mount records exceed 64 KiB")
     at = window_at(INIT)
     linux_shared.window[at:at + len(data)] = data
     with releases_lock:
@@ -794,6 +868,8 @@ def filesystem_request(call, thread):
     other = None
     if op in ("link", "rename"):
         other = split(cstring(base + 2*PATH)[h[11]:])
+        if h[23]:
+            other = list(node_tables[key].paths[h[23]]) + other[-1:]
     elif op == "symlink":
         other = os.fsdecode(cstring(base + 2*PATH))
     elif op == "times":
@@ -877,10 +953,22 @@ QUERY = 1 << 18
 QUERY_RECORD = struct.Struct("<6q")
 
 
+def socket_target(call, leaf, binding):
+    backend, key = call.head[6:8]
+    table = node_tables[backend]
+    parts = list(table.paths[key])
+    if binding:
+        parts.append(leaf)
+    path = table.fs.unix_path(parts, binding=binding)
+    return path if isinstance(path, int) else (path, None)
+
+
 def backend_query(call):
     at = slot_at(call.slot)
     used = call.head[18]
-    row = at + HEAD_SIZE + used
+    offset, capacity = call.head[29:31]
+    journal = window_at(offset) if capacity else at + HEAD_SIZE
+    row = journal + used
     backend, op, key, size, _, _ = QUERY_RECORD.unpack_from(linux_shared.window, row)
     call.backend_op = "fs." + {1: "lookup", 2: "create", 4: "info", 5: "list", 8: "read", 9: "publish"}[op]
     start = row + QUERY_RECORD.size
@@ -897,11 +985,11 @@ def backend_query(call):
     except OSError as error:
         result, data = -linux_fs.linux_errno(error), b""
     end = start + size + len(data)
-    if end > at + SLOT_SIZE:
+    if end > journal + (capacity or SLOT_SIZE - HEAD_SIZE):
         return -12
     QUERY_RECORD.pack_into(linux_shared.window, row, backend, op, key, size, result, len(data))
     linux_shared.window[start+size:end] = data
-    struct.pack_into("<q", linux_shared.window, at + 18*8, end-at-HEAD_SIZE)
+    struct.pack_into("<q", linux_shared.window, at + 18*8, end-journal)
     call.redirected = 1
     call.intercepted = True
     return -linux_files.ERESTARTSYS

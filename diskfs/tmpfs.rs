@@ -42,18 +42,21 @@ fn number(bytes:&[u8],radix:u32)->Result<u32,i64> {
     u32::from_str_radix(s,radix).map_err(|_|EINVAL)
 }
 
+// Sizes beyond the shared pool, as kubelet's 8 GiB volumes, are accepted
+// and limited to the pool.
 fn capacity(bytes:&[u8])->Result<u64,i64> {
     let max=RAM_PAGES as u64*PAGE;
+    let big=|v:&[u8]| core::str::from_utf8(v).ok().and_then(|s| s.parse::<u64>().ok()).ok_or(EINVAL);
     let n=match bytes.split_last() {
         Some((b'%' ,v))=>{
             let pct=number(v,10)?;
             if pct>100 { return Err(EINVAL) }
             max*pct as u64/100
         }
-        Some((b'K'|b'k',v))=>u64::from(number(v,10)?)<<10,
-        Some((b'M'|b'm',v))=>u64::from(number(v,10)?)<<20,
-        Some((b'G'|b'g',v))=>u64::from(number(v,10)?)<<30,
-        _=>u64::from(number(bytes,10)?),
+        Some((b'K'|b'k',v))=>big(v)?.saturating_mul(1<<10),
+        Some((b'M'|b'm',v))=>big(v)?.saturating_mul(1<<20),
+        Some((b'G'|b'g',v))=>big(v)?.saturating_mul(1<<30),
+        _=>big(bytes)?,
     };
     Ok(if n==0 {max} else {n})
 }
@@ -125,8 +128,8 @@ impl Vfs {
             let instance=self.tmp[id];
             if instance.root==0 || instance.mounts!=0 { continue }
             let fs=Backend::Tmp(id as u16);
-            if self.stack_refs.iter().enumerate().any(|(i,&n)|n!=0 && self.stacks[i].contains(fs))
-                || self.files.iter().any(|f|f.refs!=0 && (f.backend==fs || f.view.is_some_and(|v|v.contains(fs))))
+            if self.stack_refs.iter().enumerate().any(|(i,&n)|n!=0 && self.stacks[i].contains(&self.layers,fs))
+                || self.files.iter().any(|f|f.refs!=0 && (f.backend==fs || f.view.is_some_and(|v|v.contains(&self.layers,fs))))
                 || self.entries.iter().any(|e|e.used && e.fs==fs) {continue}
             unsafe { select_db(1); }
             if transaction(|| {check(unsafe {drop_tmp(instance.root)})?; Ok(0)}).is_err() {

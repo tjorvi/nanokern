@@ -136,8 +136,8 @@ def read_program(cwd, path, mounts=None, chroot=(), follow=True):
     regular file with an execute bit. A descriptor's link in /proc names its
     file, as fexecve uses."""
     if linux_files.descriptor_client:
-        guest = linux_files.descriptor_client.program(os.fsencode(path))
-        if guest:
+        guest = linux_files.descriptor_client.program(os.fsencode(path), FILE_LIMIT)
+        if guest is not None:
             return guest
     table = mounts if mounts is not None else linux_files.fs
     found = linux_files.walk(cwd, path, follow, mounts=table, chroot=chroot)
@@ -320,13 +320,16 @@ def continued(cwd, path, argv, envp, how, mounts=None, chroot=()):
                      mounts=mounts, chroot=chroot, loader=loader)
 
 
-def prepare(cwd, path, argv, envp, depth=0, mounts=None, chroot=(), follow=True):
-    """Reply operations that start path with argv and envp, or a negative errno."""
+def prepare(cwd, path, argv, envp, depth=0, mounts=None, chroot=(), follow=True, name=None):
+    """Reply operations that start path with argv and envp, or a negative errno.
+    name is the path as the caller wrote it, if path resolved it: a script
+    sees it as its own name and the program as AT_EXECFN, as on Linux."""
     found = read_program(cwd, os.fsdecode(path), mounts=mounts, chroot=chroot, follow=follow)
     if isinstance(found, int):
         return found
     data, exe = found
-    return image_ops(cwd, data, path, argv, envp, exe, depth, mounts=mounts, chroot=chroot)
+    return image_ops(cwd, data, path if name is None else name, argv, envp, exe, depth,
+                     mounts=mounts, chroot=chroot)
 
 
 def prepare_description(cwd, description, path, argv, envp, mounts=None, chroot=()):

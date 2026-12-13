@@ -99,6 +99,7 @@ class Nodes:
         self.fs = fs
         self.paths = {0: ()}
         self.ids = {}
+        self.whiteouts = False
         self.lock = threading.Lock()
 
     def remember(self, parts):
@@ -119,7 +120,18 @@ class Nodes:
         return parts, info
 
     def query(self, op, key, name, bulk):
+        # A negative directory handle names the .wh. marker namespace.
+        # The VFS decides when to consult it, and how to merge the results.
+        markers = key < 0 and self.whiteouts
+        if markers:
+            key = -key
+            if op == 1:
+                name = b".wh." + name
+            elif op == 2:
+                name = name[:8] + b".wh." + name[8:]
         if op == 1:  # LOOKUP
+            if self.whiteouts and not markers and name.startswith(b".wh."):
+                return -2, b""
             parts = self.paths[key] + tuple(p for p in os.fsdecode(name).split("/") if p)
             info = lookup(self.fs, list(parts), False)
             if isinstance(info, int) or info is None:
@@ -134,6 +146,8 @@ class Nodes:
                 return -20, b""
             mode, = struct.unpack_from("<q", name)
             child = os.fsdecode(name[24 if op == 9 else 8:])
+            if self.whiteouts and not markers and child.startswith(".wh."):
+                return -1, b""
             if child in ("", ".", "..") or "/" in child:
                 return -22, b""
             target = parts + [child]
@@ -157,7 +171,7 @@ class Nodes:
                                 return err, b""
                         done = 0
                         while done < len(bulk):
-                            n = os.write(fd, bulk[done:])
+                            n = os.write(fd, bulk[done:]) if isinstance(fd, int) else fd.write(bytes(bulk[done:]))
                             if n == 0:
                                 raise OSError(5, "short write")
                             done += n
@@ -165,7 +179,10 @@ class Nodes:
                     self.fs.unlink(target, False)
                     raise
                 finally:
-                    os.close(fd)
+                    if isinstance(fd, int):
+                        os.close(fd)
+                    else:
+                        fd.close()
             return self.remember(tuple(target)), b""
         if op == 4:  # INFO
             target = self.fs.readlink(parts) if stat.S_ISLNK(info.st_mode) else ""
@@ -179,6 +196,11 @@ class Nodes:
                 return entries, b""
             out = bytearray()
             for entry, (ino, kind) in sorted((os.fsencode(k), v) for k, v in entries.items()):
+                if self.whiteouts:
+                    if markers != entry.startswith(b".wh."):
+                        continue
+                    if markers:
+                        entry = entry[4:]
                 if entry <= name:
                     continue
                 if len(out) + 10 + len(entry) > 1024:

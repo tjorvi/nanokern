@@ -2366,6 +2366,76 @@ class PtyBindFS(FS):
         return 0
 
 
+class LayerDirectory(HostFS):
+    """Host directory with reserved .wh. entries. An otherwise empty
+    directory must shed its private markers before rmdir."""
+    def unlink(self, parts, rmdir):
+        if rmdir and parts and not self.read_only:
+            try:
+                fd = self._open_parent(parts)
+                try:
+                    names = os.listdir(fd)
+                    if any(not n.startswith(WHITEOUT_PREFIX) for n in names):
+                        return -ENOTEMPTY
+                    for name in names:
+                        os.unlink(name, dir_fd=fd)
+                finally:
+                    os.close(fd)
+            except OSError as error:
+                return -linux_errno(error)
+        return super().unlink(parts, rmdir)
+
+
+class LaunchStack(FS):
+    """Ordered layer specs. Before the first EL0 dispatch the launcher
+    only needs to locate the initial program and its interpreter."""
+    def __init__(self, lower, upper):
+        self.lower, self.upper = lower, upper
+        self.read_only = upper.read_only
+
+    def layers(self, prefix=()):
+        fs = self
+        while True:
+            if isinstance(fs, SubtreeFS):
+                prefix = tuple(fs.prefix) + prefix
+                fs = fs.fs
+            elif isinstance(fs, LaunchStack):
+                yield fs.upper, prefix, isinstance(fs.upper, HostFS)
+                fs = fs.lower
+            else:
+                yield fs, prefix, False
+                break
+
+    def _find(self, parts):
+        for fs, prefix, markers in self.layers():
+            path = list(prefix) + parts
+            if markers and any(p.startswith(WHITEOUT_PREFIX) for p in path):
+                return None
+            info = fs.lstat(path)
+            if info is not None:
+                return fs, path, info
+            if markers:
+                for i, part in enumerate(path):
+                    if (fs.lstat(path[:i] + [OPAQUE_MARKER]) is not None or
+                            fs.lstat(path[:i] + [WHITEOUT_PREFIX + part]) is not None):
+                        return None
+
+    def lstat(self, parts):
+        found = self._find(parts)
+        return found[2] if found else None
+
+    def readlink(self, parts):
+        found = self._find(parts)
+        return found[0].readlink(found[1]) if found else -ENOENT
+
+    def read_program(self, parts, limit):
+        found = self._find(parts)
+        return found[0].read_program(found[1], limit) if found else -ENOENT
+
+    def host_root(self):
+        return self.upper.host_root()
+
+
 class MountTable:
     """Routes guest paths to mounted FS instances via longest-prefix matching.
 
@@ -2462,7 +2532,7 @@ class MountTable:
             )
         target_fs = under if not rel else SubtreeFS(under, rel)
         self.mounts[mp] = target_fs
-        if isinstance(under, (OverlayFS, ImageOverlayFS)):
+        if isinstance(under, (OverlayFS, ImageOverlayFS, LaunchStack)):
             self._under[mp] = under.lower if not rel else SubtreeFS(under.lower, rel)
         elif enc_mp in self._under and isinstance(under, SubtreeFS):
             self._under.pop(mp, None)
@@ -2634,6 +2704,24 @@ class MountTable:
         self.generation += 1
         return 0
 
+    def apply_guest_spec(self, spec):
+        """Preserve the ordered layers for the EL0 mount table."""
+        if spec["op"] not in ("overlay", "overlay-image"):
+            return self.apply_spec(spec)
+        mp = normalize_target(spec["target"])
+        _, base, rel = self.resolve(list(mp))
+        if base is None:
+            raise ValueError("no filesystem mounted beneath overlay")
+        if spec["op"] == "overlay-image":
+            upper = ImageFS(spec["source"])
+        else:
+            if not spec["ro"]:
+                os.makedirs(spec["source"], exist_ok=True)
+            upper = LayerDirectory(spec["source"], read_only=spec["ro"])
+        lower = SubtreeFS(base, rel) if rel else base
+        self.mounts[mp] = LaunchStack(lower, self._register(upper))
+        self._under[mp] = lower
+
     def apply_spec(self, spec):
         op = spec["op"]
         source = spec["source"]
@@ -2695,6 +2783,8 @@ class MountTable:
         """Check one prefix for a symlink, resolving nested mounts at each step."""
         _, fs, rel = self.resolve(parts)
         if fs is None:
+            return None, None
+        if self._is_mount_ancestor(parts):
             return None, None
         advance = getattr(fs, "walk_link", None)
         if advance is not None:

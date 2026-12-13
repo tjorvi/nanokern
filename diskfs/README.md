@@ -89,7 +89,8 @@ Without `--disk-el0`, every Linux app runs with `files.nano` (`linux.rs`) as
 its VFS. `--guest-disk image:path[:ro|rw]` and `--guest-tmpfs path` mount
 volumes it serves without Python. Runtime tmpfs mounts (`tmpfs.rs`) use
 separate roots and quotas in the same page pool. The mount table stacks
-directories in `overlay.rs`. The layer operations use the VFS backend
+directories in `overlay.rs` for both startup flags and Linux overlay mounts.
+Views can supply lower directories to other views. The layer operations use the VFS backend
 interface, including `hostfs.rs` and `host/linux_backend.py` for host
 directories. The VFS owns Linux descriptor numbers, path
 resolution, working and root directories, the mount table and namespaces,

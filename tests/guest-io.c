@@ -334,6 +334,15 @@ static void maps(void) {
     char *r = mmap(NULL, 16384, PROT_READ, MAP_SHARED, t, 0);
     check(r!=MAP_FAILED && !memcmp(r, "tmpfs", 5) && pwrite(t, "T", 1, 0)==1 && r[0]=='T');
     check(!munmap(r, 16384) && !close(t));
+    // etcd's bbolt maps 10 GiB of a small database and reads what pwrite
+    // appends through the mapping.
+    f = open("/data/bolt", O_CREAT|O_RDWR|O_TRUNC, 0644);
+    check(f>=0 && pwrite(f, "meta", 4, 0)==4);
+    size_t big = 10ul<<30;
+    char *b = mmap(NULL, big, PROT_READ, MAP_SHARED|MAP_POPULATE, f, 0);
+    check(b!=MAP_FAILED && !memcmp(b, "meta", 4));
+    check(!ftruncate(f, 1<<20) && pwrite(f, "grown", 5, 5*16384+10)==5 && !memcmp(b+5*16384+10, "grown", 5));
+    check(!munmap(b, big) && !close(f));
 }
 
 static void copy_file(const char *source, const char *dest) {
@@ -369,7 +378,14 @@ static void execs(void) {
     if (!child) { execl("/data/run.sh", "run.sh", "x", (char *)0); _exit(99); }
     int status;
     check(waitpid(child, &status, 0)==child && WIFEXITED(status) && WEXITSTATUS(status)==43);
-    check(!unlink("/data/run.sh"));
+    // Through a symlink the script is named as the caller wrote it, which
+    // iptables-wrapper re-execs as "$0".
+    check(!symlink("run.sh", "/data/via.sh"));
+    child = fork();
+    check(child>=0);
+    if (!child) { execl("/data/via.sh", "via.sh", "x", (char *)0); _exit(99); }
+    check(waitpid(child, &status, 0)==child && WIFEXITED(status) && WEXITSTATUS(status)==44);
+    check(!unlink("/data/via.sh") && !unlink("/data/run.sh"));
     // fexecve of an O_PATH descriptor whose file is gone from its path, as
     // runc runs its bind-mounted copy of itself.
     copy_file("/t/guest-io", "/data/gone");
@@ -684,6 +700,11 @@ static void runtime_tmpfs(void) {
     check(!stat("/ram/bind/file",&b) && b.st_dev==a.st_dev);
     check(!umount("/ram/bind"));
     check(!umount("/ram/a") && !umount("/ram/b"));
+    // kubelet sizes projected volumes past the pool, as 8 GiB.
+    check(!mount("tmpfs","/ram/a","tmpfs",0,"size=8589934592"));
+    check(!umount("/ram/a"));
+    check(!mount("tmpfs","/ram/a","tmpfs",0,"size=64G,mode=0755"));
+    check(!umount("/ram/a"));
     puts("runtime tmpfs passed");
 }
 
@@ -742,6 +763,75 @@ static void host_io(void) {
     puts("host backend passed");
 }
 
+static void startup_overlay(void) {
+    check(!access("/deep/bottom",F_OK) && !access("/deep/top",F_OK));
+    check(access("/t/hidden",F_OK)<0 && errno==ENOENT);
+    check(access("/t/opaque/child",F_OK)<0 && errno==ENOENT);
+    check(!access("/t/bypass/lower",F_OK));
+    check(access("/t/bypass/upper",F_OK)<0 && errno==ENOENT);
+    check(!mkfifo("/t/pipe",0600));
+    int pipefd=open("/t/pipe",O_PATH);
+    struct stat by_name, by_fd;
+    check(pipefd>=0 && !stat("/t/pipe",&by_name) && !fstat(pipefd,&by_fd));
+    check(by_name.st_ino==by_fd.st_ino && by_name.st_dev==by_fd.st_dev);
+    check(!close(pipefd) && !unlink("/t/pipe"));
+    check(!rename("/t/base","/t/moved"));
+    check(access("/t/base",F_OK)<0 && errno==ENOENT);
+    check(!link("/t/moved","/t/link") && !unlink("/t/moved"));
+    check(!mkdir("/ram/view",0755) && !mkdir("/ram/u",0755) && !mkdir("/ram/w",0755));
+    check(!mount("overlay","/ram/view","overlay",0,"lowerdir=/t,upperdir=/ram/u,workdir=/ram/w"));
+    check(access("/ram/view/base",F_OK)<0 && errno==ENOENT);
+    int f=open("/ram/view/link",O_RDWR);
+    check(f>=0 && read(f,copy,3)==3 && !memcmp(copy,"old",3));
+    check(pwrite(f,"new",3,0)==3 && !close(f));
+    check(!umount("/ram/view"));
+    puts("startup overlays passed");
+}
+
+// A single page of mount options can describe a thousand distinct layers.
+static void deep_overlay(void) {
+    char opts[16384]="lowerdir=";
+    size_t used=strlen(opts);
+    check(!mkdir("/ram/m",0755) && !mkdir("/ram/u",0755) && !mkdir("/ram/w",0755));
+    for (int i=0; i<1000; i++) {
+        char dir[32], name[48];
+        snprintf(dir,sizeof dir,"/ram/d%d",i);
+        check(!mkdir(dir,0755));
+        used+=snprintf(opts+used,sizeof opts-used,"%s%s",i?":":"",dir);
+        if (i%100==0 || i==999) {
+            snprintf(name,sizeof name,"%s/file%d",dir,i);
+            int f=open(name,O_CREAT|O_WRONLY,0644);
+            check(f>=0 && write(f,"x",1)==1 && !close(f));
+        }
+    }
+    strcat(opts,",upperdir=/ram/u,workdir=/ram/w");
+    check(!mount("overlay","/ram/m","overlay",0,opts));
+    int f=open("/ram/m/file999",O_RDWR);
+    check(f>=0 && write(f,"y",1)==1 && !close(f));
+    f=open("/ram/d999/file999",O_RDONLY);
+    check(f>=0 && read(f,copy,1)==1 && copy[0]=='x' && !close(f));
+    check(!unlink("/ram/m/file500"));
+    check(!mkdir("/ram/n",0755));
+    check(!mount("overlay","/ram/n","overlay",MS_RDONLY,"lowerdir=/ram/m"));
+    check(!umount("/ram/m"));
+    check(access("/ram/n/file500",F_OK)<0 && errno==ENOENT);
+    f=open("/ram/n/file999",O_RDONLY);
+    check(f>=0 && read(f,copy,1)==1 && copy[0]=='y' && !close(f));
+    int d=open("/ram/n",O_RDONLY|O_DIRECTORY);
+    check(d>=0 && !umount2("/ram/n",MNT_DETACH));
+    int count=0, size;
+    _Alignas(struct dirent) char buf[512];
+    while ((size=syscall(SYS_getdents64,d,buf,sizeof buf))>0) {
+        for (int p=0; p<size;) {
+            struct dirent *e=(struct dirent *)(buf+p);
+            count+=!strncmp(e->d_name,"file",4);
+            p+=e->d_reclen;
+        }
+    }
+    check(!size && count==10 && !close(d));
+    puts("deep overlay passed");
+}
+
 static void overlay(void) {
     check(!mkdir("/data/lower",0755) && !mkdir("/ram/upper",0755));
     check(!mkdir("/ram/work",0755) && !mkdir("/ram/view",0755));
@@ -788,6 +878,26 @@ static void overlay(void) {
     f=open("/data/upper/x",O_RDONLY);
     check(f>=0 && read(f,copy,3)==3 && !memcmp(copy,"aZc",3) && !close(f));
     check(!umount("/ram/bind"));
+    // A read-only view of many layers, as containerd mounts image
+    // snapshots. The topmost layer wins.
+    char layers[512]="lowerdir=";
+    for (int i=0; i<12; i++) {
+        char dir[32], name[48];
+        snprintf(dir,sizeof dir,"/data/layer%d",i);
+        snprintf(name,sizeof name,"%s/f%d",dir,i);
+        check(!mkdir(dir,0755));
+        f=open(name,O_CREAT|O_WRONLY,0644);
+        check(f>=0 && !close(f));
+        snprintf(name,sizeof name,"%s/top",dir);
+        f=open(name,O_CREAT|O_WRONLY,0644);
+        check(f>=0 && write(f,&"abcdefghijkl"[i],1)==1 && !close(f));
+        snprintf(layers+strlen(layers),sizeof layers-strlen(layers),"%s%s",i?":":"",dir);
+    }
+    check(!mount("overlay","/ram/view","overlay",MS_RDONLY,layers));
+    check(!access("/ram/view/f0",F_OK) && !access("/ram/view/f11",F_OK));
+    f=open("/ram/view/top",O_RDONLY);
+    check(f>=0 && read(f,copy,2)==1 && copy[0]=='a' && !close(f));
+    check(!umount("/ram/view"));
     puts("guest overlay passed");
 }
 
@@ -847,9 +957,11 @@ int main(int argc, char **argv) {
     // Run from a file whose name is gone: /proc/self/exe still opens it.
     if (!strcmp(mode, "exe")) { int f = open("/proc/self/exe", O_RDONLY); return f >= 0 ? 42 : 1; }
     if (!strcmp(mode, "script"))
-        return argc==4 && !strcmp(argv[0], "/data/exe") && !strcmp(argv[2], "/data/run.sh") && !strcmp(argv[3], "x") ? 43 : 1;
+        return argc==4 && !strcmp(argv[0], "/data/exe") && !strcmp(argv[3], "x") ? 43 + !strcmp(argv[2], "/data/via.sh") : 1;
     if (!strcmp(mode, "crash")) { setvbuf(stdout, NULL, _IONBF, 0); crash(); return 1; }
     if (!strcmp(mode, "recovered")) { recovered(); return 0; }
+    if (!strcmp(mode,"startup")) { startup_overlay(); return 0; }
+    if (!strcmp(mode,"deep")) { deep_overlay(); return 0; }
     if (!strcmp(mode,"layers")) { mixed_overlay(); return 0; }
     if (!strcmp(mode,"host")) { host_io(); return 0; }
     if (!strcmp(mode,"overlay")) { overlay(); return 0; }

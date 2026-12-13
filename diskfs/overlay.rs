@@ -1,26 +1,68 @@
-// Overlay is a mount-table view. Each layer names a directory through
-// the ordinary VFS backend interface. Slot zero is the optional upper.
+// Mounts and open directories share immutable runs of layers. Keep the first
+// location inline so a regular file never needs an allocation. A copied view
+// costs the same whether it names one directory or a thousand.
 use super::*;
 
-pub(super) const STACKS:usize=64;
-const LAYERS:usize=9;
+pub(super) const STACKS:usize=MOUNTS;
+const CAPACITY:usize=65536;
+
+#[derive(Clone,Copy)]
+struct Layer {
+    root:Location,
+    work:i64,
+}
 
 #[derive(Clone,Copy)]
 pub(super) struct View {
-    roots:[Location;LAYERS],
-    work:i64,
+    first:Layer,
+    start:usize,
+    len:usize,
+    lower:bool,
 }
 impl View {
-    fn top(self)->Location { self.roots.into_iter().find(|l|l.ino!=0).unwrap() }
-    pub(super) fn backend(self)->Backend {self.top().fs}
-    pub(super) fn lower(self)->bool {self.roots[0].ino==0}
-    pub(super) fn upper_file(self,ino:i64)->Self {
-        let mut roots=[EMPTY_ROOT;LAYERS];
-        roots[0]=Location{fs:self.backend(),ino};
-        Self{roots,work:self.work}
+    pub(super) fn single(root:Location)->Self {
+        Self{first:Layer{root,work:0},start:0,len:0,lower:true}
     }
-    pub(super) fn contains(self,fs:Backend)->bool {
-        self.roots.iter().any(|l|l.ino!=0 && l.fs==fs)
+    fn top(self)->Location { self.first.root }
+    pub(super) fn backend(self)->Backend {self.top().fs}
+    pub(super) fn lower(self)->bool {self.lower}
+    fn upper(self)->Location {if self.lower {EMPTY_ROOT} else {self.top()}}
+    pub(super) fn upper_file(self,ino:i64)->Self {
+        Self{first:Layer{root:Location{fs:self.backend(),ino},..self.first},start:0,len:0,lower:false}
+    }
+    pub(super) fn contains(self,pool:&Layers,fs:Backend)->bool {
+        self.backend()==fs || pool.items[self.start..self.start+self.len].iter().any(|l|l.root.fs==fs)
+    }
+}
+
+pub(super) struct Layers {
+    items:[Layer;CAPACITY],
+    building:[Layer;CAPACITY],
+    used:usize,
+    checkpoint:usize,
+    moved:[usize;CAPACITY],
+}
+
+impl Layers {
+    fn at(&self,v:View,i:usize)->Layer {
+        if i==0 {v.first} else {self.items[v.start+i-1]}
+    }
+    // Only builders append. A path walk may allocate its own intermediate
+    // runs while resolving mount options, so link complete views afterwards.
+    fn append(&mut self,v:&mut View,l:Layer)->Result<(),i64> {
+        if self.used==CAPACITY {return Err(ENOMEM)}
+        if v.len==0 {v.start=self.used}
+        debug_assert_eq!(v.start+v.len,self.used);
+        self.items[self.used]=l;
+        self.used+=1;
+        v.len+=1;
+        Ok(())
+    }
+    fn mark(&mut self,v:View) {
+        self.moved[v.start..v.start+v.len].fill(1);
+    }
+    fn relocate(&self,v:&mut View) {
+        if v.len!=0 {v.start=self.moved[v.start]}
     }
 }
 
@@ -29,6 +71,36 @@ pub(super) fn index(kind:u32)->Option<usize> {
 }
 
 impl Vfs {
+    // No temporary path walks survive a dispatch, including a deferred
+    // backend query. Mounts and descriptions are the only persistent roots.
+    pub(super) fn collect_layers(&mut self) {
+        let p=&mut self.layers;
+        if p.used==p.checkpoint || p.used-p.checkpoint<4096 && p.used<CAPACITY/2 {return}
+        p.moved[..p.used].fill(0);
+        for (i,&n) in self.stack_refs.iter().enumerate() {
+            if n!=0 {p.mark(self.stacks[i])}
+        }
+        for f in &self.files {
+            if f.refs!=0 {if let Some(v)=f.view {p.mark(v)}}
+        }
+        let mut dst=0;
+        for i in 0..p.used {
+            if p.moved[i]!=0 {
+                p.items[dst]=p.items[i];
+                p.moved[i]=dst;
+                dst+=1;
+            }
+        }
+        for (i,&n) in self.stack_refs.iter().enumerate() {
+            if n!=0 {p.relocate(&mut self.stacks[i])}
+        }
+        for f in &mut self.files {
+            if f.refs!=0 {if let Some(v)=&mut f.view {p.relocate(v)}}
+        }
+        p.used=dst;
+        p.checkpoint=dst;
+    }
+
     pub(super) fn view(&self,m:usize)->Option<View> {
         index(rec(m).kind).map(|i|self.stacks[i])
     }
@@ -39,10 +111,26 @@ impl Vfs {
         Ok(4|(i as u32)<<8)
     }
 
-    pub(super) fn mount_overlay(&mut self,t:usize,r:&Request,target:&[u8])->Result<Option<i64>,i64> {
+    // Startup mounts arrive as a run of backend-local directory handles.
+    // A work handle of -1 selects the host directory's inline .wh. names.
+    pub(super) fn initial_layer(&mut self,view:&mut Option<View>,handle:u64,markers:bool)->Result<(),i64> {
+        let root=Location{fs:Backend::Remote(handle as u32),ino:(handle>>32) as i64};
+        let layer=Layer{root,work:if markers {-1} else {0}};
+        if let Some(v)=view {self.layers.append(v,layer)?}
+        else {*view=Some(View{first:layer,lower:false,..View::single(root)})}
+        Ok(())
+    }
+
+    pub(super) fn initial_overlay(&mut self,mut view:View,flags:u32)->Result<(u32,u64),i64> {
+        view.lower=flags&BACKEND_RO!=0;
+        Ok((self.register_view(view)?,view.top().ino as u64))
+    }
+
+    pub(super) fn mount_overlay(&mut self,t:usize,r:&Request,target:&[u8])->Reply {
         if target.len()>MOUNT_PATH {return Err(ENAMETOOLONG)}
         if r.args[4]==0 {return Err(EINVAL)}
-        let mut data=[0;PATH];
+        // The option string is a page. PATH_MAX applies to each path in it.
+        let mut data=[0;PAGE_SIZE];
         let n=path(r.token,r.args[4],&mut data)?;
         let (mut lower,mut upper,mut work)=(&[][..],None,None);
         let mut ro=r.args[3]&MS_RDONLY!=0;
@@ -53,28 +141,44 @@ impl Vfs {
             if item==b"ro" {ro=true}
         }
         if lower.is_empty() || work.is_some()!=upper.is_some() {return Err(EINVAL)}
-        let mut view=View{roots:[EMPTY_ROOT;LAYERS],work:0};
+        let mut view=None;
         let mut backend_ro=upper.is_none();
         if let (Some(upper),Some(work))=(upper,work) {
-            let Some((fs,ino,upper_ro))=self.layer_root(t,upper)? else {return Ok(None)};
-            let (work_fs,work_ino,work_ro)=self.layer_root(t,work)?.ok_or(EXDEV)?;
-            if fs!=work_fs {return Err(EXDEV)}
-            if ino==work_ino {return Err(EINVAL)}
+            let (mut v,upper_ro)=self.layer_root(t,upper)?;
+            let (w,work_ro)=self.layer_root(t,work)?;
+            // A directory present only in a writable top layer is a
+            // concrete directory. A merged or lower-only view is not.
+            let concrete=|v:View|v.len==0 && (!v.lower || v.first.work==0);
+            if !concrete(v) || !concrete(w) {return Err(EOPNOTSUPP)}
+            if v.backend()!=w.backend() {return Err(EXDEV)}
+            if v.top().ino==w.top().ino {return Err(EINVAL)}
             backend_ro=upper_ro || work_ro;
             if backend_ro && !ro {return Err(EROFS)}
-            view.roots[0]=Location{fs,ino};
-            view.work=work_ino;
+            v.lower=false;
+            v.first.work=w.top().ino;
+            view=Some(v);
         }
-        for (i,name) in lower.split(|&b|b==b':').enumerate() {
-            let Some((fs,ino,_))=self.layer_root(t,name)? else {
-                return if upper.is_none() {Ok(None)} else {Err(EOPNOTSUPP)}
-            };
-            *view.roots.get_mut(i+1).ok_or(EOPNOTSUPP)?=Location{fs,ino};
+        let mut count=0;
+        for name in lower.split(|&b|b==b':') {
+            if name.is_empty() {return Err(EINVAL)}
+            let (v,_)=self.layer_root(t,name)?;
+            for i in 0..=v.len {
+                let layer=self.layers.at(v,i);
+                if view.is_none() {
+                    view=Some(View{first:layer,..View::single(layer.root)});
+                } else {
+                    *self.layers.building.get_mut(count).ok_or(ENOMEM)?=layer;
+                    count+=1;
+                }
+            }
         }
-        if view.work!=0 {
+        let mut view=view.ok_or(EINVAL)?;
+        for i in 0..count {self.layers.append(&mut view,self.layers.building[i])?}
+        if !view.lower {
             let fs=view.backend();
-            view.work=match self.lookup_name(fs,view.work,b"work") {
-                Err(ENOENT) if !ro=>self.overlay_add(fs,view.work,b"work",DIR)?,
+            let work=view.first.work;
+            view.first.work=match self.lookup_name(fs,work,b"work") {
+                Err(ENOENT) if !ro=>self.overlay_add(fs,work,b"work",DIR)?,
                 Err(ENOENT)=>0,
                 Err(e)=>return Err(e),
                 Ok(n) if !n.dir()=>return Err(ENOTDIR),
@@ -82,13 +186,13 @@ impl Vfs {
             };
         }
         let kind=self.register_view(view)?;
-        let flags=if view.work==0 || backend_ro {MOUNT_RO|BACKEND_RO} else if ro {MOUNT_RO} else {0};
+        let flags=if view.first.work==0 || backend_ro {MOUNT_RO|BACKEND_RO} else if ro {MOUNT_RO} else {0};
         let ns=self.tns[self.fx(t)] as usize;
         self.changing(ns);
         self.drop_under(ns,target,true);
         let result=self.add_mount(ns,target,kind,view.top().ino as u64,flags);
         self.changing(ns);
-        result.map(|_|Some(0))
+        result.map(|_|0)
     }
 
     fn overlay_add(&mut self,fs:Backend,p:i64,name:&[u8],mode:i64)->Reply {
@@ -98,9 +202,10 @@ impl Vfs {
 
     // Store whiteouts as ordinary empty files in work/<upper parent inode>.
     // They survive remount and never occupy user-visible upper names.
-    fn markers(&mut self,view:View,create:bool)->Reply {
-        if view.work==0 || view.lower() {return Ok(0)}
-        let Location{fs,ino}=view.roots[0];
+    fn markers(&mut self,view:Layer,create:bool)->Reply {
+        if view.work==0 {return Ok(0)}
+        let Location{fs,ino}=view.root;
+        if view.work==-1 {return Ok(-ino)}
         let ino=self.inode_number(fs,ino)?;
         let mut key=[0;16];
         for (i,c) in key.iter_mut().rev().enumerate() {
@@ -115,31 +220,42 @@ impl Vfs {
         }
     }
 
+    fn opaque(&mut self,layer:Layer)->Result<bool,i64> {
+        if layer.work!=-1 {return Ok(false)}
+        match self.lookup_name(layer.root.fs,-layer.root.ino,b".wh..opq") {
+            Ok(_)=>Ok(true),Err(ENOENT)=>Ok(false),Err(e)=>Err(e)
+        }
+    }
+
     pub(super) fn layer_child(&mut self,parents:View,name:&[u8])->Result<(Node,View),i64>{
-        let mut next=View{roots:[EMPTY_ROOT;LAYERS],work:parents.work};
-        let mut first=None;
-        for (i,p) in parents.roots.into_iter().enumerate() {
-            if p.ino==0 {continue}
+        let mut found:Option<(Node,View)>=None;
+        for i in 0..=parents.len {
+            let layer=self.layers.at(parents,i);
+            let p=layer.root;
+            if layer.work==-1 && name.starts_with(b".wh.") {return Err(ENOENT)}
             match self.lookup_name(p.fs,p.ino,name) {
                 Ok(node)=>{
-                    if first.is_some() && !node.dir() {break}
-                    first.get_or_insert(node);
-                    next.roots[i]=Location{fs:p.fs,ino:node.ino};
+                    if found.is_some() && !node.dir() {break}
+                    let child=Layer{root:Location{fs:p.fs,ino:node.ino},..layer};
+                    if let Some((_,v))=&mut found {
+                        self.layers.append(v,child)?;
+                    } else {
+                        found=Some((node,View{first:child,lower:i!=0 || parents.lower,start:0,len:0}));
+                    }
                     if !node.dir() {break}
                 }
                 Err(ENOENT)=>(),
                 Err(e)=>return Err(e)
             }
-            if i==0 {
-                let markers=self.markers(parents,false)?;
-                if markers!=0 {
-                    match self.lookup_name(p.fs,markers,name) {
-                        Ok(_)=>break, Err(ENOENT)=>(), Err(e)=>return Err(e)
-                    }
+            if self.opaque(layer)? {break}
+            let markers=self.markers(layer,false)?;
+            if markers!=0 {
+                match self.lookup_name(p.fs,markers,name) {
+                    Ok(_)=>break, Err(ENOENT)=>(), Err(e)=>return Err(e)
                 }
             }
         }
-        Ok((first.ok_or(ENOENT)?,next))
+        found.ok_or(ENOENT)
     }
 
     pub(super) fn overlay_walk(&mut self,m:usize,name:&[u8],parents:bool)->Result<(Node,View),i64>{
@@ -148,11 +264,20 @@ impl Vfs {
         let offset=rec(m).len as usize;
         for part in name.get(offset..).ok_or(EINVAL)?.split(|&b|b==b'/').filter(|s|!s.is_empty()) {
             if !node.dir(){return Err(ENOTDIR)}
-            let Location{fs,ino}=view.roots[0];
+            let upper=view.first;
+            let Location{fs,ino}=view.upper();
             (node,view)=self.layer_child(view,part)?;
             if parents && node.dir() && view.lower() {
                 if ino==0 {return Err(EROFS)}
-                view.roots[0]=Location{fs,ino:self.overlay_add(fs,ino,part,node.mode)?};
+                let root=Location{fs,ino:self.overlay_add(fs,ino,part,node.mode)?};
+                let mut merged=View::single(root);
+                merged.lower=false;
+                merged.first.work=upper.work;
+                for i in 0..=view.len {
+                    let l=self.layers.at(view,i);
+                    self.layers.append(&mut merged,l)?;
+                }
+                view=merged;
             }
         }
         Ok((node,view))
@@ -195,13 +320,52 @@ impl Vfs {
         result
     }
 
+    // Both operands must name the same writable upper. A moved lower
+    // file is copied up first, so its marker is invisible until rename.
+    pub(super) fn overlay_pair(&mut self,m:usize,r:&Request,old:&mut Resolved,from:&[u8],
+                               dest:&mut Resolved,to:&[u8])->Result<(),i64> {
+        let node=old.node.ok_or(ENOENT)?;
+        if old.ro || dest.ro {return Err(EROFS)}
+        if r.number==276 && r.args[4]&!1!=0 {return Err(EINVAL)}
+        if r.number==37 && node.dir() {return Err(EPERM)}
+        if node.dir() && old.view.is_some_and(|v|v.lower || v.len!=0) {return Err(EXDEV)}
+        if let Some(dst)=dest.node {
+            if r.number==37 || r.number==276 && r.args[4]!=0 {return Err(EEXIST)}
+            if dst.dir()!=node.dir() {return Err(if dst.dir(){EISDIR}else{ENOTDIR})}
+            if dst.dir() && from!=to && self.merged_list(dest.view.ok_or(EIO)?,0)?!=0 {return Err(-39)}
+        }
+        if to.len()==rec(m).len as usize {return Err(EBUSY)}
+        self.overlay_change(m,old,from,r)?;
+        let leaf=last_name(to);
+        let (_,parent)=self.overlay_walk(m,&to[..to.len()-leaf.len()],true)?;
+        if parent.first.work==-1 && leaf.starts_with(b".wh.") {return Err(EPERM)}
+        dest.fs=parent.backend();
+        dest.parent=parent.upper().ino;
+        if dest.view.is_some_and(|v|v.lower) {dest.node=None}
+        if r.number!=37 && from!=to {
+            let base=last_name(from);
+            let (_,source)=self.overlay_walk(m,&from[..from.len()-base.len()],false)?;
+            self.whiteout(source,base)?;
+        }
+        Ok(())
+    }
+
+    fn whiteout(&mut self,parents:View,base:&[u8])->Result<(),i64> {
+        let markers=self.markers(parents.first,true)?;
+        if markers==0 {return Err(EROFS)}
+        match self.overlay_add(parents.backend(),markers,base,REG) {
+            Ok(_)|Err(EEXIST)=>Ok(()),Err(e)=>Err(e),
+        }
+    }
+
     pub(super) fn overlay_change(&mut self,m:usize,res:&mut Resolved,name:&[u8],r:&Request)->Result<Option<i64>,i64>{
-        if name.len()==rec(m).len as usize {return Err(EBUSY)}
         if res.node.is_some() && (matches!(r.number,33|34|36) || r.number==56 && (r.args[2]&0o300==0o300)) {return Err(EEXIST)}
+        if name.len()==rec(m).len as usize {return Err(EBUSY)}
         let base=last_name(name);
         let (_,parents)=self.overlay_walk(m,&name[..name.len()-base.len()],true)?;
-        let upper=parents.roots[0];
+        let upper=parents.upper();
         if upper.ino==0 {return Err(EROFS)}
+        if parents.first.work==-1 && base.starts_with(b".wh.") {return Err(EPERM)}
         res.fs=upper.fs;
         res.parent=upper.ino;
         let Some(node)=res.node else {return Ok(None)};
@@ -209,11 +373,7 @@ impl Vfs {
         if r.number==35 {
             if node.dir()!=(r.args[2]&512!=0) {return Err(if node.dir(){EISDIR}else{ENOTDIR})}
             if node.dir() && self.merged_list(view,0)?!=0 {return Err(-39)}
-            let markers=self.markers(parents,true)?;
-            if markers==0 {return Err(EROFS)}
-            match self.overlay_add(upper.fs,markers,base,REG) {
-                Ok(_)|Err(EEXIST)=>(),Err(e)=>return Err(e),
-            }
+            self.whiteout(parents,base)?;
             // An upper entry still goes through normal unlink and inotify.
             if view.lower() {return Ok(Some(0))}
         } else if view.lower() {
@@ -229,54 +389,84 @@ impl Vfs {
         Ok(None)
     }
 
-    // Merge sorted LIST pages. A marker stream sits between the upper
-    // and the lowers, suppressing matching names without emitting an entry.
+    // Fold sorted LIST pages in precedence order. Tombstones participate
+    // in deduplication until the last layer has been merged. Stop at the
+    // shortest known prefix so the next call can resume by name alone.
     pub(super) fn merged_list(&mut self,view:View,key:i64)->Reply {
         let mut after=[0;255];
         let mut len=key as usize;
         after[..len].copy_from_slice(&self.buf.0[..len]);
-        let mut roots=[EMPTY_ROOT;LAYERS+1];
-        roots[0]=view.roots[0];
-        roots[1]=Location{fs:roots[0].fs,ino:self.markers(view,false)?};
-        roots[2..].copy_from_slice(&view.roots[1..]);
-        let mut pages=[[0u8;1024];LAYERS+1];
-        let mut pos=[0;LAYERS+1];
-        let mut end=[0;LAYERS+1];
-        let mut out=[0;4096];
-        let mut used=0;
-        while used+265<=out.len() {
-            let cursor=after;
-            let start=len;
-            let mut best=None;
-            for (i,root) in roots.iter_mut().enumerate() {
-                if root.ino==0 {continue}
-                if pos[i]==end[i] {
-                    self.buf.0[..start].copy_from_slice(&cursor[..start]);
-                    let n=self.call(root.fs,LIST,root.ino,start as i64,1024,0)? as usize;
-                    if n==0 {root.ino=0;continue}
-                    pages[i][..n].copy_from_slice(&self.buf.0[..n]);
-                    pos[i]=0; end[i]=n;
+        loop {
+            let mut page=Listing::empty();
+            for i in 0..=view.len {
+                let layer=self.layers.at(view,i);
+                let Location{fs,ino}=layer.root;
+                for hidden in [false,true] {
+                    let dir=if hidden {self.markers(layer,false)?} else {ino};
+                    if dir==0 {continue}
+                    self.buf.0[..len].copy_from_slice(&after[..len]);
+                    let n=self.call(fs,LIST,dir,len as i64,1024,0)? as usize;
+                    if n!=0 {page.merge(&self.buf.0[..n],hidden)}
                 }
-                let entry=&pages[i][pos[i]..];
-                let name=&entry[10..10+entry[9] as usize];
-                if best.is_none_or(|_:usize|name<&after[..len]) {
-                    best=Some(i);
-                    len=name.len();
-                    after[..len].copy_from_slice(name);
+                if self.opaque(layer)? {break}
+            }
+            if page.size==0 {return Ok(0)}
+            let mut used=0;
+            let mut rows=&page.data[..page.size];
+            while !rows.is_empty() {
+                let row=take_entry(&mut rows);
+                len=row.len()-10;
+                after[..len].copy_from_slice(&row[10..]);
+                if row[8]!=255 {
+                    self.buf.0[used..used+row.len()].copy_from_slice(row);
+                    used+=row.len();
                 }
             }
-            let Some(i)=best else {break};
-            if i!=1 {
-                out[used..used+10+len].copy_from_slice(&pages[i][pos[i]..pos[i]+10+len]);
-                used+=10+len;
-            }
-            for j in 0..roots.len() {
-                if pos[j]==end[j] {continue}
-                let entry=&pages[j][pos[j]..];
-                if entry[9] as usize==len && entry[10..10+len]==after[..len] {pos[j]+=10+len}
-            }
+            if used!=0 || !page.more {return Ok(used as i64)}
         }
-        self.buf.0[..used].copy_from_slice(&out[..used]);
-        Ok(used as i64)
+    }
+}
+
+fn take_entry<'a>(rows:&mut &'a [u8])->&'a [u8] {
+    let (row,tail)=rows.split_at(10+rows[9] as usize);
+    *rows=tail;
+    row
+}
+
+struct Listing {
+    data:[u8;4096],
+    size:usize,
+    more:bool,
+}
+impl Listing {
+    fn empty()->Self {Self{data:[0;4096],size:0,more:false}}
+
+    fn merge(&mut self,mut new:&[u8],hidden:bool) {
+        let mut old=&self.data[..self.size];
+        // A short page is exhaustive if even a maximum-length name fits.
+        let partial=new.len()+265>1024;
+        let mut out=Self::empty();
+        while !old.is_empty() || !new.is_empty() {
+            if old.is_empty() && self.more || new.is_empty() && partial {
+                out.more=true;
+                break
+            }
+            let name=|r:&[u8]|10+r[9] as usize;
+            let from_old=new.is_empty() || !old.is_empty() && old[10..name(old)]<=new[10..name(new)];
+            let row=if from_old {
+                let row=take_entry(&mut old);
+                if !new.is_empty() && row[10..]==new[10..name(new)] {take_entry(&mut new);}
+                row
+            } else {take_entry(&mut new)};
+            if out.size+row.len()>out.data.len() {
+                out.more=true;
+                break
+            }
+            out.data[out.size..out.size+row.len()].copy_from_slice(row);
+            if hidden && !from_old {out.data[out.size+8]=255}
+            out.size+=row.len();
+        }
+        out.more|=self.more || partial;
+        *self=out;
     }
 }
