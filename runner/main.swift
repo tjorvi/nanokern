@@ -222,12 +222,19 @@ if guestFiles {
 if !linuxApps.isEmpty {
     let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
     let server = try Data(contentsOf: directory.appendingPathComponent("linux.bin"))
-    guard !server.isEmpty && server.count <= pageSize else { fail("invalid Linux supervisor") }
-    let code = Region(address: nativeBase, pages: 1, flags: 5, bytes: server)
-    let replies = Region(address: nativeBase + UInt64(pageSize), pages: 1, flags: 6, bytes: Data())
-    // Zeroed state the server keeps between requests, such as futex waiters.
-    let state = Region(address: serverStateBase, pages: serverStatePages, flags: 6, bytes: Data())
-    var regions = [code, replies, state]
+    var regions: [Region]
+    if server.starts(with: [0x7f, 69, 76, 70]) {
+        // The built server places its own completion page, state and code
+        // (linux/supervisor/server.ld).
+        regions = nativeELF(server).regions
+    } else {
+        // A flat test server: one code page, the completion page, and
+        // zeroed state such as futex waiters.
+        guard !server.isEmpty && server.count <= pageSize else { fail("invalid Linux supervisor") }
+        regions = [Region(address: nativeBase, pages: 1, flags: 5, bytes: server),
+                   Region(address: nativeBase + UInt64(pageSize), pages: 1, flags: 6, bytes: Data()),
+                   Region(address: serverStateBase, pages: serverStatePages, flags: 6, bytes: Data())]
+    }
     if noLinuxService {
         // The server's own window of host memory, starting with the apps'
         // table and files (runner/LinuxEL0.swift).

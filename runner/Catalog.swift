@@ -2,7 +2,8 @@ import Foundation
 
 let pageSize = 16 * 1024
 let nativeBase: UInt64 = 0x2000_0000
-// The private EL0 server's zero-initialized data (linux/supervisor/server.ld).
+// A flat test server's zero-initialized data. The built server places its
+// own (linux/supervisor/server.ld).
 let serverStateBase: UInt64 = 0x2001_0000
 let serverStatePages = 8
 let nativeCapacity = 32 * 1024

@@ -20,9 +20,16 @@ fn handle(futexes: &mut futex::Futexes, req: abi::Request) -> abi::Message {
     }
 }
 
+// The entry page holds only this call (server.ld): the rest of the code
+// lives above the state, where it has room to grow.
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.boot")]
 extern "C" fn _start() -> ! {
+    serve()
+}
+
+#[inline(never)]
+fn serve() -> ! {
     // The only reference to the server's state.
     let futexes = unsafe { &mut *(&raw mut futex::FUTEXES) };
     let mut message = abi::receive();
