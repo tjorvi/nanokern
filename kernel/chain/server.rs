@@ -366,11 +366,11 @@ impl Handler for Mailbox {
                 frame.regs[0] = client.is_some() as usize;
                 return Verdict::Done;
             }
-            ipc::WAIT_RECEIVE | ipc::REPLY_RECEIVE | ipc::FORWARD_RECEIVE | ipc::REPLY => {}
+            ipc::WAIT_RECEIVE | ipc::REPLY_RECEIVE | ipc::FORWARD_RECEIVE | ipc::FORWARD | ipc::REPLY => {}
             _ => stop_guest(1),
         }
 
-        let forward = call.number == ipc::FORWARD_RECEIVE;
+        let forward = matches!(call.number, ipc::FORWARD_RECEIVE | ipc::FORWARD);
         let ready = client.and_then(|base| {
             scheduler.cancel_wait(base);
             if call.number == ipc::WAIT_RECEIVE {
@@ -395,8 +395,14 @@ impl Handler for Mailbox {
             return Verdict::Done;
         }
 
-        scheduler.servers[index].receive(frame, scheduler.processes());
-        if !scheduler.servers[index].receiving { scheduler.enqueue(call.caller); }
+        if call.number == ipc::FORWARD {
+            if ready.is_none() { return Verdict::Done }
+            unsafe { (*process(call.caller)).frame = *frame; }
+            scheduler.enqueue(call.caller);
+        } else {
+            scheduler.servers[index].receive(frame, scheduler.processes());
+            if !scheduler.servers[index].receiving { scheduler.enqueue(call.caller); }
+        }
         if let Some(base) = ready {
             scheduler.switch_to(base, frame);
             if forward {

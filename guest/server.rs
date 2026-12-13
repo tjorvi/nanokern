@@ -56,6 +56,13 @@ impl Token {
         exchange::<{ ipc::FORWARD_RECEIVE }>(self.0, continuation, 0)
     }
 
+    pub fn forward(self, continuation: usize) {
+        unsafe {
+            asm!("svc {op}", op = const ipc::FORWARD, inlateout("x0") self.0 => _,
+                 in("x1") continuation, options(nostack));
+        }
+    }
+
     pub fn wait_and_receive(self, mask: usize, deadline: usize) -> Message {
         exchange::<{ ipc::WAIT_RECEIVE }>(self.0, mask, deadline)
     }

@@ -2,7 +2,7 @@
 // Keep the kernel tokens here. A parent can only answer a selected call
 // from its bound tree, and access only that call's declared input and output buffers.
 use crate::abi::{self, Message, Request, Token, events::{CHECK, TIMER}};
-use crate::{process::processes, signal, standalone::ENOSYS};
+use crate::{handoff, process::processes, signal, standalone::{self, ENOSYS}};
 
 const PR_SET_NAME: u32 = 15;
 const PR_GET_NAME: u32 = 16;
@@ -15,7 +15,11 @@ const WRITE: usize = 5;
 const BIND_TREE: usize = 6;
 const BIND_ASYNC: usize = 7;
 const BIND_LIFECYCLE: usize = 8;
-// RECEIVE results. Only CALL expects a reply.
+const BIND_SERVICE: usize = 9;
+const TIMER_SIGNAL: usize = 10;
+const SIGNAL_STATE: usize = 11;
+const METADATA: usize = 12;
+// RECEIVE results. INTERRUPT completes an already delivered CALL.
 const CALL: usize = 1;
 const FORK: usize = 2;
 const EXIT: usize = 3;
@@ -24,6 +28,11 @@ const TIMEOUT: usize = 5;
 const THREAD: usize = 6;
 const THREAD_EXIT: usize = 7;
 const EXEC: usize = 8;
+const INTERRUPT: usize = 9;
+const IO_READY: usize = 10;
+const IO_INTERRUPTED: usize = 11;
+const ERESTARTSYS: usize = (-512isize) as usize;
+const ECHILD: usize = (-10isize) as usize;
 const EFAULT: usize = (-14isize) as usize;
 const EBUSY: usize = (-16isize) as usize;
 const EINVAL: usize = (-22isize) as usize;
@@ -38,9 +47,10 @@ struct Link {
     address: usize,
     asynchronous: bool,
     lifecycle: bool,
+    service: bool,
 }
 
-const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false, lifecycle: false };
+const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false, lifecycle: false, service: false };
 static mut LINKS: [Link; 32] = [const { EMPTY }; 32];
 
 fn links() -> &'static mut [Link] { unsafe { &mut *(&raw mut LINKS) } }
@@ -57,6 +67,7 @@ struct Member {
     kind: usize,
     start: usize,
     exit: usize,
+    status: usize,
     retired: bool,
     name: [u8; 16],
 }
@@ -71,6 +82,7 @@ impl Member {
         packet[1] = self.tid;
         if self.kind == FORK {
             packet[2] = self.parent;
+            if self.start == 0 { packet[3] = self.status; }
             if lifecycle && self.start != 0 { packet[3] = self.creator; }
             (if self.start != 0 { FORK } else { EXIT }, packet)
         } else {
@@ -85,7 +97,7 @@ impl Member {
     }
 }
 const UNUSED: Member = Member {
-    root: 0, group: 0, tid: 0, parent: 0, creator: 0, kind: 0, start: 0, exit: 0, retired: false, name: [0; 16],
+    root: 0, group: 0, tid: 0, parent: 0, creator: 0, kind: 0, start: 0, exit: 0, status: 0, retired: false, name: [0; 16],
 };
 static mut MEMBERS: [Member; 1024] = [const { UNUSED }; 1024];
 fn members() -> &'static mut [Member] { unsafe { &mut *(&raw mut MEMBERS) } }
@@ -120,17 +132,28 @@ struct Pending {
     child: usize,
     caller: Token,
     delivered: bool,
+    interrupt: Option<Request>,
+    metadata: Option<handoff::Metadata>,
+    kind: usize,
     packet: [usize; 10], // sequence, tid, syscall, six argument slots, tgid
 }
-const FREE: Pending = Pending { child: 0, caller: Token::NONE, delivered: false, packet: [0; 10] };
+const FREE: Pending = Pending { child: 0, caller: Token::NONE, delivered: false, interrupt: None, metadata: None, kind: CALL, packet: [0; 10] };
 static mut CALLS: [Pending; 256] = [const { FREE }; 256];
 static mut NEXT: usize = 1;
 
 fn calls() -> &'static mut [Pending] { unsafe { &mut *(&raw mut CALLS) } }
 
 impl Pending {
+    // INTERRUPT can race the original reply while the dispatcher is
+    // handling a call. Both refer to the same live sequence.
+    fn accepts(&self, child: usize, sequence: usize) -> bool {
+        self.child == child && (self.delivered || self.kind == INTERRUPT) && self.packet[0] == sequence
+    }
+
     fn cancel(&mut self, asynchronous: bool) {
-        if asynchronous && self.delivered {
+        if asynchronous && (self.delivered || self.kind == INTERRUPT) {
+            self.interrupt = None;
+            self.kind = CANCEL;
             // Keep the sequence until Python drops the deferred work.
             self.caller = Token::NONE;
             self.delivered = false;
@@ -163,7 +186,7 @@ impl Link {
             .min_by_key(|m| m.next());
         let (kind, packet) = match (call.as_deref(), notice.as_deref()) {
             (Some(c), n) if n.is_none_or(|m| c.packet[0] < m.next()) => {
-                (if c.caller == Token::NONE { CANCEL } else { CALL }, c.packet)
+                (c.kind, c.packet)
             }
             (_, Some(m)) => m.notice(self.lifecycle),
             _ => return false,
@@ -174,9 +197,17 @@ impl Link {
         if !receiver.write(self.address, words[..count].as_flattened()) {
             receiver.reply(EFAULT, &[]);
         } else if receiver.reply(kind, &[]) {
-            if kind == CALL || kind == CANCEL {
+            if matches!(kind, CALL | INTERRUPT | CANCEL | IO_READY | IO_INTERRUPTED) {
                 let slot = call.unwrap();
-                if kind == CALL { slot.delivered = true; } else { *slot = FREE; }
+                if kind == CANCEL {
+                    *slot = FREE;
+                } else if kind == CALL && slot.interrupt.is_some() {
+                    // A check arrived before the dispatcher saw the call.
+                    // First register the wait, then deliver its interrupt.
+                    slot.kind = INTERRUPT;
+                } else {
+                    slot.delivered = true;
+                }
             } else if let Some(m) = notice {
                 if m.start != 0 && !m.retired {
                     m.start = 0;
@@ -189,32 +220,59 @@ impl Link {
         true
     }
 
-    fn respond(&mut self, req: &Request) -> usize {
+    fn copy(&self, req: &Request) -> usize {
         let [_, op, _, sequence, value, length] = req.args;
-        let Some(slot) = calls().iter_mut().find(|c| c.child == self.child && c.delivered && c.packet[0] == sequence)
+        let Some(slot) = calls().iter().find(|c| c.accepts(self.child, sequence))
             else { return ESRCH };
-        if op == REPLY {
-            let call = core::mem::replace(slot, FREE);
-            call.caller.reply(value, &[]);
-            return 0
+        if op == METADATA {
+            let Some(info) = slot.metadata else { return EINVAL };
+            let words = info.map(u64::to_le_bytes);
+            return if req.token.write(value, words.as_flattened()) { 0 } else { EFAULT }
         }
+        if op == SIGNAL_STATE { return signal::snapshot(req.token, value, &slot.packet) }
+        // Service bindings encode the argument index plus one in the
+        // high byte. Never accept a raw child address from the parent.
+        let selector = length >> 56;
+        let length = length & ((1 << 56) - 1);
+        if selector != 0 && !self.service { return EINVAL }
         // Only the parent's address comes from the control call. Derive
         // the child's address and exact byte count from the saved request.
-        let [_, _, number, a, b, c, d, ..] = slot.packet;
-        let (address, size) = match (op, number) {
-            (READ, 101) => (a, 16), // nanosleep
-            (READ, 115) => (c, 16), // clock_nanosleep
-            (WRITE, 160) => (a, 6 * 65), // uname
-            (READ, 161 | 162) if b <= 64 => (a, b), // hostname, domainname
-            (WRITE, 163) | (READ, 164) => (b, 16), // get/setrlimit
-            (WRITE, 165) => (b, 144), // getrusage
-            (READ, 167) if a as u32 == PR_SET_NAME => (b, 15),
-            (WRITE, 167) if a as u32 == PR_GET_NAME => (b, 16),
-            (READ, 261) => (c, 16), // prlimit64 new
-            (WRITE, 261) => (d, 16), // prlimit64 old
+        let [_, _, number, a, b, ..] = slot.packet;
+        let (index, size) = match (op, number) {
+            (WRITE, 79) => (2, 128),
+            (WRITE, 291) => (4, 256),
+            (WRITE, 80) => (1, 128),
+            (WRITE, 95) if selector == 3 => (2, 128),
+            (WRITE, 95) if selector == 5 => (4, 144),
+            (WRITE, 260) if selector == 2 => (1, 4),
+            (WRITE, 260) if selector == 4 => (3, 144),
+            (READ, 101) => (0, 16),
+            (WRITE, 102 | 108) | (READ, 103) => (1, 32),
+            (WRITE, 103) => (2, 32),
+            (READ, 107) => (1, 64),
+            (WRITE, 107) => (2, 4),
+            (READ, 110) => (2, 32),
+            (WRITE, 110) => (3, 32),
+            (READ, 115) => (2, 16),
+            (WRITE, 101) if slot.interrupt.is_some() => (1, 16),
+            (WRITE, 115) if slot.interrupt.is_some() && b == 0 => (3, 16),
+            (READ, 134) => (1, 32),
+            (WRITE, 134) => (2, 32),
+            (READ, 135) => (1, 8),
+            (WRITE, 135) => (2, 8),
+            (WRITE, 148 | 150) if (1..=3).contains(&selector) => (selector - 1, 4),
+            (WRITE, 160) => (0, 6 * 65),
+            (READ, 161 | 162) if b <= 64 => (0, b),
+            (WRITE, 163) | (READ, 164) => (1, 16),
+            (WRITE, 165) => (1, 144),
+            (READ, 167) if a as u32 == PR_SET_NAME => (1, 15),
+            (WRITE, 167) if a as u32 == PR_GET_NAME => (1, 16),
+            (READ, 261) => (2, 16),
+            (WRITE, 261) => (3, 16),
             _ => return EINVAL,
         };
-        if length != size { return EINVAL }
+        if length != size || (selector != 0 && selector != index + 1) { return EINVAL }
+        let address = slot.packet[3 + index];
         if size == 0 { return 0 }
         if address == 0 { return EFAULT }
         let mut buffer = [0; 6 * 65];
@@ -252,6 +310,11 @@ pub fn thread_name(group: usize, option: usize) -> bool {
     if !matches!(option as u32, PR_SET_NAME | PR_GET_NAME) { return false }
     let child = root(group);
     links().iter().any(|l| l.child == child && l.lifecycle)
+}
+
+pub fn service(group: usize) -> bool {
+    let child = root(group);
+    links().iter().any(|l| l.child == child && l.service)
 }
 
 pub fn asynchronous(group: usize) -> bool {
@@ -311,21 +374,29 @@ pub fn control(req: Request) -> Message {
         if req.event == TIMER { return token.reply_and_receive(TIMEOUT, &[]) }
         return signal::interrupted(req, false)
     }
-    let result = if matches!(op, BIND | BIND_TREE | BIND_ASYNC | BIND_LIFECYCLE) {
+    let result = if matches!(op, BIND | BIND_TREE | BIND_ASYNC | BIND_LIFECYCLE | BIND_SERVICE) {
         if processes().parent(child) != req.group || !signal::exists(child) { ESRCH }
-        else if bound(child) || op == BIND_LIFECYCLE && !signal::leader_only(child) { EBUSY }
+        else if bound(child) || op >= BIND_LIFECYCLE && !signal::leader_only(child) { EBUSY }
         else if let Some(link) = links().iter_mut().find(|l| l.child == 0) {
             let tree = op != BIND;
-            let lifecycle = op == BIND_LIFECYCLE;
+            let lifecycle = op >= BIND_LIFECYCLE;
             if tree && !join(child, child, 0, 0, lifecycle) {
                 return token.reply_and_receive(EAGAIN, &[])
             }
             *link = Link { parent: req.group, child, tree, asynchronous: op == BIND_ASYNC || lifecycle,
-                           lifecycle, ..EMPTY };
+                           lifecycle, service: op == BIND_SERVICE, ..EMPTY };
             0
         } else { EAGAIN }
     } else if let Some(link) = links().iter_mut().find(|l| l.parent == req.group && l.child == child) {
         match op {
+            TIMER_SIGNAL if link.service => {
+                let [_, _, _, group, tid, pointer] = req.args;
+                let mut info = [0u8; 32];
+                if !members().iter().any(|m| m.root == child && m.kind == FORK && m.group == group && m.exit == 0) {
+                    ESRCH
+                } else if !token.read(pointer, &mut info) { EFAULT }
+                else { signal::timer(group, tid, info) }
+            }
             RECEIVE if link.receiver != Token::NONE => EBUSY,
             RECEIVE if !link.asynchronous && calls().iter().any(|c| c.child == child && c.delivered) => EBUSY,
             RECEIVE => {
@@ -341,11 +412,67 @@ pub fn control(req: Request) -> Message {
                 }
                 return token.wait_and_receive(CHECK, 0)
             }
-            REPLY | READ | WRITE => link.respond(&req),
+            REPLY => {
+                let Some(slot) = calls().iter_mut().find(|c| c.accepts(child, address))
+                    else { return token.reply_and_receive(ESRCH, &[]) };
+                let call = core::mem::replace(slot, FREE);
+                if !call.caller.live() { return token.reply_and_receive(ESRCH, &[]) }
+                let [_, _, number, a, b, ..] = call.packet;
+                let group = call.packet[9];
+                let mut value = req.args[4];
+                if let Some(interrupted) = call.interrupt {
+                    if value == ERESTARTSYS || !matches!(number, 95 | 260) {
+                        token.reply(0, &[]);
+                        if value == ERESTARTSYS { return signal::interrupted(interrupted, true) }
+                        return signal::interrupted_result(interrupted, false, value)
+                    }
+                }
+                // A successful wait wins a racing signal. Commit only
+                // after the dispatcher has copied every requested output.
+                if matches!(number, 95 | 260) && req.args[5] != 0 && (value as isize) >= 0
+                    && !processes().reap(group, req.args[5]) { value = ECHILD; }
+                if (value as isize) >= 0 {
+                    if matches!(number, 134 | 135) && b != 0 {
+                        value = signal::commit(token, req.args[5], &call.packet);
+                    }
+                    // Signals and non-delegated relatives use this table too.
+                    if number == 154 { value = processes().setpgid(group, a, b); }
+                    if number == 157 { value = processes().setsid(group); }
+                }
+                call.caller.reply(value, &[]);
+                if matches!(number, 154 | 157) && value != req.args[4] { value } else { 0 }
+            }
+            READ | WRITE | SIGNAL_STATE | METADATA => link.copy(&req),
             _ => EINVAL,
         }
     } else { ESRCH };
+    if op == BIND_SERVICE && result == 0 {
+        // NOTIFY_SECOND: mark this VFS table and future forks.
+        return token.reply_and_receive(0, &[[standalone::NOTIFY_SECOND, handoff::NOTE_DELEGATE, child, 0]])
+    }
     token.reply_and_receive(result, &[])
+}
+
+// The VFS holds blocked I/O until readiness or a check. Successful
+// transfers have already taken effect, so preserve them on overload.
+pub fn io(req: Request, ready: bool) -> Message {
+    let result = req.handoff & handoff::VALUE;
+    let child = root(req.group);
+    let link = links().iter_mut().find(|l| l.child == child && l.service);
+    let free = calls().iter_mut().find(|c| c.child == 0);
+    let (Some(link), Some(call)) = (link, free) else {
+        if ready { return req.token.reply_and_receive(result, &[]) }
+        let restart = req.handoff & 1 == 0;
+        return signal::interrupted(req, restart)
+    };
+    let token = req.token;
+    call.child = child;
+    call.caller = token;
+    call.kind = if ready { IO_READY } else { IO_INTERRUPTED };
+    call.packet = [sequence(), req.tid, req.number, result, 0, 0, 0, 0, 0, req.group];
+    if !ready { call.interrupt = Some(req); }
+    link.deliver();
+    token.wait_and_receive(0, 0)
 }
 
 pub fn forward(req: Request) -> Message {
@@ -356,14 +483,29 @@ pub fn forward(req: Request) -> Message {
     };
     if req.event != 0 {
         if let Some(call) = calls().iter_mut().find(|c| c.caller == token) {
+            if link.service && matches!(req.number, 95 | 101 | 115 | 260) {
+                // Keep the token live for the remaining-time copy. No
+                // further check can race the dispatcher's interrupt reply.
+                if call.delivered { call.kind = INTERRUPT; }
+                call.interrupt = Some(req);
+                call.delivered = false;
+                link.deliver();
+                return token.wait_and_receive(0, 0)
+            }
             call.cancel(link.asynchronous);
             link.deliver();
         }
-        return signal::interrupted(req, false)
+        let restart = matches!(req.number, 95 | 260);
+        return signal::interrupted(req, restart)
     }
     let Some(call) = calls().iter_mut().find(|c| c.child == 0) else {
         return token.reply_and_receive(EAGAIN, &[])
     };
+    if matches!(req.number, 79 | 80 | 291) && req.handoff >> 47 & 1 != 0 {
+        let Ok(info) = standalone::metadata(req.handoff) else { return token.reply_and_receive(EAGAIN, &[]) };
+        call.metadata = Some(info);
+        call.packet[8] = 1;
+    }
     call.child = child;
     call.packet[9] = req.group;
     call.caller = token;
@@ -371,19 +513,32 @@ pub fn forward(req: Request) -> Message {
     call.packet[1] = req.tid;
     call.packet[2] = req.number;
     // Never expose unrelated register contents to the parent.
-    let count = match req.number { 160 => 1, 140 => 3, 115 | 261 => 4, _ => 2 };
+    let count = match req.number {
+        157 | 173..=177 => 0,
+        109 | 111 | 155 | 156 | 160 | 166 => 1,
+        62 | 103 | 107 | 140 | 148 | 150 => 3,
+        79 | 110 | 115 | 134 | 135 | 260 | 261 => 4,
+        95 | 291 => 5,
+        _ => 2,
+    };
     call.packet[3..3 + count].copy_from_slice(&req.args[..count]);
+    if matches!(req.number, 25 | 166) { call.packet[8] = req.handoff & handoff::VALUE; }
     if req.number == 167 { call.packet[3] = req.args[0] as u32 as usize; }
     link.deliver();
-    token.wait_and_receive(CHECK, 0)
+    // Synchronous state changes complete before the next signal check.
+    let mask = if !link.service || matches!(req.number, 95 | 101 | 115 | 260) { CHECK } else { 0 };
+    token.wait_and_receive(mask, 0)
 }
 
-pub fn exited(pid: usize) {
+pub fn exited(pid: usize, status: usize) {
     if let Some(m) = members().iter_mut().find(|m| m.kind == FORK && m.group == pid && m.exit == 0) {
         m.exit = sequence();
         let child = m.root;
-        retire_threads(pid);
         if let Some(link) = links().iter_mut().find(|l| l.child == child) {
+            if link.service {
+                m.status = if processes().known(pid) { status } else { usize::MAX };
+            }
+            retire_threads(pid);
             for call in calls().iter_mut().filter(|c| c.packet[9] == pid) {
                 *call = FREE;
             }
@@ -394,7 +549,10 @@ pub fn exited(pid: usize) {
         for m in members().iter_mut().filter(|m| m.root == link.child) { *m = UNUSED; }
         if link.receiver != Token::NONE { link.receiver.reply(0, &[]); }
         for call in calls().iter_mut().filter(|c| c.child == link.child) {
-            if call.caller != Token::NONE { call.caller.reply(ENOSYS, &[]); }
+            if call.caller != Token::NONE {
+                let result = if call.kind == IO_READY { call.packet[3] } else { ENOSYS };
+                call.caller.reply(result, &[]);
+            }
             *call = FREE;
         }
         *link = EMPTY;

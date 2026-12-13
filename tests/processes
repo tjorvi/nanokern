@@ -188,6 +188,13 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /delegate-test.py > "$tmp/delegate"
     printf '%s\n' 'delegate checks passed' | diff -u - "$tmp/delegate"
 
+    # Exercise the same asyncio, subprocess and signal workload through
+    # the guest dispatcher. Both paths should give identical results.
+    perl -e 'alarm 45; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+        --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
+        /linux/service/guest.py /usr/bin/python3.12 /test.py > "$tmp/delegated-python"
+    diff -u "$tmp/el0-python" "$tmp/delegated-python"
+
     # The dispatcher itself runs under guest Python, serving a second
     # interpreter. Check that the launcher returns its child's status.
     status=0

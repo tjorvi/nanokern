@@ -45,6 +45,7 @@ impl Vfs {
             7|10|13|16=>Err(EOPNOTSUPP),
             32=>return self.flock(t,r,i),
             // An O_PATH descriptor still answers fstat, as on Linux.
+            80 if self.tables[t].dispatcher!=0=>return self.stage_stat(r,fs,f.ino),
             80=>self.stat(fs,f.ino,r.token,b),
             _ if f.flags&O_PATH!=0=>Err(EBADF),
             46 if f.flags&3==0=>Err(-22),

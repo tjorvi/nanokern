@@ -180,6 +180,7 @@ impl Vfs {
                 copy(r.token,c,&mut self.buf.0[88..88+size],true)?;
                 Ok(size as i64)
             }
+            79|291 if self.tables[t].dispatcher!=0=>return self.stage_stat(r,fs,exists(&res)?.ino),
             79=>self.stat(fs,exists(&res)?.ino,r.token,c),
             291=>self.statx(fs,exists(&res)?.ino,r.token,e),
             221|281=>return self.exec(t,r,&res,name,arg,dirfd),
@@ -294,6 +295,17 @@ impl Vfs {
         self.named(idx,res.parent,last_name(name));
         if !path { self.fd_event(idx,IN_OPEN); }
         Ok(fd as i64)
+    }
+
+    pub(super) fn stage_stat(&mut self,r:&Request,fs:Backend,ino:i64)->Result<Step,i64> {
+        let length=self.call(fs,INFO,ino,0,0,0)?;
+        let get=|i|word(&self.buf.0,i) as u64;
+        let info:crate::handoff::Metadata=[self.dev(fs),self.rdev(length),PAGE,
+            get(0),get(1),get(2),get(3),get(4),get(5),get(6),get(7),get(8),get(10)];
+        let s=self.stage(r)?;
+        head(s)[0]=crate::handoff::STAGE_STAT;
+        head(s)[16..16+info.len()].copy_from_slice(&info.map(|x|x as i64));
+        Ok(Step::Proxy(fs,Some(s)))
     }
 
     pub(super) fn stat(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply{

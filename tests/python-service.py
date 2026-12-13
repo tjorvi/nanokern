@@ -2,6 +2,8 @@
 import concurrent.futures
 import ctypes
 import errno
+import fcntl
+import stat
 import os
 import resource
 import signal
@@ -15,6 +17,15 @@ assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss == 0
 libc = ctypes.CDLL(None, use_errno=True)
 assert libc.getrusage(0, None) == -1 and ctypes.get_errno() == errno.EFAULT
 assert libc.getrusage(42, None) == -1 and ctypes.get_errno() == errno.EINVAL
+
+
+for number in (148, 150):
+    values = [ctypes.c_uint(99) for _ in range(3)]
+    pointers = [ctypes.byref(value) for value in values]
+    assert libc.syscall(number, *pointers) == 0
+    assert [value.value for value in values] == [0, 0, 0]
+    assert libc.syscall(number, pointers[0], None, pointers[2]) == -1 and ctypes.get_errno() == errno.EFAULT
+    assert libc.syscall(number, *([pointers[0]] * 3)) == 0
 
 
 def thread_name():
@@ -116,8 +127,10 @@ if not pid:
     os.close(read)
     signal.signal(signal.SIGUSR1, lambda *_: None)
     os.write(write, b"!")
-    result = libc.syscall(101, timespec(60, 0), None)
+    left = timespec(60, 0)
+    result = libc.syscall(101, left, left)
     assert result == -1 and ctypes.get_errno() == errno.EINTR
+    assert 0 < left[0] < 60 and 0 <= left[1] < 10**9
     assert os.getpriority(0, 0) == 7
     os._exit(0)
 os.close(write)
@@ -132,6 +145,113 @@ assert os.waitpid(pid, 0) == (pid, 0)
 deadline = time.monotonic_ns() + 10_000_000
 assert libc.syscall(115, 1, 1, timespec(*divmod(deadline, 10**9)), None) == 0
 assert time.monotonic_ns() >= deadline
+
+# Timer signals interrupt both delegated sleeps and VFS waits.
+alarms = []
+signal.signal(signal.SIGALRM, lambda sig, frame: alarms.append(sig))
+for rem, error in ((timespec(), errno.EINTR), (1, errno.EFAULT)):
+    signal.setitimer(signal.ITIMER_REAL, 0.03)
+    assert libc.syscall(115, 1, 0, timespec(60, 0), rem) == -1
+    assert ctypes.get_errno() == error
+    if error == errno.EINTR:
+        assert 0 < rem[0] < 60 and 0 <= rem[1] < 10**9
+assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+assert len(alarms) == 2
+read, write = os.pipe()
+signal.setitimer(signal.ITIMER_REAL, 0.03)
+assert libc.syscall(63, read, ctypes.create_string_buffer(1), 1) == -1
+assert ctypes.get_errno() == errno.EINTR
+pollfd = (ctypes.c_int * 2)(read, 1)
+signal.setitimer(signal.ITIMER_REAL, 0.03)
+assert libc.syscall(73, pollfd, 1, None, None, 8) == -1
+assert ctypes.get_errno() == errno.EINTR
+assert libc.syscall(73, pollfd, 1, timespec(0, 1_000_000), None, 8) == 0
+with concurrent.futures.ThreadPoolExecutor(1) as pool:
+    future = pool.submit(lambda: (time.sleep(0.03), os.write(write, b"x")))
+    assert libc.syscall(73, pollfd, 1, timespec(2, 0), None, 8) == 1
+    assert os.read(read, 1) == b"x"
+    assert future.result()[1] == 1
+os.close(read)
+os.close(write)
+assert len(alarms) == 4
+
+timer_id = ctypes.c_int()
+timer_spec = ctypes.c_long * 4
+assert libc.syscall(107, 1, None, ctypes.byref(timer_id)) == 0
+old = timer_spec()
+assert libc.syscall(110, timer_id, 0, timer_spec(0, 0, 0, 30_000_000), old) == 0
+assert tuple(old) == (0, 0, 0, 0)
+assert libc.syscall(108, timer_id, old) == 0 and old[3] > 0
+assert libc.syscall(101, timespec(60, 0), None) == -1 and ctypes.get_errno() == errno.EINTR
+assert libc.syscall(109, timer_id) == 0 and len(alarms) == 5
+assert libc.syscall(111, timer_id) == 0
+assert libc.syscall(108, timer_id, old) == -1 and ctypes.get_errno() == errno.EINVAL
+
+# Pending signals stay in Rust while Python changes the mask.
+saved = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+os.kill(os.getpid(), signal.SIGALRM)
+assert signal.SIGALRM in signal.sigpending()
+assert signal.SIGALRM in signal.pthread_sigmask(signal.SIG_SETMASK, saved)
+assert len(alarms) == 6
+assert libc.syscall(134, signal.SIGKILL, 1, None, 8) == -1 and ctypes.get_errno() == errno.EINVAL
+assert libc.syscall(135, 0, 1, None, 8) == -1 and ctypes.get_errno() == errno.EFAULT
+
+# The VFS retains descriptor state and applies the creation mask.
+assert stat.S_ISCHR(os.fstat(1).st_mode)
+assert not os.isatty(1)
+previous = os.umask(0o077)
+fd = os.open("/tmp/masked", os.O_CREAT | os.O_RDWR | os.O_NONBLOCK, 0o666)
+assert os.umask(previous) == 0o077
+assert os.write(fd, b"metadata") == 8
+info = os.fstat(fd)
+assert stat.S_IMODE(info.st_mode) == 0o600
+assert info.st_size == 8 and info.st_blocks > 0
+assert os.stat("/tmp/masked") == info
+raw = ctypes.create_string_buffer(256)
+assert libc.syscall(291, fd, b"", 0x1000, 0x7ff, raw) == 0
+assert int.from_bytes(raw[32:40], "little") == info.st_ino
+assert int.from_bytes(raw[40:48], "little") == info.st_size
+assert libc.syscall(79, fd, b"", None, 0x1000) == -1 and ctypes.get_errno() == errno.EFAULT
+assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK
+assert not os.get_inheritable(fd)
+os.set_inheritable(fd, True)
+assert os.get_inheritable(fd)
+os.close(fd)
+os.unlink("/tmp/masked")
+
+# Failed output copies and WNOWAIT must preserve the zombie. Compare
+# Python's group view with the supervisor's signal and reap tables.
+parent = os.getpid()
+read, write = os.pipe()
+child = os.fork()
+if not child:
+    os.close(write)
+    assert os.read(read, 1) == b"!"
+    assert os.getppid() == parent and os.getpgrp() == os.getpid()
+    assert os.getsid(0) == os.getsid(parent)
+    os._exit(29)
+os.close(read)
+os.setpgid(child, child)
+assert os.getpgid(child) == child
+os.killpg(child, 0)
+assert os.waitpid(-child, os.WNOHANG) == (0, 0)
+signal.setitimer(signal.ITIMER_REAL, 0.03)
+assert libc.syscall(260, child, None, 0, None) == -1 and ctypes.get_errno() == errno.EINTR
+os.write(write, b"!")
+os.close(write)
+assert os.waitid(os.P_PGID, child, os.WEXITED | os.WNOWAIT).si_status == 29
+status_word = ctypes.c_int()
+assert libc.syscall(260, child, ctypes.byref(status_word), 0, 1) == -1 and ctypes.get_errno() == errno.EFAULT
+assert os.wait4(-child, 0)[:2] == (child, 29 << 8)
+assert libc.syscall(129, child, 0) == -1 and ctypes.get_errno() == errno.ESRCH
+child = os.fork()
+if not child:
+    os.setsid()
+    assert os.getsid(0) == os.getpgrp() == os.getpid()
+    assert libc.syscall(154, 0, parent) == -1 and ctypes.get_errno() == errno.EPERM
+    assert os.getpgrp() == os.getpid()
+    os._exit(0)
+assert os.waitpid(child, 0) == (child, 0)
 
 # A worker becomes the leader on exec. Its new image can clone again
 # and still sees the same process state.

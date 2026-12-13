@@ -212,10 +212,11 @@ const EMPTY: Description = Description { view:None, backend:Backend::Disk, ino:0
 #[derive(Clone,Copy)]
 struct Table {
     group: usize,
+    dispatcher: usize,
     slots: [u16; FDS],
     mask: usize,
 }
-const UNUSED: Table = Table {group:0,slots:[0;FDS],mask:0};
+const UNUSED: Table = Table {group:0,dispatcher:0,slots:[0;FDS],mask:0};
 impl Table {
     fn free(&self, low:usize) -> Result<usize,i64> {
         (low..FDS).find(|&i| self.slots[i]==0).ok_or(-24)
@@ -487,4 +488,4 @@ impl Node {
 struct Resolved { fs:Backend, view:Option<overlay::View>, mount:Option<usize>, len:usize, trusted:usize, parent:i64, node:Option<Node>, raw:bool, slash:bool, ro:bool, mode:i64 }
 const NOWHERE: Resolved = Resolved{fs:Backend::Host,view:None,mount:None,len:0,trusted:0,parent:0,node:None,raw:true,slash:false,ro:false,mode:0};
 
-enum Step { Reply(i64), Proxy(Backend,Option<usize>), Wait, Until(usize) }
+enum Step { Reply(i64), Snapshot(usize), Proxy(Backend,Option<usize>), Wait, Until(usize) }

@@ -14,6 +14,9 @@ pub const CONTEXT_BYTES: usize = 816;
 // Asks to see the thread with ID x0 before it next returns to EL0: a
 // check call, and any wait it registered with CHECK ends.
 pub const NUDGE: usize = 9;
+// Pass a retained request down its chain and resume the server
+// without receiving another request (like REPLY).
+pub const FORWARD: usize = 10;
 // With token zero, x1 says what a receive returned instead of a request.
 pub const REVOKED: usize = 0; // Recheck retained tokens.
 pub const NOTICE: usize = 1;  // A supervisor's notice in x5-x8.

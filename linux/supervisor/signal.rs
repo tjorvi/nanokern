@@ -60,12 +60,6 @@ const SI_TKILL: i32 = -6;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
 
-// The handoff word of a call the guest VFS passes on because a check ended
-// its wait (linux/vfs/ipc.rs): the low bit says it never restarts once a
-// handler runs, as for poll and epoll; otherwise SA_RESTART restarts it.
-const INTERRUPTED: usize = 0x5349;
-pub fn interrupted_call(handoff: usize) -> bool { handoff >> 48 == INTERRUPTED }
-
 // What a sender attaches: si_code, then the words at bytes 16 and 24 of
 // siginfo (the sender's PID and UID, a child's PID and status, a fault's
 // address, or a queued value).
@@ -389,6 +383,21 @@ pub fn exists(group: usize) -> bool { state().group(group).is_some() }
 // Sends to a live process, as kill does.
 pub fn send(group: usize, sig: usize, info: Info) -> bool { state().send_group(group, sig, info) }
 
+// Python owns the timers. Signal masks, pending sets and handler frames
+// still belong to the supervisor, including for SIGEV_THREAD_ID.
+pub fn timer(group: usize, tid: usize, bytes: [u8; 32]) -> usize {
+    let sig = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    if sig == 0 || !valid(sig) { return EINVAL }
+    let info = Info { code: -2, words: [
+        u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+        u64::from_le_bytes(bytes[24..].try_into().unwrap()),
+    ] };
+    let s = state();
+    let sent = if tid == 0 { s.send_group(group, sig, info) }
+        else { s.thread(tid).is_some_and(|t| t.group == group) && s.send_thread(tid, sig, info) };
+    if sent { 0 } else { ESRCH }
+}
+
 // Acting on signals at a reply.
 
 enum Act { Nothing, Kill(usize), Handle(usize, Info) }
@@ -417,6 +426,10 @@ pub fn check(req: Request) -> Message {
 // it fails with -EINTR, unless SA_RESTART restarts a restartable call; with
 // none, as when the signal was taken meanwhile, it starts over.
 pub fn interrupted(req: Request, restartable: bool) -> Message {
+    interrupted_result(req, restartable, EINTR)
+}
+
+pub fn interrupted_result(req: Request, restartable: bool, result: usize) -> Message {
     let act = next(req.tid);
     let s = state();
     match act {
@@ -424,7 +437,7 @@ pub fn interrupted(req: Request, restartable: bool) -> Message {
         Act::Handle(sig, info) => {
             let group = s.thread(req.tid).map_or(0, |t| t.group);
             let restart = restartable && s.action(group, sig).flags & SA_RESTART != 0;
-            deliver(req, sig, info, Some(restart))
+            deliver(req, sig, info, Some((restart, result)))
         }
         Act::Nothing => {
             if let Some(t) = s.thread(req.tid) && core::mem::take(&mut t.has_saved) { t.mask = t.saved; }
@@ -440,7 +453,7 @@ pub fn interrupted(req: Request, restartable: bool) -> Message {
 
 // Builds the handler's frame. restart is None for a thread between calls,
 // whose x0 stays, or for an interrupted call whether it restarts.
-fn deliver(req: Request, sig: usize, info: Info, restart: Option<bool>) -> Message {
+fn deliver(req: Request, sig: usize, info: Info, restart: Option<(bool, usize)>) -> Message {
     let s = state();
     let token = req.token;
     let Some(t) = s.thread(req.tid).copied() else { return kill(token, sig) };
@@ -448,12 +461,12 @@ fn deliver(req: Request, sig: usize, info: Info, restart: Option<bool>) -> Messa
     let context = &mut s.context;
     if !token.context(context) { return kill(token, SIGSEGV) }
     match restart {
-        Some(true) => {
+        Some((true, _)) => {
             set_reg(context, 0, req.args[0]);
             let pc = reg(context, PC);
             set_reg(context, PC, pc - 4);
         }
-        Some(false) => set_reg(context, 0, EINTR),
+        Some((false, value)) => set_reg(context, 0, value),
         None => {}
     }
     let sp = reg(context, SP);
@@ -631,23 +644,32 @@ fn queued(req: &Request, group: usize, sig: usize, address: usize) -> Result<Inf
 fn sigaction(req: &Request, sig: usize, act: usize, old: usize, size: usize) -> usize {
     if size != 8 || sig == 0 || sig > SIGNALS { return EINVAL }
     if act != 0 && (sig == SIGKILL || sig == SIGSTOP) { return EINVAL }
-    let s = state();
     let mut new = [0u8; 32];
     if act != 0 && !req.token.read(act, &mut new) { return EFAULT }
     if old != 0 {
-        let a = s.action(req.group, sig);
-        let mut out = [0u8; 32];
-        put(&mut out, 0, a.handler as u64);
-        put(&mut out, 8, a.flags as u64);
-        put(&mut out, 16, a.restorer as u64);
-        put(&mut out, 24, a.mask);
+        let out = action_bytes(req.group, sig);
         if !req.token.write(old, &out) { return EFAULT }
     }
     if act == 0 { return 0 }
-    let action = Action { group: req.group, sig, handler: get(&new, 0) as usize, flags: get(&new, 8) as usize,
+    install_action(req.group, sig, new)
+}
+
+fn action_bytes(group: usize, sig: usize) -> [u8; 32] {
+    let a = state().action(group, sig);
+    let mut out = [0u8; 32];
+    put(&mut out, 0, a.handler as u64);
+    put(&mut out, 8, a.flags as u64);
+    put(&mut out, 16, a.restorer as u64);
+    put(&mut out, 24, a.mask);
+    out
+}
+
+fn install_action(group: usize, sig: usize, new: [u8; 32]) -> usize {
+    let s = state();
+    let action = Action { group, sig, handler: get(&new, 0) as usize, flags: get(&new, 8) as usize,
                           restorer: get(&new, 16) as usize, mask: get(&new, 24) & !UNBLOCKABLE };
     if !s.set_action(action) { return ENOMEM }
-    if s.ignores(req.group, sig) { s.discard(req.group, sig); }
+    if s.ignores(group, sig) { s.discard(group, sig); }
     0
 }
 
@@ -666,9 +688,38 @@ fn sigprocmask(req: &Request, how: usize, set: usize, old: usize, size: usize) -
         2 => new,
         _ => return EINVAL,
     } & !UNBLOCKABLE;
-    s.thread(req.tid).unwrap().mask = mask;
-    if s.deliverable(req.tid) { abi::nudge(req.tid); }
+    install_mask(req.tid, mask)
+}
+
+fn install_mask(tid: usize, mask: u64) -> usize {
+    let s = state();
+    let Some(t) = s.thread(tid) else { return ESRCH };
+    t.mask = mask & !UNBLOCKABLE;
+    if s.deliverable(tid) { abi::nudge(tid); }
     0
+}
+
+// Handlers, sigreturn and exec also change this state. Give Python a
+// fresh snapshot before each update and apply the reply before resuming.
+pub fn snapshot(token: Token, address: usize, packet: &[usize; 10]) -> usize {
+    let ok = match packet[2] {
+        134 => token.write(address, &action_bytes(packet[9], packet[3])),
+        135 => {
+            let Some(t) = state().thread(packet[1]) else { return ESRCH };
+            token.write(address, &t.mask.to_le_bytes())
+        }
+        _ => return EINVAL,
+    };
+    if ok { 0 } else { EFAULT }
+}
+
+pub fn commit(token: Token, value: usize, packet: &[usize; 10]) -> usize {
+    if packet[2] == 135 { return install_mask(packet[1], value as u64) }
+    let sig = packet[3];
+    if !valid(sig) || matches!(sig, 0 | SIGKILL | SIGSTOP) { return EINVAL }
+    let mut new = [0; 32];
+    if !token.read(value, &mut new) { return EFAULT }
+    install_action(packet[9], sig, new)
 }
 
 fn sigpending(req: &Request, set: usize, size: usize) -> usize {

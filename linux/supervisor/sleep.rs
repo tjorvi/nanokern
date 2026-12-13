@@ -14,12 +14,12 @@ fn now() -> usize {
 }
 
 pub fn handle(req: Request) -> Message {
-    // Keep relative sleeps with remainder output here: signal delivery
-    // writes the remaining time from the registered deadline below.
+    // Older dispatchers cannot finish the copy on interruption.
+    let service = crate::standalone::alone() && crate::delegate::service(req.group);
     let eligible = if req.number == CLOCK_NANOSLEEP {
         matches!(req.args[0], 0 | 1 | 7)
-            && (req.args[1] == TIMER_ABSTIME || (req.args[1] == 0 && req.args[3] == 0))
-    } else { req.args[1] == 0 };
+            && (req.args[1] == TIMER_ABSTIME || (req.args[1] == 0 && (service || req.args[3] == 0)))
+    } else { service || req.args[1] == 0 };
     if eligible && crate::standalone::alone() && crate::delegate::asynchronous(req.group) {
         return crate::delegate::forward(req)
     }

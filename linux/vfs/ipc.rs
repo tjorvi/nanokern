@@ -13,6 +13,7 @@
 // and waits later.
 
 use super::*;
+use crate::handoff::{INTERRUPTED, READY};
 use crate::abi::events::TIMER;
 
 pub(super) const CHANNELS: usize = 128;
@@ -287,6 +288,9 @@ impl Vfs {
             return Some(r.token.forward_with(kind))
         }
         let result=match self.attempt(&Call{deadline:0,..w}) { Ok(v)=>v, Err(BLOCK)=>0, Err(e)=>e };
+        if self.tables[w.t].dispatcher!=0 && result>=0 {
+            return Some(r.token.forward_with(READY | result as usize))
+        }
         Some(r.token.reply_and_receive(result as usize,sigpipe(w.number,&w.args,w.tid,result)))
     }
 
@@ -316,7 +320,13 @@ impl Vfs {
                         self.ipc.pending.copy_within(k+1..self.ipc.npending,k);
                         self.ipc.npending-=1;
                         let result=match result { Ok(v)=>v, Err(e)=>e };
-                        w.token.reply(result as usize,sigpipe(w.number,&w.args,w.tid,result));
+                        if self.tables[w.t].dispatcher!=0 && result>=0 {
+                            // A different request is in progress. Forward
+                            // the completed wait without receiving over it.
+                            w.token.forward(READY | result as usize);
+                        } else {
+                            w.token.reply(result as usize,sigpipe(w.number,&w.args,w.tid,result));
+                        }
                     }
                 }
             }
@@ -730,7 +740,7 @@ impl Vfs {
 // The handoff words of a call handed to the supervisor because a signal
 // ended its wait (linux/supervisor/signal.rs): one restarts under
 // SA_RESTART, the other never restarts once a handler runs.
-pub(super) const INTERRUPTED_SYS:usize=0x5349<<48;
+pub(super) const INTERRUPTED_SYS:usize=INTERRUPTED;
 pub(super) const INTERRUPTED_NOHAND:usize=INTERRUPTED_SYS|1;
 
 // A write that found no reader raises SIGPIPE for the writing thread,

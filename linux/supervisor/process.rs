@@ -132,6 +132,16 @@ impl Processes {
     // Whether the process is alive or waits to be collected.
     pub fn known(&self, pid: usize) -> bool { self.find(pid).is_some() }
 
+    // The dispatcher selected this zombie and copied both outputs.
+    // Keep the same parent and lifetime checks as a local wait.
+    pub fn reap(&mut self, parent: usize, pid: usize) -> bool {
+        let Some(i) = self.find(pid) else { return false };
+        if self.table[i].parent != parent || !self.table[i].exited { return false }
+        self.table[i] = NO_PROCESS;
+        self.settle(parent);
+        true
+    }
+
     // The processes of a process group, or with zero all of them.
     pub fn members(&self, pgid: usize) -> impl Iterator<Item = usize> + '_ {
         self.table.iter().filter(move |p| p.pid != 0 && (pgid == 0 || p.pgid == pgid)).map(|p| p.pid)

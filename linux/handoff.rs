@@ -1,0 +1,12 @@
+// Private messages between the two EL0 servers, never interpreted by EL1.
+pub const NOTE_DELEGATE: usize = 13;
+pub const VALUE: usize = (1 << 48) - 1;
+pub const READY: usize = 0x5244 << 48;
+pub const SNAPSHOT: usize = 0x4644 << 48;
+pub const INTERRUPTED: usize = 0x5349 << 48;
+pub const STAGE_STAT: i64 = 1 << 20;
+
+// Inode information in words 16..29 of the calling thread's staging
+// page. Device, special device, page size, then the INFO fields used by
+// stat. Skip INFO's internal word 9. Python needs no storage handles.
+pub type Metadata = [u64; 13];

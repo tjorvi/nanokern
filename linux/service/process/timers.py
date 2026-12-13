@@ -27,6 +27,15 @@ class Timers:
             heapq.heappush(self.heap, (deadline, self.count, action))
             self.ready.notify()
 
+    def schedule(self, timer, deadline):
+        self.add(deadline, lambda: timer.expire(deadline))
+
+    def signal(self, timer, group, info):
+        if timer.tid is None:
+            return send_group(group, timer.sig, info)
+        thread = service.threads.get(timer.tid)
+        return send_thread(thread, timer.sig, info) if thread and thread.group is group else []
+
     def run(self):
         while True:
             with self.ready:
@@ -49,6 +58,10 @@ def read_timespec(root, address):
     data = service.memory.read(root, address, TIMESPEC.size)
     if data is None:
         return -EFAULT
+    return decode_timespec(data)
+
+
+def decode_timespec(data):
     seconds, nanoseconds = TIMESPEC.unpack(data)
     if seconds < 0 or not 0 <= nanoseconds < 1_000_000_000:
         return -EINVAL
@@ -71,7 +84,7 @@ class PosixTimer:
 
     def schedule(self, deadline):
         self.deadline = deadline
-        service.timers.add(deadline, lambda: self.expire(deadline))
+        service.timers.schedule(self, deadline)
 
     def expire(self, deadline):
         with service.records_lock:
@@ -85,11 +98,7 @@ class PosixTimer:
             if not self.sig:
                 return
             info = siginfo(self.sig, -2, self.identifier, self.overrun, self.value, form="<iiQ")
-            if self.tid is None:
-                actions = send_group(group, self.sig, info)
-            else:
-                thread = service.threads.get(self.tid)
-                actions = send_thread(thread, self.sig, info) if thread and thread.group is group else []
+            actions = service.timers.signal(self, group, info)
         service.run(actions)
 
 
@@ -110,7 +119,7 @@ def itimer(call, group):
         value = vsec * 10**9 + vusec * 1000
     timer = group.timers.get(key)
     out_addr = call.args[1] if number == 102 else call.args[2]
-    if out_addr:
+    if out_addr or number == 102:
         if timer is not None and timer.deadline:
             rem = max(0, timer.deadline - time.monotonic_ns())
             old_int = timer.interval
@@ -166,8 +175,11 @@ def posix_timer(call, group):
     if number == 109:
         return timer.overrun
     if number == 110:
-        interval = read_timespec(call.root, new)
-        value = read_timespec(call.root, new + 16)
+        data = service.memory.read(call.root, new, 32)
+        if data is None:
+            return -EFAULT
+        interval = decode_timespec(data[:16])
+        value = decode_timespec(data[16:])
         if min(interval, value) < 0:
             return min(interval, value)
     if number == 108 or old:
@@ -190,7 +202,9 @@ def sleep(call, deadline, remaining):
     def interrupt():
         left = max(0, deadline - time.monotonic_ns())
         if remaining:
-            service.memory.write(call.root, remaining, TIMESPEC.pack(*divmod(left, 1_000_000_000)))
+            if not service.memory.write(call.root, remaining, TIMESPEC.pack(*divmod(left, 1_000_000_000))):
+                call.reply(-EFAULT)
+                return
         call.reply(-EINTR)
     service.block(call, interrupt)
     return None

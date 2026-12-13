@@ -571,6 +571,7 @@ def reap(group, waiter):
                 if child.status is None:
                     child.transition = None
                 else:
+                    waiter.call.reaped = child.tgid
                     del group.children[child.tgid]
                     child.ns.pid.unregister(child.tgid)
             return 0
@@ -590,6 +591,7 @@ def reap(group, waiter):
         if child.status is None:
             child.transition = None
         else:
+            waiter.call.reaped = child.tgid
             del group.children[child.tgid]
             child.ns.pid.unregister(child.tgid)
         return local_pid

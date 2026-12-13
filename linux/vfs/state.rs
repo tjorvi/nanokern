@@ -274,7 +274,15 @@ impl Vfs {
     }
 
     pub(super) fn notice(&mut self,[group,op,arg,kind]:[usize;4]) {
+        if op==3 && self.alone {
+            for table in self.tables.iter_mut().filter(|t|t.dispatcher==group) { table.dispatcher=0; }
+        }
         if op==3 && !self.tables.iter().any(|x|x.group==group) {return}
+        // The supervisor bound a direct child. Fork copies the flag.
+        if self.alone && op==crate::handoff::NOTE_DELEGATE {
+            if let Some(table)=self.tables.iter_mut().find(|t|t.group==arg) { table.dispatcher=group; }
+            return
+        }
         if op==NOTE_RELEASE { self.release_entry(arg,kind as u32); return }
         let t=self.table(group);
         match op {

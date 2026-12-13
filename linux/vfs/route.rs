@@ -94,6 +94,7 @@ impl Vfs {
         if matches!(result,Err(hostfs::DEFER)) {return self.defer_query(r)}
         self.finish_query();
         match result {
+            Ok(Step::Snapshot(value))=>r.token.forward_with(crate::handoff::SNAPSHOT | value),
             Ok(Step::Reply(n))=>r.token.reply_and_receive(n as usize,&[]),
             Ok(Step::Proxy(backend,slot))=>self.proxy(t,&r,backend,slot),
             Ok(Step::Wait)=>r.token.wait_and_receive(CHECK,0),
@@ -165,6 +166,15 @@ impl Vfs {
             _=>None,
         };
         if self.alone {
+            // Give Python one consistent view of the slot and description.
+            // Never expose an internal file index or mount flags.
+            if self.tables[t].dispatcher!=0 && n==25 && matches!(b,1|3) {
+                let fd=a as u32 as usize;
+                let i=self.tables[t].index(fd)?;
+                let flags=if i==1 {2} else {self.files[i].flags as u32 as usize};
+                let cloexec=(self.tables[t].slots[fd]&CLOEXEC!=0) as usize;
+                return Ok(Step::Snapshot(flags | cloexec<<32))
+            }
             if let Some(step)=self.ipc_route(t,r)? { return Ok(step) }
             if let Some(step)=self.console_fd(t,r)? { return Ok(step) }
         }
@@ -202,6 +212,9 @@ impl Vfs {
                     if let Some(step)=self.host_fd(r)? {return Ok(step)}
                 }
                 if f.backend.proxy() { return Ok(Step::Proxy(f.backend,None)) }
+                if self.tables[t].dispatcher!=0 && matches!(n,79|291) && !matches!(f.backend,Backend::Ipc|Backend::Notify) {
+                    return self.stage_stat(r,f.backend,f.ino)
+                }
                 let done=self.fd_meta(r,f)?;
                 if matches!(n,54|88|452) { self.fd_event(i,IN_ATTRIB); }
                 return Ok(Step::Reply(done))
@@ -246,7 +259,10 @@ impl Vfs {
                 if n==93 { self.drop_slot(r.tid); }
                 Ok(Step::Proxy(Backend::Host,None))
             }
-            166=>{self.tables[t].mask=a&0o777;Ok(Step::Proxy(Backend::Host,None))}
+            166=>{
+                let old=core::mem::replace(&mut self.tables[t].mask,a&0o777);
+                if self.alone { Ok(Step::Snapshot(old)) } else { Ok(Step::Proxy(Backend::Host,None)) }
+            }
             21=>match self.notifier_of(t,c) {
                 Some(k)=>{
                     let s=self.stage(r)?;

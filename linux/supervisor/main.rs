@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+#[path = "../handoff.rs"]
+mod handoff;
 #[path = "../../guest/server.rs"]
 pub mod abi;
 #[path = "../routes.rs"]

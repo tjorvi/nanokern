@@ -164,4 +164,39 @@ while True:
         break
 assert receive(3) == pid
 assert os.waitpid(pid, 0) == (pid, 0)
+# The service binding carries readiness completions and selects each
+# output independently. Use a timed poll so readiness is deterministic.
+read, write = os.pipe()
+pid = os.fork()
+if not pid:
+    os.close(write)
+    assert os.read(read, 1)
+    ids = (ctypes.c_uint * 3)()
+    assert libc.syscall(148, *(ctypes.byref(ids, i * 4) for i in range(3))) == 0
+    assert tuple(ids) == (11, 22, 33)
+    assert libc.syscall(73, None, 0, (ctypes.c_long * 2)(0, 1_000_000), None, 8) == 0
+    os._exit(0)
+
+os.close(read)
+assert libc.syscall(167, pr_nano, 9, pid) == 0
+os.write(write, b"!")
+os.close(write)
+kind = libc.syscall(167, pr_nano, 2, pid, packet, 0)
+if kind == 10:  # The pipe read was already blocked at bind.
+    assert packet[2:4] == [63, 1]
+    assert libc.syscall(167, pr_nano, 3, pid, ctypes.c_ulong(packet[0]), 1, 0) == 0
+    kind = libc.syscall(167, pr_nano, 2, pid, packet, 0)
+assert kind == 1 and packet[2] == 148
+sequence = ctypes.c_ulong(packet[0])
+for selector, length in ((0, 4), (1, 5), (4, 4)):
+    size = ctypes.c_ulong(selector << 56 | length)
+    assert libc.syscall(167, pr_nano, 5, pid, sequence, buffer, size) == -1 and ctypes.get_errno() == errno.EINVAL
+for index in (3, 1, 2):
+    size = ctypes.c_ulong(index << 56 | 4)
+    assert libc.syscall(167, pr_nano, 5, pid, sequence, ctypes.byref(ctypes.c_uint(11 * index)), size) == 0
+assert libc.syscall(167, pr_nano, 3, pid, sequence, 0, 0) == 0
+assert receive(10) == pid and packet[2:4] == [73, 0]
+assert libc.syscall(167, pr_nano, 3, pid, ctypes.c_ulong(packet[0]), 0, 0) == 0
+assert receive(3) == pid and packet[3] == 0
+assert os.waitpid(pid, 0) == (pid, 0)
 print("delegate checks passed")

@@ -10,7 +10,7 @@
 // console.
 use crate::abi::{self, Message, Request};
 use crate::random;
-use crate::delegate;
+use crate::{delegate, handoff};
 use crate::process::{self, processes};
 use crate::signal;
 use crate::load::{self, map, File, Loaded, PAGE, PROTECT, RESERVED, STACK_PAGES, STACK_TOP, UNMAP};
@@ -34,7 +34,7 @@ const FORK: usize = 5;
 const VFORK_WAIT: usize = 2; // The parent's next check waits for the child.
 pub const KILL: usize = 8;
 const CONTEXT: usize = 10;
-const NOTIFY_SECOND: usize = 12;
+pub const NOTIFY_SECOND: usize = 12;
 
 // The guest VFS's staging pages and the handoff word it forwards a staged
 // call with (linux/vfs/vfs.rs and linux/vfs/route.rs; Python's copy is in
@@ -119,11 +119,11 @@ fn group(id: usize) -> Option<&'static mut Group> {
 // A process's address space is gone: forget its memory layout and its
 // threads' clear addresses, and let its parent collect the status.
 pub fn exited(pid: usize, status: usize) {
-    delegate::exited(pid);
     let groups = unsafe { &mut *(&raw mut GROUPS) };
     groups.iter_mut().filter(|g| g.id == pid).for_each(|g| g.id = 0);
     clears().iter_mut().filter(|t| t.group == pid).for_each(|t| t.tid = 0);
     processes().exited(pid, status);
+    delegate::exited(pid, status);
     signal::exited(pid);
 }
 
@@ -137,10 +137,23 @@ pub fn handle(req: Request) -> Message {
     // check, so a check is the first sign that it runs alone.
     if req.number == CHECK && req.context == 0 { return launch(req) }
     if !unsafe { ACTIVE } { return req.token.forward_and_receive() }
+    if matches!(req.number, 79 | 80 | 291) && staged(req.handoff, handoff::STAGE_STAT).is_ok() {
+        // The dispatcher may have died while the snapshot was in flight.
+        if !delegate::service(req.group) { return req.token.reply_and_receive(EAGAIN, &[]) }
+        return delegate::forward(req)
+    }
     // A call the guest VFS ended early for a signal.
-    if signal::interrupted_call(req.handoff) {
-        let restartable = req.handoff & 1 == 0;
-        return signal::interrupted(req, restartable)
+    if req.handoff & !handoff::VALUE == handoff::INTERRUPTED { return delegate::io(req, false) }
+    if req.handoff & !handoff::VALUE == handoff::READY { return delegate::io(req, true) }
+    if req.handoff & !handoff::VALUE == handoff::SNAPSHOT {
+        if delegate::service(req.group) { return delegate::forward(req) }
+        let value = req.handoff & handoff::VALUE;
+        let result = match (req.number, req.args[1]) {
+            (25, 1) => value >> 32,
+            (25, 3) => value as u32 as usize & !0o2001700,
+            _ => value,
+        };
+        return req.token.reply_and_receive(result, &[])
     }
     let token = req.token;
     let [a, b, c, d, e, f] = req.args;
@@ -152,6 +165,8 @@ pub fn handle(req: Request) -> Message {
         FAULTED => return signal::fault(req),
         167 if a == delegate::PR_NANO => return delegate::control(req),
         167 if delegate::thread_name(req.group, a) => return delegate::forward(req),
+        29 | 62 | 80 | 95 | 102 | 103 | 107..=111 | 134 | 135 | 148 | 150 | 154..=157 | 173..=177 | 260
+            if delegate::service(req.group) => return delegate::forward(req),
         140 | 141 | 160..=165 | 261 if delegate::bound(req.group) => return delegate::forward(req),
         129..=139 | 240 => return signal::handle(req),
         95 => return processes().waitid(req),
@@ -407,6 +422,11 @@ fn mmap(req: Request, address: usize, len: usize, prot: usize, flags: usize, off
         return fail(ENOMEM)
     }
     token.reply_and_receive(va, &ops.list[..ops.n])
+}
+
+pub fn metadata(handoff: usize) -> Result<handoff::Metadata, usize> {
+    let slot = staged(handoff, handoff::STAGE_STAT)?;
+    Ok(core::array::from_fn(|i| word(slot + (16 + i) * 8) as u64))
 }
 
 // The staging slot of a call the guest VFS staged as `kind`. Err(ENOENT)
