@@ -47,6 +47,7 @@ fn serve() -> ! {
             // but the futex queues keep tokens of their own.
             abi::Message::Revoked => {
                 futexes.revoke();
+                delegate::revoke();
                 process::processes().revoke();
                 abi::receive()
             }

@@ -4,6 +4,8 @@ import ctypes
 import errno
 import os
 import resource
+import signal
+import time
 
 assert os.getpriority(os.PRIO_PROCESS, 0) == 0
 os.setpriority(os.PRIO_PROCESS, 0, 7)
@@ -44,6 +46,34 @@ assert libc.syscall(164, nofile, original) == 0
 assert resource.getrlimit(nofile) == (soft, hard)
 with concurrent.futures.ThreadPoolExecutor(4) as pool:
     assert list(pool.map(lambda _: os.getpriority(os.PRIO_PROCESS, 0), range(64))) == [7] * 64
+
+# Overlapping waits: the shorter sleep and a priority request must
+# complete while the earlier 60-second sleep is still blocked.
+timespec = ctypes.c_long * 2
+assert libc.syscall(101, None, None) == -1 and ctypes.get_errno() == errno.EFAULT
+assert libc.syscall(115, 1, 0, timespec(0, 10**9), None) == -1 and ctypes.get_errno() == errno.EINVAL
+read, write = os.pipe()
+pid = os.fork()
+if not pid:
+    os.close(read)
+    signal.signal(signal.SIGUSR1, lambda *_: None)
+    os.write(write, b"!")
+    result = libc.syscall(101, timespec(60, 0), None)
+    assert result == -1 and ctypes.get_errno() == errno.EINTR
+    assert os.getpriority(0, 0) == 7
+    os._exit(0)
+os.close(write)
+assert os.read(read, 1) == b"!"
+os.close(read)
+start = time.monotonic_ns()
+time.sleep(0.05)
+assert time.monotonic_ns() - start >= 50_000_000
+assert os.getpriority(0, pid) == 7
+os.kill(pid, signal.SIGUSR1)
+assert os.waitpid(pid, 0) == (pid, 0)
+deadline = time.monotonic_ns() + 10_000_000
+assert libc.syscall(115, 1, 1, timespec(*divmod(deadline, 10**9)), None) == 0
+assert time.monotonic_ns() >= deadline
 
 # A fork copies priority and limits, but shares the UTS namespace.
 # The next fork and exec must keep the child's own values.

@@ -6,6 +6,7 @@ own syscalls. Selected calls from the entire child tree reach this loop.
 import ctypes
 import os
 import sys
+import time
 
 import main as service
 
@@ -15,8 +16,8 @@ import main as service
 _syscall = ctypes.CDLL(None, use_errno=True).syscall
 _syscall.restype = ctypes.c_long
 PR_NANO = 0x4e414e4f
-BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE = range(1, 7)
-CALL, FORK, EXIT = range(1, 4)
+BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC = range(1, 8)
+CALL, FORK, EXIT, CANCEL, TIMEOUT = range(1, 6)
 
 
 def control(op, pid, *args):
@@ -34,13 +35,12 @@ class CallMemory:
     immediately so handlers can check for faults before changing state.
     """
 
-    def __init__(self, pid, sequence):
+    def __init__(self, pid):
         self.pid = pid
-        self.sequence = sequence
 
-    def copy(self, op, buffer):
+    def copy(self, op, sequence, buffer):
         try:
-            control(op, self.pid, self.sequence, ctypes.addressof(buffer), len(buffer))
+            control(op, self.pid, sequence, ctypes.addressof(buffer), len(buffer))
         except OSError as error:
             if error.errno not in (service.EFAULT, service.ESRCH):
                 raise
@@ -49,30 +49,78 @@ class CallMemory:
 
     def read(self, root, address, length):
         buffer = ctypes.create_string_buffer(length)
-        return buffer.raw if self.copy(READ, buffer) else None
+        return buffer.raw if self.copy(READ, root, buffer) else None
 
     def write(self, root, address, data):
-        return self.copy(WRITE, ctypes.create_string_buffer(data, len(data)))
+        return self.copy(WRITE, root, ctypes.create_string_buffer(data, len(data)))
+
+
+class GuestCall(service.Call):
+    def __init__(self, pid, sequence, tid, number, args, tgid):
+        super().__init__(sequence, tid, number, args, sequence, tgid, 0, 0)
+        self.pid = pid
+
+    def reply(self, result):
+        if self.done:
+            return
+        self.done = True
+        try:
+            control(REPLY, self.pid, self.request, result)
+        except ProcessLookupError:
+            pass  # The supervisor already interrupted or revoked this call.
+
+
+class GuestTimers:
+    """Run sleep callbacks on the dispatcher thread. At most 256 calls
+    can be pending, so scan the live timers and drop cancellations eagerly."""
+
+    def __init__(self):
+        self.pending = {}
+
+    def add(self, deadline, action):
+        self.pending[self.call.request] = (deadline, self.call.tgid, action)
+
+    def next_deadline(self):
+        now = time.monotonic_ns()
+        for sequence, (deadline, _, action) in list(self.pending.items()):
+            if deadline <= now:
+                del self.pending[sequence]
+                action()
+        # Zero disables the receive timeout. Saturate very distant sleeps.
+        return min((min(entry[0], (1 << 63) - 1) for entry in self.pending.values()), default=0)
+
+    def exited(self, tgid):
+        for sequence, (_, owner, _) in list(self.pending.items()):
+            if owner == tgid:
+                del self.pending[sequence]
 
 
 def serve(pid):
     service.root_ns = service.linux_ns.Namespaces()
     service.groups[pid] = service.Group(pid)
+    service.memory = CallMemory(pid)
+    timers = service.timers = GuestTimers()
     status = None
     packet = (ctypes.c_ulong * 10)()
     while True:
         try:
-            kind = control(RECEIVE, pid, ctypes.addressof(packet))
+            kind = control(RECEIVE, pid, ctypes.addressof(packet), timers.next_deadline())
         except InterruptedError:
             continue
         except ProcessLookupError:
             return status  # The last exit notice closed the binding.
+        if kind == TIMEOUT:
+            continue
+        if kind == CANCEL:
+            timers.pending.pop(packet[0], None)
+            continue
         if kind == FORK:
             child, parent = packet[1:3]
             service.groups[child] = service.Group(child, service.groups[parent])
             continue
         if kind == EXIT:
             group = service.groups.pop(packet[1])
+            timers.exited(group.tgid)
             for thread in service.members(group):
                 del service.threads[thread.tid]
             group.files.close_all()
@@ -91,13 +139,10 @@ def serve(pid):
         if kind != CALL:
             raise RuntimeError(f"unexpected supervisor message {kind}")
         sequence, tid, number, *args, tgid = packet
-        call = service.Call(sequence, tid, number, args, 0, tgid, 0, 0)
-        service.memory = CallMemory(pid, sequence)
+        call = timers.call = GuestCall(pid, sequence, tid, number, args, tgid)
         result = service.dispatch(call)
-        try:
-            control(REPLY, pid, sequence, result)
-        except ProcessLookupError:
-            continue  # A signal cancelled the call or the child exited.
+        if result is not None:
+            call.reply(result)
 
 
 def run(argv):
@@ -112,7 +157,7 @@ def run(argv):
         os.execvp(argv[0], argv)
     os.close(read)
     try:
-        control(BIND_TREE, pid)
+        control(BIND_ASYNC, pid)
         os.write(write, b'!')
     finally:
         os.close(write)

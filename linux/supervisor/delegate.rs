@@ -1,7 +1,7 @@
 // An opt-in second supervisor in a Linux parent (linux/service/guest.py).
 // Keep the kernel tokens here. A parent can only answer a selected call
 // from its bound tree, and access only that call's declared input and output buffers.
-use crate::abi::{self, Message, Request, Token, events::CHECK};
+use crate::abi::{self, Message, Request, Token, events::{CHECK, TIMER}};
 use crate::{process::processes, signal, standalone::ENOSYS};
 
 pub const PR_NANO: usize = 0x4e414e4f;
@@ -11,10 +11,13 @@ const REPLY: usize = 3;
 const READ: usize = 4;
 const WRITE: usize = 5;
 const BIND_TREE: usize = 6;
+const BIND_ASYNC: usize = 7;
 // RECEIVE results. Only CALL expects a reply.
 const CALL: usize = 1;
 const FORK: usize = 2;
 const EXIT: usize = 3;
+const CANCEL: usize = 4;
+const TIMEOUT: usize = 5;
 const EFAULT: usize = (-14isize) as usize;
 const EBUSY: usize = (-16isize) as usize;
 const EINVAL: usize = (-22isize) as usize;
@@ -27,10 +30,10 @@ struct Link {
     tree: bool,
     receiver: Token,
     address: usize,
-    delivered: usize, // Sequence awaiting a reply, or zero.
+    asynchronous: bool,
 }
 
-const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, delivered: 0 };
+const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false };
 static mut LINKS: [Link; 32] = [const { EMPTY }; 32];
 
 fn links() -> &'static mut [Link] { unsafe { &mut *(&raw mut LINKS) } }
@@ -62,23 +65,52 @@ fn sequence() -> usize {
 struct Pending {
     child: usize,
     caller: Token,
+    delivered: bool,
     packet: [usize; 10], // sequence, tid, syscall, six argument slots, tgid
 }
-const FREE: Pending = Pending { child: 0, caller: Token::NONE, packet: [0; 10] };
+const FREE: Pending = Pending { child: 0, caller: Token::NONE, delivered: false, packet: [0; 10] };
 static mut CALLS: [Pending; 256] = [const { FREE }; 256];
 static mut NEXT: usize = 1;
 
 fn calls() -> &'static mut [Pending] { unsafe { &mut *(&raw mut CALLS) } }
 
+impl Pending {
+    fn cancel(&mut self, asynchronous: bool) {
+        if asynchronous && self.delivered {
+            // Keep the sequence until Python drops the deferred work.
+            self.caller = Token::NONE;
+            self.delivered = false;
+        } else {
+            *self = FREE;
+        }
+    }
+}
+
+// An exec can revoke a sibling's wait without ending the whole group.
+pub fn revoke() {
+    for link in links().iter_mut().filter(|l| l.child != 0) {
+        if link.receiver != Token::NONE && !link.receiver.live() { link.receiver = Token::NONE; }
+        for call in calls().iter_mut().filter(|c| c.child == link.child) {
+            if call.caller != Token::NONE && !call.caller.live() {
+                call.cancel(link.asynchronous);
+            }
+        }
+        link.deliver();
+    }
+}
+
 impl Link {
     fn deliver(&mut self) -> bool {
         if self.receiver == Token::NONE { return false }
-        let call = calls().iter().filter(|c| c.child == self.child).min_by_key(|c| c.packet[0]);
+        let call = calls().iter_mut().filter(|c| c.child == self.child && !c.delivered)
+            .min_by_key(|c| c.packet[0]);
         let notice = members().iter_mut()
             .filter(|m| m.root == self.child && m.next() != 0)
             .min_by_key(|m| m.next());
-        let (kind, packet) = match (call, notice.as_deref()) {
-            (Some(c), n) if n.is_none_or(|m| c.packet[0] < m.next()) => (CALL, c.packet),
+        let (kind, packet) = match (call.as_deref(), notice.as_deref()) {
+            (Some(c), n) if n.is_none_or(|m| c.packet[0] < m.next()) => {
+                (if c.caller == Token::NONE { CANCEL } else { CALL }, c.packet)
+            }
             (_, Some(m)) => {
                 let kind = if m.fork != 0 { FORK } else { EXIT };
                 (kind, [m.next(), m.pid, m.parent, 0, 0, 0, 0, 0, 0, 0])
@@ -91,8 +123,9 @@ impl Link {
         if !receiver.write(self.address, words[..count].as_flattened()) {
             receiver.reply(EFAULT, &[]);
         } else if receiver.reply(kind, &[]) {
-            if kind == CALL {
-                self.delivered = packet[0];
+            if kind == CALL || kind == CANCEL {
+                let slot = call.unwrap();
+                if kind == CALL { slot.delivered = true; } else { *slot = FREE; }
             } else if let Some(m) = notice {
                 if kind == FORK {
                     m.fork = 0;
@@ -107,11 +140,9 @@ impl Link {
 
     fn respond(&mut self, req: &Request) -> usize {
         let [_, op, _, sequence, value, length] = req.args;
-        if sequence == 0 || self.delivered != sequence { return ESRCH }
-        let Some(slot) = calls().iter_mut().find(|c| c.child == self.child && c.packet[0] == sequence)
+        let Some(slot) = calls().iter_mut().find(|c| c.child == self.child && c.delivered && c.packet[0] == sequence)
             else { return ESRCH };
         if op == REPLY {
-            self.delivered = 0;
             let call = core::mem::replace(slot, FREE);
             call.caller.reply(value, &[]);
             return 0
@@ -120,6 +151,8 @@ impl Link {
         // the child's address and exact byte count from the saved request.
         let [_, _, number, a, b, c, d, ..] = slot.packet;
         let (address, size) = match (op, number) {
+            (READ, 101) => (a, 16), // nanosleep
+            (READ, 115) => (c, 16), // clock_nanosleep
             (WRITE, 160) => (a, 6 * 65), // uname
             (READ, 161 | 162) if b <= 64 => (a, b), // hostname, domainname
             (WRITE, 163) | (READ, 164) => (b, 16), // get/setrlimit
@@ -151,6 +184,11 @@ pub fn bound(group: usize) -> bool {
     links().iter().any(|l| l.child == child)
 }
 
+pub fn asynchronous(group: usize) -> bool {
+    let child = root(group);
+    links().iter().any(|l| l.child == child && l.asynchronous)
+}
+
 pub fn forked(parent: usize, pid: usize) -> bool {
     let child = root(parent);
     let Some(link) = links().iter_mut().find(|l| l.child == child && l.tree) else { return true };
@@ -165,29 +203,38 @@ pub fn control(req: Request) -> Message {
     let token = req.token;
     if req.event != 0 {
         for link in links().iter_mut().filter(|l| l.receiver == token) { link.receiver = Token::NONE; }
+        if req.event == TIMER { return token.reply_and_receive(TIMEOUT, &[]) }
         return signal::interrupted(req, false)
     }
-    let result = if op == BIND || op == BIND_TREE {
+    let result = if matches!(op, BIND | BIND_TREE | BIND_ASYNC) {
         if processes().parent(child) != req.group || !signal::exists(child) { ESRCH }
         else if bound(child) { EBUSY }
         else if let Some(link) = links().iter_mut().find(|l| l.child == 0) {
-            let tree = op == BIND_TREE;
+            let tree = op != BIND;
             if tree {
                 let Some(m) = members().iter_mut().find(|m| m.pid == 0) else {
                     return token.reply_and_receive(EAGAIN, &[])
                 };
                 *m = Member { root: child, pid: child, ..UNUSED };
             }
-            *link = Link { parent: req.group, child, tree, ..EMPTY };
+            *link = Link { parent: req.group, child, tree, asynchronous: op == BIND_ASYNC, ..EMPTY };
             0
         } else { EAGAIN }
     } else if let Some(link) = links().iter_mut().find(|l| l.parent == req.group && l.child == child) {
         match op {
-            RECEIVE if link.receiver != Token::NONE || link.delivered != 0 => EBUSY,
+            RECEIVE if link.receiver != Token::NONE => EBUSY,
+            RECEIVE if !link.asynchronous && calls().iter().any(|c| c.child == child && c.delivered) => EBUSY,
             RECEIVE => {
                 link.receiver = token;
                 link.address = address;
                 if link.deliver() { return abi::receive() }
+                if link.asynchronous && req.args[4] != 0 {
+                    // Python's monotonic clock reads the same virtual counter.
+                    let hz: usize;
+                    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nostack)); }
+                    let ticks = (req.args[4] as u128 * hz as u128).div_ceil(1_000_000_000);
+                    return token.wait_and_receive(CHECK | TIMER, ticks as usize)
+                }
                 return token.wait_and_receive(CHECK, 0)
             }
             REPLY | READ | WRITE => link.respond(&req),
@@ -205,8 +252,8 @@ pub fn forward(req: Request) -> Message {
     };
     if req.event != 0 {
         if let Some(call) = calls().iter_mut().find(|c| c.caller == token) {
-            if link.delivered == call.packet[0] { link.delivered = 0; }
-            *call = FREE;
+            call.cancel(link.asynchronous);
+            link.deliver();
         }
         return signal::interrupted(req, false)
     }
@@ -220,7 +267,7 @@ pub fn forward(req: Request) -> Message {
     call.packet[1] = req.tid;
     call.packet[2] = req.number;
     // Never expose unrelated register contents to the parent.
-    let count = match req.number { 160 => 1, 140 => 3, 261 => 4, _ => 2 };
+    let count = match req.number { 160 => 1, 140 => 3, 115 | 261 => 4, _ => 2 };
     call.packet[3..3 + count].copy_from_slice(&req.args[..count]);
     link.deliver();
     token.wait_and_receive(CHECK, 0)
@@ -232,7 +279,6 @@ pub fn exited(pid: usize) {
         let child = m.root;
         if let Some(link) = links().iter_mut().find(|l| l.child == child) {
             for call in calls().iter_mut().filter(|c| c.packet[9] == pid) {
-                if link.delivered == call.packet[0] { link.delivered = 0; }
                 *call = FREE;
             }
             link.deliver();
@@ -242,7 +288,7 @@ pub fn exited(pid: usize) {
         for m in members().iter_mut().filter(|m| m.root == link.child) { *m = UNUSED; }
         if link.receiver != Token::NONE { link.receiver.reply(0, &[]); }
         for call in calls().iter_mut().filter(|c| c.child == link.child) {
-            call.caller.reply(ENOSYS, &[]);
+            if call.caller != Token::NONE { call.caller.reply(ENOSYS, &[]); }
             *call = FREE;
         }
         *link = EMPTY;

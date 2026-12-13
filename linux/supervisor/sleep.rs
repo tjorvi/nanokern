@@ -14,6 +14,15 @@ fn now() -> usize {
 }
 
 pub fn handle(req: Request) -> Message {
+    // Keep relative sleeps with remainder output here: signal delivery
+    // writes the remaining time from the registered deadline below.
+    let eligible = if req.number == CLOCK_NANOSLEEP {
+        matches!(req.args[0], 0 | 1 | 7)
+            && (req.args[1] == TIMER_ABSTIME || (req.args[1] == 0 && req.args[3] == 0))
+    } else { req.args[1] == 0 };
+    if eligible && crate::standalone::alone() && crate::delegate::asynchronous(req.group) {
+        return crate::delegate::forward(req)
+    }
     let token = req.token;
     if req.event == TIMER { return token.reply_and_receive(0, &[]) }
 
