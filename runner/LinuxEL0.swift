@@ -7,14 +7,18 @@ import Foundation
 // differ. The runner writes the apps' table into the first page and the files
 // and arguments after it. The server asks the kernel for its clients' memory.
 //
-// Window header (u64 words): app count, first free byte offset, then per app
-// its catalog name address, file offset and size, arguments offset and size
-// (NUL-terminated strings) and argument count.
+// Window header (u64 words): app count, first free byte offset, then ten
+// words per app: its catalog name address, file offset and size, arguments
+// offset and size (NUL-terminated strings) and count, the same three for its
+// environment, and flags. Flag 1 means the file is the program's path on a
+// guest volume rather than its bytes.
 let el0WindowPages = 32768
 let el0WindowAddress: UInt64 = 0x10_0000_0000
+// What the service's loader starts apps with (linux/service/process/loader.py).
+let el0Environment = ["HOME=/", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
 
 func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, app: LinuxApp)]) {
-    guard 16 + apps.count * 48 <= pageSize else { fail("too many Linux apps without a service") }
+    guard 16 + apps.count * 80 <= pageSize else { fail("too many Linux apps without a service") }
     var offset = pageSize
     func place(_ bytes: Data) -> (UInt64, UInt64) {
         let start = offset
@@ -25,14 +29,23 @@ func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, a
     }
     let words = window.assumingMemoryBound(to: UInt64.self)
     words[0] = UInt64(apps.count)
+    func strings(_ list: [String]) -> (UInt64, UInt64) { place(Data(list.map { $0 + "\0" }.joined().utf8)) }
     for (i, entry) in apps.enumerated() {
-        guard let file = try? Data(contentsOf: URL(fileURLWithPath: entry.app.path)) else {
-            fail("cannot read " + entry.app.path)
+        let file: Data
+        if entry.app.guest {
+            file = Data(entry.app.path.utf8)
+        } else {
+            guard let bytes = try? Data(contentsOf: URL(fileURLWithPath: entry.app.path)) else {
+                fail("cannot read " + entry.app.path)
+            }
+            file = bytes
         }
         let (fileOffset, fileSize) = place(file)
-        let (argsOffset, argsSize) = place(Data(entry.app.arguments.map { $0 + "\0" }.joined().utf8))
-        let fields = [entry.name, fileOffset, fileSize, argsOffset, argsSize, UInt64(entry.app.arguments.count)]
-        for (j, value) in fields.enumerated() { words[2 + 6 * i + j] = value }
+        let (argsOffset, argsSize) = strings(entry.app.arguments)
+        let (envOffset, envSize) = strings(el0Environment)
+        let fields = [entry.name, fileOffset, fileSize, argsOffset, argsSize, UInt64(entry.app.arguments.count),
+                      envOffset, envSize, UInt64(el0Environment.count), entry.app.guest ? 1 : 0]
+        for (j, value) in fields.enumerated() { words[2 + 10 * i + j] = value }
     }
     words[1] = UInt64(offset)
 }

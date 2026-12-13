@@ -6,6 +6,7 @@ pub mod abi;
 #[path = "../routes.rs"]
 pub mod routes;
 mod futex;
+mod load;
 mod sleep;
 mod standalone;
 

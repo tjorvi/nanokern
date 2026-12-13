@@ -171,7 +171,10 @@ for (argument, extra) in specs {
     let label = parts.count == 2 ? String(parts[0]) : url.deletingPathExtension().lastPathComponent
     let name = Data(label.utf8)
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
-    let guestPath = !mounts.isEmpty && rawPath.hasPrefix("/")
+    // With guest mounts, or without the service but with a guest volume at
+    // /, an absolute path names a file in the guest.
+    let guestRoot = noLinuxService && (guestDisk?.target == "/" || guestTmp?.target == "/")
+    let guestPath = (!mounts.isEmpty || guestRoot) && rawPath.hasPrefix("/")
     let app: App
     if guestPath {
         app = App(linux: true, regions: [])
@@ -186,7 +189,6 @@ for (argument, extra) in specs {
     let driver = label == blockSpec?.driver
     if driver && app.linux { fail("device requires a native driver") }
     if app.linux && noLinuxService {
-        if guestPath { fail("--no-linux-service runs host files only: " + argument) }
         el0Apps.append((ramBase + UInt64(cursor + 12), linuxApps.last!))
     }
     appendImage(name, app, kind: driver ? 0x100 : (app.linux ? (noLinuxService ? 4 : 1) : 0))

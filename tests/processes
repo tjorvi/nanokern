@@ -68,9 +68,9 @@ perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bi
     > "$tmp/pie-out" 2> "$tmp/pie-trace"
 diff -u "$tmp/expected" "$tmp/pie-out"
 
-# The same static programs with no host service: the EL0 server loads them
-# and answers every call.
-for app in linux-hello linux-checksum linux-snprintf; do
+# The same static programs with no host service: the EL0 server loads them,
+# static-pie included, and answers every call.
+for app in linux-hello linux-checksum linux-snprintf linux-pie; do
     status=0
     perl -e 'alarm 10; exec @ARGV' "$build_dir/nano" --no-linux-service "$build_dir/kernel.bin" "$tmp/$app" \
         > "$tmp/$app-el0" 2>&1 || status=$?
@@ -79,6 +79,7 @@ done
 printf '%s\n' 'hello' | diff -u - "$tmp/linux-hello-el0"
 diff -u "$tmp/checksum-out" "$tmp/linux-checksum-el0"
 diff -u "$tmp/expected" "$tmp/linux-snprintf-el0"
+diff -u "$tmp/expected" "$tmp/linux-pie-el0"
 
 # With no service the guest VFS still serves its own volumes: a DiskFS
 # image that keeps its files between runs, and a tmpfs.
@@ -92,18 +93,35 @@ printf '%s\n' '/data passed' '/ram passed' 'paths passed' | diff -u - "$tmp/el0-
 printf '%s\n' 'persisted' | diff -u - "$tmp/el0-files-read"
 
 # A guest volume can be the whole root: a tmpfs, or a DiskFS image that
-# holds a tmpfs at /tmp and keeps its files, read back read-only.
+# holds a tmpfs at /tmp and keeps its files, read back read-only. With a
+# volume at /, an absolute path names a guest file, so the tmpfs root's
+# program goes by a relative host path, and the DiskFS root holds its own.
 BUILD_DIR="$tmp" ./examples/build-linux linux-el0-root
-perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-tmpfs / \
-    "$build_dir/kernel.bin" "$tmp/linux-el0-root" -- write > "$tmp/el0-root-tmpfs" 2>&1
+nano=$(cd "$build_dir" && pwd)/nano
+kernel=$(cd "$build_dir" && pwd)/kernel.bin
+(cd "$tmp" && perl -e 'alarm 15; exec @ARGV' "$nano" --no-linux-service --guest-tmpfs / \
+    "$kernel" linux-el0-root -- write > el0-root-tmpfs 2>&1)
 printf '%s\n' 'root passed' | diff -u - "$tmp/el0-root-tmpfs"
-PYTHONPATH=linux/service python3 -c "import os, sys; from fs import diskfs; diskfs.DiskFS(sys.argv[1]).close(); os.truncate(sys.argv[1], 64 << 20)" "$tmp/root-volume"
+./diskfs/pack "$tmp/root-volume" --size 64M "$tmp/linux-el0-root:/bin/root-test"
 for mode in write:rw read:ro; do
     perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/root-volume:/:${mode#*:}" \
-        --guest-tmpfs /tmp "$build_dir/kernel.bin" "$tmp/linux-el0-root" -- "${mode%:*}" tmp > "$tmp/el0-root-${mode%:*}" 2>&1
+        --guest-tmpfs /tmp "$build_dir/kernel.bin" /bin/root-test -- "${mode%:*}" tmp > "$tmp/el0-root-${mode%:*}" 2>&1
 done
 printf '%s\n' 'root passed' | diff -u - "$tmp/el0-root-write"
 printf '%s\n' 'persisted' | diff -u - "$tmp/el0-root-read"
+
+# Programs can live on the guest root: the runner starts one by its guest
+# path, and it execs others there, which the VFS stages for the EL0 server.
+BUILD_DIR="$tmp" ./examples/build-linux linux-el0-exec
+./diskfs/pack "$tmp/exec-volume" --size 64M "$tmp/linux-el0-exec:/usr/bin/exec-test" "$tmp/linux-pie:/usr/bin/pie"
+perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/exec-volume:/:ro" \
+    --guest-tmpfs /tmp "$build_dir/kernel.bin" /usr/bin/exec-test > "$tmp/el0-exec" 2>&1
+printf '%s\n' 'exec passed' 'snprintf 42 nano 0xff 3.142' | diff -u - "$tmp/el0-exec"
+status=0
+perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/exec-volume:/:ro" \
+    "$build_dir/kernel.bin" /usr/bin/missing > "$tmp/el0-missing" 2>&1 || status=$?
+test "$status" = 127
+printf '%s\n' 'nano: cannot execute /usr/bin/missing' | diff -u - "$tmp/el0-missing"
 
 # EL1 hands out, counts and takes back the host window's private pages, so
 # 7 GiB of mmap and then of brk churn fit in its 6 GiB, with or without the

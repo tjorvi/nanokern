@@ -51,12 +51,13 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 
 ## Linux without the service
 
-`--no-linux-service` runs static hello, checksum and snprintf programs with no Python. Static programs can use files on `--guest-disk` and `--guest-tmpfs` volumes, either of which can be the root `/`, and they get memory back from munmap and a shrinking brk. Next, roughly in order:
+`--no-linux-service` runs static programs, static-pie included, with no Python. They can use files on `--guest-disk` and `--guest-tmpfs` volumes, either of which can be the root `/`, live on those volumes (`./diskfs/pack` fills an image) and execve each other there, and they get memory back from munmap and a shrinking brk. The goal is CPython running purely in the guest. Next, roughly in order:
 
-- **Share one loader.** The EL0 loader in `linux/supervisor/standalone.rs` and Python's `linux/service/process/loader.py` now duplicate ELF loading and stack layout. Python's should go once EL0 can read files from Python mounts.
-- **vDSO, PIE and clone.** Map the vDSO and support ET_DYN, then threads with CLONE_VM, which need SPAWN and the reserved child ID.
+- **CPython's startup calls.** Build a static musl CPython, put it and its standard library on a root image, and fill in what `python -c 'print(1)'` and then `import os, json` ask for: getrandom, fcntl, getcwd, readlinkat of `/proc/self/exe`, prlimit64, sysinfo, lseek and fstat on the console, and whatever else the trace shows.
+- **Share one loader.** The EL0 loader in `linux/supervisor/load.rs` and Python's `linux/service/process/loader.py` now duplicate ELF loading and stack layout. Python's should go once EL0 can read files from Python mounts.
+- **vDSO and clone.** Map the vDSO, then threads with CLONE_VM, which need SPAWN and the reserved child ID. Then fork, and `#!` scripts and PT_INTERP, which need a second file from the VFS.
 - **Forwards from shared modules.** The futex and sleep modules forward unusual cases (shared futexes, unreadable words, CLOCK_REALTIME deadlines) to the next handler, which kills the caller in this mode.
-- **More of the filesystem.** The VFS runs in this mode but serves only its own volumes. Still missing: loading the program itself from a volume rather than the runner's window, file-backed mmap, `/proc` and `/dev`, and console input on descriptor 0. The VFS's process notices (fork, exec, exit) come from Python, so they stay unsent here until the server takes over the lifecycle.
+- **More of the filesystem.** The VFS runs in this mode but serves only its own volumes. Still missing: file-backed mmap, `/proc` and `/dev`, and console input on descriptor 0.
 
 ## Service internals
 

@@ -69,6 +69,8 @@ impl Endpoint {
         regs[11] = p.reserved;
         regs[12] = core::mem::take(&mut p.hooks[EVENT]);
         regs[13] = core::mem::take(&mut p.hooks[DEADLINE]);
+        // The word an earlier endpoint forwarded the call with, if any.
+        regs[14] = core::mem::take(&mut p.hooks[HANDOFF]);
         p.hooks[DELIVERED] = 1;
         self.recent = Some((p.hooks[TICKET], caller));
         self.receiving = false;

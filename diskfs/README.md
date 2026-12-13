@@ -26,6 +26,18 @@ a file lock throughout each mount. SQLite uses an in-memory WAL index.
 After an interrupted writer, reopen the image read-write for recovery before
 using a read-only mount.
 
+## Filling an image from the host
+
+```sh
+./diskfs/pack root.img --size 256M build/linux-hello:/usr/bin/hello some/dir:/usr/lib/thing
+```
+
+Each `SOURCE:TARGET` copies a host file, symlink or directory tree to an
+absolute guest path, keeping permission bits and creating missing parent
+directories. The image is created if missing, and `--size` grows its
+capacity. Close every other user of the image first. A guest root filled
+this way can hold the programs `--no-linux-service` runs by guest path.
+
 ## Converting an old volume
 
 Stop users of the old volume and close it cleanly with the previous runner

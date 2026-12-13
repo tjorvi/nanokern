@@ -1,39 +1,46 @@
 // Linux without the host service (--no-linux-service). The personality's
 // chain ends at this server, so it answers every call, the check that starts
 // an app and its faults included. It loads static executables that the
-// runner put in its window of host memory (runner/LinuxEL0.swift). The
+// runner put in its window of host memory (runner/LinuxEL0.swift), and ones
+// on the guest VFS's volumes, whose pages the VFS stages for execve. The
 // kernel backs its clients' memory: MAP asks for fresh pages, FILL copies
 // bytes from this server into them, and UNMAP gives them back. There is one
 // console.
 use crate::abi::{self, Message, Request};
-use core::arch::asm;
+use crate::load::{self, map, File, Loaded, PAGE, PROTECT, RESERVED, STACK_PAGES, STACK_TOP, UNMAP};
+use core::arch::{asm, global_asm};
 
 // The window in the server's address space (el0WindowAddress in the runner).
 const WINDOW: usize = 0x10_0000_0000;
-const PAGE: usize = 16384;
-const STACK_TOP: usize = 1 << 47;
-const STACK_PAGES: usize = 8;
 const MMAP_BASE: usize = 0x20_0000_0000;
 // The program break grows from here, as with the host service, clear of the
 // kernel's own ranges below.
 const BRK_BASE: usize = 0x10_0000_0000;
-// Ranges no process can map (SPEC.md): MMIO, the kernel's RAM, the host window.
-const RESERVED: [(usize, usize); 3] = [(0x1000_0000, 0x1600_0000), (0x4000_0000, 0x4200_0000),
-                                       (0x1_0000_0000, 0x3_0000_0000)];
 
 // Pseudo calls (kernel/chain/calls.rs).
 const CHECK: usize = 0x1000;
 const FAULTED: usize = 0x1001;
-// Completion operations (kernel/chain/supervisor.rs).
-const UNMAP: usize = 1;
-const MAP: usize = 2;
-const PROTECT: usize = 3;
-const EXEC: usize = 6;
-const FILL: usize = 7;
+// Completion operations (kernel/chain/supervisor.rs), besides the loader's.
 const KILL: usize = 8;
 const CONTEXT: usize = 10;
+const NOTIFY_SECOND: usize = 12;
 
+// The guest VFS's staging pages and the handoff word it forwards a staged
+// call with (linux/vfs/vfs.rs and linux/vfs/route.rs; Python's copy is in
+// linux/service/fs/proxy.py). Its grant and this server's window are the
+// same host pages.
+const SLOT_OFFSET: usize = 0x1100_0000;
+const SLOT_SIZE: usize = 16384;
+const HEAD: usize = 256;
+const STAGE_EXEC: i64 = 4;
+const TAG: usize = 0x5646;
+// The notice that lets the VFS drop its hold on the staged pages.
+const NOTE_RELEASE: usize = 6;
+
+const ENOEXEC: usize = (-8isize) as usize;
 const EBADF: usize = (-9isize) as usize;
+const EAGAIN: usize = (-11isize) as usize;
+const E2BIG: usize = (-7isize) as usize;
 const ENOENT: usize = (-2isize) as usize;
 const ENOMEM: usize = (-12isize) as usize;
 const EFAULT: usize = (-14isize) as usize;
@@ -50,7 +57,6 @@ static mut ACTIVE: bool = false;
 static mut GROUPS: [Group; 16] = [Group { id: 0, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: 0 }; 16];
 
 fn word(address: usize) -> usize { unsafe { (address as *const usize).read_unaligned() } }
-fn half(address: usize) -> usize { unsafe { (address as *const u16).read_unaligned() as usize } }
 fn page_up(n: usize) -> usize { n.next_multiple_of(PAGE) }
 
 fn group(id: usize) -> Option<&'static mut Group> {
@@ -59,16 +65,6 @@ fn group(id: usize) -> Option<&'static mut Group> {
     let g = groups.iter_mut().find(|g| g.id == 0)?;
     *g = Group { id, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE };
     Some(g)
-}
-
-// Fresh zeroed pages in the client at `va`.
-fn map(va: usize, pages: usize, flags: usize) -> [usize; 4] {
-    [MAP | flags << 32, va, pages, 0]
-}
-
-// Copies `len` bytes from this server's `from` into the client at `va`.
-fn fill(va: usize, len: usize, from: usize) -> [usize; 4] {
-    [FILL, va, len, from]
 }
 
 // Linux PROT_READ, PROT_WRITE and PROT_EXEC as the kernel's R, W and X bits.
@@ -100,6 +96,8 @@ pub fn handle(req: Request) -> Message {
         113 => clock_gettime(&req, b),
         134 | 135 => 0, // rt_sigaction, rt_sigprocmask: no signals yet.
         160 => uname(&req, a),
+        221 => return execve(req, a, b, c),
+        281 => return execve(req, b, c, d), // execveat: the VFS resolved dirfd and flags.
         174..=177 => 0, // getuid, geteuid, getgid, getegid
         214 => return brk(req, a),
         215 => return token.reply_and_receive(0, &[[UNMAP, a, b.div_ceil(PAGE), 0]]),
@@ -190,103 +188,145 @@ fn mmap(req: Request, address: usize, len: usize, prot: usize, flags: usize) -> 
     token.reply_and_receive(va, &[map(va, pages, protection(prot))])
 }
 
-// The top of a new stack, built here and copied into the client.
-const IMAGE: usize = 16384;
-static mut STACK_IMAGE: [u8; IMAGE] = [0; IMAGE];
+
+// Where an app named by a guest path starts: it calls execve(path, argv,
+// envp) with the words below its stack, so the guest VFS finds and stages
+// the program as for any exec. If that fails it writes the message those
+// words name to stderr and exits with status 127. Its page goes away with
+// the rest of the stub's address space.
+global_asm!(r#"
+    .section .text.exec_stub,"ax"
+    .balign 4
+    .global exec_stub
+exec_stub:
+    ldp x0, x1, [sp]
+    ldr x2, [sp, #16]
+    mov x8, #221
+    svc #0
+    mov x0, #2
+    ldp x1, x2, [sp, #24]
+    mov x8, #64
+    svc #0
+    mov x0, #127
+    mov x8, #94
+    svc #0
+    .global exec_stub_end
+exec_stub_end:
+"#);
+unsafe extern "C" {
+    static exec_stub: u8;
+    static exec_stub_end: u8;
+}
+const STUB: usize = 0x10_0000;
+
+static mut FILE: File = File::new(0);
+
+fn ops() -> &'static mut load::Ops { unsafe { &mut *(&raw mut load::OPS) } }
+fn strings() -> &'static mut load::Strings { unsafe { &mut *(&raw mut load::STRINGS) } }
+fn file() -> &'static mut File { unsafe { &mut *(&raw mut FILE) } }
 
 // The first check of an app the kernel launched: x0 is its catalog name
-// address, which the runner's table maps to its file and arguments.
+// address, which the runner's table maps to its file or guest path, its
+// arguments and its environment.
 fn launch(req: Request) -> Message {
     let kill = |token: abi::Token| token.reply_and_receive(0, &[[KILL, 9, 0, 0]]);
     let count = word(WINDOW);
-    let Some(entry) = (0..count).map(|i| WINDOW + 16 + 48 * i).find(|&e| word(e) == req.args[0]) else {
+    let Some(entry) = (0..count).map(|i| WINDOW + 16 + 80 * i).find(|&e| word(e) == req.args[0]) else {
         return kill(req.token)
     };
-    let [file, size, args, args_size, argc] = [1, 2, 3, 4, 5].map(|i| word(entry + 8 * i));
-    let file = WINDOW + file;
-    // A static aarch64 executable: ELF64, little-endian, ET_EXEC, EM_AARCH64.
-    if size < 64 || word(file) & 0xffff_ffff_ffff != 0x01_01_02_46_4c_45_7f_u64 as usize & 0xffff_ffff_ffff
-        || half(file + 16) != 2 || half(file + 18) != 183 {
-        abi::log(b"nano: not a static aarch64 executable\n");
+    let [file_at, size, args, args_size, argc, env, env_size, envc, flags] =
+        [1, 2, 3, 4, 5, 6, 7, 8, 9].map(|i| word(entry + 8 * i));
+    let window = |offset: usize, len: usize| unsafe { core::slice::from_raw_parts((WINDOW + offset) as *const u8, len) };
+    let (ops, strings) = (ops(), strings());
+    ops.n = 1; // ops[0] becomes the exec once the stack is built.
+    strings.clear();
+    if !strings.block(window(args, args_size), argc) || !strings.block(window(env, env_size), envc) {
         return kill(req.token)
     }
-    let (start, phoff, phnum) = (word(file + 24), word(file + 32), half(file + 56));
-    if phoff + 56 * phnum > size { return kill(req.token) }
-
-    let mut ops = [[0usize; 4]; 40];
-    let mut n = 1; // ops[0] becomes the exec once the stack is built.
-    let (mut phdr, mut end) = (0, 0);
-    let mut last: Option<(usize, usize)> = None; // The last mapped page and its flags.
-    for i in 0..phnum {
-        let ph = file + phoff + 56 * i;
-        if word(ph) as u32 != 1 { continue } // PT_LOAD
-        let flags = word(ph) >> 32 & 7;
-        let [offset, va, _, filesz, memsz] = [8, 16, 24, 32, 40].map(|o| word(ph + o));
-        if filesz > memsz || offset + filesz > size || memsz == 0 || n + 3 > ops.len() - 3 { return kill(req.token) }
-        let first = va & !(PAGE - 1);
-        let top = page_up(va + memsz);
-        let mut from = first;
-        let mut first_flags = flags;
-        // Segments sharing a page share its contents and permissions.
-        if let Some((page, f)) = last && page == first {
-            first_flags |= f;
-            ops[n] = [PROTECT | first_flags << 32, first, 1, 0];
-            n += 1;
-            from += PAGE;
+    let guest = flags & 1 != 0;
+    let program = if guest {
+        let path = window(file_at, size);
+        if !strings.add(&[path]) || !strings.add(&[b"nano: cannot execute ", path, b"\n"]) { return kill(req.token) }
+        Loaded { entry: STUB, phdr: 0, phnum: 0, end: STUB + PAGE }
+    } else {
+        let image = file();
+        image.reset(size);
+        image.add(WINDOW + file_at, size);
+        match load::load(image, ops) {
+            Ok(program) => program,
+            Err(why) => {
+                abi::log(b"nano: ");
+                abi::log(why);
+                abi::log(b"\n");
+                return kill(req.token)
+            }
         }
-        if top > from {
-            ops[n] = map(from, (top - from) / PAGE, flags);
-            n += 1;
+    };
+    let below = if guest { 5 } else { 0 };
+    let execfn = if guest { argc + envc } else { 0 };
+    let Some((stack, pointers)) = load::stack(ops, strings, argc, envc, &program, execfn, req.group, below) else {
+        return kill(req.token)
+    };
+    let mut sp = stack.sp;
+    if guest {
+        let (code, end) = (&raw const exec_stub as usize, &raw const exec_stub_end as usize);
+        let message = pointers[argc + envc + 1];
+        let words = [pointers[argc + envc], stack.sp + 8, stack.sp + 8 * (argc + 2), message,
+                     size + 22];
+        words.iter().enumerate().for_each(|(i, &w)| load::below(&stack, i, w));
+        sp = stack.low;
+        if ops.push(map(STUB, 1, 5)).is_err() || ops.push(load::fill(STUB, end - code, code)).is_err() {
+            return kill(req.token)
         }
-        if filesz > 0 {
-            ops[n] = fill(va, filesz, file + offset);
-            n += 1;
-        }
-        last = Some((top - PAGE, if top - PAGE == first { first_flags } else { flags }));
-        if (offset..offset + filesz).contains(&phoff) { phdr = va + phoff - offset; }
-        end = end.max(va + memsz);
     }
-
-    // The initial stack: argc, argv, an empty environment and the auxiliary
-    // vector, with the argument strings and AT_RANDOM's bytes above them.
-    // Only its top is built here; the pages below start zero.
-    let image = (&raw mut STACK_IMAGE) as usize;
-    let floor = STACK_TOP - IMAGE;
-    let at = |va: usize| image + va - floor;
-    unsafe { (image as *mut u8).write_bytes(0, IMAGE); } // Left over from the last launch.
-    if args_size > IMAGE / 2 { return kill(req.token) }
-    let strings = (STACK_TOP - args_size - 16) & !15;
-    unsafe { core::ptr::copy_nonoverlapping((WINDOW + args) as *const u8, at(strings) as *mut u8, args_size); }
-    let random = strings - 16;
-    let ticks: usize;
-    unsafe { asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nostack)); }
-    unsafe { (at(random) as *mut [usize; 2]).write([ticks.rotate_left(17) ^ req.group, ticks]); }
-    let auxv = [3, phdr, 4, 56, 5, phnum, 6, PAGE, 9, start, 11, 0, 12, 0, 13, 0, 14, 0, 23, 0, 25, random, 0, 0];
-    let words = 1 + argc + 1 + 1 + auxv.len();
-    if argc > 64 { return kill(req.token) }
-    let sp = (random - words * 8) & !15;
-    if sp < floor { return kill(req.token) }
-    let mut cursor = sp;
-    let mut push = |value: usize| { unsafe { (at(cursor) as *mut usize).write(value); } cursor += 8; };
-    push(argc);
-    let mut string = strings;
-    for _ in 0..argc {
-        push(string);
-        while unsafe { *(at(string) as *const u8) } != 0 { string += 1; }
-        string += 1;
-    }
-    push(0); // argv
-    push(0); // envp
-    auxv.iter().for_each(|&w| push(w));
-
-    ops[0] = [EXEC, start, sp, 0];
-    let base = STACK_TOP - STACK_PAGES * PAGE;
-    ops[n] = map(base, STACK_PAGES, 6);
-    ops[n + 1] = fill(sp, STACK_TOP - sp, at(sp));
-    ops[n + 2] = [CONTEXT, req.group, req.group, 0]; // getpid answers the group.
-    let Some(g) = group(req.group) else { return kill(req.token) };
-    if end > BRK_BASE { return kill(req.token) }
-    *g = Group { id: req.group, brk_start: BRK_BASE, brk: BRK_BASE, brk_mapped: BRK_BASE, mmap_next: MMAP_BASE };
+    if ops.push([CONTEXT, req.group, req.group, 0]).is_err() || !begin(req.group, &program, sp) { return kill(req.token) }
     unsafe { ACTIVE = true; }
-    req.token.reply_and_receive(0, &ops[..n + 3])
+    req.token.reply_and_receive(0, &ops.list[..ops.n])
+}
+
+// execve and execveat. The guest VFS resolved the path and staged the
+// file's pages; a path no volume holds arrives unstaged.
+fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
+    let token = req.token;
+    let c = req.handoff;
+    if c >> 48 != TAG || c >> 47 & 1 == 0 { return token.reply_and_receive(ENOENT, &[]) }
+    let slot = WINDOW + SLOT_OFFSET + (c & 4095) * SLOT_SIZE;
+    let head = unsafe { &*(slot as *const [i64; 32]) };
+    if head[15] as u32 as usize != c >> 12 & 0xffff_ffff || head[0] & STAGE_EXEC == 0 {
+        return token.reply_and_receive(EAGAIN, &[])
+    }
+    let [key, size, count] = [head[6], head[7], head[8]].map(|w| w as usize);
+    // The VFS holds the pages until this notice, after the copies.
+    let release = [NOTIFY_SECOND | 1 << 32, NOTE_RELEASE, key, 0];
+    let fail = |error: usize| token.reply_and_receive(error, &[release]);
+    let image = file();
+    image.reset(size);
+    for i in 0..count {
+        let run = slot + HEAD + 16 * i;
+        if !image.add(WINDOW + word(run), word(run + 8) * PAGE) { return fail(ENOEXEC) }
+    }
+    // Everything the new stack needs comes from the old address space.
+    let (ops, strings) = (ops(), strings());
+    ops.n = 1;
+    strings.clear();
+    let too_big = |strings: &load::Strings| fail(if strings.full { E2BIG } else { EFAULT });
+    let Some(argc) = strings.read_vector(token, argv) else { return too_big(strings) };
+    let Some(envc) = strings.read_vector(token, envp) else { return too_big(strings) };
+    if !strings.read(token, path) { return too_big(strings) }
+    let Ok(program) = load::load(image, ops) else { return fail(ENOEXEC) };
+    let Some((stack, _)) = load::stack(ops, strings, argc, envc, &program, argc + envc, req.group, 0) else {
+        return fail(E2BIG)
+    };
+    if ops.push(release).is_err() || !begin(req.group, &program, stack.sp) { return fail(ENOEXEC) }
+    token.reply_and_receive(0, &ops.list[..ops.n])
+}
+
+// Starts the group's new program: the exec goes first, and the break
+// starts over above it.
+fn begin(id: usize, program: &Loaded, sp: usize) -> bool {
+    let Some(g) = group(id) else { return false };
+    if program.end > BRK_BASE { return false }
+    *g = Group { id, brk_start: BRK_BASE, brk: BRK_BASE, brk_mapped: BRK_BASE, mmap_next: MMAP_BASE };
+    ops().list[0] = [load::EXEC, program.entry, sp, 0];
+    true
 }

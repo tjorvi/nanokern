@@ -25,6 +25,7 @@ pub struct Request {
     pub reserved: usize,
     pub event: usize, // Zero for a new request.
     pub deadline: usize,
+    pub handoff: usize, // The continuation an earlier endpoint forwarded with.
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,14 +101,14 @@ pub fn log(bytes: &[u8]) {
 }
 
 fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Message {
-    let (id, number, context, tid, group, a, b, c, d, e, f, reserved, event, deadline);
+    let (id, number, context, tid, group, a, b, c, d, e, f, reserved, event, deadline, handoff);
     unsafe {
         asm!("svc {op}", op = const OP,
              inlateout("x0") token => id, inlateout("x1") result => number,
              inlateout("x2") page => context, lateout("x3") tid, lateout("x4") group,
              lateout("x5") a, lateout("x6") b, lateout("x7") c, lateout("x8") d,
              lateout("x9") e, lateout("x10") f, lateout("x11") reserved,
-             lateout("x12") event, lateout("x13") deadline, options(nostack));
+             lateout("x12") event, lateout("x13") deadline, lateout("x14") handoff, options(nostack));
     }
     if id == 0 {
         return match number {
@@ -120,7 +121,7 @@ fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Messag
         }
     }
     Message::Request(Request { token: Token(id), number, context, tid, group,
-                               args: [a, b, c, d, e, f], reserved, event, deadline })
+                               args: [a, b, c, d, e, f], reserved, event, deadline, handoff })
 }
 
 // The runner reserves the second 16 KiB page for completion operations.
