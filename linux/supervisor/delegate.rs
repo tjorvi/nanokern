@@ -31,6 +31,7 @@ const EXEC: usize = 8;
 const INTERRUPT: usize = 9;
 const IO_READY: usize = 10;
 const IO_INTERRUPTED: usize = 11;
+const JOB_CHANGE: usize = 12;
 const EINTR: usize = (-4isize) as usize;
 const ERESTARTSYS: usize = (-512isize) as usize;
 const ECHILD: usize = (-10isize) as usize;
@@ -67,6 +68,8 @@ struct Member {
     creator: usize,
     kind: usize,
     start: usize,
+    change: usize,
+    transition: usize,
     exit: usize,
     status: usize,
     retired: bool,
@@ -74,7 +77,7 @@ struct Member {
 }
 impl Member {
     fn next(&self) -> usize {
-        if self.start != 0 { self.start } else { self.exit }
+        if self.start != 0 { self.start } else if self.change != 0 { self.change } else { self.exit }
     }
 
     fn notice(&self, lifecycle: bool) -> (usize, [usize; 10]) {
@@ -82,6 +85,10 @@ impl Member {
         packet[0] = self.next();
         packet[1] = self.tid;
         if self.kind == FORK {
+            if self.start == 0 && self.change != 0 {
+                packet[3] = self.transition;
+                return (JOB_CHANGE, packet)
+            }
             packet[2] = self.parent;
             if self.start == 0 { packet[3] = self.status; }
             if lifecycle && self.start != 0 { packet[3] = self.creator; }
@@ -98,7 +105,7 @@ impl Member {
     }
 }
 const UNUSED: Member = Member {
-    root: 0, group: 0, tid: 0, parent: 0, creator: 0, kind: 0, start: 0, exit: 0, status: 0, retired: false, name: [0; 16],
+    root: 0, group: 0, tid: 0, parent: 0, creator: 0, kind: 0, start: 0, change: 0, transition: 0, exit: 0, status: 0, retired: false, name: [0; 16],
 };
 static mut MEMBERS: [Member; 1024] = [const { UNUSED }; 1024];
 fn members() -> &'static mut [Member] { unsafe { &mut *(&raw mut MEMBERS) } }
@@ -210,7 +217,9 @@ impl Link {
                     slot.delivered = true;
                 }
             } else if let Some(m) = notice {
-                if m.start != 0 && !m.retired {
+                if kind == JOB_CHANGE {
+                    m.change = 0;
+                } else if m.start != 0 && !m.retired {
                     m.start = 0;
                 } else {
                     *m = UNUSED;
@@ -594,6 +603,17 @@ pub fn forward(req: Request) -> Message {
     // Synchronous state changes complete before the next signal check.
     let mask = if !link.service || interruptible(req.number) { CHECK } else { 0 };
     token.wait_and_receive(mask, 0)
+}
+
+// Like a wait status, only the latest outstanding transition is retained.
+// Order it with fork, calls and exit so Python can wake an existing waiter.
+pub fn job_change(pid: usize, status: usize) {
+    let Some(m) = members().iter_mut().find(|m| m.kind == FORK && m.group == pid && m.exit == 0) else { return };
+    if let Some(link) = links().iter_mut().find(|l| l.child == m.root && l.service) {
+        m.change = sequence();
+        m.transition = status;
+        link.deliver();
+    }
 }
 
 pub fn exited(pid: usize, status: usize) {

@@ -21,7 +21,7 @@ _syscall.restype = ctypes.c_long
 TIMER_SIGNAL, SIGNAL_STATE, METADATA = 10, 11, 12
 PR_NANO = 0x4e414e4f
 BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC, BIND_LIFECYCLE, BIND_SERVICE = range(1, 10)
-CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC, INTERRUPT, IO_READY, IO_INTERRUPTED = range(1, 12)
+CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC, INTERRUPT, IO_READY, IO_INTERRUPTED, JOB_CHANGE = range(1, 13)
 
 
 def control(op, pid, *args):
@@ -181,6 +181,10 @@ def process_exit(group, status):
         del parent.children[group.tgid]
     else:
         group.status = service.lifecycle.wait_status(status)
+    wake_waiters(parent)
+
+
+def wake_waiters(parent):
     for waiter in list(parent.waiters):
         result = service.reap(parent, waiter)
         if result is not None:
@@ -417,6 +421,14 @@ def serve(pid):
                     thread.cancel()
                 else:
                     discard_wait(thread)
+            continue
+        if kind == JOB_CHANGE:
+            group = service.groups[packet[1]]
+            group.transition = packet[3]
+            group.stopped = group.transition != 0xffff
+            parent = service.groups.get(group.parent)
+            if parent:
+                wake_waiters(parent)
             continue
         if kind == FORK:
             child, parent, creator = packet[1:4]

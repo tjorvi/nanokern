@@ -9,6 +9,7 @@ import datetime
 import hashlib
 import json
 import os
+import select
 import signal
 import socket
 import sqlite3
@@ -118,4 +119,32 @@ group = subprocess.Popen(["/bin/busybox", "sh", "-c", "/bin/busybox sleep 10 | /
 time.sleep(0.2)
 os.killpg(group.pid, signal.SIGTERM)
 print("group", os.getpgid(group.pid) == group.pid, group.wait())
+# Exercise both supervisor waits and the same waits under guest Python.
+# A blocked SIGCONT still resumes the child. WNOWAIT leaves the event for
+# waitpid, and neither transition consumes the final exit status.
+reader, writer = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(reader)
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCONT})
+    os.kill(os.getpid(), signal.SIGSTOP)
+    os.write(writer, b"resumed")
+    while True:
+        signal.pause()
+os.close(writer)
+event = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOWAIT)
+assert (event.si_pid, event.si_code, event.si_status) == (pid, os.CLD_STOPPED, signal.SIGSTOP)
+assert os.waitpid(pid, os.WUNTRACED) == (pid, signal.SIGSTOP << 8 | 0x7f)
+assert os.waitpid(pid, os.WUNTRACED | os.WNOHANG) == (0, 0)
+assert not select.select([reader], [], [], 0.02)[0]
+os.kill(pid, signal.SIGCONT)
+assert os.read(reader, 7) == b"resumed"
+os.close(reader)
+event = os.waitid(os.P_PID, pid, os.WCONTINUED | os.WNOWAIT)
+assert (event.si_pid, event.si_code, event.si_status) == (pid, os.CLD_CONTINUED, signal.SIGCONT)
+assert os.waitpid(pid, os.WCONTINUED) == (pid, 0xffff)
+os.kill(pid, signal.SIGSTOP)
+assert os.WIFSTOPPED(os.waitpid(pid, os.WUNTRACED)[1])
+os.kill(pid, signal.SIGKILL)
+assert os.waitpid(pid, 0) == (pid, signal.SIGKILL)
 print("python checks passed")

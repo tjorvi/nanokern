@@ -29,14 +29,17 @@ const SIGFPE: usize = 8;
 const SIGSEGV: usize = 11;
 pub const SIGPIPE: usize = 13;
 pub const SIGCHLD: usize = 17;
+pub const SIGCONT: usize = 18;
 const SIGSTOP: usize = 19;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
+const SA_NOCLDSTOP: usize = 1;
 const SIGNALS: usize = 64;
 
 const fn bit(sig: usize) -> u64 { 1 << (sig - 1) }
 const UNBLOCKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
-// SIGCHLD, SIGCONT, SIGURG and SIGWINCH, and the stop signals, which take
-// no effect without job control.
-const IGNORED_BY_DEFAULT: u64 = bit(17) | bit(18) | bit(23) | bit(28) | bit(19) | bit(20) | bit(21) | bit(22);
+const IGNORED_BY_DEFAULT: u64 = bit(SIGCHLD) | bit(SIGCONT) | bit(23) | bit(28);
+fn stops(sig: usize) -> bool { (SIGSTOP..=22).contains(&sig) }
 // Raised by the thread's own instruction: taken before any other.
 const SYNCHRONOUS: u64 = bit(SIGSEGV) | bit(SIGBUS) | bit(SIGILL) | bit(SIGTRAP) | bit(SIGFPE);
 
@@ -78,8 +81,8 @@ struct Action { group: usize, sig: usize, handler: usize, flags: usize, restorer
 const NO_ACTION: Action = Action { group: 0, sig: 0, handler: 0, flags: 0, restorer: 0, mask: 0 };
 
 #[derive(Clone, Copy)]
-struct Group { id: usize, pending: u64 }
-const NO_GROUP: Group = Group { id: 0, pending: 0 };
+struct Group { id: usize, pending: u64, stopped: bool }
+const NO_GROUP: Group = Group { id: 0, pending: 0, stopped: false };
 
 // waiting is the set an rt_sigtimedwait takes, which it unblocks while it
 // waits. saved is the mask an rt_sigsuspend replaced, for its handler's
@@ -249,10 +252,41 @@ impl Signals {
         }
     }
 
+    // Generation cancels the opposite pending signals. Even a blocked
+    // or ignored SIGCONT resumes the whole process before delivery.
+    fn generated(&mut self, group: usize, sig: usize) {
+        if stops(sig) { self.discard(group, SIGCONT); }
+        if sig == SIGCONT {
+            for stop in SIGSTOP..=22 { self.discard(group, stop); }
+        }
+        if matches!(sig, SIGCONT | SIGKILL) && self.group(group).is_some_and(|g| g.stopped) {
+            self.job_change(group, sig, 0);
+        }
+    }
+
+    fn job_change(&mut self, group: usize, sig: usize, current: usize) {
+        let stopped = stops(sig);
+        self.group(group).unwrap().stopped = stopped;
+        for t in &self.threads {
+            if t.group == group && t.tid != 0 && t.tid != current { abi::nudge(t.tid); }
+        }
+        if sig == SIGKILL { return }
+        let status = if stopped { sig << 8 | 0x7f } else { 0xffff };
+        let parent = processes().job_change(group, status);
+        crate::delegate::job_change(group, status);
+        if parent != 0 && self.action(parent, SIGCHLD).flags & SA_NOCLDSTOP == 0 {
+            let code = if stopped { CLD_STOPPED } else { CLD_CONTINUED };
+            let mut info = Info::from(code, group);
+            info.words[1] = sig as u64;
+            self.send_group(parent, SIGCHLD, info);
+        }
+    }
+
     // A signal for one thread. Ignored signals are dropped unless blocked.
     fn send_thread(&mut self, tid: usize, sig: usize, info: Info) -> bool {
         let Some(t) = self.thread(tid).copied() else { return false };
         if sig == 0 { return true }
+        self.generated(t.group, sig);
         if self.ignores(t.group, sig) && Self::open(&t) & bit(sig) != 0 { return true }
         if t.group == 1 && self.action(1, sig).handler == SIG_DFL { return true }
         self.thread(tid).unwrap().pending |= bit(sig);
@@ -266,6 +300,7 @@ impl Signals {
     fn send_group(&mut self, group: usize, sig: usize, info: Info) -> bool {
         if self.group(group).is_none() { return false }
         if sig == 0 { return true }
+        self.generated(group, sig);
         let open = self.threads.iter().find(|t| t.tid != 0 && t.group == group && Self::open(t) & bit(sig) != 0).map(|t| t.tid);
         if self.ignores(group, sig) && open.is_some() { return true }
         if group == 1 && self.action(1, sig).handler == SIG_DFL { return true }
@@ -283,7 +318,7 @@ pub fn launched(group: usize) -> bool {
     let s = state();
     if s.group(group).is_none() {
         let Some(g) = s.groups.iter_mut().find(|g| g.id == 0) else { return false };
-        *g = Group { id: group, pending: 0 };
+        *g = Group { id: group, ..NO_GROUP };
     }
     if s.thread(group).is_some() { return true }
     let Some(t) = s.threads.iter_mut().find(|t| t.tid == 0) else { return false };
@@ -315,7 +350,7 @@ pub fn forked(parent_tid: usize, parent: usize, child: usize) -> bool {
         let copy = Action { group: child, ..s.actions[i] };
         s.set_action(copy);
     }
-    *s.groups.iter_mut().find(|g| g.id == 0).unwrap() = Group { id: child, pending: 0 };
+    *s.groups.iter_mut().find(|g| g.id == 0).unwrap() = Group { id: child, ..NO_GROUP };
     *s.threads.iter_mut().find(|t| t.tid == 0).unwrap() =
         Thread { tid: child, group: child, pending: 0, waiting: 0, has_saved: false, ..from };
     true
@@ -403,13 +438,19 @@ pub fn timer(group: usize, tid: usize, bytes: [u8; 32]) -> usize {
 
 // Acting on signals at a reply.
 
-enum Act { Nothing, Kill(usize), Handle(usize, Info) }
+enum Act { Nothing, Stop, Kill(usize), Handle(usize, Info) }
 
 fn next(tid: usize) -> Act {
     let s = state();
-    let Some((sig, info)) = s.take(tid) else { return Act::Nothing };
     let group = s.thread(tid).map_or(0, |t| t.group);
-    if s.action(group, sig).handler == SIG_DFL { Act::Kill(sig) } else { Act::Handle(sig, info) }
+    if s.group(group).is_some_and(|g| g.stopped) { return Act::Stop }
+    let Some((sig, info)) = s.take(tid) else { return Act::Nothing };
+    if s.action(group, sig).handler != SIG_DFL { return Act::Handle(sig, info) }
+    if stops(sig) {
+        s.job_change(group, sig, tid);
+        return Act::Stop
+    }
+    Act::Kill(sig)
 }
 
 fn kill(token: Token, sig: usize) -> Message {
@@ -418,7 +459,11 @@ fn kill(token: Token, sig: usize) -> Message {
 
 // A check: act on the next signal, or let the thread go on unchanged.
 pub fn check(req: Request) -> Message {
+    // A nudge waking this wait also sets the kernel check flag. Return
+    // unchanged and take the fresh CHECK before any user instruction.
+    if req.event != 0 { return req.token.reply_and_receive(req.args[0], &[]) }
     match next(req.tid) {
+        Act::Stop => req.token.wait_and_receive(CHECK, 0),
         Act::Nothing => req.token.reply_and_receive(req.args[0], &[]),
         Act::Kill(sig) => kill(req.token, sig),
         Act::Handle(sig, info) => deliver(req, sig, info, None),
@@ -442,7 +487,9 @@ pub fn interrupted_result(req: Request, restartable: bool, result: usize) -> Mes
             let restart = restartable && s.action(group, sig).flags & SA_RESTART != 0;
             deliver(req, sig, info, Some((restart, result)))
         }
-        Act::Nothing => {
+        // Rewind interrupted calls. The outstanding nudge takes the
+        // thread through CHECK, where it parks if the job is stopped.
+        Act::Nothing | Act::Stop => {
             if let Some(t) = s.thread(req.tid) && core::mem::take(&mut t.has_saved) { t.mask = t.saved; }
             let context = &mut s.context;
             if !req.token.context(context) { return kill(req.token, SIGSEGV) }
@@ -603,17 +650,17 @@ fn kill_call(req: &Request, pid: isize, sig: usize) -> usize {
     if !valid(sig) { return EINVAL }
     let info = Info::from(SI_USER, req.group);
     if pid > 0 { return kill_one(req, pid as usize, sig, info) }
-    let table = processes();
     let pgid = match pid {
-        0 => table.pgid(req.group).unwrap_or(req.group),
+        0 => processes().pgid(req.group).unwrap_or(req.group),
         -1 => 0,
         p => p.unsigned_abs(),
     };
     let mut found = false;
     let mut denied = false;
-    for target in table.members(pgid) {
+    let mut cursor = 0;
+    while let Some(target) = processes().next_member(pgid, &mut cursor) {
         if pid == -1 && (target == req.group || target == 1) { continue }
-        if !table.may_signal(req.group, target, sig) { denied = true; continue }
+        if !processes().may_signal(req.group, target, sig) { denied = true; continue }
         found = true;
         if exists(target) { send(target, sig, info); }
     }

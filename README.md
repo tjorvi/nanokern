@@ -52,7 +52,7 @@ To run Python directly under Rust, omit `/linux/service/guest.py /usr/bin/python
 
 With the Python root above, run `./examples/guest-shell` in a terminal. It packs a temporary read-only guest disk with Bash, BusyBox commands and the Python dispatcher. The guest mounts a writable tmpfs at `/tmp`. A running Docker daemon is only needed to build the root. An older Python root can also use Bash from `./examples/build-interactive`.
 
-Try `echo hello > /tmp/message` and `cat /tmp/message | tr a-z A-Z`, then interrupt `sleep 60` with Ctrl-C. The dispatcher runs the terminal input discipline and sends foreground signals. Job suspension, terminal resizing, synthetic filesystems and networking remain incomplete in this mode.
+Try `echo hello > /tmp/message` and `cat /tmp/message | tr a-z A-Z`, then run `sleep 60`. Press Ctrl-Z to stop it, run `bg` and `jobs`, then use `fg` and Ctrl-C. The dispatcher runs the terminal input discipline and sends foreground signals. Terminal resizing, background terminal access checks, synthetic filesystems and networking remain incomplete in this mode.
 
 ## Interactive Alpine shell
 
