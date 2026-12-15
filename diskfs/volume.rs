@@ -205,7 +205,11 @@ impl Volume {
     // The first argument is a stable inode for namespace operations and a
     // description slot for I/O. -1 selects the current position, -2 append.
     pub(crate) fn request(&mut self, words: [i64; 6], buf: &mut [u8]) -> Reply {
-        let result = self.operation(words, buf);
+        self.request_as(words, buf, (0, 0))
+    }
+
+    pub(crate) fn request_as(&mut self, words: [i64; 6], buf: &mut [u8], owner: (u32, u32)) -> Reply {
+        let result = self.operation(words, buf, owner);
         if unsafe { batching() } != 0 && due() {
             // Background writeback has no one to report to. A failure
             // stays for the next sync.
@@ -214,7 +218,7 @@ impl Volume {
         result
     }
 
-    pub(crate) fn operation(&mut self, [op, id, a, b, c, now]: [i64; 6], buf: &mut [u8]) -> Reply {
+    fn operation(&mut self, [op, id, a, b, c, now]: [i64; 6], buf: &mut [u8], owner: (u32, u32)) -> Reply {
         if id < 0 || now < 0 { return Err(EINVAL) }
         let writable = self.writable;
         match op {
@@ -234,7 +238,12 @@ impl Volume {
                     if !(0..=4096).contains(&target) { return Err(EINVAL) }
                     return transaction(|| {
                         let n = unsafe { add_entry(id, buf.as_ptr(), a as i32, b as i32, target as i32, source, now) };
-                        if n > 0 { grew(n); Ok(n) } else { Err(EIO) }
+                        if n <= 0 { return Err(EIO) }
+                        if source == 0 && owner != (0, 0) {
+                            check(unsafe { attributes(n, 1, owner.0 as i64, owner.1 as i64, now) })?;
+                        }
+                        grew(n);
+                        Ok(n)
                     })
                 }
                 if ino == -1 { return Err(-2) }

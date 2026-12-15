@@ -472,6 +472,25 @@ pub fn control(req: Request) -> Message {
                 if matches!(number, 95 | 260) && req.args[5] != 0 && (value as isize) >= 0
                     && !processes().reap(group, req.args[5]) { value = ECHILD; }
                 if (value as isize) >= 0 {
+                    // Publish the same credential change to both Rust endpoints
+                    // on the client's completion. Fork inherits both snapshots.
+                    if link.service && matches!(number, 143..=147 | 149 | 151 | 152) {
+                        let mut raw = [0; 24];
+                        if !token.read(req.args[5], &mut raw) {
+                            call.caller.reply(EFAULT, &[]);
+                            return token.reply_and_receive(EFAULT, &[])
+                        }
+                        let [ruid, euid, suid, fsuid, rgid, fsgid] = core::array::from_fn(|i|
+                            u32::from_le_bytes(raw[i*4..i*4+4].try_into().unwrap()));
+                        let (note, real, fs) = if matches!(number, 143 | 144 | 149 | 152) {
+                            (handoff::NOTE_GID, rgid, fsgid)
+                        } else { (handoff::NOTE_UID, ruid, fsuid) };
+                        let ids = real as usize | (fs as usize) << 32;
+                        if call.caller.reply(value, &[[standalone::NOTIFY_SECOND, note, ids, 0]]) {
+                            processes().set_ids(group, [ruid, euid, suid]);
+                        }
+                        return token.reply_and_receive(0, &[])
+                    }
                     if matches!(number, 134 | 135) && b != 0 {
                         value = signal::commit(token, req.args[5], &call.packet);
                     }

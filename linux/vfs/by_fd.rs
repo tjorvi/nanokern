@@ -39,6 +39,7 @@ impl Vfs {
             44=>self.statfs(fs,r.token,b,f.view.is_some(),f.flags&VIA_RO!=0),
             50=>{
                 if !self.node(fs,f.ino)?.dir() || f.dir==0 { return Err(ENOTDIR) }
+                self.check_mode(t,fs,f.ino,1)?;
                 store(cwd(self.fx(t)),stored(dir_path(f.dir)));
                 Ok(0)
             }
@@ -57,6 +58,7 @@ impl Vfs {
             }
             52|55 if f.view.is_some_and(|v|v.lower())=>Err(EOPNOTSUPP),
             52|55=>{
+                self.check_attr(t,fs,f.ino,r)?;
                 let n=if r.number==52 {self.call(fs,ATTR,f.ino,0,b as i64,0)} else {self.call(fs,ATTR,f.ino,1,b as u32 as i64,c as u32 as i64)}?;
                 self.fd_event(i,IN_ATTRIB);
                 Ok(n)

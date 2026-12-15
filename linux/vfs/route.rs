@@ -90,7 +90,9 @@ impl Vfs {
             return self.woken(t,r)
         }
         if let Err(e)=self.take_redirect(&r) { return r.token.reply_and_receive(e as usize,&[]) }
+        self.real_access=r.number==48 || r.number==439 && r.args[3]&0x200==0;
         let result=self.route(t,&r);
+        self.real_access=false;
         if matches!(result,Err(hostfs::DEFER)) {return self.defer_query(r)}
         self.finish_query();
         match result {
@@ -203,6 +205,7 @@ impl Vfs {
             _=>None,
         };
         if self.alone {
+            if n==25 && b==0x4e475250 { return Ok(Step::Reply(self.set_groups(r)?)) }
             if n==25 && b==0x4e545459 { return Ok(Step::Reply(self.console_control(r)?)) }
             if n==25 && b==0x4e464453 { return Ok(Step::Reply(self.edit_fd(r)?)) }
             if self.tables[t].dispatcher!=0 && (matches!(n,23|24) || n==25 && matches!(b,0|2|4|1030)) {
@@ -259,6 +262,10 @@ impl Vfs {
                 if f.backend.proxy() { return Ok(Step::Proxy(f.backend,None)) }
                 if self.tables[t].dispatcher!=0 && matches!(n,79|291) && !matches!(f.backend,Backend::Ipc|Backend::Notify) {
                     return self.stage_stat(r,f.backend,f.ino)
+                }
+                if !matches!(f.backend,Backend::Ipc|Backend::Notify) {
+                    if matches!(n,54|88|452) { self.check_attr(t,f.backend,f.ino,r)?; }
+                    if n==439 { self.check_mode(t,f.backend,f.ino,(c&7) as i64)?; }
                 }
                 let done=self.fd_meta(r,f)?;
                 if matches!(n,54|88|452) { self.fd_event(i,IN_ATTRIB); }
@@ -394,6 +401,7 @@ impl Vfs {
         if f.backend!=dest.fs { return Err(EXDEV) }
         if dest.ro { return Err(EROFS) }
         if self.node(f.backend,f.ino)?.dir() { return Err(EPERM) }
+        self.change_dirent(t,&dest,false)?;
         self.create(&dest,&out[..dest.len],0,f.ino,&[])?;
         self.notify(f.backend,f.ino,IN_ATTRIB,dest.parent,last_name(&out[..dest.len]),IN_CREATE,0,false,false);
         Ok(Step::Reply(0))

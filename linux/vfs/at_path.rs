@@ -29,6 +29,8 @@ impl Vfs {
                 }
             }
             if res.ro || dest.ro { return Err(EROFS) }
+            if n!=37 { self.change_dirent(t,&res,true)?; }
+            self.change_dirent(t,&dest,n!=37)?;
             return Ok(Step::Reply(self.two_paths(r,res,&out[..res.len],dest,&out2[..dest.len])?))
         }
         if n==27 { return self.add_watch(t,r,&res,out,arg) }
@@ -101,8 +103,11 @@ impl Vfs {
             }
         }
         let exists=|res:&Resolved| res.node.ok_or(ENOENT);
-        let perm=|mode:usize| (mode&0o7777&!self.tables[t].mask) as i64;
+        let mask=self.tables[t].mask;
+        let perm=|mode:usize| (mode&0o7777&!mask) as i64;
         let base=last_name(name);
+        if matches!(n,33..=36) { self.change_dirent(t,&res,n==35)?; }
+        if n==51 && self.tables[t].creds.fs.0!=0 { return Err(EPERM) }
         let result=match n {
             33=>{
                 let kind=c as i64&TYPE;
@@ -144,6 +149,7 @@ impl Vfs {
             45=>{
                 let node=exists(&res)?;
                 if node.dir() { return Err(EISDIR) }
+                self.check_mode(t,fs,node.ino,2)?;
                 let r=self.call(fs,RESIZE,node.ino,b as i64,0,0)?;
                 self.truncated(fs,node.ino,b as u64);
                 self.notify(fs,node.ino,IN_MODIFY,res.parent,base,IN_MODIFY,0,false,false);
@@ -152,6 +158,7 @@ impl Vfs {
             48|439=>{
                 let node=exists(&res)?;
                 if self.tables[t].dispatcher!=0 {
+                    self.check_mode(t,fs,node.ino,(c&7) as i64)?;
                     let mode=self.node_mode(fs,node.ino)? as u32 as usize;
                     return Ok(Step::Snapshot(mode | (res.ro as usize)<<32))
                 }
@@ -162,12 +169,14 @@ impl Vfs {
             49|51=>{
                 let node=exists(&res)?;
                 if !node.dir() { return Err(ENOTDIR) }
+                self.check_mode(t,fs,node.ino,1)?;
                 store(if n==49 {cwd(self.fx(t))} else {root_path(self.fx(t))},name);
                 Ok(0)
             }
             39=>self.umount(t,name,b,res.node.is_some()),
             53|452|54|88=>{
                 let node=exists(&res)?;
+                self.check_attr(t,fs,node.ino,r)?;
                 let done=match n {
                     53|452=>self.call(fs,ATTR,node.ino,0,c as i64,0),
                     54=>self.call(fs,ATTR,node.ino,1,c as u32 as i64,d as u32 as i64),
@@ -261,6 +270,7 @@ impl Vfs {
             Some(_) if create && flags&0o200!=0=>return Err(EEXIST),
             Some(n)=>n,
             None if create && flags&0o40000==0 && !res.slash=>{
+                self.change_dirent(t,res,false)?;
                 let ino=self.create(res,name,REG|mode,0,&[])?;
                 self.notify(fs,ino,0,res.parent,last_name(name),IN_CREATE,0,false,false);
                 Node {ino,mode:REG}
@@ -271,6 +281,11 @@ impl Vfs {
         if !node.dir() && flags&0o40000!=0 {return Err(ENOTDIR)}
         if writing && !self.writable(fs) {return Err(EROFS)}
         if node.link() && !path {return Err(ELOOP)}
+        if !path && res.node.is_some() {
+            let mut want=match flags&3 {0=>4,1=>2,_=>6};
+            if flags&0o1000!=0 { want|=2; }
+            self.check_mode(t,fs,node.ino,want)?;
+        }
         let view=match res.view {
             Some(v)=>Some(v),
             None=>res.mount.and_then(|m|self.view(m)).map(|v|v.upper_file(node.ino)),

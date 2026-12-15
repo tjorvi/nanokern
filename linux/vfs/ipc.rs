@@ -187,12 +187,13 @@ fn ring_get(c:usize,pos:usize)->u32 {
 
 // Runner's second window page: rows/columns, available bytes (-1
 // for EOF), then up to 4096 bytes. Zero dimensions disable input.
+const CONSOLE:usize=0xa000_0000; // runner/FileServer.swift, standalone only
 fn available()->&'static AtomicUsize {
-    unsafe { &*((GRANT+0x4008) as *const AtomicUsize) }
+    unsafe { &*((CONSOLE+8) as *const AtomicUsize) }
 }
 
 pub(super) fn terminal()->usize {
-    unsafe { ((GRANT+0x4000) as *const u32).read() as usize }
+    unsafe { ((CONSOLE) as *const u32).read() as usize }
 }
 
 impl Vfs {
@@ -210,7 +211,7 @@ impl Vfs {
                 if n==usize::MAX { return Ok(4097) }
                 if n==0 { return Ok(0) }
                 if n>4096 || len<n { return Err(EINVAL) }
-                if !r.token.write(addr,area(GRANT+0x4010,n)) { return Err(EFAULT) }
+                if !r.token.write(addr,area(CONSOLE+16,n)) { return Err(EFAULT) }
                 available().store(0,Ordering::Release);
                 Ok(n as i64)
             }

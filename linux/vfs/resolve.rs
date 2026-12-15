@@ -53,6 +53,15 @@ impl Vfs {
             let name=&name[..n];
             let last=work[pos..end].iter().all(|&b| b==b'/');
             exact=false;
+            // Search precedes even "." and ".." and crossing a mount.
+            if self.alone && self.guest(m) && self.tables[t].creds!=credentials::ROOT {
+                let dir=match node {
+                    Some(dir)=>dir,
+                    None=>self.walk_mount(m.unwrap(),&out[..len])?.0,
+                };
+                if !dir.dir() { return Err(ENOTDIR) }
+                self.check_mode(t,self.backend_of(m),dir.ino,1)?;
+            }
             if name==b"." { continue }
             let untrusted=trusted<len;
             if name==b".." && !untrusted {

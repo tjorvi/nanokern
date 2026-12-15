@@ -307,6 +307,7 @@ impl Vfs {
         // A restart for the program's loader or interpreter keeps the program.
         if self.redirect_lengths==[0,0] { self.next_exe[t]=(res.fs,node.ino,res.ro); }
         if node.dir() || node.mode&TYPE!=REG { return Err(EACCES) }
+        self.check_mode(t,res.fs,node.ino,1)?;
         if self.node_mode(res.fs,node.ino)?&0o111==0 { return Err(EACCES) }
         let size=self.size(res.fs,node.ino)? as u64;
         let count=size.div_ceil(PAGE) as u32;

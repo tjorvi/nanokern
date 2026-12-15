@@ -93,7 +93,10 @@ impl Vfs {
             }
             _ => return Err(EOPNOTSUPP),
         };
-        let n=volume.request([op,key,a,b,c,now],&mut self.buf.0)?;
+        let words=[op,key,a,b,c,now];
+        let n=if op==ADD && self.alone {
+            volume.request_as(words,&mut self.buf.0,self.tables[self.caller.0].creds.fs)?
+        } else { volume.request(words,&mut self.buf.0)? };
         if n<0 { Err(n) } else { Ok(n) }
     }
 
@@ -283,6 +286,14 @@ impl Vfs {
             if let Some(table)=self.tables.iter_mut().find(|t|t.group==arg) { table.dispatcher=group; }
             return
         }
+        if self.alone && matches!(op,crate::handoff::NOTE_UID|crate::handoff::NOTE_GID) {
+            let t=self.table(group);
+            let creds=&mut self.tables[t].creds;
+            let ids=(arg as u32,(arg>>32) as u32);
+            if op==crate::handoff::NOTE_UID { (creds.real.0,creds.fs.0)=ids; }
+            else { (creds.real.1,creds.fs.1)=ids; }
+            return
+        }
         if op==NOTE_RELEASE { self.release_entry(arg,kind as u32); return }
         let t=self.table(group);
         match op {
@@ -320,6 +331,7 @@ impl Vfs {
                         }
                     }
                     self.unlock_owner(POSIX,group,None);
+                    self.drop_groups(t);
                     self.tables[t]=UNUSED;
                     self.release_ns(self.tns[t] as usize);
                     self.tns[t]=0;

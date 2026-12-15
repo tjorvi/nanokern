@@ -67,7 +67,10 @@ pub const CLD_KILLED: i32 = 2;
 pub struct Info { pub code: i32, pub words: [u64; 2] }
 
 impl Info {
-    pub fn from(code: i32, pid: usize) -> Info { Info { code, words: [pid as u32 as u64, 0] } }
+    pub fn from(code: i32, pid: usize) -> Info {
+        let uid = processes().ids(pid)[0];
+        Info { code, words: [pid as u32 as u64 | (uid as u64) << 32, 0] }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -607,25 +610,33 @@ fn kill_call(req: &Request, pid: isize, sig: usize) -> usize {
         p => p.unsigned_abs(),
     };
     let mut found = false;
+    let mut denied = false;
     for target in table.members(pgid) {
         if pid == -1 && (target == req.group || target == 1) { continue }
+        if !table.may_signal(req.group, target, sig) { denied = true; continue }
         found = true;
         if exists(target) { send(target, sig, info); }
     }
-    if found { 0 } else { ESRCH }
+    if found { 0 } else if denied { EPERM } else { ESRCH }
 }
 
-fn kill_one(_req: &Request, pid: usize, sig: usize, info: Info) -> usize {
+fn kill_one(req: &Request, pid: usize, sig: usize, info: Info) -> usize {
     if !valid(sig) { return EINVAL }
-    if exists(pid) { send(pid, sig, info); return 0 }
-    if processes().known(pid) { 0 } else { ESRCH }
+    if !processes().known(pid) && !exists(pid) { return ESRCH }
+    if !processes().may_signal(req.group, pid, sig) { return EPERM }
+    if exists(pid) { send(pid, sig, info); }
+    0
 }
 
-fn tkill(_req: &Request, group: Option<usize>, tid: usize, sig: usize, info: Info) -> usize {
+fn tkill(req: &Request, group: Option<usize>, tid: usize, sig: usize, info: Info) -> usize {
     if !valid(sig) || tid as isize <= 0 || group.is_some_and(|g| g as isize <= 0) { return EINVAL }
     let s = state();
     match s.thread(tid) {
-        Some(t) if group.is_none_or(|g| g == t.group) => { s.send_thread(tid, sig, info); 0 }
+        Some(t) if group.is_none_or(|g| g == t.group) => {
+            if !processes().may_signal(req.group, t.group, sig) { return EPERM }
+            s.send_thread(tid, sig, info);
+            0
+        }
         _ => ESRCH,
     }
 }

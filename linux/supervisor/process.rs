@@ -36,8 +36,8 @@ const RUSAGE: usize = 144;
 // A process that is alive, or has exited and waits for its parent to
 // collect it. The first process has no parent; an orphan's goes to PID 1.
 #[derive(Clone, Copy)]
-struct Process { pid: usize, parent: usize, pgid: usize, sid: usize, status: usize, exited: bool }
-const NO_PROCESS: Process = Process { pid: 0, parent: 0, pgid: 0, sid: 0, status: 0, exited: false };
+struct Process { pid: usize, parent: usize, pgid: usize, sid: usize, status: usize, exited: bool, ids: [u32; 3] }
+const NO_PROCESS: Process = Process { pid: 0, parent: 0, pgid: 0, sid: 0, status: 0, exited: false, ids: [0; 3] };
 
 // Which children a wait takes. Nothing is a waitid for stops or
 // continuations alone, which never happen here.
@@ -102,16 +102,17 @@ impl Processes {
     pub fn launched(&mut self, pid: usize) -> bool {
         if self.find(pid).is_some() { return true }
         let Some(p) = self.table.iter_mut().find(|p| p.pid == 0) else { return false };
-        *p = Process { pid, parent: 0, pgid: pid, sid: pid, status: 0, exited: false };
+        *p = Process { pid, parent: 0, pgid: pid, sid: pid, status: 0, exited: false, ids: [0; 3] };
         true
     }
 
     // Records a child about to be forked, in its parent's group and
     // session. False if the table is full.
     pub fn add(&mut self, pid: usize, parent: usize) -> bool {
+        let ids = self.ids(parent);
         let (pgid, sid) = self.find(parent).map_or((parent, parent), |i| (self.table[i].pgid, self.table[i].sid));
         let Some(p) = self.table.iter_mut().find(|p| p.pid == 0) else { return false };
-        *p = Process { pid, parent, pgid, sid, status: 0, exited: false };
+        *p = Process { pid, parent, pgid, sid, status: 0, exited: false, ids };
         true
     }
 
@@ -121,6 +122,22 @@ impl Processes {
         let Some(v) = self.vforks.iter_mut().find(|v| v.child == 0) else { return false };
         *v = Vfork { child, tid, group, token: Token::NONE, result: child, done: false };
         true
+    }
+
+    pub fn set_ids(&mut self, pid: usize, ids: [u32; 3]) {
+        if let Some(i) = self.find(pid) { self.table[i].ids = ids; }
+    }
+
+    pub fn ids(&self, pid: usize) -> [u32; 3] {
+        self.find(pid).map_or([0; 3], |i| self.table[i].ids)
+    }
+
+    // Same rules as process/signals.py for the initial user namespace.
+    pub fn may_signal(&self, sender: usize, target: usize, sig: usize) -> bool {
+        let [real, effective, _] = self.ids(sender);
+        let [other, _, saved] = self.ids(target);
+        sender == target || effective == 0 || [real, effective].iter().any(|&u| u == other || u == saved)
+            || sig == 18 && self.getsid(sender, 0) == self.getsid(sender, target)
     }
 
     pub fn parent(&self, pid: usize) -> usize {

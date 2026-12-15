@@ -42,7 +42,18 @@ func fileServer(disk: MountSpec?, tmp: MountSpec?, other: [MountSpec]) -> App {
         fail("overlapping guest mounts")
     }
     server.regions.append(Region(address: 0x2fff_c000, pages: 1, flags: 4, bytes: config))
-    let grant = withUnsafeBytes(of: sharedMemoryBase.littleEndian) { Data($0) }
-    server.regions.append(Region(address: 0x8000_0000, pages: 32768, flags: 8, bytes: grant))
+    func grant(_ address: UInt64, _ offset: UInt64, _ pages: Int) {
+        let bytes = withUnsafeBytes(of: (sharedMemoryBase + offset).littleEndian) { Data($0) }
+        server.regions.append(Region(address: address, pages: pages, flags: 8, bytes: bytes))
+    }
+    if noLinuxService {
+        // The supervisor uses the low half for its catalog and app images.
+        // Give tmpfs separate backing, sharing only the console and VFS state.
+        grant(0x8000_0000, 0x2000_0000, 16384)
+        grant(0x9000_0000, 0x1000_0000, 16384)
+        grant(0xa000_0000, UInt64(pageSize), 1)
+    } else {
+        grant(0x8000_0000, 0, 32768)
+    }
     return server
 }

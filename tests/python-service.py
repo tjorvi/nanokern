@@ -67,20 +67,77 @@ caps = (ctypes.c_uint * 6)()
 assert libc.syscall(90, header, caps) == 0 and caps[0]
 assert libc.syscall(91, header, caps) == 0
 assert libc.syscall(90, None, caps) == -1 and ctypes.get_errno() == errno.EFAULT
+
+
+def denied(operation, *args):
+    try:
+        operation(*args)
+    except PermissionError:
+        return
+    raise AssertionError((operation, args))
+
+
+parent = os.getpid()
+private = "/tmp/private"
+shared = "/tmp/shared"
+os.mkdir("/tmp/secret", 0o700)
+with open(private, "wb") as stream:
+    stream.write(b"intact")
+os.chmod(private, 0o600)
+with open(shared, "wb") as stream:
+    stream.write(b"group")
+os.chown(shared, 0, 512)
+os.chmod(shared, 0o040)
 pid = os.fork()
 if pid == 0:
     assert libc.syscall(167, 38, 1, 0, 0, 0) == 0
     assert libc.syscall(167, 39, 0, 0, 0, 0) == 1
+    # access uses real IDs, while open and AT_EACCESS use filesystem IDs.
+    assert libc.syscall(151, 42) == 0
+    assert os.access(private, os.R_OK)
+    assert libc.syscall(439, -100, private.encode(), os.R_OK, 0x200) == -1
+    assert ctypes.get_errno() == errno.EACCES
+    denied(os.open, private, os.O_RDONLY)
+    assert libc.syscall(151, 0) == 42
     groups = list(range(513))
     os.setgroups(groups)
     assert os.getgroups() == groups
+    assert libc.syscall(25, os.getpid(), 0x4e475250, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM
     os.setresgid(12, 13, 14)
     os.setresuid(15, 16, 17)
     assert os.getresgid() == (12, 13, 14) and os.getresuid() == (15, 16, 17)
     assert libc.syscall(146, 0) == -1 and ctypes.get_errno() == errno.EPERM
+    os.setpgid(0, 0)
+    denied(os.killpg, os.getpgid(parent), 0)
+    denied(os.kill, parent, 0)
+    assert libc.syscall(131, parent, parent, 0) == -1 and ctypes.get_errno() == errno.EPERM
+    os.kill(parent, signal.SIGCONT)
+    os.kill(os.getpid(), 0)
+    assert not os.access(private, os.R_OK)
+    denied(os.open, private, os.O_WRONLY | os.O_TRUNC)
+    denied(os.chmod, private, 0o777)
+    denied(os.unlink, private)
+    denied(os.open, "/tmp/secret/file", os.O_CREAT | os.O_WRONLY, 0o600)
+    assert os.access(shared, os.R_OK)
+    with open(shared, "rb") as stream:
+        assert stream.read() == b"group"
+    with open("/tmp/owned", "wb") as stream:
+        info = os.fstat(stream.fileno())
+        assert (info.st_uid, info.st_gid) == (16, 13)
+        denied(os.fchown, stream.fileno(), 0, 0)
+    grandchild = os.fork()
+    if not grandchild:
+        denied(os.kill, parent, 0)
+        denied(os.open, private, os.O_RDONLY)
+        os.kill(os.getppid(), 0)
+        assert os.access(shared, os.R_OK)
+        os._exit(0)
+    assert os.waitpid(grandchild, 0) == (grandchild, 0)
     os._exit(0)
 assert os.waitpid(pid, 0) == (pid, 0)
 assert os.getuid() == 0 and os.getgroups() == []
+with open(private, "rb") as stream:
+    assert stream.read() == b"intact"
 
 # Shared SysV handlers run on the guest event loop. Wake a blocked
 # receiver from another process and apply SEM_UNDO when it exits.

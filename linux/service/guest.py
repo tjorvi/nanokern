@@ -96,6 +96,11 @@ class GuestCall(service.Call):
             thread.call = thread.cancel = None
         try:
             extra = getattr(self, "reaped", 0)
+            if self.number in (143, 144, 145, 146, 147, 149, 151, 152) and result >= 0:
+                group = thread.group
+                ids = (ctypes.c_uint * 6)(group.ruid, group.euid, group.suid, group.fsuid,
+                                           group.rgid, group.fsgid)
+                extra = ctypes.addressof(ids)
             if self.number in (134, 135) and result == 0 and self.args[1]:
                 signals = thread.signals
                 if self.number == 134:
@@ -329,6 +334,15 @@ def discard_wait(thread):
 
 def dispatch(call):
     group = service.threads[call.tid].group
+    if call.number == 159:
+        previous = group.groups
+        result = service.dispatch(call, guest_backend)
+        if result == 0:
+            groups = (ctypes.c_uint * len(group.groups))(*group.groups)
+            if _syscall(25, group.tgid, 0x4e475250, len(groups), groups) == -1:
+                group.groups = previous
+                return -ctypes.get_errno()
+        return result
     if call.number in (134, 135):
         state = ctypes.create_string_buffer(32 if call.number == 134 else 8)
         try:

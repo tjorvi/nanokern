@@ -1,5 +1,7 @@
 // Private messages between the two EL0 servers, never interpreted by EL1.
 pub const NOTE_DELEGATE: usize = 13;
+pub const NOTE_UID: usize = 14;
+pub const NOTE_GID: usize = 15;
 pub const VALUE: usize = (1 << 48) - 1;
 pub const READY: usize = 0x5244 << 48;
 pub const SNAPSHOT: usize = 0x4644 << 48;

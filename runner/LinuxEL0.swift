@@ -23,10 +23,11 @@ let el0Environment = ["HOME=/", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/
 func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, app: LinuxApp)], wallNs: UInt64, counter: UInt64) {
     guard 16 + apps.count * 80 <= pageSize - 48 else { fail("too many Linux apps without a service") }
     // Reserve the second page for the console input mailbox.
+    let limit = guestFiles ? 256 << 20 : el0WindowPages * pageSize
     var offset = 2 * pageSize
     func place(_ bytes: Data) -> (UInt64, UInt64) {
         let start = offset
-        guard start + bytes.count <= el0WindowPages * pageSize else { fail("Linux apps exceed the EL0 window") }
+        guard start + bytes.count <= limit else { fail("Linux apps exceed the EL0 window") }
         bytes.copyBytes(to: window.advanced(by: start).assumingMemoryBound(to: UInt8.self), count: bytes.count)
         offset = (start + bytes.count + pageSize - 1) / pageSize * pageSize
         return (UInt64(start), UInt64(bytes.count))

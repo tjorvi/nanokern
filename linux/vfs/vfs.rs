@@ -175,6 +175,7 @@ const EMPTY_ROOT:Location=Location{fs:Backend::Disk,ino:0};
 #[path = "tmpfs.rs"] mod tmpfs;          // Runtime tmpfs on the shared heap
 #[path = "overlay.rs"] mod overlay;      // Overlay layers in the mount table
 #[path = "hostfs.rs"] mod hostfs;        // Host and image mounts served by Python
+#[path = "credentials.rs"] mod credentials;
 #[path = "state.rs"] mod state;          // Backend calls, tables, staging, notices
 #[path = "namespaces.rs"] mod namespaces; // Mount namespaces and their records
 #[path = "resolve.rs"] mod resolve;      // Path resolution
@@ -213,10 +214,11 @@ const EMPTY: Description = Description { view:None, backend:Backend::Disk, ino:0
 struct Table {
     group: usize,
     dispatcher: usize,
+    creds: credentials::Credentials,
     slots: [u16; FDS],
     mask: usize,
 }
-const UNUSED: Table = Table {group:0,dispatcher:0,slots:[0;FDS],mask:0};
+const UNUSED: Table = Table {group:0,dispatcher:0,creds:credentials::ROOT,slots:[0;FDS],mask:0};
 impl Table {
     fn free(&self, low:usize) -> Result<usize,i64> {
         (low..FDS).find(|&i| self.slots[i]==0).ok_or(-24)
@@ -297,6 +299,7 @@ struct Vfs {
     exe:[(Backend,i64,bool);GROUPS],
     next_exe:[(Backend,i64,bool);GROUPS],
     threads_fs:usize,     // How many threads have their own
+    real_access:bool,
     caller:(usize,usize), // The request's descriptor table and filesystem table
     mount_id:u32,
     init_group:usize,     // The initial process, whose exit ends the VM
