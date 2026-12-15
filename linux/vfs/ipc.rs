@@ -109,6 +109,14 @@ fn decode(ino:i64)->(i64,Option<usize>,Option<usize>) {
     (ino>>32&0xff,((ino&0xffff) as usize).checked_sub(1),((ino>>16&0xffff) as usize).checked_sub(1))
 }
 
+pub(super) fn label(ino:i64)->&'static [u8] {
+    match decode(ino).0 {
+        PIPE=>b"pipe:[0]",
+        SOCKET=>b"socket:[0]",
+        _=>b"anon_inode:[eventpoll]",
+    }
+}
+
 fn hz()->u64 {
     let f:u64;
     unsafe { asm!("mrs {}, cntfrq_el0",out(reg) f,options(nomem,nostack)); }
@@ -200,6 +208,10 @@ pub(super) fn terminal()->usize {
 }
 
 impl Vfs {
+    pub(super) fn has_tty(&self,t:usize)->bool {
+        terminal()!=0 && self.ipc.foreground>>32==self.tables[t].job>>32
+    }
+
     pub(super) fn background(&self,t:usize,write:bool)->bool {
         let job=self.tables[t].job;
         let fg=self.ipc.foreground;

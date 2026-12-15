@@ -35,6 +35,9 @@ impl Vfs {
         let (mut pos,mut end)=(0,raw.len());
         let mut trusted=len;
         let mut m=self.mount_of(ns,&out[..len]);
+        let synthetic=|path:&[u8],mount:Option<usize>| synthetic::inside(path) &&
+            mount.is_none_or(|i|rec(i).path()==b"/");
+        let bound=self.tables[t].dispatcher!=0 && stored(root_path(self.fx(t)))==b"/";
         if self.guest(m) { touched=true; }
         let mut view=None;
         let mut node:Option<Node>=None; // Of out[..len], inside a guest mount
@@ -54,7 +57,8 @@ impl Vfs {
             let last=work[pos..end].iter().all(|&b| b==b'/');
             exact=false;
             // Search precedes even "." and ".." and crossing a mount.
-            if self.alone && self.guest(m) && self.tables[t].creds!=credentials::ROOT {
+            if self.alone && self.guest(m) && self.tables[t].creds!=credentials::ROOT
+                && !(bound && synthetic(&out[..len],m)) {
                 let dir=match node {
                     Some(dir)=>dir,
                     None=>self.walk_mount(m.unwrap(),&out[..len])?.0,
@@ -93,6 +97,12 @@ impl Vfs {
                 break
             }
             if !last && !untrusted && self.mount_ahead(ns,&out[..len],&work[pos..end]) {
+                trusted=len;
+                node=None;
+                view=None;
+                continue
+            }
+            if bound && synthetic(&out[..len],m) {
                 trusted=len;
                 node=None;
                 view=None;
@@ -173,6 +183,9 @@ impl Vfs {
                 }
             }
         }
+        if bound && synthetic(&out[..len],m) {
+            return Ok(Resolved{fs:Backend::Proc,len,trusted:len,raw:false,slash,..NOWHERE})
+        }
         if handoff || !self.guest(m) {
             let fs=self.backend_of(self.mount_of(ns,&out[..trusted.min(len)]));
             return Ok(Resolved{fs,mount:m,len,trusted,raw:!touched,slash,..NOWHERE})
@@ -233,7 +246,33 @@ impl Vfs {
         if matches!(r.number,40|48|56|79|221|281|291|439) {
             if let Some(res)=self.magic_exe(t,&raw[..len],follow,out) { return res }
         }
-        self.resolve(t,dirfd,&raw[..len],follow,out)
+        let res=self.resolve(t,dirfd,&raw[..len],follow,out)?;
+        if self.tables[t].dispatcher==0 || res.fs!=Backend::Proc { return Ok(res) }
+        // The same magic links can be reached via a dirfd or a disk symlink.
+        let name=&out[..res.len];
+        let alias:&[u8]=match name {
+            b"/dev/stdin" if follow=>b"/proc/self/fd/0",
+            b"/dev/stdout" if follow=>b"/proc/self/fd/1",
+            b"/dev/stderr" if follow=>b"/proc/self/fd/2",
+            b"/dev/fd" if follow=>b"/proc/self/fd",
+            _=>name,
+        };
+        let len=if let Some(rest)=alias.strip_prefix(b"/dev/fd/") {
+            let prefix=b"/proc/self/fd/";
+            let len=prefix.len()+rest.len();
+            if len>=PATH {return Err(ENAMETOOLONG)}
+            raw[..prefix.len()].copy_from_slice(prefix);
+            raw[prefix.len()..len].copy_from_slice(rest);
+            len
+        } else {
+            raw[..alias.len()].copy_from_slice(alias);
+            alias.len()
+        };
+        let path=&raw[..len];
+        if let Some(result)=self.magic_fd(t,path,follow,out) { return result }
+        if let Some(result)=self.magic_exe(t,path,follow,out) { return result }
+        out[..len].copy_from_slice(path);
+        Ok(Resolved{len,trusted:len,..res})
     }
 
     // /proc/self/fd/N and /proc/thread-self/fd/N name the file a guest
@@ -244,6 +283,15 @@ impl Vfs {
         let end=rest.iter().position(|&b|b==b'/').unwrap_or(rest.len());
         if end==0 || end>4 || !rest[..end].iter().all(u8::is_ascii_digit) { return None }
         let fd=rest[..end].iter().fold(0usize,|n,&b|n*10+(b-b'0') as usize);
+        if self.tables[t].dispatcher!=0 && follow && end==rest.len() {
+            let Ok(i)=self.tables[t].index(fd) else {return Some(Err(ENOENT))};
+            if i==1 || self.files[i].backend==Backend::Proc {
+                let name=if i==1 {b"/dev/console" as &[u8]} else {stored(fd_path(i))};
+                let len=name.len();
+                out[..len].copy_from_slice(name);
+                return Some(Ok(Resolved{fs:Backend::Proc,len,trusted:len,raw:false,..NOWHERE}))
+            }
+        }
         let i=self.guest_fd(t,fd)?;
         let name=stored(fd_path(i));
         if name.first()!=Some(&b'/') || name.len()>=PATH { return None }

@@ -31,6 +31,10 @@ def guest_python(source):
 
 try:
     expect(b"# ")
+    os.write(master, b'ps | grep /bin/bash; test -t 0 && echo live >/dev/tty; echo quiet >/dev/null\r')
+    expect(b"/bin/bash --noprofile")
+    expect(b"live\r\n")
+    expect(b"# ")
     time.sleep(0.2)
     os.write(master, b'test -t 0 && echo guest > /tmp/in; cat /tmp/in | tr a-z A-Z\r')
     expect(b"GUEST\r\n")

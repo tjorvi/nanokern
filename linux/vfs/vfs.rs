@@ -175,6 +175,7 @@ const EMPTY_ROOT:Location=Location{fs:Backend::Disk,ino:0};
 #[path = "tmpfs.rs"] mod tmpfs;          // Runtime tmpfs on the shared heap
 #[path = "overlay.rs"] mod overlay;      // Overlay layers in the mount table
 #[path = "hostfs.rs"] mod hostfs;        // Host and image mounts served by Python
+#[path = "synthetic.rs"] mod synthetic;
 #[path = "credentials.rs"] mod credentials;
 #[path = "state.rs"] mod state;          // Backend calls, tables, staging, notices
 #[path = "namespaces.rs"] mod namespaces; // Mount namespaces and their records

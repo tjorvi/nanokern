@@ -12,13 +12,14 @@ import time
 from types import SimpleNamespace
 
 import main as service
+from fs import guest_nodes
 
 
 # linux/supervisor/delegate.rs. syscall takes machine words, including
 # pointers and negative Linux return values sent back to the child.
 _syscall = ctypes.CDLL(None, use_errno=True).syscall
 _syscall.restype = ctypes.c_long
-TIMER_SIGNAL, SIGNAL_STATE, METADATA = 10, 11, 12
+TIMER_SIGNAL, SIGNAL_STATE, METADATA, RECEIVE_IMAGE = 10, 11, 12, 13
 PR_NANO = 0x4e414e4f
 BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC, BIND_LIFECYCLE, BIND_SERVICE = range(1, 10)
 CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC, INTERRUPT, IO_READY, IO_INTERRUPTED, JOB_CHANGE = range(1, 13)
@@ -41,6 +42,13 @@ class CallMemory:
 
     def __init__(self, pid):
         self.pid = pid
+
+    syscall = staticmethod(_syscall)
+    guest_fds = staticmethod(guest_nodes.guest_fds)
+
+    def waiting_call(self, thread):
+        # Only delegated waits are visible to the dispatcher.
+        return None
 
     def copy(self, op, root, address, buffer):
         sequence, number, args = root
@@ -362,6 +370,8 @@ def discard_wait(thread):
 
 def dispatch(call):
     group = service.threads[call.tid].group
+    if call.args[5] & guest_nodes.SYNTHETIC and call.number in (43, 44, 48, 49, 56, 78, 79, 291, 439):
+        return guest_nodes.handle(call, group)
     if call.number == 159:
         previous = group.groups
         result = service.dispatch(call, guest_backend)
@@ -428,9 +438,10 @@ def serve(pid):
     timers = service.timers = GuestTimers()
     status = None
     packet = (ctypes.c_ulong * 10)()
+    image = ctypes.create_string_buffer(4096)
     while True:
         try:
-            kind = control(RECEIVE, pid, ctypes.addressof(packet), timers.next_deadline())
+            kind = control(RECEIVE_IMAGE, pid, ctypes.addressof(packet), timers.next_deadline(), ctypes.addressof(image))
         except InterruptedError:
             continue
         except ProcessLookupError:
@@ -481,6 +492,10 @@ def serve(pid):
             # and mappings, so only reset the Python bookkeeping here.
             intervals = {k: v for k, v in thread.group.timers.items() if k < 0}
             service.lifecycle.exec_state(thread, bytes(packet)[24:40].rstrip(b"\0"))
+            path, *items = image.raw[:packet[5]].split(b"\0")
+            thread.group.exe = os.fsdecode(path)
+            thread.group.argv = items[:packet[6]]
+            thread.group.envp = items[packet[6]:-1]
             thread.group.timers.update(intervals)
             continue
         if kind == EXIT:

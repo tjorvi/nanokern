@@ -198,6 +198,7 @@ impl Vfs {
             if f.dir!=0 && f.view.is_some() {self.reap=true}
         }
         if f.refs>1 { return Ok(0) }
+        if self.alone && f.backend==Backend::Proc { self.release_synthetic(f); }
         if f.backend==Backend::Notify { self.free_notifier(f.ino as usize); return Ok(0) }
         if f.backend==Backend::Ipc { self.ipc_release(i); return Ok(0) }
         if !f.backend.proxy() && f.flags&O_PATH==0 {

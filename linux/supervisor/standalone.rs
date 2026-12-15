@@ -146,6 +146,12 @@ pub fn handle(req: Request) -> Message {
     if req.handoff & !handoff::VALUE == handoff::INTERRUPTED { return delegate::io(req, false) }
     if req.handoff & !handoff::VALUE == handoff::READY { return delegate::io(req, true) }
     if req.handoff & !handoff::VALUE == handoff::SNAPSHOT {
+        if matches!(req.number, 65 | 69) && req.handoff & handoff::ENTROPY != 0 {
+            return req.token.reply_and_receive(vector_io(&req, req.args[0], req.args[1], req.args[2], true), &[])
+        }
+        if matches!(req.number, 63 | 67) && req.handoff & handoff::ENTROPY != 0 {
+            return req.token.reply_and_receive(getrandom(&req, req.args[1], req.args[2], 0), &[])
+        }
         let req = if matches!(req.number, 29 | 63..=66) && req.handoff & handoff::BACKGROUND != 0 {
             let req = match signal::background(req) {
                 Err(message) => return message,
@@ -249,13 +255,18 @@ fn write(req: &Request, _fd: usize, address: usize, len: usize) -> usize {
 }
 
 fn writev(req: &Request, fd: usize, iov: usize, count: usize) -> usize {
+    vector_io(req, fd, iov, count, false)
+}
+
+fn vector_io(req: &Request, fd: usize, iov: usize, count: usize, entropy: bool) -> usize {
     let mut vectors = [0u8; 64 * 16];
     if count > 64 { return EINVAL }
     if !req.token.read(iov, &mut vectors[..count * 16]) { return EFAULT }
     let mut total = 0;
     for i in 0..count {
         let v = vectors.as_ptr() as usize + 16 * i;
-        let n = write(req, fd, word(v), word(v + 8));
+        let n = if entropy { getrandom(req, word(v), word(v + 8), 0) }
+                else { write(req, fd, word(v), word(v + 8)) };
         if n as isize >= 0 { total += n } else { return if total == 0 { n } else { total } }
     }
     total
@@ -723,7 +734,7 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
         return fail(E2BIG)
     };
     if releases.iter().any(|&r| ops.push(r).is_err()) { return fail(ENOEXEC) }
-    if let Err(error) = begin(req.group, entry, program.end, stack.sp, Some((req.tid, strings.last_string()))) {
+    if let Err(error) = begin(req.group, entry, program.end, stack.sp, Some((req.tid, strings, argc))) {
         return fail(error)
     }
     clears().iter_mut().filter(|t| t.group == req.group).for_each(|t| t.tid = 0);
@@ -734,11 +745,11 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
 
 // Starts the group's new program: the exec goes first, and the break
 // starts over above it.
-fn begin(id: usize, entry: usize, end: usize, sp: usize, exec: Option<(usize, &[u8])>) -> Result<(), usize> {
+fn begin(id: usize, entry: usize, end: usize, sp: usize, exec: Option<(usize, &load::Strings, usize)>) -> Result<(), usize> {
     let g = group(id).ok_or(ENOEXEC)?;
     if end > BRK_BASE { return Err(ENOEXEC) }
-    if let Some((tid, path)) = exec {
-        if !delegate::executed(id, tid, path) { return Err(EAGAIN) }
+    if let Some((tid, strings, argc)) = exec {
+        if !delegate::executed(id, tid, strings, argc) { return Err(EAGAIN) }
     }
     *g = Group { id, brk_start: BRK_BASE, brk: BRK_BASE, brk_mapped: BRK_BASE, mmap_next: MMAP_BASE };
     ops().list[0] = [load::EXEC, entry, sp, 0];

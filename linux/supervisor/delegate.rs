@@ -19,6 +19,7 @@ const BIND_SERVICE: usize = 9;
 const TIMER_SIGNAL: usize = 10;
 const SIGNAL_STATE: usize = 11;
 const METADATA: usize = 12;
+const RECEIVE_IMAGE: usize = 13;
 // RECEIVE results. INTERRUPT completes an already delivered CALL.
 const CALL: usize = 1;
 const FORK: usize = 2;
@@ -50,9 +51,10 @@ struct Link {
     asynchronous: bool,
     lifecycle: bool,
     service: bool,
+    exec_buffer: usize,
 }
 
-const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false, lifecycle: false, service: false };
+const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false, lifecycle: false, service: false, exec_buffer: 0 };
 static mut LINKS: [Link; 32] = [const { EMPTY }; 32];
 
 fn links() -> &'static mut [Link] { unsafe { &mut *(&raw mut LINKS) } }
@@ -60,7 +62,14 @@ fn links() -> &'static mut [Link] { unsafe { &mut *(&raw mut LINKS) } }
 // A process (FORK) or thread (THREAD, EXEC) reserves its exit notice
 // when it joins. Exec and group exit implicitly retire surviving threads,
 // but their earlier start notices must still reach the dispatcher.
+// Bounded exec records survive until the corresponding ordered notice.
+// Keep the bytes off the server stack when recycling a Member.
+const EXEC_BYTES: usize = 4096;
+static mut IMAGES: [[u8; EXEC_BYTES]; 1024] = [[0; EXEC_BYTES]; 1024];
 struct Member {
+    image: usize,
+    size: usize,
+    argc: usize,
     root: usize,
     group: usize,
     tid: usize,
@@ -98,6 +107,8 @@ impl Member {
             if self.kind == EXEC && self.start != 0 {
                 packet[3] = usize::from_le_bytes(self.name[..8].try_into().unwrap());
                 packet[4] = usize::from_le_bytes(self.name[8..].try_into().unwrap());
+                packet[5] = self.size;
+                packet[6] = self.argc;
             }
             if self.start != 0 { packet[2] = self.creator; }
             (if self.start != 0 { self.kind } else { THREAD_EXIT }, packet)
@@ -105,6 +116,7 @@ impl Member {
     }
 }
 const UNUSED: Member = Member {
+    image: 0, size: 0, argc: 0,
     root: 0, group: 0, tid: 0, parent: 0, creator: 0, kind: 0, start: 0, change: 0, transition: 0, exit: 0, status: 0, retired: false, name: [0; 16],
 };
 static mut MEMBERS: [Member; 1024] = [const { UNUSED }; 1024];
@@ -202,7 +214,11 @@ impl Link {
         let receiver = core::mem::replace(&mut self.receiver, Token::NONE);
         let words = packet.map(usize::to_le_bytes);
         let count = if self.tree { 10 } else { 9 };
-        if !receiver.write(self.address, words[..count].as_flattened()) {
+        let copied = if kind == EXEC && self.exec_buffer != 0 {
+            let m = notice.as_ref().unwrap();
+            receiver.write(self.exec_buffer, unsafe { &IMAGES[m.image][..m.size] })
+        } else { true };
+        if !copied || !receiver.write(self.address, words[..count].as_flattened()) {
             receiver.reply(EFAULT, &[]);
         } else if receiver.reply(kind, &[]) {
             if matches!(kind, CALL | INTERRUPT | CANCEL | IO_READY | IO_INTERRUPTED) {
@@ -249,6 +265,8 @@ impl Link {
         // the child's address and exact byte count from the saved request.
         let [_, _, number, a, b, c, ..] = slot.packet;
         let (index, size) = match (op, number) {
+            (WRITE, 43 | 44) => (1, 120),
+            (WRITE, 78) if length <= slot.packet[6].min(4096) => (2, length),
             (WRITE, 29) if b==0x5401 => (2, 36),
             (READ, 29) if matches!(b, 0x5402..=0x5404) => (2, 36),
             (WRITE, 29) if matches!(b, 0x540f | 0x5429) => (2, 4),
@@ -395,7 +413,8 @@ pub fn thread_exited(tid: usize) {
     if let Some(link) = links().iter_mut().find(|l| l.child == child) { link.deliver(); }
 }
 
-pub fn executed(group: usize, creator: usize, path: &[u8]) -> bool {
+pub fn executed(group: usize, creator: usize, strings: &crate::load::Strings, argc: usize) -> bool {
+    let path = strings.last_string();
     let child = root(group);
     let Some(link) = links().iter_mut().find(|l| l.child == child && l.lifecycle) else { return true };
     // Reuse a live thread slot if its start has already been delivered.
@@ -407,6 +426,17 @@ pub fn executed(group: usize, creator: usize, path: &[u8]) -> bool {
     let name = path.rsplit(|&b| b == b'/').next().unwrap();
     let n = name.len().min(15);
     m.name[..n].copy_from_slice(&name[..n]);
+    if link.service {
+        let data = strings.packed();
+        m.size = data.len().min(EXEC_BYTES);
+        m.image = slot;
+        m.argc = argc;
+        // Keep the executable path even when the argument block is long.
+        let prefix = (path.len() + 1).min(m.size);
+        let image = unsafe { &mut IMAGES[slot] };
+        image[..prefix].copy_from_slice(&data[data.len()-prefix..]);
+        image[prefix..m.size].copy_from_slice(&data[..m.size-prefix]);
+    }
     // EXEC supersedes any outstanding work for the old address space.
     for call in calls().iter_mut().filter(|c| c.packet[9] == group) { *call = FREE; }
     link.deliver();
@@ -452,11 +482,13 @@ pub fn control(req: Request) -> Message {
                 } else if !token.read(pointer, &mut info) { EFAULT }
                 else { signal::timer(group, tid, info) }
             }
-            RECEIVE if link.receiver != Token::NONE => EBUSY,
+            RECEIVE_IMAGE if !link.service => EINVAL,
+            RECEIVE | RECEIVE_IMAGE if link.receiver != Token::NONE => EBUSY,
             RECEIVE if !link.asynchronous && calls().iter().any(|c| c.child == child && c.delivered) => EBUSY,
-            RECEIVE => {
+            RECEIVE | RECEIVE_IMAGE => {
                 link.receiver = token;
                 link.address = address;
+                link.exec_buffer = if op == RECEIVE_IMAGE { req.args[5] } else { 0 };
                 if link.deliver() { return abi::receive() }
                 if link.asynchronous && req.args[4] != 0 {
                     // Python's monotonic clock reads the same virtual counter.
@@ -601,17 +633,20 @@ pub fn forward(req: Request) -> Message {
     // Never expose unrelated register contents to the parent.
     let count = match req.number {
         23 | 97 | 109 | 111 | 144 | 146 | 151 | 152 | 155 | 156 | 160 | 166 | 179 => 1,
-        80 | 90 | 91 | 101 | 102 | 108 | 141 | 143 | 145 | 154 | 158..=159 |
+        43 | 44 | 80 | 90 | 91 | 101 | 102 | 108 | 141 | 143 | 145 | 154 | 158..=159 |
         161..=165 | 169 | 186 => 2,
         167 if link.service && matches!(req.args[0] as u32, 38 | 39 | 47) => 5,
         167 => 2,
         24 | 25 | 29 | 48 | 62 | 103 | 107 | 140 | 147..=150 | 187 | 190 | 193 | 283 => 3,
-        79 | 110 | 115 | 134 | 135 | 189 | 191 | 192 | 260 | 261 | 439 => 4,
+        56 | 78 | 79 | 110 | 115 | 134 | 135 | 189 | 191 | 192 | 260 | 261 | 439 => 4,
         95 | 188 | 291 => 5,
         _ => 0,
     };
     call.packet[3..3 + count].copy_from_slice(&req.args[..count]);
     if matches!(req.number, 25 | 29 | 48 | 166 | 439) { call.packet[8] = req.handoff & handoff::VALUE; }
+    if req.handoff & !handoff::VALUE == handoff::SNAPSHOT && req.handoff & handoff::SYNTHETIC != 0 {
+        call.packet[8] = req.handoff & handoff::VALUE;
+    }
     if req.number == 167 { call.packet[3] = req.args[0] as u32 as usize; }
     link.deliver();
     // Synchronous state changes complete before the next signal check.

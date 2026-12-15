@@ -205,6 +205,7 @@ impl Vfs {
             _=>None,
         };
         if self.alone {
+            if n==25 && b==0x4e505243 { return Ok(Step::Reply(self.synthetic_control(r)?)) }
             if n==25 && b==0x4e475250 { return Ok(Step::Reply(self.set_groups(r)?)) }
             if n==25 && b==0x4e545459 { return Ok(Step::Reply(self.console_control(r)?)) }
             if n==25 && b==0x4e464453 { return Ok(Step::Reply(self.edit_fd(r)?)) }
@@ -257,10 +258,14 @@ impl Vfs {
                     // The working directory itself.
                     let mut out=[0u8;PATH];
                     let res=self.resolve(t,AT_FDCWD as usize,b".",true,&mut out)?;
+                    if self.tables[t].dispatcher!=0 && res.fs==Backend::Proc {
+                        return self.synthetic_path(r,&out[..res.len],follow,false)
+                    }
                     return self.at_path(t,r,res,&out,arg,dirfd)
                 }
                 let i=self.tables[t].index(fd as usize)?;
                 let f=self.files[i];
+                if self.alone && f.backend==Backend::Proc { return self.synthetic_fd(t,r,i) }
                 if n==37 { return self.link_fd(t,r,f) }
                 if n==281 && f.backend==Backend::Ipc { return Err(EACCES) }
                 if n==281 && !f.backend.proxy() && f.backend!=Backend::Notify { return self.exec_fd(t,r,i,f) }
@@ -281,6 +286,9 @@ impl Vfs {
             }
             let mut out=[0u8;PATH];
             let res=self.user_path(t,r,arg,dirfd_value,follow,&mut out)?;
+            if self.tables[t].dispatcher!=0 && res.fs==Backend::Proc {
+                return self.synthetic_path(r,&out[..res.len],follow,res.slash)
+            }
             return self.at_path(t,r,res,&out,arg,dirfd)
         }
         match n {
@@ -376,6 +384,7 @@ impl Vfs {
             7|10|13|16|23|24|25|29|32|44|46|47|50|52|55|57|61..=70|80|82|83|223=>{
                 let i=self.tables[t].index(a)?;
                 let f=self.files[i];
+                if self.alone && f.backend==Backend::Proc { return self.synthetic_fd(t,r,i) }
                 if f.backend.proxy(){
                     if f.handle==hostfs::FILE {
                         if let Some(step)=self.host_fd(r)? {return Ok(step)}
@@ -528,6 +537,12 @@ impl Vfs {
         let rdev=self.rdev(length);
         let (major,minor)=((rdev>>8)&0xfff,(rdev&0xff)|((rdev>>12)&0xfff00));
         let name=DEVICES.iter().find(|d|d.0==major && d.1==minor).ok_or(ENXIO)?.2;
+        if self.tables[self.caller.0].dispatcher!=0 {
+            let mut path=[0;32];
+            path[..5].copy_from_slice(b"/dev/");
+            path[5..5+name.len()].copy_from_slice(name);
+            return self.synthetic_path(r,&path[..5+name.len()],true,false)
+        }
         self.stage_name(r,b"/.nano-device",name,1)
     }
 

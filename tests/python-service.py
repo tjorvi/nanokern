@@ -11,6 +11,69 @@ import signal
 import threading
 import time
 
+def synthetic_files():
+    pid = os.getpid()
+    assert {"proc", "dev"} <= set(os.listdir("/"))
+    assert str(pid) in os.listdir("/proc")
+    assert os.readlink("/proc/self") == str(pid)
+    assert os.readlink("/proc/thread-self") == f"{pid}/task/{pid}"
+    assert os.readlink("/proc/self/exe") == "/usr/bin/python3.12"
+    assert str(pid) in os.listdir("/proc/self/task")
+    assert f"Pid:\t{pid}\n" in open("/proc/self/status").read()
+    assert open("/proc/self/cmdline", "rb").read().endswith(b"/service-test.py\0")
+    assert "MemTotal:" in open("/proc/meminfo").read()
+    assert "processor" in open("/proc/cpuinfo").read()
+    mounts = open("/proc/mounts").read()
+    assert "/tmp tmpfs rw" in mounts and "/ diskfs ro" in mounts
+    assert os.statvfs("/proc").f_namemax == 255
+    here = os.getcwd()
+    os.chdir("/tmp")
+    assert os.readlink("/proc/self/cwd") == "/tmp"
+    os.chdir(here)
+    directory = os.open("/proc/self", os.O_DIRECTORY)
+    fd = os.open("comm", os.O_RDONLY, dir_fd=directory)
+    os.close(directory)
+    assert os.fstat(fd).st_ino == os.stat("/proc/self/comm").st_ino
+    assert os.readlink(f"/proc/self/fd/{fd}") == "/proc/self/comm"
+    assert str(fd) in os.listdir("/dev/fd")
+    assert os.read(fd, 2) == b"py"
+    twin = os.dup(fd)
+    assert os.pread(twin, 3, 0) == b"pyt"
+    assert os.read(twin, 4) == b"thon"
+    os.close(twin)
+    assert os.read(fd, 10) == b"3.12\n"
+    os.lseek(fd, 0, 0)
+    child = os.fork()
+    if child == 0:
+        os._exit(0 if os.read(fd, 2) == b"py" else 1)
+    assert os.waitpid(child, 0)[1] == 0
+    assert os.read(fd, 4) == b"thon"
+    os.close(fd)
+    assert not os.path.exists(f"/proc/{child}")
+    assert os.readlink("/dev/stdout") == "/proc/self/fd/1"
+    assert {"zero", "null", "full", "random", "urandom"} <= set(os.listdir("/dev"))
+    with open("/dev/null", "r+b", buffering=0) as sink:
+        assert stat.S_ISCHR(os.fstat(sink.fileno()).st_mode)
+        assert sink.write(b"discard") == 7 and sink.read(4) == b""
+    assert open("/dev/zero", "rb").read(8193) == bytes(8193)
+    with open("/dev/full", "wb", buffering=0) as full:
+        try:
+            full.write(b"x")
+        except OSError as error:
+            assert error.errno == errno.ENOSPC
+        else:
+            raise AssertionError("write to full succeeded")
+    assert open("/dev/random", "rb").read(32) != open("/dev/urandom", "rb").read(32)
+    with open("/tmp/fd-test", "w+") as f:
+        f.write("target")
+        f.flush()
+        assert open(f"/dev/fd/{f.fileno()}").read() == "target"
+    for _ in range(150):
+        os.close(os.open("/proc/version", os.O_RDONLY))
+
+
+synthetic_files()
+
 assert os.getpriority(os.PRIO_PROCESS, 0) == 0
 os.setpriority(os.PRIO_PROCESS, 0, 7)
 assert os.getpriority(os.PRIO_PROCESS, os.getpid()) == 7

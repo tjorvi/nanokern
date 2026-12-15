@@ -215,6 +215,8 @@ impl Strings {
         }
     }
 
+    pub fn packed(&self) -> &[u8] { &self.bytes[..self.len] }
+
     pub fn last_string(&self) -> &[u8] {
         self.bytes[..self.len - 1].rsplit(|&b| b == 0).next().unwrap()
     }

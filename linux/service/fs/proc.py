@@ -76,7 +76,7 @@ class Node:
 
     def stat(self):
         now = time.time_ns()
-        size = len(self.target.encode()) if self.mode == LINK else 0
+        size = len(os.fsencode(self.target)) if self.mode == LINK else 0
         return types.SimpleNamespace(
             st_dev=PROC_DEV, st_ino=self.ino(), st_mode=self.mode, st_nlink=2 if self.mode == DIR else 1,
             st_rdev=0, st_size=size, st_blksize=1024, st_blocks=0,
@@ -84,12 +84,11 @@ class Node:
 
     def listing(self):
         """(inode, d_type, name) for ".", "..", and each child."""
-        kinds = {DIR: 4, FILE: 8, WRITABLE_FILE: 8, LINK: 10}
         entries = [(self.ino(), 4, b"."), (self.ino(self.parts[:-1] or ["proc"]), 4, b"..")]
         for name in self.children():
             node = child(self, name)
             if node is not None:
-                entries.append((node.ino(), kinds[node.mode], name.encode()))
+                entries.append((node.ino(), stat.S_IFMT(node.mode) >> 12, name.encode()))
         return entries
 
 
@@ -117,7 +116,7 @@ def lookup(parts):
 
 def text(function):
     """A file factory whose contents are function()'s text."""
-    return lambda parts: Node(parts, FILE, content=lambda: function().encode())
+    return lambda parts: Node(parts, FILE, content=lambda: os.fsencode(function()))
 
 
 def link(target, path=None):
@@ -289,7 +288,7 @@ class Memory:
             size_kb = (end - start) // 1024
             rss_kb = rss // 1024
             shared = perms.endswith("s")
-            if root is not None and not shared and "w" in perms and rss_kb:
+            if root is not None and hasattr(service.memory, "leaf") and not shared and "w" in perms and rss_kb:
                 priv_dirty = sh_dirty = 0
                 for va in range(start, end, page):
                     entry = service.memory.leaf(root, va)
@@ -461,6 +460,8 @@ def descriptors(group):
 
 def guest_fds(group):
     """Descriptors the guest VFS holds for group: fd -> readlink target."""
+    if hasattr(service.memory, "guest_fds"):
+        return service.memory.guest_fds(group.tgid)
     client = linux_files.descriptor_client
     if not client or not group.files.group:
         return {}
@@ -1187,7 +1188,7 @@ def top():
 
     def lookup_any(name):
         # Threads have directories too, though only processes are listed.
-        if name.isdigit() and name not in children and process(int(name)):
+        if name.isascii() and name.isdigit() and name not in children and process(int(name)):
             return pid_dir(int(name))
         return None
     return Children(children, lookup_any)

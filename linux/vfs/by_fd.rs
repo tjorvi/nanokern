@@ -63,7 +63,7 @@ impl Vfs {
                 self.fd_event(i,IN_ATTRIB);
                 Ok(n)
             }
-            61 if f.handle<0=>self.list(r,i),
+            61 if f.handle<0=>self.list(t,r,i),
             62 if f.handle<0 && b==0 && c==0=>{self.files[i].cursor=0;Ok(0)}
             62=>self.call(fs,SEEK,f.handle,b as i64,c as i64,0),
             63..=70=>{
@@ -173,21 +173,42 @@ impl Vfs {
         match result { Err(x) if done==0=>Err(x), _=>Ok(done as i64) }
     }
 
-    pub(super) fn list(&mut self,r:&Request,i:usize)->Reply {
+    pub(super) fn list(&mut self,t:usize,r:&Request,i:usize)->Reply {
         let f=self.files[i];
         let limit=r.args[2];
         let mut used=0;
         let mut index=0;
+        // Read-only roots need no on-disk placeholders for the guest trees.
+        let root=self.tables[t].dispatcher!=0 && f.dir!=0 && stored(dir_path(f.dir))==b"/";
+        let mut extra=[root;2];
         let mut key=0;
         loop {
             let size=match f.view {
                 Some(view)=>self.merged_list(view,key)?,
                 None=>self.call(f.backend,LIST,f.ino,key,0,0)?,
             } as usize;
-            if size==0 {break}
+            let mut size=size;
+            let tail=size==0;
+            if tail {
+                for (add,name) in extra.into_iter().zip([b"proc".as_slice(),b"dev"]) {
+                    if !add {continue}
+                    self.buf.0[size..size+8].copy_from_slice(&1u64.to_le_bytes());
+                    self.buf.0[size+8]=4;
+                    self.buf.0[size+9]=name.len() as u8;
+                    self.buf.0[size+10..size+10+name.len()].copy_from_slice(name);
+                    size+=10+name.len();
+                }
+            }
             let mut p=0;
             while p<size {
                 let n=self.buf.0[p+9] as usize;
+                if root {
+                    match &self.buf.0[p+10..p+10+n] {
+                        b"proc"=>extra[0]=false,
+                        b"dev"=>extra[1]=false,
+                        _=>(),
+                    }
+                }
                 if index>=f.cursor {
                     let len=(20+n).next_multiple_of(8);
                     if used+len>limit {
@@ -209,6 +230,7 @@ impl Vfs {
                 index+=1;
                 key=n as i64;
             }
+            if tail {break}
             self.buf.0.copy_within(size-key as usize..size,0);
         }
         self.files[i].cursor=index;

@@ -16,7 +16,7 @@ if [ ! -x "$root/bin/bash" ]; then
     set -- "$@" "$build/interactive/bin/bash:/bin/bash" "$build/interactive/etc/terminfo:/etc/terminfo"
 fi
 mkdir "$tmp/bin"
-for name in cat cp date echo env false grep head id ls mkdir mv pwd rm sed sleep sort tail touch tr true uname wc; do
+for name in cat cp date echo env false free grep head id ls mkdir mv ps pwd rm sed sleep sort tail touch tr true uname wc; do
     ln -s busybox "$tmp/bin/$name"
 done
 ./diskfs/pack "$tmp/root" --size 256M "$@" "$tmp/bin:/bin"
