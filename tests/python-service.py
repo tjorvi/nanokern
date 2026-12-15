@@ -4,6 +4,7 @@ import ctypes
 import errno
 import fcntl
 import stat
+import struct
 import os
 import resource
 import signal
@@ -48,7 +49,95 @@ set_name(b"main\0extra")
 for option in (15, 16):
     assert libc.syscall(167, option, None) == -1 and ctypes.get_errno() == errno.EFAULT
 assert thread_name() == b"main"
-assert libc.syscall(167, 3, 0) == -1 and ctypes.get_errno() == errno.ENOSYS
+assert libc.syscall(167, 3, 0) == 1
+assert libc.syscall(167, 4, 0) == 0 and libc.syscall(167, 3, 0) == 0
+assert libc.syscall(167, 4, 1) == 0
+assert libc.syscall(167, 38, 1, 0, 0, 1) == -1 and ctypes.get_errno() == errno.EINVAL
+assert libc.syscall(277, 0, 0, 0) == -1 and ctypes.get_errno() == errno.ENOSYS
+assert libc.syscall(999) == -1 and ctypes.get_errno() == errno.ENOSYS
+assert libc.syscall(283, 0, 0, 0) > 0
+tv = (ctypes.c_long * 2)()
+tz = (ctypes.c_int * 2)(-1, -1)
+assert libc.syscall(169, tv, tz) == 0 and list(tz) == [0, 0]
+assert libc.syscall(179, ctypes.create_string_buffer(112)) == 0
+
+# A service binding can change credentials without affecting its parent.
+header = (ctypes.c_uint * 2)(0x20080522, 0)
+caps = (ctypes.c_uint * 6)()
+assert libc.syscall(90, header, caps) == 0 and caps[0]
+assert libc.syscall(91, header, caps) == 0
+assert libc.syscall(90, None, caps) == -1 and ctypes.get_errno() == errno.EFAULT
+pid = os.fork()
+if pid == 0:
+    assert libc.syscall(167, 38, 1, 0, 0, 0) == 0
+    assert libc.syscall(167, 39, 0, 0, 0, 0) == 1
+    groups = list(range(513))
+    os.setgroups(groups)
+    assert os.getgroups() == groups
+    os.setresgid(12, 13, 14)
+    os.setresuid(15, 16, 17)
+    assert os.getresgid() == (12, 13, 14) and os.getresuid() == (15, 16, 17)
+    assert libc.syscall(146, 0) == -1 and ctypes.get_errno() == errno.EPERM
+    os._exit(0)
+assert os.waitpid(pid, 0) == (pid, 0)
+assert os.getuid() == 0 and os.getgroups() == []
+
+# Shared SysV handlers run on the guest event loop. Wake a blocked
+# receiver from another process and apply SEM_UNDO when it exits.
+queue = libc.syscall(186, 0, 0o600)
+sem = libc.syscall(190, 0, 2, 0o600)
+assert queue >= 0 and sem >= 0
+assert libc.syscall(187, queue, 2, ctypes.create_string_buffer(120)) == 0
+assert libc.syscall(191, sem, 0, 2, ctypes.create_string_buffer(88)) == 0
+take = struct.pack("<Hhh", 0, -1, 0)
+assert libc.syscall(192, sem, take, 1, struct.pack("<qq", 0, 1000000)) == -1
+assert ctypes.get_errno() == errno.EAGAIN
+msg = struct.pack("<q", 7) + bytes(range(256)) * 32
+out = ctypes.create_string_buffer(len(msg))
+pid = os.fork()
+if pid == 0:
+    time.sleep(0.02)
+    assert libc.syscall(193, sem, struct.pack("<Hhh", 0, 1, 0o10000), 1) == 0
+    assert libc.syscall(189, queue, msg, 8192, 0) == 0
+    os._exit(0)
+assert libc.syscall(188, queue, out, 8192, 7, 0) == 8192 and out.raw == msg
+assert os.waitpid(pid, 0) == (pid, 0)
+assert libc.syscall(191, sem, 0, 12, 0) == 0
+# Wait until the kernel and the dispatcher both have a pending operation.
+# A killed process must leave no waiter to consume a later increment.
+pid = os.fork()
+if pid == 0:
+    libc.syscall(193, sem, take, 1)
+    os._exit(1)
+deadline = time.monotonic() + 2
+while libc.syscall(191, sem, 0, 14, 0) != 1:  # GETNCNT
+    assert time.monotonic() < deadline
+    time.sleep(0.001)
+os.kill(pid, signal.SIGKILL)
+assert os.waitpid(pid, 0) == (pid, signal.SIGKILL)
+assert libc.syscall(191, sem, 0, 14, 0) == 0
+values = (ctypes.c_ushort * 2)()
+assert libc.syscall(191, sem, 0, 17, struct.pack("<HH", 3, 4)) == 0
+assert libc.syscall(191, sem, 0, 13, values) == 0 and list(values) == [3, 4]
+pid = os.fork()
+if pid == 0:
+    assert libc.syscall(97, 0x0c000000) == 0  # CLONE_NEWUTS | CLONE_NEWIPC
+    assert libc.syscall(161, b"private", 7) == 0
+    assert os.uname().nodename == "private"
+    assert libc.syscall(188, queue, out, 8192, 7, 0o4000) == -1 and ctypes.get_errno() == errno.EINVAL
+    os._exit(0)
+assert os.waitpid(pid, 0) == (pid, 0) and os.uname().nodename != "private"
+# Interrupted waiters must leave the queue before the next send.
+old_alarm = signal.signal(signal.SIGALRM, lambda *_: None)
+signal.siginterrupt(signal.SIGALRM, False)
+signal.setitimer(signal.ITIMER_REAL, 0.03)
+assert libc.syscall(188, queue, out, 8192, 7, 0) == -1 and ctypes.get_errno() == errno.EINTR
+signal.signal(signal.SIGALRM, old_alarm)
+assert libc.syscall(189, queue, msg, 8192, 0) == 0
+assert libc.syscall(188, queue, None, 8192, 7, 0o4000) == -1 and ctypes.get_errno() == errno.EFAULT
+assert libc.syscall(188, queue, out, 8192, 7, 0o4000) == 8192
+assert libc.syscall(187, queue, 0, None) == 0
+assert libc.syscall(191, sem, 0, 0, 0) == 0
 
 # A terminated name at the page edge succeeds. A fault before the
 # terminator must leave the previous name intact.
@@ -216,6 +305,19 @@ assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK
 assert not os.get_inheritable(fd)
 os.set_inheritable(fd, True)
 assert os.get_inheritable(fd)
+assert os.access("/tmp/masked", os.W_OK)
+assert not os.access("/tmp/masked", os.X_OK)
+assert not os.access("/bin/busybox", os.W_OK)
+assert os.access("/bin/busybox", os.X_OK)
+alias = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 100)
+assert alias == 100 and not os.get_inheritable(alias)
+fcntl.fcntl(alias, fcntl.F_SETFL, os.O_APPEND)
+assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND
+assert not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK
+assert libc.syscall(24, fd, alias, 0) == alias and os.get_inheritable(alias)
+assert libc.syscall(24, fd, fd, 0) == -1 and ctypes.get_errno() == errno.EINVAL
+assert libc.syscall(25, os.getpid(), 0x4e464453, fd, 3, 0, 1) == -1 and ctypes.get_errno() == errno.EPERM
+os.close(alias)
 os.close(fd)
 os.unlink("/tmp/masked")
 

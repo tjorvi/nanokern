@@ -34,7 +34,7 @@ The boot script builds the example apps and kernel with mise, compiles the runne
 
 ## Python without the host service
 
-After `./boot` and `./diskfs/build`, collect Alpine's Python with a running Docker daemon and pack a fresh image. The first interpreter runs the Linux dispatcher for the second. The example prints `7` using the Python priority handlers. For the child and its descendants, guest Python also handles limits, usage, UTS and thread names, identity queries, sleeps, timers, signal actions and masks, child waits, process groups, sessions, file metadata and selected descriptor calls. Rust bootstraps the interpreter, delivers signals and runs the VFS. The VFS reports blocked I/O completions and interruptions to Python. Host mounts and host networking are outside this path.
+After `./boot` and `./diskfs/build`, collect Alpine's Python with a running Docker daemon and pack a fresh image. The first interpreter runs the Linux dispatcher for the second. The example prints `7` using the Python priority handlers. For the child and its descendants, calls left unhandled by the Rust servers go to the shared dispatcher in guest Python. It handles credentials, capabilities, limits, usage, UTS and IPC namespace isolation for single-threaded callers, System V message queues and semaphores, thread names, sleeps, timers, signal actions and masks, child waits, process groups, sessions, file metadata and selected descriptor calls. Rust bootstraps the interpreter, delivers signals and runs the VFS. The VFS reports blocked I/O completions and interruptions to Python. Host mounts and host networking are outside this path.
 
 ```sh
 ./examples/build-python
@@ -47,6 +47,12 @@ build/nano --no-linux-service --guest-disk build/python-service-volume:/:ro \
 ```
 
 To run Python directly under Rust, omit `/linux/service/guest.py /usr/bin/python3.12` and supply your own script or `-c` command. See [Linux without the host service](SPEC.md#linux-without-the-host-service) for the calls available in each mode.
+
+### Interactive Bash without the host service
+
+With the Python root above, run `./examples/guest-shell` in a terminal. It packs a temporary read-only guest disk with Bash, BusyBox commands and the Python dispatcher. The guest mounts a writable tmpfs at `/tmp`. A running Docker daemon is only needed to build the root. An older Python root can also use Bash from `./examples/build-interactive`.
+
+Try `echo hello > /tmp/message` and `cat /tmp/message | tr a-z A-Z`, then interrupt `sleep 60` with Ctrl-C. The dispatcher runs the terminal input discipline and sends foreground signals. Job suspension, terminal resizing, synthetic filesystems and networking remain incomplete in this mode.
 
 ## Interactive Alpine shell
 

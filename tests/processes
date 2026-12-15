@@ -203,6 +203,9 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
         /linux/service/guest.py /usr/bin/python3.12 /service-test.py > "$tmp/guest-service" || status=$?
     test "$status" = 17
     printf '%s\n' 'guest service checks passed' | diff -u - "$tmp/guest-service"
+    if [ -x "$build_dir/python-root/bin/bash" ] || [ -x "$build_dir/interactive/bin/bash" ]; then
+        mise exec uv -- uv run --offline --no-cache python tests/guest-shell.py ./examples/guest-shell
+    fi
 fi
 
 # EL1 hands out, counts and takes back the host window's private pages, so

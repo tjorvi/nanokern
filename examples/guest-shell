@@ -1,0 +1,24 @@
+#!/bin/sh
+# Start Alpine Bash with the Linux dispatcher in guest CPython.
+set -eu
+cd "$(dirname "$0")/.."
+build=${BUILD_DIR:-build}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+root="$build/python-root"
+if [ ! -x "$root/usr/bin/python3.12" ]; then
+    echo 'Run ./examples/build-python first.' >&2
+    exit 1
+fi
+# Older Python roots can use Bash from ./examples/build-interactive.
+set -- "$root:/" linux/service:/linux/service diskfs/image.py:/diskfs/image.py
+if [ ! -x "$root/bin/bash" ]; then
+    set -- "$@" "$build/interactive/bin/bash:/bin/bash" "$build/interactive/etc/terminfo:/etc/terminfo"
+fi
+mkdir "$tmp/bin"
+for name in cat cp date echo env false grep head id ls mkdir mv pwd rm sed sleep sort tail touch tr true uname wc; do
+    ln -s busybox "$tmp/bin/$name"
+done
+./diskfs/pack "$tmp/root" --size 256M "$@" "$tmp/bin:/bin"
+"$build/nano" -it --no-linux-service --guest-disk "$tmp/root:/:ro" --guest-tmpfs /tmp \
+    "$build/kernel.bin" python3=/usr/bin/python3.12 -- /linux/service/guest.py /bin/bash --noprofile --norc -i

@@ -13,6 +13,7 @@
 // and waits later.
 
 use super::*;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::handoff::{INTERRUPTED, READY};
 use crate::abi::events::TIMER;
 
@@ -88,6 +89,11 @@ pub(super) struct State {
     pending:[Call;PENDING],
     npending:usize,
     changed:bool,
+    input:[u8;4096],
+    input_at:usize,
+    input_end:usize,
+    input_ready:bool,
+    hangup:bool,
 }
 
 fn ring(c:usize)->&'static mut [u8] { area(GRANT+BUFFERS+c*CAPACITY,CAPACITY) }
@@ -179,7 +185,63 @@ fn ring_get(c:usize,pos:usize)->u32 {
     u32::from_le_bytes(core::array::from_fn(|k|ring[(pos+k)%CAPACITY]))
 }
 
+// Runner's second window page: rows/columns, available bytes (-1
+// for EOF), then up to 4096 bytes. Zero dimensions disable input.
+fn available()->&'static AtomicUsize {
+    unsafe { &*((GRANT+0x4008) as *const AtomicUsize) }
+}
+
+pub(super) fn terminal()->usize {
+    unsafe { ((GRANT+0x4000) as *const u32).read() as usize }
+}
+
 impl Vfs {
+    // Only the initial dispatcher can pump the runner mailbox. Hand
+    // processed input back in bounded chunks, one canonical line or
+    // one raw batch at a time. A zero-length chunk is a single VEOF.
+    pub(super) fn console_control(&mut self,r:&Request)->Reply {
+        let [op,_,addr,len,..]=r.args;
+        if r.group!=self.init_group { return Err(EPERM) }
+        if op==0 { return Ok(terminal() as i64) }
+        if terminal()==0 { return Err(ENOTTY) }
+        match op {
+            1=>{
+                let n=available().load(Ordering::Acquire);
+                if n==usize::MAX { return Ok(4097) }
+                if n==0 { return Ok(0) }
+                if n>4096 || len<n { return Err(EINVAL) }
+                if !r.token.write(addr,area(GRANT+0x4010,n)) { return Err(EFAULT) }
+                available().store(0,Ordering::Release);
+                Ok(n as i64)
+            }
+            2|3=>{
+                if self.ipc.input_ready { return Err(EAGAIN) }
+                if len>4096 { return Err(EINVAL) }
+                if len!=0 && !r.token.read(addr,&mut self.ipc.input[..len]) { return Err(EFAULT) }
+                self.ipc.input_end=len;
+                self.ipc.input_at=0;
+                self.ipc.input_ready=true;
+                self.ipc.hangup=op==3;
+                self.ipc.changed=true;
+                self.ipc_wake();
+                Ok(0)
+            }
+            _=>Err(EINVAL),
+        }
+    }
+
+    fn console_read(&mut self,c:&Call)->Reply {
+        let [_,addr,len,..]=c.args;
+        if len==0 { return Ok(0) }
+        if !self.ipc.input_ready { return Err(BLOCK) }
+        let start=self.ipc.input_at;
+        let n=len.min(self.ipc.input_end-start);
+        if n!=0 && !c.token.write(addr,&self.ipc.input[start..start+n]) { return Err(EFAULT) }
+        self.ipc.input_at+=n;
+        if self.ipc.input_at==self.ipc.input_end { self.ipc.input_ready=self.ipc.hangup; }
+        Ok(n as i64)
+    }
+
     fn channel(&mut self,message:bool)->Result<usize,i64> {
         let c=self.ipc.channels.iter().position(|ch|!ch.used).ok_or(ENFILE)?;
         let generation=self.ipc.channels[c].generation.wrapping_add(1);
@@ -252,6 +314,7 @@ impl Vfs {
         };
         let call=Call{token:r.token,t,tid:r.tid,number:n,args:r.args,deadline:deadline(timeout)};
         let result=match n {
+            63 if self.tables[t].index(a)==Ok(1) && terminal()!=0 && self.tables[t].dispatcher!=0=>self.console_read(&call),
             59=>self.pipe(t,r.token,a,b),
             199=>self.socketpair(t,r),
             20=>self.epoll_create(t,a),
@@ -433,6 +496,9 @@ impl Vfs {
     // What poll would report for descriptor fd, description i.
     fn readiness(&self,fd:usize,i:usize)->u32 {
         let f=self.files[i];
+        if i==1 && terminal()!=0 {
+            return OUT|WRNORM|if self.ipc.input_ready { IN|RDNORM } else { 0 }
+        }
         if i<=2 { return if fd==0 { IN|RDNORM } else { OUT|WRNORM } }
         if f.backend!=Backend::Ipc { return IN|OUT|RDNORM|WRNORM }
         let (kind,rx,tx)=decode(f.ino);
@@ -462,6 +528,7 @@ impl Vfs {
     // Runs a call; Err(BLOCK) means it must wait.
     fn attempt(&mut self,c:&Call)->Reply {
         match c.number {
+            63 if self.tables[c.t].index(c.args[0])==Ok(1) && terminal()!=0=>self.console_read(c),
             73=>self.ipc_poll(c),
             72=>self.ipc_select(c),
             22|441=>self.epoll_wait(c),

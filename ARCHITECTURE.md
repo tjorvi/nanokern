@@ -18,16 +18,22 @@ Where nano is heading, and the principles that decide where code belongs. [SPEC.
 
 "Linux mode" just means a process runs with a chain that ends in the Linux personality. Syscall handling can then be split into independent modules. Each hooks into the chain and handles only the calls it owns.
 
-**Linux belongs in EL0.** The intended Linux personality is a separate EL0 process, written in Rust, that implements Linux for its client processes. The Python service on the host was a shortcut to get started. It has gone unexpectedly far, but it is the bootstrap, not the destination.
+**Linux belongs in EL0.** The target split is:
+
+| Layer | Responsibility |
+| --- | --- |
+| Host | The runner allocates backing memory. Host Python provides external networking and host mounts, including access policy for those mounts. |
+| EL1 microkernel | Message passing, scheduling, address spaces, traps, time and other general services for agents and applications running in the microVM. |
+| EL0 Rust | The Linux core, including the supervisor, ELF loader, memory management and guest VFS. The VFS handles guest path resolution, open and creation semantics. |
+| EL0 Python | The rest of the Linux personality. Most of the existing host Python service moves here, reusing its handlers and state inside the guest. |
+
+**Migration runs from host Python to guest Python, then selectively to guest Rust.** Keep existing EL0 Rust functionality in Rust. Use profiling to prioritize performance-critical guest Python code for migration to Rust. Move coherent modules with their state behind explicit interfaces.
 
 **We deliberately delegate backing memory allocation to the host runner.** The Linux personality decides which virtual ranges a process can use, their permissions, and which mappings share memory. The runner supplies the backing memory on demand and returns unused memory to macOS. EL1 installs and protects mappings and keeps its own page pool for kernel bookkeeping, page tables, and native apps. This division lets Linux workloads grow beyond the guest RAM pool. Moving Linux memory policy to Rust at EL0 preserves the runner's role as allocator.
 
-**Guest Python can serve Linux calls too.** The Rust supervisor and VFS bootstrap CPython without a host service. A guest Python parent (`linux/service/guest.py`) can then use the existing dispatcher for a child and its descendants. Ordered fork, thread, exec and exit notices let Python track inherited state and discard work for replaced images. The Rust module `linux/supervisor/delegate.rs` holds the blocked callers and mediates replies. Python can defer a reply and wait for another request or a deadline. A signal can interrupt a sleep or child wait while its token is still live, so Python can finish output copies before Rust builds the signal frame. Revocation instead discards the work. The VFS keeps descriptor tables and readiness queues. It forwards a completed wait without giving up the request that woke it. Python decides the restart policy on interruption. Python owns timers and selects waitable children. Rust retains the live signal and process records needed for delivery, adoption and unbound callers, and commits changes when Python replies. This lets handlers run inside the VM while their interpreter still depends only on Rust. Host mounts and host networking stay outside this path.
+**Guest Python is the fallback for a bound process tree.** The Rust supervisor and VFS bootstrap CPython without a host service. A guest Python parent (`linux/service/guest.py`) then binds a child and its descendants with BIND_SERVICE. The Rust supervisor forwards unmatched calls to the shared dispatcher in `linux/service/main.py`. New portable handlers belong in `dispatch`. Declare their argument counts and bounded memory transfers in `linux/supervisor/delegate.rs`. Calls that require runtime-specific operations go to `guest_backend` or `host_backend`. The guest backend uses the Rust VFS. Unsupported calls return ENOSYS. The original host mode remains available while handlers still depend on runner operations and host descriptors.
 
-**Python moves to Rust in EL0 piece by piece.** Three things set the order:
-- the performance need, as measured;
-- a sensible breakdown into modules, each owning its own state behind explicit interfaces;
-- what is core to Linux, which should move early.
+**Requests and lifecycle.** Ordered fork, thread, exec and exit notices let Python track inherited state and discard work for replaced images. The Rust module `linux/supervisor/delegate.rs` holds the blocked callers and mediates replies. Python can defer a reply and wait for another request or a deadline. A signal can interrupt a sleep or child wait while its token is still live, so Python can finish output copies before Rust builds the signal frame. Revocation instead discards the work. The VFS keeps descriptor tables and readiness queues. It forwards a completed wait without giving up the request that woke it. Python decides the restart policy on interruption. Python owns timers and selects waitable children. Rust retains the live signal and process records needed for delivery, adoption and unbound callers, and commits changes when Python replies. This lets handlers run inside the VM while their interpreter still depends only on Rust. Host mounts and host networking stay outside this path.
 
 **Nothing moves into EL1 for speed without a measurement.** The kernel's profiler (`NANO_PROFILE`, `SIGUSR1`; see [SPEC.md](SPEC.md#processes)) provides the numbers. Prefer a fix that keeps Linux out of EL1 altogether, such as a vDSO, to an EL1 shortcut. If a Linux handler does need to run at EL1 for speed, it stays part of the Linux personality: it is a module in the Linux chain, never part of the kernel core.
 
@@ -40,17 +46,17 @@ The tree is split by system, and each system by subsystem. A directory names who
 | Kernel core | `kernel/` | EL1 | `machine/` (GIC, device slot, page tables), `sched/` (selective waits, messages, pipes), `chain/` (the call chain, profiler, supervisor and EL0 server endpoints), `personality/` (native and Linux trap decoding) |
 | Server ABI | `abi/` | EL1 and EL0 | `ipc.rs` and `events.rs`: the call numbers and wait kinds the kernel and EL0 servers share. It depends on nothing. |
 | Native runtime | `guest/` | EL0 | `user.rs` (native app calls), `server.rs` (the EL0 server side of `abi/`), `block.rs` (virtio-blk driver) |
-| Linux personality | `linux/` | EL0 and host | `routes.rs` (which calls each EL0 endpoint owns), `supervisor/` (the Rust EL0 server: getpid, sleep, private futexes, and with `--no-linux-service` an ELF loader, execve and file mmap from guest volumes, threads, fork and wait4, signals and process groups, and minimal calls), `vfs/` (the EL0 file server), `vdso/`, `service/` (the Python host service) |
+| Linux personality | `linux/` | EL0 and host | `routes.rs` (which calls each EL0 endpoint owns), `supervisor/` (the Rust EL0 server: getpid, sleep, private futexes, and with `--no-linux-service` an ELF loader, execve and file mmap from guest volumes, threads, fork and wait4, signals and process groups, and minimal calls), `vfs/` (the EL0 file server), `vdso/`, `service/` (the Python dispatcher and its host and guest entry points) |
 | Storage | `diskfs/` | EL0 and host | the DiskFS image format, its SQLite glue, the private disk worker, and the host's SQLite VFS |
 | Runner | `runner/` | macOS | the Hypervisor.framework VM, host memory, interrupts, the block device and the Linux service channel |
 
 The Python service is organised the same way: `main.py` keeps the runner protocol, the thread and group records and dispatch, and each package owns one area: `abi.py`, `mm/`, `process/` (loading, signals, timers, futexes, lifecycle, credentials, seccomp, namespaces), `fs/`, `net/`, `ipc/` and `dev/`. A subsystem that needs the service's records reads them through its `service` reference, which `main.py` sets.
 
-Linux code never goes in `kernel/`. When a piece of the Python service moves to EL0 it moves from `linux/service/` to `linux/supervisor/` or `linux/vfs/`, and `linux/routes.rs` sends its calls there. Storage stays in `diskfs/`, which knows nothing of Linux: the VFS links it as a library.
+Linux code never goes in `kernel/`. Python handlers can stay in `linux/service/` when they move into the guest through `guest.py`. When porting a handler to Rust, put it in `linux/supervisor/` or `linux/vfs/` and route its calls through `linux/routes.rs`. Storage stays in `diskfs/`, which knows nothing of Linux: the VFS links it as a library.
 
 ## Where things stand
 
-Steps 1–3 have landed. The kernel core has no Linux personality: every process has a personality (`kernel/chain/calls.rs`), chosen by its catalog record and inherited by its threads and children. The personality decodes the process's traps into calls and gives the handler chain they pass through.
+Steps 1–4 have landed. The kernel core has no Linux personality: every process has a personality (`kernel/chain/calls.rs`), chosen by its catalog record and inherited by its threads and children. The personality decodes the process's traps into calls and gives the handler chain they pass through.
 
 - The native personality (`kernel/personality/native.rs`) runs nano's own apps.
 - The Linux personality (`kernel/personality/linux.rs`) decodes Linux's ABI. Its chain is the profiler, an optional host filter, an EL1 endpoint for sched_yield, the generic copy-on-write endpoint, the EL0 server endpoint, and the host supervisor endpoint.
@@ -100,14 +106,15 @@ In order:
 4. **Asynchronous EL0 supervision.** *(Done.)* The server can defer replies, copy data using a live token, and resume a caller directly. Pending requests live on the callers’ bookkeeping pages. The syscall chain owns forwarding and cancellation.
    - The scheduler supports one selective wait per blocked thread (`kernel/sched/waits.rs`). A handler chooses a set of notification kinds and a wake function. TIMER is an edge at the deadline; CHECK and MESSAGE are conditions, so a wait registered while one holds wakes at once. The first matching notification removes the wait, and exit always removes it. A server wait delivers the original request with the notification and deadline, so the server can keep receiving other calls. Native sleep and native message receive, with or without a timeout, are waits too. Private futex waits are server waits on TIMER and CHECK and needed no new kind. Readiness waits should join as further kinds when they move to EL0, not before.
    - A timer and a supervisor check are separate message kinds. Python still owns pending signals, masks and dispositions. When a check wakes nanosleep, EL0 forwards the remaining duration to Python for a decision. Normal expiry stays in the guest.
-5. **Move the core first:**
+5. **Complete the Linux core in EL0.** Keep the existing Rust implementations and cover the remaining gaps in these areas.
    - virtual memory policy (mmap, brk, mprotect, munmap), requesting backing pages from the runner;
    - threads and futex (456k calls in the `kind` run; private waits and wakes run in EL0, the rest still reaches Python);
    - sleeps (nanosleep runs in EL0, clock_nanosleep still reaches Python);
    - signals;
    - process lifecycle and credentials.
 
-   These carry most of the call volume and are central to Linux. Backends that need host access will eventually reach the host through interfaces narrower than whole system calls.
+6. **Run the rest of the personality in guest Python.** Port the remaining host handlers, including job control and synthetic filesystems. Expose host mounts and external networking through narrow backend interfaces.
+7. **Optimize measured hot paths.** Move performance-critical guest Python modules into EL0 Rust over time.
 
 ### Pluggable filesystems
 

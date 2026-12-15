@@ -31,6 +31,7 @@ const EXEC: usize = 8;
 const INTERRUPT: usize = 9;
 const IO_READY: usize = 10;
 const IO_INTERRUPTED: usize = 11;
+const EINTR: usize = (-4isize) as usize;
 const ERESTARTSYS: usize = (-512isize) as usize;
 const ECHILD: usize = (-10isize) as usize;
 const EFAULT: usize = (-14isize) as usize;
@@ -237,11 +238,19 @@ impl Link {
         if selector != 0 && !self.service { return EINVAL }
         // Only the parent's address comes from the control call. Derive
         // the child's address and exact byte count from the saved request.
-        let [_, _, number, a, b, ..] = slot.packet;
+        let [_, _, number, a, b, c, ..] = slot.packet;
         let (index, size) = match (op, number) {
+            (WRITE, 29) if b==0x5401 => (2, 36),
+            (READ, 29) if matches!(b, 0x5402..=0x5404) => (2, 36),
+            (WRITE, 29) if b==0x540f => (2, 4),
+            (READ, 29) if b==0x5410 => (2, 4),
+            (WRITE, 29) if b==0x5413 => (2, 8),
             (WRITE, 79) => (2, 128),
             (WRITE, 291) => (4, 256),
             (WRITE, 80) => (1, 128),
+            (READ, 90 | 91) if length == 8 => (0, 8),
+            (WRITE, 90 | 91) if length == 4 => (0, 4),
+            (WRITE, 90) | (READ, 91) if matches!(length, 12 | 24) => (1, length),
             (WRITE, 95) if selector == 3 => (2, 128),
             (WRITE, 95) if selector == 5 => (4, 144),
             (WRITE, 260) if selector == 2 => (1, 4),
@@ -261,12 +270,31 @@ impl Link {
             (READ, 135) => (1, 8),
             (WRITE, 135) => (2, 8),
             (WRITE, 148 | 150) if (1..=3).contains(&selector) => (selector - 1, 4),
+            (WRITE, 158) if length % 4 == 0 && length / 4 <= (a as u32 as usize).min(65536) => (1, length),
+            (READ, 159) if a <= 65536 => (1, a * 4),
             (WRITE, 160) => (0, 6 * 65),
             (READ, 161 | 162) if b <= 64 => (0, b),
             (WRITE, 163) | (READ, 164) => (1, 16),
             (WRITE, 165) => (1, 144),
             (READ, 167) if a as u32 == PR_SET_NAME => (1, 15),
             (WRITE, 167) if a as u32 == PR_GET_NAME => (1, 16),
+            (WRITE, 169) if selector == 1 => (0, 16),
+            (WRITE, 169) if selector == 2 => (1, 8),
+            (WRITE, 179) => (0, 112),
+            // SysV control commands select a fixed ABI record or an array
+            // whose count the dispatcher knows from the semaphore set.
+            (WRITE, 187) if matches!(b as u32 & !256, 3 | 12) => (2, 32),
+            (WRITE, 187) if matches!(b as u32 & !256, 2 | 11 | 13) => (2, 120),
+            (READ, 187) if b as u32 & !256 == 1 => (2, 120),
+            (WRITE, 188) if length >= 8 && length - 8 <= c.min(8192) => (1, length),
+            (READ, 189) if c <= 8192 => (1, 8 + c),
+            (WRITE, 191) if matches!(c as u32 & !256, 3 | 19) => (3, 40),
+            (WRITE, 191) if matches!(c as u32 & !256, 2 | 18 | 20) => (3, 88),
+            (READ, 191) if c as u32 & !256 == 1 => (3, 88),
+            (WRITE, 191) if c as u32 & !256 == 13 && length % 2 == 0 && length <= 64000 => (3, length),
+            (READ, 191) if c as u32 & !256 == 17 && length % 2 == 0 && length <= 64000 => (3, length),
+            (READ, 192) if length == 16 => (3, 16),
+            (READ, 192 | 193) if c <= 500 => (1, c * 6),
             (READ, 261) => (2, 16),
             (WRITE, 261) => (3, 16),
             _ => return EINVAL,
@@ -275,9 +303,10 @@ impl Link {
         let address = slot.packet[3 + index];
         if size == 0 { return 0 }
         if address == 0 { return EFAULT }
-        let mut buffer = [0; 6 * 65];
-        let bytes = &mut buffer[..size];
-        let ok = if op == READ && number == 167 {
+        // Group lists can span 256 KiB. Bound stack use regardless of size.
+        let mut buffer = [0; 1024];
+        if op == READ && number == 167 {
+            let bytes = &mut buffer[..size];
             // A short name can end just before an unmapped page. Never
             // expose bytes following its terminator to the dispatcher.
             let first = size.min(crate::load::PAGE - address % crate::load::PAGE);
@@ -287,13 +316,21 @@ impl Link {
                 if !slot.caller.read(next, &mut bytes[first..]) { return EFAULT }
             }
             if let Some(end) = bytes.iter().position(|&b| b == 0) { bytes[end..].fill(0); }
-            req.token.write(value, bytes)
-        } else if op == READ {
-            slot.caller.read(address, bytes) && req.token.write(value, bytes)
+            return if req.token.write(value, bytes) { 0 } else { EFAULT }
+        }
+        if address.checked_add(size).is_none() || value.checked_add(size).is_none() { return EFAULT }
+        let (from, src, to, dst) = if op == READ {
+            (slot.caller, address, req.token, value)
         } else {
-            req.token.read(value, bytes) && slot.caller.write(address, bytes)
+            (req.token, value, slot.caller, address)
         };
-        if ok { 0 } else { EFAULT }
+        for offset in (0..size).step_by(buffer.len()) {
+            let n = (size - offset).min(buffer.len());
+            if !from.read(src + offset, &mut buffer[..n]) || !to.write(dst + offset, &buffer[..n]) {
+                return EFAULT
+            }
+        }
+        0
     }
 }
 
@@ -421,7 +458,10 @@ pub fn control(req: Request) -> Message {
                 let group = call.packet[9];
                 let mut value = req.args[4];
                 if let Some(interrupted) = call.interrupt {
-                    if value == ERESTARTSYS || !matches!(number, 95 | 260) {
+                    // A completed IPC operation has consumed data or changed
+                    // semaphore values. Never replay it after a racing check.
+                    if value == ERESTARTSYS || !matches!(number, 95 | 260 | 188 | 189 | 192 | 193)
+                        || value == EINTR {
                         token.reply(0, &[]);
                         if value == ERESTARTSYS { return signal::interrupted(interrupted, true) }
                         return signal::interrupted_result(interrupted, false, value)
@@ -475,6 +515,10 @@ pub fn io(req: Request, ready: bool) -> Message {
     token.wait_and_receive(0, 0)
 }
 
+fn interruptible(number: usize) -> bool {
+    matches!(number, 95 | 101 | 115 | 188 | 189 | 192 | 193 | 260)
+}
+
 pub fn forward(req: Request) -> Message {
     let token = req.token;
     let child = root(req.group);
@@ -483,7 +527,7 @@ pub fn forward(req: Request) -> Message {
     };
     if req.event != 0 {
         if let Some(call) = calls().iter_mut().find(|c| c.caller == token) {
-            if link.service && matches!(req.number, 95 | 101 | 115 | 260) {
+            if link.service && interruptible(req.number) {
                 // Keep the token live for the remaining-time copy. No
                 // further check can race the dispatcher's interrupt reply.
                 if call.delivered { call.kind = INTERRUPT; }
@@ -514,19 +558,22 @@ pub fn forward(req: Request) -> Message {
     call.packet[2] = req.number;
     // Never expose unrelated register contents to the parent.
     let count = match req.number {
-        157 | 173..=177 => 0,
-        109 | 111 | 155 | 156 | 160 | 166 => 1,
-        62 | 103 | 107 | 140 | 148 | 150 => 3,
-        79 | 110 | 115 | 134 | 135 | 260 | 261 => 4,
-        95 | 291 => 5,
-        _ => 2,
+        23 | 97 | 109 | 111 | 144 | 146 | 151 | 152 | 155 | 156 | 160 | 166 | 179 => 1,
+        80 | 90 | 91 | 101 | 102 | 108 | 141 | 143 | 145 | 154 | 158..=159 |
+        161..=165 | 169 | 186 => 2,
+        167 if link.service && matches!(req.args[0] as u32, 38 | 39 | 47) => 5,
+        167 => 2,
+        24 | 25 | 29 | 48 | 62 | 103 | 107 | 140 | 147..=150 | 187 | 190 | 193 | 283 => 3,
+        79 | 110 | 115 | 134 | 135 | 189 | 191 | 192 | 260 | 261 | 439 => 4,
+        95 | 188 | 291 => 5,
+        _ => 0,
     };
     call.packet[3..3 + count].copy_from_slice(&req.args[..count]);
-    if matches!(req.number, 25 | 166) { call.packet[8] = req.handoff & handoff::VALUE; }
+    if matches!(req.number, 25 | 29 | 48 | 166 | 439) { call.packet[8] = req.handoff & handoff::VALUE; }
     if req.number == 167 { call.packet[3] = req.args[0] as u32 as usize; }
     link.deliver();
     // Synchronous state changes complete before the next signal check.
-    let mask = if !link.service || matches!(req.number, 95 | 101 | 115 | 260) { CHECK } else { 0 };
+    let mask = if !link.service || interruptible(req.number) { CHECK } else { 0 };
     token.wait_and_receive(mask, 0)
 }
 

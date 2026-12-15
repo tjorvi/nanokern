@@ -151,6 +151,10 @@ impl Vfs {
             }
             48|439=>{
                 let node=exists(&res)?;
+                if self.tables[t].dispatcher!=0 {
+                    let mode=self.node_mode(fs,node.ino)? as u32 as usize;
+                    return Ok(Step::Snapshot(mode | (res.ro as usize)<<32))
+                }
                 if c&2!=0 && !writable { Err(EROFS) }
                 else if c&1!=0 && !node.dir() && self.node_mode(fs,node.ino)?&0o111==0 { Err(EACCES) }
                 else { Ok(0) }

@@ -344,7 +344,7 @@ FILE_MODULES = {number: module for module in (linux_files, linux_events, linux_n
                 for number in module.SYSCALLS}
 
 
-def dispatch(call):
+def dispatch(call, backend):
     """Returns the result, or None once the call has replied or will later."""
     number, args, root = call.number, call.args, call.root
     if getattr(call, "backend_query", False):
@@ -504,6 +504,54 @@ def dispatch(call):
         return signal_calls(call, thread)
     if number == 167:
         return prctl(call, thread)
+    if number == 95:
+        return waitid(call, thread.group)
+    if number == 260:
+        return wait4(call, thread.group)
+    if number in (154, 155, 156, 157, 173):
+        return processes(call, thread.group)
+    if number in (163, 164, 261):
+        return limits(call, thread.group)
+    if number in (132, 134, 135):
+        signals = thread.signals
+        with records_lock:
+            if number == 132:
+                return signals.sigaltstack(memory, root, args[0], args[1])
+            if number == 134:
+                result = signals.sigaction(memory, root, *args[:4])
+                sig = args[0]
+                if result == 0 and args[1] and ignored(thread.group, sig):
+                    # Setting a signal to be ignored discards it where pending.
+                    for holder in [thread.group] + [t.signals for t in members(thread.group)]:
+                        holder.pending &= ~bit(sig)
+                        holder.info.pop(sig, None)
+                return result
+            return signals.sigprocmask(memory, root, *args[:4])
+    ipc = thread.group.ns.ipc
+    if number == 186:
+        return linux_sysv.msgget(ipc, call, args[0], args[1])
+    if number == 187:
+        return linux_sysv.msgctl(ipc, call, args[0], args[1], args[2])
+    if number == 188:
+        return linux_sysv.msgrcv(ipc, call, args[0], args[1], args[2], args[3], args[4])
+    if number == 189:
+        return linux_sysv.msgsnd(ipc, call, args[0], args[1], args[2], args[3])
+    if number == 190:
+        return linux_sysv.semget(ipc, call, args[0], args[1], args[2])
+    if number == 191:
+        return linux_sysv.semctl(ipc, call, args[0], args[1], args[2], args[3])
+    if number == 192:
+        return linux_sysv.semtimedop(ipc, call, args[0], args[1], args[2], args[3])
+    if number == 193:
+        return linux_sysv.semtimedop(ipc, call, args[0], args[1], args[2], 0)
+    if number == 97:  # unshare(flags)
+        return unshare_call(thread, args[0])
+    return backend(call, thread)
+
+
+def host_backend(call, thread):
+    """Handlers that need runner operations, host descriptors or host mappings."""
+    number, args, root = call.number, call.args, call.root
     if number == 277:
         return seccomp_op(call, thread, args[0], args[1], args[2])
     module = FILE_MODULES.get(number)
@@ -551,31 +599,8 @@ def dispatch(call):
         return execve(call, thread)
     if number == 281:
         return execveat(call, thread)
-    if number == 95:
-        return waitid(call, thread.group)
-    if number == 260:
-        return wait4(call, thread.group)
-    if number in (154, 155, 156, 157, 173):
-        return processes(call, thread.group)
     if number == 280:
         return bpf_call(call, thread)
-    if number in (163, 164, 261):
-        return limits(call, thread.group)
-    if number in (132, 134, 135):
-        signals = thread.signals
-        with records_lock:
-            if number == 132:
-                return signals.sigaltstack(memory, root, args[0], args[1])
-            if number == 134:
-                result = signals.sigaction(memory, root, *args[:4])
-                sig = args[0]
-                if result == 0 and args[1] and ignored(thread.group, sig):
-                    # Setting a signal to be ignored discards it where pending.
-                    for holder in [thread.group] + [t.signals for t in members(thread.group)]:
-                        holder.pending &= ~bit(sig)
-                        holder.info.pop(sig, None)
-                return result
-            return signals.sigprocmask(memory, root, *args[:4])
     if number in (214, 215, 216, 222, 226, 233, 196, 197):
         group = thread.group
         with group.lock, linux_shared.LOCK:
@@ -602,23 +627,6 @@ def dispatch(call):
         return None
     if number == 227:
         return msync(thread.group, *args[:3])
-    ipc = thread.group.ns.ipc
-    if number == 186:
-        return linux_sysv.msgget(ipc, call, args[0], args[1])
-    if number == 187:
-        return linux_sysv.msgctl(ipc, call, args[0], args[1], args[2])
-    if number == 188:
-        return linux_sysv.msgrcv(ipc, call, args[0], args[1], args[2], args[3], args[4])
-    if number == 189:
-        return linux_sysv.msgsnd(ipc, call, args[0], args[1], args[2], args[3])
-    if number == 190:
-        return linux_sysv.semget(ipc, call, args[0], args[1], args[2])
-    if number == 191:
-        return linux_sysv.semctl(ipc, call, args[0], args[1], args[2], args[3])
-    if number == 192:
-        return linux_sysv.semtimedop(ipc, call, args[0], args[1], args[2], args[3])
-    if number == 193:
-        return linux_sysv.semtimedop(ipc, call, args[0], args[1], args[2], 0)
     if number == 39:  # umount2(target, flags)
         if not has_sys_admin(thread):
             return -EPERM
@@ -635,10 +643,9 @@ def dispatch(call):
         if not has_sys_admin(thread):
             return -EPERM
         return linux_files.Calls(call, thread.files, ns=thread.ns).chroot(args[0])
-    if number == 97:  # unshare(flags)
-        return unshare_call(thread, args[0])
     if number == 268:  # setns(fd, nstype)
         return setns_call(thread, args[0], args[1])
+    ipc = thread.group.ns.ipc
     if number == 194:
         return linux_shared.shmget(ipc, args[0], args[1], args[2], call.tgid, int(time.time()))
     if number == 195:
@@ -840,6 +847,12 @@ def grow_for_call(call, thread):
     return True
 
 
+def init_shared(runtime):
+    linux_proc.service = runtime
+    linux_tty.init(runtime)
+    linux_sysv.init(runtime)
+
+
 def serve(channel):
     global memory, timers
     _, fds, _, _ = socket.recv_fds(channel, 1, 6)
@@ -848,10 +861,8 @@ def serve(channel):
     memory = linux_files.memory = GuestMemory(fds[0], fds[1], fds[3])
     memory.lazy = lazy_flags
     linux_shared.window = memory.host
-    linux_proc.service = sys.modules[__name__]
-    linux_tty.init(sys.modules[__name__])
+    init_shared(sys.modules[__name__])
     linux_events.init(sys.modules[__name__])
-    linux_sysv.init(sys.modules[__name__])
     linux_files.tty = linux_tty
     linux_files.block = block_poll
     linux_files.creds = current_creds
@@ -911,7 +922,7 @@ def serve(channel):
                     return
             if call.number < CHECK and grow_for_call(call, thread):
                 return
-            result = dispatch(call)
+            result = dispatch(call, host_backend)
             if result is not None:
                 call.reply(result)
         except Exception as error:

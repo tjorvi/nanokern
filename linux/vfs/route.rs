@@ -140,6 +140,43 @@ impl Vfs {
         (!self.files[i].backend.proxy()).then_some(i)
     }
 
+    // Private fcntl operation for the dispatcher. Resolve both slots at
+    // commit time, in one VFS turn, even if another thread closed the fd.
+    fn edit_fd(&mut self,r:&Request)->Reply {
+        let [group,_,fd,op,arg,cloexec]=r.args;
+        let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
+            x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
+        if fd>=FDS { return Err(EBADF) }
+        let i=self.tables[t].index(fd)?;
+        let slot=i as u16 | if cloexec!=0 {CLOEXEC} else {0};
+        match op {
+            1|2=>{
+                let new=if op==1 {
+                    if arg>=FDS { return Err(-22) }
+                    self.tables[t].free(arg)?
+                } else {
+                    if arg>=FDS { return Err(EBADF) }
+                    if arg==fd { return Err(-22) }
+                    let _=self.close(t,arg);
+                    arg
+                };
+                if i>2 { self.files[i].refs+=1; }
+                self.tables[t].slots[new]=slot;
+                Ok(new as i64)
+            }
+            3=>{ self.tables[t].slots[fd]=slot; Ok(0) }
+            4=>{
+                if i>2 {
+                    let flags=&mut self.files[i].flags;
+                    if *flags&O_PATH!=0 { return Err(EBADF) }
+                    *flags=(*flags&!0o6000)|(arg&0o6000);
+                }
+                Ok(0)
+            }
+            _=>Err(-22),
+        }
+    }
+
     pub(super) fn route(&mut self,t:usize,r:&Request)->Result<Step,i64> {
         let [a,b,c,d,e,_]=r.args;
         let n=r.number;
@@ -166,6 +203,11 @@ impl Vfs {
             _=>None,
         };
         if self.alone {
+            if n==25 && b==0x4e545459 { return Ok(Step::Reply(self.console_control(r)?)) }
+            if n==25 && b==0x4e464453 { return Ok(Step::Reply(self.edit_fd(r)?)) }
+            if self.tables[t].dispatcher!=0 && (matches!(n,23|24) || n==25 && matches!(b,0|2|4|1030)) {
+                return Ok(Step::Snapshot(0))
+            }
             // Give Python one consistent view of the slot and description.
             // Never expose an internal file index or mount flags.
             if self.tables[t].dispatcher!=0 && n==25 && matches!(b,1|3) {
@@ -174,6 +216,9 @@ impl Vfs {
                 let flags=if i==1 {2} else {self.files[i].flags as u32 as usize};
                 let cloexec=(self.tables[t].slots[fd]&CLOEXEC!=0) as usize;
                 return Ok(Step::Snapshot(flags | cloexec<<32))
+            }
+            if n==29 && self.tables[t].dispatcher!=0 && self.tables[t].index(a)==Ok(1) {
+                return Ok(Step::Snapshot(ipc::terminal()))
             }
             if let Some(step)=self.ipc_route(t,r)? { return Ok(step) }
             if let Some(step)=self.console_fd(t,r)? { return Ok(step) }

@@ -151,7 +151,8 @@ pub fn handle(req: Request) -> Message {
         let result = match (req.number, req.args[1]) {
             (25, 1) => value >> 32,
             (25, 3) => value as u32 as usize & !0o2001700,
-            _ => value,
+            (166, _) => value,
+            _ => EAGAIN,
         };
         return req.token.reply_and_receive(result, &[])
     }
@@ -165,7 +166,7 @@ pub fn handle(req: Request) -> Message {
         FAULTED => return signal::fault(req),
         167 if a == delegate::PR_NANO => return delegate::control(req),
         167 if delegate::thread_name(req.group, a) => return delegate::forward(req),
-        29 | 62 | 80 | 95 | 102 | 103 | 107..=111 | 134 | 135 | 148 | 150 | 154..=157 | 173..=177 | 260
+        29 | 62 | 80 | 95 | 134 | 135 | 154..=157 | 173..=177 | 260
             if delegate::service(req.group) => return delegate::forward(req),
         140 | 141 | 160..=165 | 261 if delegate::bound(req.group) => return delegate::forward(req),
         129..=139 | 240 => return signal::handle(req),
@@ -214,6 +215,10 @@ pub fn handle(req: Request) -> Message {
         215 => return token.reply_and_receive(0, &[[UNMAP, a, b.div_ceil(PAGE), 0]]),
         222 => return mmap(req, a, b, c, d, f),
         226 => return token.reply_and_receive(0, &[[PROTECT | protection(c) << 32, a, b.div_ceil(PAGE), 0]]),
+        // Only the full service binding supplies a fallback. The dispatcher
+        // itself and clients of the smaller delegation ABIs still bootstrap
+        // on the Rust implementation alone.
+        _ if delegate::service(req.group) => return delegate::forward(req),
         _ => ENOSYS,
     };
     token.reply_and_receive(result, &[])

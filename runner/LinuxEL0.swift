@@ -22,7 +22,8 @@ let el0Environment = ["HOME=/", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/
 
 func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, app: LinuxApp)], wallNs: UInt64, counter: UInt64) {
     guard 16 + apps.count * 80 <= pageSize - 48 else { fail("too many Linux apps without a service") }
-    var offset = pageSize
+    // Reserve the second page for the console input mailbox.
+    var offset = 2 * pageSize
     func place(_ bytes: Data) -> (UInt64, UInt64) {
         let start = offset
         guard start + bytes.count <= el0WindowPages * pageSize else { fail("Linux apps exceed the EL0 window") }
@@ -33,6 +34,7 @@ func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, a
     let words = window.assumingMemoryBound(to: UInt64.self)
     words[0] = UInt64(apps.count)
     func strings(_ list: [String]) -> (UInt64, UInt64) { place(Data(list.map { $0 + "\0" }.joined().utf8)) }
+    let environment = el0Environment + (interactive ? ["TERM=xterm"] : [])
     for (i, entry) in apps.enumerated() {
         let file: Data
         if entry.app.guest {
@@ -45,9 +47,9 @@ func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, a
         }
         let (fileOffset, fileSize) = place(file)
         let (argsOffset, argsSize) = strings(entry.app.arguments)
-        let (envOffset, envSize) = strings(el0Environment)
+        let (envOffset, envSize) = strings(environment)
         let fields = [entry.name, fileOffset, fileSize, argsOffset, argsSize, UInt64(entry.app.arguments.count),
-                      envOffset, envSize, UInt64(el0Environment.count), entry.app.guest ? 1 : 0]
+                      envOffset, envSize, UInt64(environment.count), entry.app.guest ? 1 : 0]
         for (j, value) in fields.enumerated() { words[2 + 10 * i + j] = value }
     }
     words[1] = UInt64(offset)

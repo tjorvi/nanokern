@@ -1,7 +1,7 @@
 """Run one program under the Python dispatcher inside --no-linux-service.
 
 The Rust supervisor boots this interpreter and continues to handle its
-own syscalls. Selected calls from the entire child tree reach this loop.
+own syscalls. Calls left by the Rust endpoints reach this loop for the entire child tree.
 """
 import ctypes
 import errno
@@ -50,6 +50,8 @@ class CallMemory:
             if args[index] != address:
                 return False
             size |= (index + 1) << 56
+        if number == 169:
+            size |= (1 if size == 16 else 2) << 56
         if number in (148, 150):
             size |= (1 + args[:3].index(address)) << 56
         try:
@@ -72,6 +74,9 @@ class CallMemory:
         return self.copy(WRITE, root, address, ctypes.create_string_buffer(data, len(data)))
 
 
+SYSV_WAITS = (188, 189, 192, 193)
+
+
 class GuestCall(service.Call):
     def __init__(self, pid, sequence, tid, number, args, tgid):
         root = sequence, number, args
@@ -82,6 +87,10 @@ class GuestCall(service.Call):
         if self.done:
             return
         self.done = True
+        service.timers.pending.pop(self.request, None)
+        # Linux interrupts SysV waits even with SA_RESTART.
+        if self.number in SYSV_WAITS and result in (-service.ERESTARTSYS, -service.ERESTARTNOHAND):
+            result = -errno.EINTR
         thread = service.threads.get(self.tid)
         if thread and thread.call is self:
             thread.call = thread.cancel = None
@@ -141,6 +150,11 @@ class GuestTimers:
                     timer.expire(timer.deadline)
                 if timer.deadline:
                     deadlines.append(timer.deadline)
+        if console.active:
+            if now >= console.next_poll:
+                console.pump()
+                console.next_poll = now + 10_000_000
+            deadlines.append(console.next_poll)
         # Zero disables the receive timeout. Saturate very distant sleeps.
         return min(min(deadlines, default=0), (1 << 63) - 1)
 
@@ -189,28 +203,132 @@ def file_stat(call, group):
     return 0 if service.memory.write(call.root, address, service.linux_files.pack_stat(info)) else -errno.EFAULT
 
 
-def dispatch(call):
-    group = service.threads[call.tid].group
+class Console(service.linux_tty.Pty):
+    """Reuse the guest line discipline. The VFS waits for processed
+    bytes while this dispatcher continues to serve timers and signals."""
+    def __init__(self, root):
+        super().__init__(0, locked=False, host_out=1)
+        self.sid, self.foreground = root.sid, root.pgid
+        self.buffer = ctypes.create_string_buffer(4096)
+        self.next_poll = 0
+        self.active = self.transfer(0) > 0
+        self.eof = False
+
+    def transfer(self, op, size=0):
+        result = _syscall(25, op, 0x4e545459, ctypes.byref(self.buffer), size)
+        if op == 0 and result == -1:
+            return 0  # A nested dispatcher does not own the input mailbox.
+        if result == -1 and ctypes.get_errno() != errno.EAGAIN:
+            raise OSError(ctypes.get_errno(), "console transfer")
+        return result
+
+    def send_foreground(self, sig):
+        for group in list(service.groups.values()):
+            if group.sid == self.sid and group.pgid == self.foreground:
+                try:
+                    os.kill(group.tgid, sig)
+                except ProcessLookupError:
+                    pass
+
+    def pump(self):
+        if not self.eof and len(self.ready_input) < 1024 and self._ready_bytes() < 65536:
+            n = self.transfer(1, len(self.buffer))
+            if n > len(self.buffer):
+                self.eof = True
+            elif n > 0:
+                self.feed_input(self.buffer.raw[:n])
+        if self.ready_input:
+            chunk = self.ready_input[0]
+            part = chunk[:len(self.buffer)]
+            self.buffer.raw = part
+            if self.transfer(2, len(part)) == 0:
+                self.ready_input.popleft()
+                if len(part) < len(chunk):
+                    self.ready_input.appendleft(chunk[len(part):])
+        elif self.eof and self.transfer(3) == 0:
+            self.active = False
+
+
+def descriptor(call, group):
+    files = service.linux_files
+    fd, cmd, arg = (v & 0xffffffff for v in call.args[:3])
+    flags = call.args[5]
+    if call.number == 23:
+        op, value, cloexec = 1, 0, False
+    elif call.number == 24:
+        if fd == cmd or arg & ~files.O_CLOEXEC:
+            return -errno.EINVAL
+        op, value, cloexec = 2, cmd, bool(arg)
+    elif cmd == files.F_GETFD:
+        return flags >> 32
+    elif cmd == files.F_GETFL:
+        return (flags & 0xffffffff) & ~0o2001700
+    elif cmd in (files.F_DUPFD, files.F_DUPFD_CLOEXEC):
+        op, value, cloexec = 1, arg, cmd == files.F_DUPFD_CLOEXEC
+    elif cmd == files.F_SETFD:
+        op, value, cloexec = 3, 0, arg & 1
+    elif cmd == files.F_SETFL:
+        op, value, cloexec = 4, arg & (os.O_NONBLOCK | os.O_APPEND), False
+    else:
+        return -errno.EINVAL
+    result = _syscall(25, group.tgid, 0x4e464453, ctypes.c_long(fd), op, ctypes.c_long(value), cloexec)
+    return -ctypes.get_errno() if result == -1 else result
+
+
+def guest_backend(call, thread):
+    """Handle VFS snapshots using guest state and the Rust descriptor table."""
+    group = thread.group
     if call.number in (79, 80, 291) and call.args[5]:
         return file_stat(call, group)
     if call.number == 166:
         # File creation and mask replacement are serialized by the VFS.
         group.files.umask = call.args[5]
         return service.linux_files.handle(call, group.files, ns=group.ns)
-    if call.number == 25:
-        flags = call.args[5]
-        if call.args[1] == service.linux_files.F_GETFD:
-            return flags >> 32
-        return (flags & 0xffffffff) & ~0o2001700
+    if call.number in (23, 24, 25):
+        return descriptor(call, group)
+    if call.number in (48, 439):
+        requested = call.args[2] & 0xffffffff
+        if requested & ~7 or call.number == 439 and call.args[3] & ~0x1300:
+            return -errno.EINVAL
+        mode = call.args[5] & 0xffffffff
+        if requested & os.W_OK and call.args[5] >> 32:
+            return -errno.EROFS
+        if requested & os.X_OK and not stat.S_ISDIR(mode) and not mode & 0o111:
+            return -errno.EACCES
+        return 0
     # The VFS passes through only console descriptions here.
     if call.number == 29:
-        return -errno.ENOTTY
+        tty = service.linux_tty
+        size = call.args[5]
+        if not size or call.args[1] not in (tty.TCGETS, tty.TCSETS, tty.TCSETSW, tty.TCSETSF,
+                                            tty.TIOCGPGRP, tty.TIOCSPGRP, tty.TIOCGWINSZ):
+            return -errno.ENOTTY
+        console.winsize = (size & 65535, size >> 16, 0, 0)
+        return console.ioctl(call, call.args[1], call.args[2], False)
     if call.number == 62:
         return -errno.ESPIPE
     if call.number == 80:
         data = service.linux_files.STAT.pack(0, 0, 0o20620, 1, 0, 0, 0x501, 0, 0, 1024, 0,
                                              0, 0, 0, 0, 0, 0, 0, 0, 0)
         return 0 if service.memory.write(call.root, call.args[1], data) else -errno.EFAULT
+    # Never interpret a client descriptor as one of the interpreter's own
+    # descriptors or try to issue host runner operations.
+    return -errno.ENOSYS
+
+
+def discard_wait(thread):
+    """Unlink a revoked waiter without replying to a dead token."""
+    if thread.call:
+        thread.call.done = True
+        service.timers.pending.pop(thread.call.request, None)
+        if thread.cancel and thread.call.number in SYSV_WAITS:
+            thread.cancel()
+        thread.group.waiters[:] = [w for w in thread.group.waiters if w.call is not thread.call]
+        thread.call = thread.cancel = None
+
+
+def dispatch(call):
+    group = service.threads[call.tid].group
     if call.number in (134, 135):
         state = ctypes.create_string_buffer(32 if call.number == 134 else 8)
         try:
@@ -235,7 +353,24 @@ def dispatch(call):
                 return -error.errno
         member = service.groups.get(target, group)
         call.before = member, member.pgid, member.sid, member.ctty
-    return service.dispatch(call)
+    if call.number == 167:
+        # These options need hooks in Rust before their effects can be enforced.
+        ctl = service.control
+        if call.args[0] in (ctl.PR_SET_SECCOMP, ctl.PR_SET_PDEATHSIG, ctl.PR_GET_PDEATHSIG,
+                            ctl.PR_SET_CHILD_SUBREAPER, ctl.PR_GET_CHILD_SUBREAPER):
+            return -errno.ENOSYS
+    if call.number == 97:
+        # Mount, PID and descriptor namespaces also involve the Rust servers.
+        if call.args[0] & ~(service.CLONE_NEWUTS | service.CLONE_NEWIPC):
+            return -errno.ENOSYS
+        if len(service.members(group)) > 1:
+            return -errno.ENOSYS
+        old_ipc = group.ns.ipc
+        result = service.dispatch(call, guest_backend)
+        if result == 0 and old_ipc is not group.ns.ipc:
+            service.linux_sysv.forget(old_ipc, group.tgid)
+        return result
+    return service.dispatch(call, guest_backend)
 
 
 def serve(pid):
@@ -243,6 +378,9 @@ def serve(pid):
     root = service.groups[pid] = service.Group(pid)
     root.parent = os.getpid()
     root.pgid, root.sid = os.getpgid(pid), os.getsid(pid)
+    global console
+    service.init_shared(service)
+    console = Console(root)
     service.threads[pid] = service.Thread(pid, service.groups[pid])
     service.memory = service.linux_files.memory = CallMemory(pid)
     timers = service.timers = GuestTimers()
@@ -264,8 +402,7 @@ def serve(pid):
                 if kind == INTERRUPT:
                     thread.cancel()
                 else:
-                    thread.group.waiters[:] = [w for w in thread.group.waiters if w.call is not thread.call]
-                    thread.call = thread.cancel = None
+                    discard_wait(thread)
             continue
         if kind == FORK:
             child, parent, creator = packet[1:4]
@@ -279,12 +416,16 @@ def serve(pid):
                 service.threads[creator], tid, service.groups[packet[9]])
             continue
         if kind == THREAD_EXIT:
-            service.threads.pop(packet[1]).dead = True
+            thread = service.threads.pop(packet[1])
+            discard_wait(thread)
+            thread.dead = True
             continue
         if kind == EXEC:
             thread = service.threads[packet[2]]
             timers.exited(thread.group.tgid)
             thread.group.waiters.clear()
+            for member in service.members(thread.group):
+                discard_wait(member)
             service.lifecycle.exec_threads(thread)
             # The guest dispatcher is single-threaded. Rust owns the image
             # and mappings, so only reset the Python bookkeeping here.
@@ -296,7 +437,9 @@ def serve(pid):
             group = service.groups.pop(packet[1])
             timers.exited(group.tgid)
             for thread in service.members(group):
+                discard_wait(thread)
                 del service.threads[thread.tid]
+            service.linux_sysv.forget(group.ns.ipc, group.tgid)
             group.files.close_all()
             group.waiters.clear()
             group.timers.clear()

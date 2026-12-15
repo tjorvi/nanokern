@@ -40,3 +40,18 @@ static inline int nano_send_fds(int socket, const int *fds, int count) {
     return sendmsg(socket, &message, 0) == 1 ? 0 : -1;
 }
 #include "VirtQueue.h"
+
+// One producer and one guest consumer. A guest-provided count is only
+// tested for zero and never used as a length or address on the host.
+static inline void nano_console_input(void *page) {
+    _Atomic uint64_t *available = (_Atomic uint64_t *)page + 1;
+    for (;;) {
+        char chunk[4096];
+        ssize_t n = read(STDIN_FILENO, chunk, sizeof chunk);
+        if (n < 0 && errno == EINTR) continue;
+        while (atomic_load_explicit(available, memory_order_acquire)) usleep(2000);
+        if (n > 0) memcpy((char *)page + 16, chunk, (size_t)n);
+        atomic_store_explicit(available, n > 0 ? (uint64_t)n : UINT64_MAX, memory_order_release);
+        if (n <= 0) return;
+    }
+}

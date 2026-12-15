@@ -352,6 +352,8 @@ let messageSource = messageFD.map { fd in
     source.activate()
     return source
 }
+let consolePage = noLinuxService && interactive ? hostMemory?.at(sharedMemoryBase).advanced(by: pageSize) : nil
+if let consolePage { startConsole(consolePage) }
 while true {
     check(hv_vcpu_run(cpu), "run CPU")
     let event = report!.pointee

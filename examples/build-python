@@ -9,8 +9,8 @@ build=${BUILD_DIR:-build}
 rm -rf "$build/python-root"
 mkdir -p "$build/python-root"
 docker run --rm --platform linux/arm64 -v "$PWD/$build/python-root:/out" alpine:3.22 sh -euc '
-    apk add --no-cache python3 >/dev/null
+    apk add --no-cache python3 bash ncurses-terminfo-base >/dev/null
     rm -rf /usr/lib/python3*/test /usr/lib/python3*/idlelib /usr/lib/python3*/tkinter /usr/lib/python3*/ensurepip
     find /usr/lib/python3* -name __pycache__ -prune -exec rm -rf {} +
-    tar -cf - /lib /usr/lib /usr/bin/python3* /bin/busybox /bin/sh /etc/passwd /etc/group | tar -xf - -C /out
+    tar -cf - /lib /usr/lib /usr/bin/python3* /bin/bash /etc/terminfo /bin/busybox /bin/sh /etc/passwd /etc/group | tar -xf - -C /out
 '
