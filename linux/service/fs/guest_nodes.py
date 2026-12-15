@@ -77,6 +77,13 @@ def sockets():
     return records(10, struct.Struct("<3Q"))
 
 
+def internet_sockets():
+    """(inode, flags, state, owner, receive queue, send queue, port, peer's
+    port, address, peer's address) of each TCP and UDP socket. The flags
+    are 1 for UDP and 2 for IPv6."""
+    return records(13, struct.Struct("<Q5I2H16s16s"))
+
+
 def terminals():
     """(number, owner, group, mode, session, foreground group) of each pty."""
     return records(11, struct.Struct("<6I"))

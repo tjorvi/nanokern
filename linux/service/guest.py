@@ -70,6 +70,7 @@ class CallMemory:
         return found
 
     sockets = staticmethod(guest_nodes.sockets)
+    internet_sockets = staticmethod(guest_nodes.internet_sockets)
     terminal = staticmethod(guest_nodes.terminal)
 
     def waiting_call(self, thread):

@@ -9,9 +9,10 @@
 // again and answered once it can finish.
 //
 // With the service, Python keeps its own pipes and sockets and none of this
-// runs. The log and pseudoterminals (kmsg.rs, pty.rs) are kinds of
-// description here too, for the same waits. Named FIFOs, Unix socket names and eventfd can use the same channels
-// and waits later.
+// runs. The log and pseudoterminals (kmsg.rs, pty.rs) and internet sockets
+// (inet.rs) are kinds of description here too, for the same waits. Named
+// FIFOs, Unix socket names and eventfd can use the same channels and waits
+// later.
 
 use super::*;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -23,7 +24,7 @@ pub(super) const CAPACITY: usize = 65536;
 // The channels' rings take the last 8 MiB of the grant, after the cache.
 pub(super) const BUFFERS: usize = 0x1f80_0000;
 const EPOLLS: usize = 32;
-const INTERESTS: usize = 64;
+const INTERESTS: usize = 256;
 const PENDING: usize = 128;
 const IOVS: usize = 64;
 // A call that cannot finish yet.
@@ -40,6 +41,7 @@ const EPOLL: i64 = 3;
 pub(super) const KMSG: i64 = 4;
 pub(super) const PTM: i64 = 5;
 pub(super) const PTS: i64 = 6;
+pub(super) const INET: i64 = 7; // inet.rs: which socket
 pub(super) const ALIAS: i64 = 1 << 42;
 const SHUT_RD: i64 = 1 << 40;
 const SHUT_WR: i64 = 1 << 41;
@@ -123,7 +125,7 @@ pub(super) fn decode(ino:i64)->(i64,Option<usize>,Option<usize>) {
 
 // The inode of a pipe or socket, as fstat, /proc/<pid>/fd and
 // /proc/net/unix all give it.
-fn inode(ino:i64)->u64 {
+pub(super) fn inode(ino:i64)->u64 {
     let (kind,rx,tx)=decode(ino);
     rx.or(tx).map_or(0,|c|c as u64+1)|(kind as u64)<<32
 }
@@ -132,7 +134,7 @@ fn inode(ino:i64)->u64 {
 fn label(ino:i64,out:&mut [u8;40])->&[u8] {
     let head:&[u8]=match decode(ino).0 {
         PIPE=>b"pipe:[",
-        SOCKET=>b"socket:[",
+        SOCKET|INET=>b"socket:[",
         _=>return b"anon_inode:[eventpoll]",
     };
     out[..head.len()].copy_from_slice(head);
@@ -172,7 +174,7 @@ fn timespec(token:Token,address:usize)->Result<i128,i64> {
 pub(super) struct Iovs { list:[(usize,usize);IOVS], n:usize, pub total:usize }
 
 impl Iovs {
-    fn one(address:usize,len:usize)->Iovs {
+    pub(super) fn one(address:usize,len:usize)->Iovs {
         let mut v=Iovs{list:[(0,0);IOVS],n:1,total:len};
         v.list[0]=(address,len);
         v
@@ -182,6 +184,13 @@ impl Iovs {
     pub(super) fn of(c:&Call)->Result<Iovs,i64> {
         let [_,address,len,..]=c.args;
         if c.number>=65 { Iovs::read(c.token,address,len) } else { Ok(Iovs::one(address,len)) }
+    }
+
+    // A message header's buffers, and its seven words.
+    pub(super) fn message(token:Token,address:usize)->Result<(Iovs,[u8;56]),i64> {
+        let mut h=[0u8;56];
+        if !token.read(address,&mut h) { return Err(EFAULT) }
+        Ok((Iovs::read(token,word(&h,2) as usize,word(&h,3) as usize)?,h))
     }
 
     // Copies bytes into the pieces, from `at` bytes into them on.
@@ -382,6 +391,8 @@ impl Vfs {
             if let Some(e)=rx { self.ipc.epolls[e].used=false; }
         } else if matches!(kind,PTM|PTS) {
             self.release_pty(kind,rx.unwrap());
+        } else if kind==INET {
+            self.inet_release(rx.unwrap());
         } else if kind!=KMSG {
             if let Some(c)=rx { if f.ino&SHUT_RD==0 { self.ipc.channels[c].readers-=1; } self.touch(c); }
             if let Some(c)=tx { if f.ino&SHUT_WR==0 { self.ipc.channels[c].writers-=1; } self.touch(c); }
@@ -400,15 +411,22 @@ impl Vfs {
         (self.files[i].backend==Backend::Ipc).then_some(i)
     }
 
+    fn inet_index(&self,t:usize,fd:usize)->Option<usize> {
+        let (kind,s,_)=decode(self.files[self.ipc_index(t,fd)?].ino);
+        s.filter(|_|kind==INET)
+    }
+
     // Calls this module answers when the VFS runs alone; None passes the
     // call on to the usual routes.
     pub(super) fn ipc_route(&mut self,t:usize,r:&Request)->Result<Option<Step>,i64> {
         let [a,b,..]=r.args;
         let n=r.number;
         let on_ipc=self.ipc_index(t,a).is_some();
+        let on_inet=self.inet_index(t,a);
         let fd_call=match n {
             25=>matches!(b,1031|1032),
             7|10|13|16|29|32|44|46|47|50|52|55|61..=70|80|82|83|204..=212|223|267=>true,
+            200..=203|242=>on_inet.is_some(),
             _=>false,
         };
         let timeout=match n {
@@ -418,7 +436,11 @@ impl Vfs {
             441=>timespec(r.token,r.args[3])?,
             _=>-1,
         };
-        let timeout=match self.ipc_index(t,a) { Some(i) if matches!(n,63|65)=>self.pty_timeout(i), _=>timeout };
+        let timeout=match (on_inet,self.ipc_index(t,a)) {
+            (Some(s),_) if fd_call=>self.inet_timeout(s,n),
+            (None,Some(i)) if matches!(n,63|65)=>self.pty_timeout(i),
+            _=>timeout,
+        };
         let mut call=Call{token:r.token,t,tid:r.tid,number:n,args:r.args,deadline:deadline(timeout),done:0};
         self.ipc.progress=0;
         // Python packs these from what the descriptor's inode is.
@@ -430,6 +452,7 @@ impl Vfs {
             63|65 if self.tables[t].index(a)==Ok(1) && terminal()!=0 && self.tables[t].dispatcher!=0=>self.console_read(&call),
             59=>self.pipe(t,r.token,a,b),
             116=>self.syslog(&call),
+            198=>return self.inet_socket(t,r),
             199=>self.socketpair(t,r),
             20=>self.epoll_create(t,a),
             21 if on_ipc=>self.epoll_ctl(t,r),
@@ -478,7 +501,14 @@ impl Vfs {
             return Some(r.token.forward_with(kind))
         }
         self.ipc.progress=w.done;
-        let result=match self.attempt(&Call{deadline:0,..w}) { Ok(v)=>v, Err(BLOCK)=>0, Err(e)=>e };
+        let result=match self.attempt(&Call{deadline:0,..w}) {
+            Ok(v)=>v,
+            // What a write or MSG_WAITALL managed, or that time ran out.
+            Err(BLOCK) if !matches!(w.number,22|441|72|73) && self.inet_index(w.t,w.args[0]).is_some()=>
+                if self.ipc.progress>0 { self.ipc.progress as i64 } else { Vfs::inet_timed_out(w.number) },
+            Err(BLOCK)=>0,
+            Err(e)=>e,
+        };
         if self.tables[w.t].dispatcher!=0 && result>=0 {
             return Some(r.token.forward_with(READY | result as usize))
         }
@@ -680,6 +710,7 @@ impl Vfs {
             EPOLL=>return 0,
             KMSG=>return self.ipc.log.next as u32,
             PTM|PTS=>return self.ipc.ptys[rx.unwrap()].generation,
+            INET=>return self.inet_generation(rx.unwrap()),
             _=>(),
         }
         let g=|c:Option<usize>|c.map_or(0,|c|self.ipc.channels[c].generation);
@@ -697,6 +728,7 @@ impl Vfs {
         let (kind,rx,tx)=decode(f.ino);
         if kind==KMSG { return self.kmsg_ready(i) }
         if matches!(kind,PTM|PTS) { return self.pty_ready(kind,rx.unwrap()) }
+        if kind==INET { return self.inet_ready(rx.unwrap()) }
         if kind==EPOLL {
             let Some(e)=rx else { return 0 };
             let ep=&self.ipc.epolls[e];
@@ -743,6 +775,7 @@ impl Vfs {
         let socket=kind==SOCKET;
         if c.number==80 { return self.ipc_stat(f,token,b) }
         if matches!(kind,KMSG|PTM|PTS) && matches!(c.number,204..=212) { return Err(ENOTSOCK) }
+        if kind==INET && c.number!=25 && c.number!=267 { return self.inet_fd(c,i,rx.unwrap()) }
         if kind==KMSG { return self.kmsg_fd(c,i) }
         if matches!(kind,PTM|PTS) { return self.pty_fd(c,i,kind,rx.unwrap()) }
         if kind==EPOLL { return Err(match c.number { 204..=212=>ENOTSOCK, _=>EINVAL }) }
@@ -930,7 +963,7 @@ impl Vfs {
                 return [0,0x10b,ATOMIC as u64,11,(CHR|0o644) as u64,0,0,1,0,now,now,now,0]
             }
             PIPE=>FIFO|0o600,
-            SOCKET=>SOCK|0o777,
+            SOCKET|INET=>SOCK|0o777,
             _=>0o600,
         };
         [0,0,ATOMIC as u64,inode(f.ino),mode as u64,0,0,1,0,0,0,0,0]

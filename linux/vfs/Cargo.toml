@@ -1,0 +1,23 @@
+# The VFS server links one crate. Cargo only builds it: diskfs/build passes
+# the linker script and the storage library's objects.
+[package]
+name = "files"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "files"
+path = "main.rs"
+test = false
+bench = false
+
+[dependencies.smoltcp]
+version = "=0.14.0"
+default-features = false
+features = ["medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+codegen-units = 1

@@ -1065,21 +1065,36 @@ def net_dir():
 
 def guest_net_dir():
     """/proc/net without the host service: the loopback interface is all
-    there is, and socketpairs in the guest VFS are the only sockets."""
+    there is, and the guest VFS has the sockets."""
     zeros = " ".join(f"{0:>{width}}" for width in (7, 7, 4, 4, 4, 5, 10, 9))
     sent = " ".join(f"{0:>{width}}" for width in (8, 7, 4, 4, 4, 5, 7, 10))
     tail = "st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
 
-    def inet(wide, extra=""):
+    def inet(wide, datagram=None):
         local, remote = "local_address", "remote_address" if wide else "rem_address  "
-        return text(lambda: f"  sl  {local:<{38 if wide else 13}} {remote:<{38 if wide else 13}}{tail}{extra}\n")
+        extra = "" if datagram is None else " ref pointer drops"
+
+        def address(raw, port):
+            return "".join(f"{word:08X}" for word in struct.unpack("<4I" if wide else "<I12x", raw)) + f":{port:04X}"
+
+        def rows():
+            found = service.memory.internet_sockets() if datagram is not False else []
+            slot = 0
+            for ino, flags, state, uid, rx, tx, port, peer_port, here, peer in found:
+                if flags != bool(datagram) | wide << 1:
+                    continue
+                yield (f"{slot:4d}: {address(here, port)} {address(peer, peer_port)} {state:02X} {tx:08X}:{rx:08X}"
+                       f" 00:00000000 00000000 {uid:5d}        0 {ino} 2 {0:016x}{' 0' if datagram else ''}\n")
+                slot += 1
+
+        return text(lambda: f"  sl  {local:<{38 if wide else 13}} {remote:<{38 if wide else 13}}{tail}{extra}\n"
+                            + "".join(rows()))
 
     def unix():
         rows = (f"{0:016x}: {refs + 1:08X} 00000000 00000000 {kind:04X} 03 {ino:5d}\n"
                 for ino, kind, refs in service.memory.sockets())
         return "Num       RefCount Protocol Flags    Type St Inode Path\n" + "".join(rows)
 
-    datagram = " ref pointer drops"
     return directory({
         "dev": text(lambda: (
             "Inter-|   Receive                                                |  Transmit\n"
@@ -1092,8 +1107,8 @@ def guest_net_dir():
         "arp": text(lambda: "IP address       HW type     Flags       HW address            Mask     Device\n"),
         "unix": text(unix),
         "tcp": inet(False), "tcp6": inet(True),
-        "udp": inet(False, datagram), "udp6": inet(True, datagram),
-        "raw": inet(False, datagram), "raw6": inet(True, datagram),
+        "udp": inet(False, True), "udp6": inet(True, True),
+        "raw": inet(False, False), "raw6": inet(True, False),
     })
 
 

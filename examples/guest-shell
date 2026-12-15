@@ -16,9 +16,10 @@ if [ ! -x "$root/bin/bash" ]; then
     set -- "$@" "$build/interactive/bin/bash:/bin/bash" "$build/interactive/etc/terminfo:/etc/terminfo"
 fi
 mkdir "$tmp/bin"
-for name in cat cp date dmesg echo env false free grep head id ls mkdir mv ps pwd readlink rm sed sleep sort tail touch tr true tty uname wc; do
+printf '127.0.0.1 localhost\n::1 localhost\n' > "$tmp/hosts"
+for name in cat cp date dmesg echo env false free grep head id ls mkdir mv nc netstat ps pwd readlink rm sed sleep sort tail touch tr true tty uname wc wget; do
     ln -s busybox "$tmp/bin/$name"
 done
-./diskfs/pack "$tmp/root" --size 256M "$@" "$tmp/bin:/bin"
+./diskfs/pack "$tmp/root" --size 256M "$@" "$tmp/bin:/bin" "$tmp/hosts:/etc/hosts"
 "$build/nano" -it --no-linux-service --guest-disk "$tmp/root:/:ro" --guest-tmpfs /tmp \
     "$build/kernel.bin" python3=/usr/bin/python3.12 -- /linux/service/guest.py /bin/bash --noprofile --norc -i

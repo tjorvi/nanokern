@@ -177,9 +177,11 @@ printf '%s\n' 'signal checks passed' | diff -u - "$tmp/el0-signals"
 # guest volume.
 if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     BUILD_DIR="$tmp" ./examples/build-linux linux-pty
+    printf '127.0.0.1 localhost\n::1 localhost\n' > "$tmp/hosts"
     ./diskfs/pack "$tmp/python-volume" --size 256M "$build_dir/python-root:/" tests/python-el0.py:/test.py \
         linux/service:/linux/service diskfs/image.py:/diskfs/image.py tests/python-service.py:/service-test.py \
-        tests/python-delegate.py:/delegate-test.py tests/python-nodes.py:/nodes-test.py "$tmp/linux-pty:/linux-pty"
+        tests/python-delegate.py:/delegate-test.py tests/python-nodes.py:/nodes-test.py "$tmp/linux-pty:/linux-pty" \
+        tests/python-inet.py:/inet-test.py "$tmp/hosts:/etc/hosts"
     perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
     tail -n 1 "$tmp/el0-python" > "$tmp/el0-python-last"
@@ -188,6 +190,14 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /delegate-test.py > "$tmp/delegate"
     printf '%s\n' 'delegate checks passed' | diff -u - "$tmp/delegate"
+
+    # TCP and UDP over loopback, by itself and under the dispatcher.
+    for dispatcher in "" "/linux/service/guest.py /usr/bin/python3.12"; do
+        perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+            --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
+            $dispatcher /inet-test.py > "$tmp/inet"
+        printf '%s\n' 'inet checks passed' | diff -u - "$tmp/inet"
+    done
 
     # Exercise the same asyncio, subprocess and signal workload through
     # the guest dispatcher. Both paths should give identical results.

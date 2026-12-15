@@ -106,6 +106,7 @@ impl Vfs {
         match op {
             10=>return self.list_sockets(r.token,addr,len),
             11=>return self.list_ptys(r.token,addr,len),
+            13=>return self.list_inet(r.token,addr,len),
             12=>{
                 let mut raw=[0u8;12];
                 if !r.token.read(addr,&mut raw) { return Err(EFAULT) }

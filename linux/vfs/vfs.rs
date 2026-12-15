@@ -113,7 +113,7 @@ const MOUNT_RO: u32 = 1;      // Mounted read-only
 const BACKEND_RO: u32 = 2;    // The backend itself cannot write
 const STACKED: u32 = 1;       // pivot_root(".", ".") left the old root beneath
 const DETACHED: u32 = 2;
-const CACHE_PAGES: usize = (ipc::BUFFERS - CACHE_OFFSET) / PAGE_SIZE;
+const CACHE_PAGES: usize = (net::MEMORY - CACHE_OFFSET) / PAGE_SIZE;
 const ENTRIES: usize = 64;
 const EXTENTS: usize = 32;
 const RUNS: usize = 240;
@@ -191,6 +191,8 @@ const EMPTY_ROOT:Location=Location{fs:Backend::Disk,ino:0};
 #[path = "kmsg.rs"] mod kmsg;            // /dev/kmsg and syslog(2)
 #[path = "pty.rs"] mod pty;              // Pseudoterminals
 #[path = "ipc.rs"] mod ipc;              // Pipes, socketpairs, poll and epoll without the service
+#[path = "net.rs"] mod net;              // The TCP/IP stack, smoltcp over loopback
+#[path = "inet.rs"] mod inet;            // Internet sockets without the service
 use {mount::*, inotify::*};
 
 impl Backend {
