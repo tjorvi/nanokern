@@ -28,7 +28,7 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 - **`io_uring_setup`** returns `-ENOSYS`; libuv and Python's asyncio fall back without it.
 - **epoll edges.** Edge-triggered interests on host descriptors rearm on `EAGAIN`, not on new data, so a guest that stops reading early gets no new edge.
 - **Resource limits and usage.** Limits are stored but not enforced, and `getrusage` and `/proc` report zero CPU time.
-- **`/proc` gaps.** Most of `/proc` is read-only (writable entries are `/proc/<pid>/oom_score_adj`, `uid_map`, `gid_map`, `setgroups`, and selected `/proc/sys/{net,kernel,vm,fs}` tunables). There is no `pagemap` or dynamic `/sys/class/net`.
+- **`/proc` gaps.** Most of `/proc` is read-only (writable entries are `/proc/<pid>/comm`, `oom_score_adj`, `uid_map`, `gid_map`, `setgroups`, and selected `/proc/sys/{net,kernel,vm,fs}` tunables, with the host and domain name). There is no `pagemap` or dynamic `/sys/class/net`.
 
 ## Guest VFS
 
@@ -59,8 +59,7 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 - **Share one loader.** The EL0 loader in `linux/supervisor/load.rs` and Python's `linux/service/process/loader.py` now duplicate ELF loading and stack layout. Python's should go once EL0 can read files from Python mounts.
 - **The rest of signals.** Signals work (`linux/supervisor/signal.rs`), but interval and POSIX timers require the guest Python dispatcher. Virtual and profiling timers use elapsed time. ppoll, pselect6 and epoll_pwait ignore their temporary masks. Real-time signals do not queue. A restarted wait starts its full timeout again. A vfork parent cannot be killed while it waits, and a lost exit notice leaves its parent waiting for good. The interactive console still needs complete termios output handling.
 - **vDSO and scripts.** Map the vDSO, which also gives handlers without SA_RESTORER the trampoline to return through. `#!` scripts need their interpreter, which the VFS could stage as it does a PT_INTERP loader.
-- **PROT_NONE reservations.** Large ones stay unbacked, and mprotect cannot open them up: track them in the server and map pages on mprotect, or demand-page them as the service does.
-- **More of the filesystem.** Bound processes have read-only proc snapshots, common character devices and console aliases. Connect the Rust mapping and wait records to procfs, support writable proc entries, complete magic link handling, add Unix98 PTYs, and implement writable shared file mappings.
+- **More of the filesystem.** Bound processes have procfs with memory maps and the writable entries listed above, `/proc/net` for loopback, `/dev/kmsg` and Unix98 PTYs. Connect the Rust wait records to procfs, so a blocked process shows as S, complete magic link handling, apply the console's output modes (the runner's terminal always turns a newline into CR LF, even in raw mode), and implement writable shared file mappings. A mapped file that is renamed shows as deleted in `maps`.
 
 ## Service internals
 

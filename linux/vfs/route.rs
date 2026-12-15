@@ -93,11 +93,18 @@ impl Vfs {
         self.real_access=r.number==48 || r.number==439 && r.args[3]&0x200==0;
         let result=self.route(t,&r);
         self.real_access=false;
+        // Closing an end of a pipe, say, ends other threads' waits on it.
+        self.ipc_settle();
         if matches!(result,Err(hostfs::DEFER)) {return self.defer_query(r)}
         self.finish_query();
         match result {
             Ok(Step::Snapshot(value))=>r.token.forward_with(crate::handoff::SNAPSHOT | value),
-            Ok(Step::Reply(n))=>r.token.reply_and_receive(n as usize,&[]),
+            // A call that raised a signal checks in with the supervisor, which
+            // has the notice by then, as Linux delivers one to its own caller.
+            Ok(Step::Reply(n))=>{
+                let ops=if core::mem::take(&mut self.ipc.posted) {&[[ipc::CHECK_IN,0,0,0]] as &[_]} else {&[]};
+                r.token.reply_and_receive(n as usize,ops)
+            }
             Ok(Step::Proxy(backend,slot))=>self.proxy(t,&r,backend,slot),
             Ok(Step::Wait)=>r.token.wait_and_receive(CHECK,0),
             Ok(Step::Until(deadline))=>r.token.wait_and_receive(ipc::mask(deadline),deadline),
@@ -276,6 +283,9 @@ impl Vfs {
                 if self.tables[t].dispatcher!=0 && matches!(n,79|291) && !matches!(f.backend,Backend::Ipc|Backend::Notify) {
                     return self.stage_stat(r,f.backend,f.ino)
                 }
+                if self.tables[t].dispatcher!=0 && matches!(n,79|291) && f.backend==Backend::Ipc {
+                    return self.stage_info(r,&self.ipc_info(f))
+                }
                 if !matches!(f.backend,Backend::Ipc|Backend::Notify) {
                     if matches!(n,54|88|452) { self.check_attr(t,f.backend,f.ino,r)?; }
                     if n==439 { self.check_mode(t,f.backend,f.ino,(c&7) as i64)?; }
@@ -286,6 +296,7 @@ impl Vfs {
             }
             let mut out=[0u8;PATH];
             let res=self.user_path(t,r,arg,dirfd_value,follow,&mut out)?;
+            if res.fs==Backend::Ipc { return self.ipc_path(t,r,res.mount.unwrap()) }
             if self.tables[t].dispatcher!=0 && res.fs==Backend::Proc {
                 return self.synthetic_path(r,&out[..res.len],follow,res.slash)
             }

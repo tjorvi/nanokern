@@ -1,0 +1,260 @@
+// What each process maps, for /proc/<pid>/maps and for mprotect's and
+// munmap's checks. The kernel's page tables hold only pages, so the range,
+// file and offset of every mapping are kept here: a sorted list of areas
+// per process out of one pool, and one record per mapped file. Every change
+// asks for room first, so none stops halfway.
+use crate::load::PAGE;
+
+const AREAS: usize = 16384;
+const FILES: usize = 1024;
+const PATH: usize = 992;
+
+// Linux's protection bits, then whether the mapping is shared, whether the
+// kernel backs it with pages, and whether it awaits the kernel's word that
+// it fit in memory.
+pub const ACCESS: u16 = 7;
+pub const SHARED: u16 = 8;
+pub const BACKED: u16 = 16;
+pub const TENTATIVE: u16 = 32;
+
+// Files that stand for no file.
+pub const ANONYMOUS: u16 = 0;
+pub const HEAP: u16 = 1;
+pub const STACK: u16 = 2;
+const NAMED: u16 = 3; // The first real one.
+
+#[derive(Clone, Copy)]
+pub struct Area { pub start: usize, pub end: usize, pub offset: usize, pub file: u16, pub flags: u16, next: u16 }
+pub struct File { refs: u32, len: u32, pub dev: usize, pub ino: usize, path: [u8; PATH] }
+
+// Area 0 ends every list. `TOP` areas have been used, and the released ones
+// among them are linked from `FREED`.
+static mut POOL: [Area; AREAS] = [Area { start: 0, end: 0, offset: 0, file: 0, flags: 0, next: 0 }; AREAS];
+static mut TOP: usize = 0;
+static mut FREED: u16 = 0;
+static mut USED: usize = 0;
+static mut TABLE: [File; FILES] = [const { File { refs: 0, len: 0, dev: 0, ino: 0, path: [0; PATH] } }; FILES];
+// The areas of the program an exec is loading.
+pub static mut STAGED: u16 = 0;
+
+fn pool() -> &'static mut [Area; AREAS] { unsafe { &mut *(&raw mut POOL) } }
+fn table() -> &'static mut [File; FILES] { unsafe { &mut *(&raw mut TABLE) } }
+pub fn staged() -> &'static mut u16 { unsafe { &mut *(&raw mut STAGED) } }
+
+impl Area {
+    pub fn new(start: usize, end: usize, flags: u16, file: u16, offset: usize) -> Area {
+        Area { start, end, offset, file, flags, next: 0 }
+    }
+
+    fn joins(&self, next: &Area) -> bool {
+        self.end == next.start && self.flags == next.flags && self.file == next.file && self.flags & TENTATIVE == 0
+            && (self.file < NAMED || self.offset + (self.end - self.start) == next.offset)
+    }
+
+    pub fn name(&self) -> &'static [u8] {
+        match self.file {
+            ANONYMOUS => b"",
+            HEAP => b"[heap]",
+            STACK => b"[stack]",
+            n => { let f = &table()[n as usize]; &f.path[..f.len as usize] }
+        }
+    }
+
+    // Device and inode.
+    pub fn identity(&self) -> [usize; 2] {
+        let f = &table()[self.file as usize];
+        if self.file < NAMED { [0, 0] } else { [f.dev, f.ino] }
+    }
+}
+
+// Whether `n` more areas fit.
+pub fn room(n: usize) -> bool { unsafe { USED + n < AREAS } }
+
+fn hold(file: u16) { if file >= NAMED { table()[file as usize].refs += 1; } }
+
+fn allocate(area: Area) -> u16 {
+    let i = unsafe {
+        USED += 1;
+        if FREED != 0 {
+            let i = FREED;
+            FREED = pool()[i as usize].next;
+            i
+        } else {
+            TOP += 1;
+            TOP as u16
+        }
+    };
+    hold(area.file);
+    pool()[i as usize] = area;
+    i
+}
+
+fn release(i: u16) {
+    let area = &mut pool()[i as usize];
+    if area.file >= NAMED { table()[area.file as usize].refs -= 1; }
+    unsafe {
+        area.next = FREED;
+        FREED = i;
+        USED -= 1;
+    }
+}
+
+// The record of a mapped file, for an area made before the next call. A
+// path longer than the record keeps its start.
+pub fn file(dev: usize, ino: usize, path: &[u8]) -> Option<u16> {
+    let path = &path[..path.len().min(PATH)];
+    let files = table();
+    let same = |f: &File| f.refs > 0 && f.dev == dev && f.ino == ino && f.path[..f.len as usize] == *path;
+    let i = (NAMED as usize..FILES).find(|&i| same(&files[i]))
+        .or_else(|| (NAMED as usize..FILES).find(|&i| files[i].refs == 0))?;
+    if files[i].refs == 0 {
+        files[i].path[..path.len()].copy_from_slice(path);
+        (files[i].len, files[i].dev, files[i].ino) = (path.len() as u32, dev, ino);
+    }
+    Some(i as u16)
+}
+
+pub fn each(head: u16) -> impl Iterator<Item = &'static Area> {
+    let mut i = head;
+    core::iter::from_fn(move || {
+        if i == 0 { return None }
+        let area = &unsafe { &*(&raw const POOL) }[i as usize];
+        i = area.next;
+        Some(area)
+    })
+}
+
+// Makes `at` a boundary between areas.
+fn split(head: u16, at: usize) {
+    let mut i = head;
+    while i != 0 {
+        let area = pool()[i as usize];
+        if area.start < at && at < area.end {
+            let offset = if area.file < NAMED { 0 } else { area.offset + (at - area.start) };
+            let rest = allocate(Area { start: at, offset, ..area });
+            let first = &mut pool()[i as usize];
+            first.end = at;
+            first.next = rest;
+            return
+        }
+        i = area.next;
+    }
+}
+
+fn join(head: u16) {
+    let mut i = head;
+    while i != 0 {
+        let area = pool()[i as usize];
+        let next = area.next;
+        if next != 0 && area.joins(&pool()[next as usize]) {
+            let after = pool()[next as usize];
+            pool()[i as usize].end = after.end;
+            pool()[i as usize].next = after.next;
+            release(next);
+        } else {
+            i = next;
+        }
+    }
+}
+
+// Forgets [start, end). Takes one area at most.
+pub fn remove(head: &mut u16, start: usize, end: usize) {
+    split(*head, start);
+    split(*head, end);
+    let (mut before, mut i) = (0, *head);
+    while i != 0 {
+        let area = pool()[i as usize];
+        if start <= area.start && area.end <= end {
+            if before == 0 { *head = area.next; } else { pool()[before as usize].next = area.next; }
+            release(i);
+        } else {
+            before = i;
+        }
+        i = area.next;
+    }
+}
+
+// Records an area in place of what its range held. Takes two at most.
+pub fn insert(head: &mut u16, area: Area) {
+    if area.start >= area.end { return }
+    remove(head, area.start, area.end);
+    let new = allocate(area);
+    let (mut before, mut i) = (0, *head);
+    while i != 0 && pool()[i as usize].start < area.start {
+        before = i;
+        i = pool()[i as usize].next;
+    }
+    pool()[new as usize].next = i;
+    if before == 0 { *head = new; } else { pool()[before as usize].next = new; }
+    join(*head);
+}
+
+pub fn covered(head: u16, start: usize, end: usize) -> bool {
+    let mut at = start;
+    for area in each(head) {
+        if area.end <= at { continue }
+        if area.start > at || at >= end { break }
+        at = area.end;
+    }
+    at >= end
+}
+
+// Gives [start, end) new access, all of it backed if it has any, and calls
+// `change` with each piece as it was. Takes two areas at most.
+pub fn protect(head: u16, start: usize, end: usize, access: u16, mut change: impl FnMut(&Area)) {
+    split(head, start);
+    split(head, end);
+    let mut i = head;
+    while i != 0 {
+        let area = &mut pool()[i as usize];
+        if start <= area.start && area.end <= end {
+            change(area);
+            area.flags = area.flags & !ACCESS | access;
+            if access != 0 { area.flags |= BACKED; }
+        }
+        i = area.next;
+    }
+    join(head);
+}
+
+// The mapping at `start` fit in memory.
+pub fn confirm(head: u16, start: usize) {
+    let mut i = head;
+    while i != 0 {
+        let area = &mut pool()[i as usize];
+        if area.start == start { area.flags &= !TENTATIVE; }
+        i = area.next;
+    }
+    join(head);
+}
+
+// A forked child's copy.
+pub fn copy(head: u16) -> Option<u16> {
+    if !room(each(head).count()) { return None }
+    let (mut first, mut last) = (0, 0);
+    for area in each(head) {
+        let new = allocate(Area { next: 0, ..*area });
+        if last == 0 { first = new; } else { pool()[last as usize].next = new; }
+        last = new;
+    }
+    Some(first)
+}
+
+pub fn clear(head: &mut u16) {
+    let mut i = core::mem::take(head);
+    while i != 0 {
+        let next = pool()[i as usize].next;
+        release(i);
+        i = next;
+    }
+}
+
+// An ELF segment: the file's pages, then zeroed ones. `from` is the first
+// page not shared with the segment before it.
+pub fn segment(file: u16, flags: usize, from: usize, top: usize, va: usize, offset: usize, filesz: usize) {
+    let access = (flags & 1) << 2 | flags & 2 | (flags & 4) >> 2;
+    let data = if filesz == 0 { from } else { (va + filesz).next_multiple_of(PAGE).clamp(from, top) };
+    let start = (offset + from).wrapping_sub(va) & !(PAGE - 1);
+    insert(staged(), Area::new(from, data, access as u16 | BACKED, file, start));
+    insert(staged(), Area::new(data, top, access as u16 | BACKED, ANONYMOUS, 0));
+}

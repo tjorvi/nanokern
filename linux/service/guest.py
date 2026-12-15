@@ -7,6 +7,7 @@ import ctypes
 import errno
 import os
 import stat
+import struct
 import sys
 import time
 from types import SimpleNamespace
@@ -19,7 +20,7 @@ from fs import guest_nodes
 # pointers and negative Linux return values sent back to the child.
 _syscall = ctypes.CDLL(None, use_errno=True).syscall
 _syscall.restype = ctypes.c_long
-TIMER_SIGNAL, SIGNAL_STATE, METADATA, RECEIVE_IMAGE = 10, 11, 12, 13
+TIMER_SIGNAL, SIGNAL_STATE, METADATA, RECEIVE_IMAGE, AREAS = 10, 11, 12, 13, 14
 PR_NANO = 0x4e414e4f
 BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC, BIND_LIFECYCLE, BIND_SERVICE = range(1, 10)
 CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC, INTERRUPT, IO_READY, IO_INTERRUPTED, JOB_CHANGE = range(1, 13)
@@ -45,6 +46,31 @@ class CallMemory:
 
     syscall = staticmethod(_syscall)
     guest_fds = staticmethod(guest_nodes.guest_fds)
+
+    def areas(self, tgid):
+        """What a process maps, from the supervisor's records: (start, end,
+        offset, flags, device, inode, name) in order. The flags are Linux's
+        protection bits, 8 for shared and 16 for backed."""
+        size = 16384
+        while True:
+            buffer = ctypes.create_string_buffer(size)
+            try:
+                length = control(AREAS, self.pid, tgid, ctypes.addressof(buffer), size)
+            except ProcessLookupError:
+                return []
+            if length <= size:
+                break
+            size = length
+        found, at, data = [], 0, buffer.raw
+        while at < length:
+            *words, count = struct.unpack_from("<7Q", data, at)
+            at += 56
+            found.append((*words, os.fsdecode(data[at:at + count])))
+            at += count + 7 & ~7
+        return found
+
+    sockets = staticmethod(guest_nodes.sockets)
+    terminal = staticmethod(guest_nodes.terminal)
 
     def waiting_call(self, thread):
         # Only delegated waits are visible to the dispatcher.
@@ -370,7 +396,7 @@ def discard_wait(thread):
 
 def dispatch(call):
     group = service.threads[call.tid].group
-    if call.args[5] & guest_nodes.SYNTHETIC and call.number in (43, 44, 48, 49, 56, 78, 79, 291, 439):
+    if call.args[5] & guest_nodes.SYNTHETIC and call.number in guest_nodes.CALLS:
         return guest_nodes.handle(call, group)
     if call.number == 159:
         previous = group.groups
@@ -432,7 +458,7 @@ def serve(pid):
     root.pgid, root.sid = os.getpgid(pid), os.getsid(pid)
     global console
     service.init_shared(service)
-    console = Console(root)
+    console = guest_nodes.console = Console(root)
     service.threads[pid] = service.Thread(pid, service.groups[pid])
     service.memory = service.linux_files.memory = CallMemory(pid)
     timers = service.timers = GuestTimers()

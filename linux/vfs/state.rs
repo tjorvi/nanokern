@@ -20,6 +20,7 @@ impl Vfs {
             unsafe { *root=core::slice::from_raw_parts(p,n); p=p.add(n); }
         }
         self.alone=word(&mut p)!=0;
+        if self.alone { self.log_boot(); }
         self.files[1].backend=Backend::Host;
         self.files[2].backend=Backend::Proc;
         if !self.roots[0].is_empty() {
@@ -280,6 +281,7 @@ impl Vfs {
     pub(super) fn notice(&mut self,[group,op,arg,kind]:[usize;4]) {
         if op==3 && self.alone {
             for table in self.tables.iter_mut().filter(|t|t.dispatcher==group) { table.dispatcher=0; }
+            self.session_exited(group);
         }
         if op==3 && !self.tables.iter().any(|x|x.group==group) {return}
         // The supervisor bound a direct child. Fork copies the flag.
@@ -289,11 +291,14 @@ impl Vfs {
         }
         if self.alone && op==crate::handoff::NOTE_JOB {
             if let Some(table)=self.tables.iter_mut().find(|t|t.group==kind && kind!=0) {
+                // A new session starts without a terminal of its own.
+                if table.job>>32!=arg>>32 { table.detached=false; }
                 table.job=arg;
                 self.console_changed();
             }
             return
         }
+        if self.alone && op==crate::handoff::NOTE_PASS { self.pty_pass(arg); return }
         if self.alone && matches!(op,crate::handoff::NOTE_UID|crate::handoff::NOTE_GID) {
             let t=self.table(group);
             let creds=&mut self.tables[t].creds;

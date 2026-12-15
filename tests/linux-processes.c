@@ -238,8 +238,15 @@ static void proc_checks(int argc, char **argv) {
     CHECK(fstatfs(status_fd, &fs) == 0 && fs.f_type == 0x9fa0);
     close(status_fd);
 
-    // /proc is read-only.
-    CHECK(open("/proc/self/comm", O_WRONLY) == -1 && errno == EACCES);
+    // /proc takes no new entries, and writes only where Linux does.
+    CHECK(open("/proc/self/stat", O_WRONLY) == -1 && errno == EACCES);
+    char old_name[32] = {0}, new_name[32] = {0};
+    int comm = open("/proc/self/comm", O_RDWR);
+    CHECK(comm >= 0 && read(comm, old_name, sizeof(old_name) - 1) > 1);
+    CHECK(write(comm, "renamed", 7) == 7 && pread(comm, new_name, sizeof(new_name) - 1, 0) == 8);
+    CHECK(strcmp(new_name, "renamed\n") == 0);
+    CHECK(write(comm, old_name, strlen(old_name) - 1) == (ssize_t)strlen(old_name) - 1);
+    close(comm);
     CHECK(mkdir("/proc/new", 0755) == -1 && errno == EACCES);
     CHECK(open("/proc/self/missing", O_RDONLY) == -1 && errno == ENOENT);
 

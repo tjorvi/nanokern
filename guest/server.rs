@@ -137,6 +137,16 @@ pub fn nudge(tid: usize) -> bool {
     found != 0
 }
 
+// Posts a notice to the other private server, which receives the words as
+// they are, in order with the notices and requests that reach it.
+#[allow(dead_code)]
+pub fn post(words: [usize; 4]) {
+    unsafe {
+        asm!("svc {op}", op = const ipc::POST, inlateout("x0") words[0] => _, in("x1") words[1],
+             in("x2") words[2], in("x3") words[3], options(nostack));
+    }
+}
+
 // Writes to the console, as a native app's log call does.
 pub fn log(bytes: &[u8]) {
     unsafe {

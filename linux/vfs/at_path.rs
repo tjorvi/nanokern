@@ -321,10 +321,15 @@ impl Vfs {
         let get=|i|word(&self.buf.0,i) as u64;
         let info:crate::handoff::Metadata=[self.dev(fs),self.rdev(length),PAGE,
             get(0),get(1),get(2),get(3),get(4),get(5),get(6),get(7),get(8),get(10)];
+        self.stage_info(r,&info)
+    }
+
+    // Inode fields for the dispatcher to pack.
+    pub(super) fn stage_info(&mut self,r:&Request,info:&crate::handoff::Metadata)->Result<Step,i64> {
         let s=self.stage(r)?;
         head(s)[0]=crate::handoff::STAGE_STAT;
         head(s)[16..16+info.len()].copy_from_slice(&info.map(|x|x as i64));
-        Ok(Step::Proxy(fs,Some(s)))
+        Ok(Step::Proxy(Backend::Host,Some(s)))
     }
 
     pub(super) fn stat(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply{

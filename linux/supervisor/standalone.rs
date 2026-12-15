@@ -9,6 +9,7 @@
 // bytes from this server into them, and UNMAP gives them back. There is one
 // console.
 use crate::abi::{self, Message, Request};
+use crate::areas::{self, Area};
 use crate::random;
 use crate::{delegate, handoff};
 use crate::process::{self, processes};
@@ -34,7 +35,13 @@ const FORK: usize = 5;
 const VFORK_WAIT: usize = 2; // The parent's next check waits for the child.
 pub const KILL: usize = 8;
 const CONTEXT: usize = 10;
+const NOTIFY: usize = 11;
 pub const NOTIFY_SECOND: usize = 12;
+// This server's notice to itself that a mapping's pages fit, which the
+// kernel posts only once it has made them: a large mapping's record counts
+// from then on.
+pub const NOTE_MAPPED: usize = 0x100;
+const CONFIRMED: usize = 1 << 20;
 
 // The guest VFS's staging pages and the handoff word it forwards a staged
 // call with (linux/vfs/vfs.rs and linux/vfs/route.rs; Python's copy is in
@@ -74,11 +81,11 @@ const ESPIPE: usize = (-29isize) as usize;
 const AT_EMPTY_PATH: usize = 0x1000;
 
 #[derive(Clone, Copy)]
-struct Group { id: usize, brk_start: usize, brk: usize, brk_mapped: usize, mmap_next: usize }
+struct Group { id: usize, brk_start: usize, brk: usize, brk_mapped: usize, mmap_next: usize, areas: u16 }
 
 // Zero-initialized, so they live in the server's state region.
 static mut ACTIVE: bool = false;
-static mut GROUPS: [Group; 1024] = [Group { id: 0, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: 0 }; 1024];
+static mut GROUPS: [Group; 1024] = [Group { id: 0, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: 0, areas: 0 }; 1024];
 
 // Whether this server ends the chain: no host service follows it.
 pub fn alone() -> bool { unsafe { ACTIVE } }
@@ -112,7 +119,7 @@ fn group(id: usize) -> Option<&'static mut Group> {
     let groups = unsafe { &mut *(&raw mut GROUPS) };
     if let Some(i) = groups.iter().position(|g| g.id == id) { return Some(&mut groups[i]) }
     let g = groups.iter_mut().find(|g| g.id == 0)?;
-    *g = Group { id, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE };
+    *g = Group { id, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, areas: 0 };
     Some(g)
 }
 
@@ -120,7 +127,10 @@ fn group(id: usize) -> Option<&'static mut Group> {
 // threads' clear addresses, and let its parent collect the status.
 pub fn exited(pid: usize, status: usize) {
     let groups = unsafe { &mut *(&raw mut GROUPS) };
-    groups.iter_mut().filter(|g| g.id == pid).for_each(|g| g.id = 0);
+    for g in groups.iter_mut().filter(|g| g.id == pid) {
+        areas::clear(&mut g.areas);
+        g.id = 0;
+    }
     clears().iter_mut().filter(|t| t.group == pid).for_each(|t| t.tid = 0);
     processes().exited(pid, status);
     delegate::exited(pid, status);
@@ -157,6 +167,11 @@ pub fn handle(req: Request) -> Message {
                 Err(message) => return message,
                 Ok(req) => req,
             };
+            if req.handoff & handoff::PTY != 0 {
+                // It may go on: the VFS, which keeps the terminal, retries it.
+                signal::restart(req.token, &[[NOTIFY_SECOND, handoff::NOTE_PASS, req.tid, 0]]);
+                return abi::receive()
+            }
             let [fd, addr, count, ..] = req.args;
             if req.number == 64 { return req.token.reply_and_receive(write(&req, fd, addr, count), &[]) }
             if req.number == 66 { return req.token.reply_and_receive(writev(&req, fd, addr, count), &[]) }
@@ -228,9 +243,9 @@ pub fn handle(req: Request) -> Message {
         281 => return execve(req, b, c, d), // execveat: the VFS resolved dirfd and flags.
         174..=177 => 0, // getuid, geteuid, getgid, getegid
         214 => return brk(req, a),
-        215 => return token.reply_and_receive(0, &[[UNMAP, a, b.div_ceil(PAGE), 0]]),
+        215 => return munmap(req, a, b),
         222 => return mmap(req, a, b, c, d, f),
-        226 => return token.reply_and_receive(0, &[[PROTECT | protection(c) << 32, a, b.div_ceil(PAGE), 0]]),
+        226 => return mprotect(req, a, b, c),
         // Only the full service binding supplies a fallback. The dispatcher
         // itself and clients of the smaller delegation ABIs still bootstrap
         // on the Rust implementation alone.
@@ -393,9 +408,12 @@ fn brk(req: Request, address: usize) -> Message {
     let Some(g) = group(req.group) else { return req.token.reply_and_receive(ENOMEM, &[]) };
     if address < g.brk_start || address > MMAP_BASE { return req.token.reply_and_receive(g.brk, &[]) }
     let end = page_up(address);
+    if !areas::room(2) { return req.token.reply_and_receive(g.brk, &[]) }
     let op = if end > g.brk_mapped {
+        areas::insert(&mut g.areas, Area::new(g.brk_mapped, end, 3 | areas::BACKED, areas::HEAP, 0));
         map(g.brk_mapped, (end - g.brk_mapped) / PAGE, 6)
     } else {
+        areas::remove(&mut g.areas, end, g.brk_mapped);
         [UNMAP, end, (g.brk_mapped - end) / PAGE, 0]
     };
     g.brk_mapped = end;
@@ -421,6 +439,9 @@ fn mmap(req: Request, address: usize, len: usize, prot: usize, flags: usize, off
     if len == 0 || offset % PAGE != 0 { return fail(EINVAL) }
     let Some(g) = group(req.group) else { return fail(ENOMEM) };
     let pages = len.div_ceil(PAGE);
+    if !areas::room(2) || pages > STACK_TOP / PAGE { return fail(ENOMEM) }
+    let named = match slot { Some(slot) => mapped_file(slot, 0), None => Some(areas::ANONYMOUS) };
+    let Some(named) = named else { return fail(ENOMEM) };
     let va = if flags & 0x10 != 0 { // MAP_FIXED
         if address % PAGE != 0 { return fail(EINVAL) }
         let Some(top) = address.checked_add(pages * PAGE).filter(|&top| top <= STACK_TOP - STACK_PAGES * PAGE) else {
@@ -433,21 +454,116 @@ fn mmap(req: Request, address: usize, len: usize, prot: usize, flags: usize, off
         g.mmap_next += (pages + 1) * PAGE; // Leave a guard page.
         va
     };
+    // A large PROT_NONE reservation stays unbacked until mprotect opens
+    // some of it. A small one, as for a thread stack's guard page and the
+    // stack mprotect makes of the rest, gets pages without access.
+    let backed = slot.is_some() || prot & 7 != 0 || pages * PAGE < RESERVATION;
+    let large = backed && pages * PAGE >= CONFIRMED;
+    let mut record = (prot & 7) as u16;
+    if flags & 1 != 0 { record |= areas::SHARED; } // MAP_SHARED, MAP_SHARED_VALIDATE
+    if backed { record |= areas::BACKED; }
+    if large { record |= areas::TENTATIVE; }
+    let record = Area::new(va, va + pages * PAGE, record, named, if slot.is_some() { offset } else { 0 });
+    let confirm = [NOTIFY, NOTE_MAPPED, va, 0];
     let Some(slot) = slot else {
-        // A large PROT_NONE reservation stays unbacked; mprotect cannot
-        // open it up yet. A small one, as for a thread stack's guard page and
-        // the stack mprotect makes of the rest, gets pages without access.
-        if prot == 0 && pages * PAGE >= RESERVATION { return token.reply_and_receive(va, &[]) }
-        return token.reply_and_receive(va, &[map(va, pages, protection(prot))])
+        areas::insert(&mut g.areas, record);
+        if !backed { return token.reply_and_receive(va, &[[UNMAP, va, pages, 0]]) }
+        let ops = [map(va, pages, protection(prot)), confirm];
+        return token.reply_and_receive(va, if large { &ops } else { &ops[..1] })
     };
     let (ops, data) = (ops(), file());
     ops.n = 0;
     staged_file(data, slot, 0, word(slot + 56), word(slot + 64));
     if ops.push(map(va, pages, protection(prot))).is_err() || data.fill(ops, va, 0, data.size).is_err()
-        || ops.push(release.unwrap()).is_err() {
+        || ops.push(release.unwrap()).is_err() || large && ops.push(confirm).is_err() {
         return fail(ENOMEM)
     }
+    areas::insert(&mut g.areas, record);
     token.reply_and_receive(va, &ops.list[..ops.n])
+}
+
+// The page-aligned range a call names, or the error Linux gives.
+fn range(address: usize, len: usize) -> Result<usize, usize> {
+    if address % PAGE != 0 { return Err(EINVAL) }
+    address.checked_add(len).and_then(|end| end.checked_next_multiple_of(PAGE)).filter(|&end| end <= STACK_TOP)
+        .ok_or(EINVAL)
+}
+
+fn munmap(req: Request, address: usize, len: usize) -> Message {
+    let end = match range(address, len) {
+        Ok(end) if end > address => end,
+        _ => return req.token.reply_and_receive(EINVAL, &[]),
+    };
+    let Some(g) = group(req.group).filter(|_| areas::room(1)) else { return req.token.reply_and_receive(ENOMEM, &[]) };
+    areas::remove(&mut g.areas, address, end);
+    req.token.reply_and_receive(0, &[[UNMAP, address, (end - address) / PAGE, 0]])
+}
+
+// Unlike Linux, a range with a hole in it changes nothing before the hole.
+fn mprotect(req: Request, address: usize, len: usize, prot: usize) -> Message {
+    let token = req.token;
+    let end = match range(address, len) {
+        Ok(end) => end,
+        Err(_) if address % PAGE == 0 => return token.reply_and_receive(ENOMEM, &[]),
+        Err(error) => return token.reply_and_receive(error, &[]),
+    };
+    if prot & !7 != 0 { return token.reply_and_receive(EINVAL, &[]) }
+    if end == address { return token.reply_and_receive(0, &[]) }
+    let Some(g) = group(req.group).filter(|g| areas::room(2) && areas::covered(g.areas, address, end)) else {
+        return token.reply_and_receive(ENOMEM, &[])
+    };
+    let pages = (end - address) / PAGE;
+    let unbacked = |area: &Area| area.flags & areas::BACKED == 0 && area.end > address && area.start < end;
+    if prot == 0 || !areas::each(g.areas).any(unbacked) {
+        areas::protect(g.areas, address, end, prot as u16, |_| ());
+        return token.reply_and_receive(0, &[[PROTECT | protection(prot) << 32, address, pages, 0]])
+    }
+    // Reserved ranges get their pages now.
+    let ops = ops();
+    if areas::each(g.areas).filter(|&a| unbacked(a)).count() >= ops.list.len() { return token.reply_and_receive(ENOMEM, &[]) }
+    ops.list[0] = [PROTECT | protection(prot) << 32, address, pages, 0];
+    ops.n = 1;
+    areas::protect(g.areas, address, end, prot as u16, |area| if area.flags & areas::BACKED == 0 {
+        ops.list[ops.n] = map(area.start, (area.end - area.start) / PAGE, protection(prot));
+        ops.n += 1;
+    });
+    token.reply_and_receive(0, &ops.list[..ops.n])
+}
+
+// NOTE_MAPPED.
+pub fn mapped(id: usize, address: usize) {
+    let groups = unsafe { &*(&raw const GROUPS) };
+    if let Some(g) = groups.iter().find(|g| g.id == id) { areas::confirm(g.areas, address); }
+}
+
+// Writes a process's areas for the dispatcher: start, end, offset, flags
+// (areas.rs), device, inode and name length as words, then the name padded
+// to a word. Returns the bytes they take, which may be more than fit.
+pub fn export(id: usize, token: abi::Token, address: usize, room: usize) -> usize {
+    let groups = unsafe { &*(&raw const GROUPS) };
+    let Some(g) = groups.iter().find(|g| g.id == id) else { return 0 };
+    let mut at = 0;
+    for area in areas::each(g.areas).filter(|a| a.flags & areas::TENTATIVE == 0) {
+        let name = area.name();
+        let [dev, ino] = area.identity();
+        let words = [area.start, area.end, area.offset, area.flags as usize, dev, ino, name.len()].map(usize::to_le_bytes);
+        let size = words.as_flattened().len() + name.len().next_multiple_of(8);
+        if at + size <= room && !(token.write(address + at, words.as_flattened())
+            && (name.is_empty() || token.write(address + at + words.as_flattened().len(), name))) {
+            return EFAULT
+        }
+        at += size;
+    }
+    at
+}
+
+// The record of a file the VFS staged: the first (an mmap's or a program)
+// or the second (its loader). See Vfs::stage_identity.
+fn mapped_file(slot: usize, which: usize) -> Option<u16> {
+    let path = slot + if which == 0 { 3 * 4096 } else { 2 * 4096 };
+    let path = unsafe { core::slice::from_raw_parts(path as *const u8, 4096) };
+    let len = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+    areas::file(word(slot + (16 + 2 * which) * 8), word(slot + (17 + 2 * which) * 8), &path[..len])
 }
 
 pub fn metadata(handoff: usize) -> Result<handoff::Metadata, usize> {
@@ -549,7 +665,11 @@ fn fork(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize,
     }
     let Some(parent) = group(req.group).map(|g| *g) else { return token.reply_and_receive(ENOMEM, &[]) };
     let Some(child) = group(pid) else { return token.reply_and_receive(EAGAIN, &[]) };
-    *child = Group { id: pid, ..parent };
+    let Some(areas) = areas::copy(parent.areas) else {
+        child.id = 0;
+        return token.reply_and_receive(EAGAIN, &[])
+    };
+    *child = Group { id: pid, areas, ..parent };
     let (table, vfork) = (processes(), flags & process::CLONE_VFORK != 0);
     if !table.add(pid, req.group) || vfork && !table.add_vfork(pid, req.tid, req.group)
         || flags & CLONE_CHILD_CLEARTID != 0 && !set_clear(pid, pid, child_tid)
@@ -612,6 +732,8 @@ unsafe extern "C" {
     static exec_stub_end: u8;
 }
 const STUB: usize = 0x10_0000;
+// The most areas two programs' segments, a stack and the stub take.
+const EXEC_AREAS: usize = 300;
 
 static mut FILE: File = File::new(0);
 static mut INTERP: File = File::new(0);
@@ -639,6 +761,8 @@ fn launch(req: Request) -> Message {
     let window = |offset: usize, len: usize| unsafe { core::slice::from_raw_parts((WINDOW + offset) as *const u8, len) };
     let (ops, strings) = (ops(), strings());
     ops.n = 1; // ops[0] becomes the exec once the stack is built.
+    areas::clear(areas::staged());
+    if !areas::room(EXEC_AREAS) { return kill(req.token) }
     strings.clear();
     if !strings.block(window(args, args_size), argc) || !strings.block(window(env, env_size), envc) {
         return kill(req.token)
@@ -652,7 +776,9 @@ fn launch(req: Request) -> Message {
         let image = file();
         image.reset(size);
         image.add(WINDOW + file_at, size);
-        match load::load(image, ops, load::PIE_BASE) {
+        let name = window(args, args_size).split(|&b| b == 0).next().unwrap_or(b"");
+        let Some(name) = areas::file(0, 0, name) else { return kill(req.token) };
+        match load::load(image, ops, load::PIE_BASE, name) {
             Ok(program) if program.interp => {
                 abi::log(b"nano: dynamically linked programs run from guest volumes\n");
                 return kill(req.token)
@@ -682,6 +808,7 @@ fn launch(req: Request) -> Message {
         if ops.push(map(STUB, 1, 5)).is_err() || ops.push(load::fill(STUB, end - code, code)).is_err() {
             return kill(req.token)
         }
+        areas::insert(areas::staged(), Area::new(STUB, STUB + PAGE, 5 | areas::BACKED, areas::ANONYMOUS, 0));
     }
     if ops.push([CONTEXT, req.group, req.group, 0]).is_err() || begin(req.group, program.entry, program.end, sp, None).is_err()
         || !processes().launched(req.group) || !signal::launched(req.group) {
@@ -713,17 +840,21 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
     let (ops, strings) = (ops(), strings());
     ops.n = 1;
     strings.clear();
+    areas::clear(areas::staged());
+    if !areas::room(EXEC_AREAS) { return fail(ENOMEM) }
     let too_big = |strings: &load::Strings| fail(if strings.full { E2BIG } else { EFAULT });
     let Some(argc) = strings.read_vector(token, argv) else { return too_big(strings) };
     let Some(envc) = strings.read_vector(token, envp) else { return too_big(strings) };
     if !strings.read(token, path) { return too_big(strings) }
-    let Ok(program) = load::load(image, ops, load::PIE_BASE) else { return fail(ENOEXEC) };
+    let Some(name) = mapped_file(slot, 0) else { return fail(ENOMEM) };
+    let Ok(program) = load::load(image, ops, load::PIE_BASE, name) else { return fail(ENOEXEC) };
     // A dynamically linked program starts in its loader, which finds the
     // program through AT_PHDR and AT_ENTRY and itself through AT_BASE.
     let (entry, base) = if program.interp {
         if loader_count == 0 { return fail(ENOENT) }
         if !staged_file(loader, slot, count, loader_size, loader_count) { return fail(ELIBBAD) }
-        match load::load(loader, ops, load::INTERP_BASE) {
+        let Some(name) = mapped_file(slot, 1) else { return fail(ENOMEM) };
+        match load::load(loader, ops, load::INTERP_BASE, name) {
             Ok(l) if !l.interp && l.bias != 0 && l.end <= BRK_BASE => (l.entry, l.bias),
             _ => return fail(ELIBBAD),
         }
@@ -751,7 +882,9 @@ fn begin(id: usize, entry: usize, end: usize, sp: usize, exec: Option<(usize, &l
     if let Some((tid, strings, argc)) = exec {
         if !delegate::executed(id, tid, strings, argc) { return Err(EAGAIN) }
     }
-    *g = Group { id, brk_start: BRK_BASE, brk: BRK_BASE, brk_mapped: BRK_BASE, mmap_next: MMAP_BASE };
+    areas::clear(&mut g.areas);
+    let areas = core::mem::take(areas::staged());
+    *g = Group { id, brk_start: BRK_BASE, brk: BRK_BASE, brk_mapped: BRK_BASE, mmap_next: MMAP_BASE, areas };
     ops().list[0] = [load::EXEC, entry, sp, 0];
     Ok(())
 }

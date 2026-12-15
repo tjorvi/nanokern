@@ -9,7 +9,8 @@
 // again and answered once it can finish.
 //
 // With the service, Python keeps its own pipes and sockets and none of this
-// runs. Named FIFOs, Unix socket names and eventfd can use the same channels
+// runs. The log and pseudoterminals (kmsg.rs, pty.rs) are kinds of
+// description here too, for the same waits. Named FIFOs, Unix socket names and eventfd can use the same channels
 // and waits later.
 
 use super::*;
@@ -26,15 +27,20 @@ const INTERESTS: usize = 64;
 const PENDING: usize = 128;
 const IOVS: usize = 64;
 // A call that cannot finish yet.
-const BLOCK: i64 = i64::MIN;
-const BACKGROUND_READ: i64 = i64::MIN+1;
+pub(super) const BLOCK: i64 = i64::MIN;
+// Job control has a say in a call on a terminal.
+pub(super) const BACKGROUND_IO: i64 = i64::MIN+1;
 
 // A description's ino: the kind, then the channel it reads from and the
-// one it writes to, each plus one, or its epoll instance; its shutdowns;
-// and a socket's type.
+// one it writes to, each plus one, or its epoll instance or pty; its
+// shutdowns, or whether it was opened as /dev/tty; and a socket's type.
 const PIPE: i64 = 1;
 const SOCKET: i64 = 2;
 const EPOLL: i64 = 3;
+pub(super) const KMSG: i64 = 4;
+pub(super) const PTM: i64 = 5;
+pub(super) const PTS: i64 = 6;
+pub(super) const ALIAS: i64 = 1 << 42;
 const SHUT_RD: i64 = 1 << 40;
 const SHUT_WR: i64 = 1 << 41;
 const TYPE_SHIFT: i64 = 44;
@@ -59,13 +65,13 @@ const ESOCKTNOSUPPORT: i64 = -94;
 const EAFNOSUPPORT: i64 = -97;
 const EISCONN: i64 = -106;
 
-const IN: u32 = 0x1;
-const OUT: u32 = 0x4;
-const ERR: u32 = 0x8;
-const HUP: u32 = 0x10;
+pub(super) const IN: u32 = 0x1;
+pub(super) const OUT: u32 = 0x4;
+pub(super) const ERR: u32 = 0x8;
+pub(super) const HUP: u32 = 0x10;
 const NVAL: u32 = 0x20;
-const RDNORM: u32 = 0x40;
-const WRNORM: u32 = 0x100;
+pub(super) const RDNORM: u32 = 0x40;
+pub(super) const WRNORM: u32 = 0x100;
 const RDHUP: u32 = 0x2000;
 const EPOLLET: u32 = 1 << 31;
 const EPOLLONESHOT: u32 = 1 << 30;
@@ -80,16 +86,17 @@ struct Interest { fd:u32, file:u16, events:u32, data:u64, seen:u32, off:bool }
 pub(super) struct Epoll { used:bool, n:usize, list:[Interest;INTERESTS] }
 
 // A call the VFS may have to try again. The deadline is in counter ticks:
-// zero to answer at once, usize::MAX for none.
+// zero to answer at once, usize::MAX for none. `done` bytes of a terminal
+// write went out before it had to wait.
 #[derive(Clone,Copy)]
-pub(super) struct Call { token:Token, t:usize, tid:usize, number:usize, args:[usize;6], deadline:usize }
+pub(super) struct Call { pub token:Token, pub t:usize, pub tid:usize, pub number:usize, pub args:[usize;6], pub deadline:usize, done:usize }
 
 pub(super) struct State {
     channels:[Channel;CHANNELS],
     epolls:[Epoll;EPOLLS],
     pending:[Call;PENDING],
     npending:usize,
-    changed:bool,
+    pub changed:bool,
     input:[u8;4096],
     input_at:usize,
     input_end:usize,
@@ -97,24 +104,45 @@ pub(super) struct State {
     hangup:bool,
     foreground:usize,
     tostop:bool,
+    pub log:kmsg::Log,
+    pub ptys:[pty::Pty;pty::PTYS],
+    pub progress:usize,       // Of the terminal write being tried
+    pub posted:bool,          // This call sent a signal
+    pub passes:[usize;16],    // Threads the supervisor let past job control
 }
 
 fn ring(c:usize)->&'static mut [u8] { area(GRANT+BUFFERS+c*CAPACITY,CAPACITY) }
 
-fn encode(kind:i64,rx:Option<usize>,tx:Option<usize>)->i64 {
+pub(super) fn encode(kind:i64,rx:Option<usize>,tx:Option<usize>)->i64 {
     kind<<32 | rx.map_or(0,|c|c as i64+1) | tx.map_or(0,|c|c as i64+1)<<16
 }
 
-fn decode(ino:i64)->(i64,Option<usize>,Option<usize>) {
+pub(super) fn decode(ino:i64)->(i64,Option<usize>,Option<usize>) {
     (ino>>32&0xff,((ino&0xffff) as usize).checked_sub(1),((ino>>16&0xffff) as usize).checked_sub(1))
 }
 
-pub(super) fn label(ino:i64)->&'static [u8] {
-    match decode(ino).0 {
-        PIPE=>b"pipe:[0]",
-        SOCKET=>b"socket:[0]",
-        _=>b"anon_inode:[eventpoll]",
-    }
+// The inode of a pipe or socket, as fstat, /proc/<pid>/fd and
+// /proc/net/unix all give it.
+fn inode(ino:i64)->u64 {
+    let (kind,rx,tx)=decode(ino);
+    rx.or(tx).map_or(0,|c|c as u64+1)|(kind as u64)<<32
+}
+
+// What /proc/<pid>/fd shows for a pipe, a socket or an epoll instance.
+fn label(ino:i64,out:&mut [u8;40])->&[u8] {
+    let head:&[u8]=match decode(ino).0 {
+        PIPE=>b"pipe:[",
+        SOCKET=>b"socket:[",
+        _=>return b"anon_inode:[eventpoll]",
+    };
+    out[..head.len()].copy_from_slice(head);
+    let (mut v,mut digits)=(inode(ino),[0u8;20]);
+    let mut k=20;
+    while v>0 { k-=1; digits[k]=b'0'+(v%10) as u8; v/=10; }
+    let n=head.len()+20-k;
+    out[head.len()..n].copy_from_slice(&digits[k..]);
+    out[n]=b']';
+    &out[..n+1]
 }
 
 fn hz()->u64 {
@@ -141,13 +169,41 @@ fn timespec(token:Token,address:usize)->Result<i128,i64> {
 }
 
 // Up to IOVS (address, length) pieces: a plain buffer, or an iovec array.
-struct Iovs { list:[(usize,usize);IOVS], n:usize, total:usize }
+pub(super) struct Iovs { list:[(usize,usize);IOVS], n:usize, pub total:usize }
 
 impl Iovs {
     fn one(address:usize,len:usize)->Iovs {
         let mut v=Iovs{list:[(0,0);IOVS],n:1,total:len};
         v.list[0]=(address,len);
         v
+    }
+
+    // The buffers of a read, write, readv or writev.
+    pub(super) fn of(c:&Call)->Result<Iovs,i64> {
+        let [_,address,len,..]=c.args;
+        if c.number>=65 { Iovs::read(c.token,address,len) } else { Ok(Iovs::one(address,len)) }
+    }
+
+    // Copies bytes into the pieces, from `at` bytes into them on.
+    pub(super) fn scatter(&self,token:Token,at:usize,bytes:&[u8])->Result<(),i64> {
+        self.walk(at,bytes.len(),|address,k,n|token.write(address,&bytes[k..k+n])).map(|_|())
+    }
+
+    // Fills `out` from `at` bytes into the pieces on: how much there was.
+    pub(super) fn gather(&self,token:Token,at:usize,out:&mut [u8])->Result<usize,i64> {
+        self.walk(at,out.len(),|address,k,n|token.read(address,&mut out[k..k+n]))
+    }
+
+    fn walk(&self,mut at:usize,len:usize,mut each:impl FnMut(usize,usize,usize)->bool)->Result<usize,i64> {
+        let mut done=0;
+        for &(address,size) in &self.list[..self.n] {
+            if at>=size { at-=size; continue }
+            let n=(size-at).min(len-done);
+            if n>0 && !each(address.wrapping_add(at),done,n) { return Err(EFAULT) }
+            done+=n;
+            at=0;
+        }
+        Ok(done)
     }
 
     fn read(token:Token,address:usize,count:usize)->Result<Iovs,i64> {
@@ -266,7 +322,7 @@ impl Vfs {
     fn console_read(&mut self,c:&Call)->Reply {
         let [_,addr,len,..]=c.args;
         if len==0 { return Ok(0) }
-        if self.background(c.t,false) { return Err(BACKGROUND_READ) }
+        if self.background(c.t,false) { return Err(BACKGROUND_IO) }
         let buffers=if c.number==65 { Iovs::read(c.token,addr,len)? } else { Iovs::one(addr,len) };
         if buffers.total==0 { return Ok(0) }
         if !self.ipc.input_ready { return Err(BLOCK) }
@@ -303,15 +359,18 @@ impl Vfs {
 
     // A new descriptor for an end or an instance; it counts as a reader
     // and writer of its channels from here on.
-    fn install(&mut self,t:usize,ino:i64,flags:usize,cloexec:bool)->Reply {
+    pub(super) fn install(&mut self,t:usize,ino:i64,flags:usize,cloexec:bool,name:&[u8])->Reply {
         let fd=self.tables[t].free(0)?;
         let i=self.describe(Description{backend:Backend::Ipc,ino,handle:-1,flags,refs:1,..EMPTY})?;
         self.tables[t].slots[fd]=i as u16|if cloexec {CLOEXEC} else {0};
+        let mut own=[0;40];
+        store(fd_path(i),if name.is_empty() {label(ino,&mut own)} else {name});
         let (kind,rx,tx)=decode(ino);
-        if kind!=EPOLL {
+        if matches!(kind,PIPE|SOCKET) {
             if let Some(c)=rx { self.ipc.channels[c].readers+=1; }
             if let Some(c)=tx { self.ipc.channels[c].writers+=1; }
         }
+        if let Some(n)=rx.filter(|_|matches!(kind,PTM|PTS)) { self.retain_pty(kind,n); }
         Ok(fd as i64)
     }
 
@@ -321,7 +380,9 @@ impl Vfs {
         let (kind,rx,tx)=decode(f.ino);
         if kind==EPOLL {
             if let Some(e)=rx { self.ipc.epolls[e].used=false; }
-        } else {
+        } else if matches!(kind,PTM|PTS) {
+            self.release_pty(kind,rx.unwrap());
+        } else if kind!=KMSG {
             if let Some(c)=rx { if f.ino&SHUT_RD==0 { self.ipc.channels[c].readers-=1; } self.touch(c); }
             if let Some(c)=tx { if f.ino&SHUT_WR==0 { self.ipc.channels[c].writers-=1; } self.touch(c); }
         }
@@ -357,10 +418,18 @@ impl Vfs {
             441=>timespec(r.token,r.args[3])?,
             _=>-1,
         };
-        let call=Call{token:r.token,t,tid:r.tid,number:n,args:r.args,deadline:deadline(timeout)};
-        let result=match n {
+        let timeout=match self.ipc_index(t,a) { Some(i) if matches!(n,63|65)=>self.pty_timeout(i), _=>timeout };
+        let mut call=Call{token:r.token,t,tid:r.tid,number:n,args:r.args,deadline:deadline(timeout),done:0};
+        self.ipc.progress=0;
+        // Python packs these from what the descriptor's inode is.
+        if n==80 && on_ipc && self.tables[t].dispatcher!=0 {
+            let info=self.ipc_info(self.files[self.tables[t].index(a)?]);
+            return Ok(Some(self.stage_info(r,&info)?))
+        }
+        let mut result=match n {
             63|65 if self.tables[t].index(a)==Ok(1) && terminal()!=0 && self.tables[t].dispatcher!=0=>self.console_read(&call),
             59=>self.pipe(t,r.token,a,b),
+            116=>self.syslog(&call),
             199=>self.socketpair(t,r),
             20=>self.epoll_create(t,a),
             21 if on_ipc=>self.epoll_ctl(t,r),
@@ -369,7 +438,17 @@ impl Vfs {
             _ if fd_call && on_ipc=>self.attempt(&call),
             _=>return Ok(None),
         };
-        if self.ipc.changed { self.ipc_wake(); }
+        // The other calls that wake have progress of their own, and may make
+        // room for this one, which is not among the waiting ones yet.
+        call.done=self.ipc.progress;
+        while self.ipc.changed {
+            self.ipc_wake();
+            if result==Err(BLOCK) {
+                self.ipc.progress=call.done;
+                result=self.attempt(&call);
+                call.done=self.ipc.progress;
+            }
+        }
         match result {
             Err(BLOCK)=>{
                 if self.ipc.npending==PENDING { return Err(ENOMEM) }
@@ -377,7 +456,7 @@ impl Vfs {
                 self.ipc.npending+=1;
                 Ok(Some(Step::Until(call.deadline)))
             }
-            Err(BACKGROUND_READ)=>Ok(Some(Step::Snapshot(crate::handoff::BACKGROUND))),
+            Err(BACKGROUND_IO)=>Ok(Some(Step::Snapshot(self.background_word(&call)))),
             Ok(v)=>Ok(Some(Step::Reply(v))),
             Err(e)=>Err(e),
         }
@@ -393,9 +472,12 @@ impl Vfs {
         self.ipc.pending.copy_within(k+1..self.ipc.npending,k);
         self.ipc.npending-=1;
         if r.event&TIMER==0 {
+            // Bytes that went out stay written, so the call ends with them.
+            if w.done>0 { return Some(r.token.reply_and_receive(w.done,&[[CHECK_IN,0,0,0]])) }
             let kind=if matches!(w.number,22|441|72|73) {INTERRUPTED_NOHAND} else {INTERRUPTED_SYS};
             return Some(r.token.forward_with(kind))
         }
+        self.ipc.progress=w.done;
         let result=match self.attempt(&Call{deadline:0,..w}) { Ok(v)=>v, Err(BLOCK)=>0, Err(e)=>e };
         if self.tables[w.t].dispatcher!=0 && result>=0 {
             return Some(r.token.forward_with(READY | result as usize))
@@ -423,14 +505,15 @@ impl Vfs {
             let mut k=0;
             while k<self.ipc.npending {
                 let w=self.ipc.pending[k];
+                self.ipc.progress=w.done;
                 match self.attempt(&w) {
-                    Err(BLOCK)=>k+=1,
+                    Err(BLOCK)=>{ self.ipc.pending[k].done=self.ipc.progress; k+=1; }
                     result=>{
                         self.ipc.pending.copy_within(k+1..self.ipc.npending,k);
                         self.ipc.npending-=1;
                         let result=match result { Ok(v)=>v, Err(e)=>e };
-                        if result==BACKGROUND_READ {
-                            w.token.forward(crate::handoff::SNAPSHOT | crate::handoff::BACKGROUND);
+                        if result==BACKGROUND_IO {
+                            w.token.forward(crate::handoff::SNAPSHOT | self.background_word(&w));
                         } else if self.tables[w.t].dispatcher!=0 && result>=0 {
                             // A different request is in progress. Forward
                             // the completed wait without receiving over it.
@@ -442,6 +525,38 @@ impl Vfs {
                 }
             }
         }
+    }
+
+    // A call that this module's helpers take apart but never wait for. The
+    // positional ones have their buffers where the plain ones do.
+    pub(super) fn plain_call(&self,t:usize,r:&Request)->Call {
+        let number=if matches!(r.number,67|68) {r.number-4} else {r.number};
+        Call{token:r.token,t,tid:r.tid,number,args:r.args,deadline:0,done:0}
+    }
+
+    // The handoff word that asks the supervisor about job control.
+    fn background_word(&self,c:&Call)->usize {
+        crate::handoff::BACKGROUND | if self.ipc_index(c.t,c.args[0]).is_some() {crate::handoff::PTY} else {0}
+    }
+
+    pub(super) fn open_log(&mut self,t:usize,flags:usize)->Reply {
+        let fd=self.install(t,encode(KMSG,None,None),flags&!O_CLOEXEC,flags&O_CLOEXEC!=0,b"/dev/kmsg")?;
+        let i=self.tables[t].index(fd as usize)?;
+        self.files[i].cursor=0;
+        Ok(fd)
+    }
+
+    // The sockets /proc/net/unix lists, for the dispatcher: inode, type
+    // and references as words.
+    pub(super) fn list_sockets(&self,token:Token,address:usize,room:usize)->Reply {
+        let mut used=0;
+        for f in self.files.iter().filter(|f|f.refs>0 && f.backend==Backend::Ipc && decode(f.ino).0==SOCKET) {
+            if used+24>room { return Err(ERANGE) }
+            let words=[inode(f.ino),(f.ino>>TYPE_SHIFT&0xf) as u64,f.refs as u64];
+            put(token,address+used,words.map(u64::to_le_bytes).as_flattened())?;
+            used+=24;
+        }
+        Ok(used as i64)
     }
 
     fn pipe(&mut self,t:usize,token:Token,address:usize,flags:usize)->Reply {
@@ -466,12 +581,37 @@ impl Vfs {
         self.pair(t,r.token,address,ends,kind&O_CLOEXEC!=0,&[a,b])
     }
 
+    // A path call on a descriptor's /proc/self/fd link. Opening a pipe's
+    // gives another end of it, as a shell's <(command) needs.
+    pub(super) fn ipc_path(&mut self,t:usize,r:&Request,i:usize)->Result<Step,i64> {
+        let f=self.files[i];
+        let (kind,rx,tx)=decode(f.ino);
+        match r.number {
+            56 if kind==PIPE=>{
+                let flags=r.args[2];
+                if flags&0o200000!=0 { return Err(ENOTDIR) }
+                let c=rx.or(tx);
+                let (read,write)=(flags&3!=1,flags&3!=0);
+                let ino=encode(PIPE,c.filter(|_|read),c.filter(|_|write));
+                let fd=self.install(t,ino,flags&(3|O_NONBLOCK),flags&O_CLOEXEC!=0,b"")?;
+                self.ipc.changed=true;
+                Ok(Step::Reply(fd))
+            }
+            56=>Err(ENXIO),
+            79|291 if self.tables[t].dispatcher!=0=>self.stage_info(r,&self.ipc_info(f)),
+            79=>Ok(Step::Reply(self.ipc_stat(f,r.token,r.args[2])?)),
+            48|439=>Ok(Step::Reply(0)),
+            221|281=>Err(EACCES),
+            _=>Err(EINVAL),
+        }
+    }
+
     fn pair(&mut self,t:usize,token:Token,address:usize,ends:[(i64,usize);2],cloexec:bool,channels:&[usize])->Reply {
-        let first=match self.install(t,ends[0].0,ends[0].1,cloexec) {
+        let first=match self.install(t,ends[0].0,ends[0].1,cloexec,b"") {
             Ok(fd)=>fd,
             Err(e)=>{ for &c in channels { self.ipc.channels[c].used=false; } return Err(e) }
         };
-        let second=match self.install(t,ends[1].0,ends[1].1,cloexec) {
+        let second=match self.install(t,ends[1].0,ends[1].1,cloexec,b"") {
             Ok(fd)=>fd,
             Err(e)=>{ let _=self.close(t,first as usize); return Err(e) }
         };
@@ -491,7 +631,7 @@ impl Vfs {
         let e=self.ipc.epolls.iter().position(|e|!e.used).ok_or(ENFILE)?;
         self.ipc.epolls[e].used=true;
         self.ipc.epolls[e].n=0;
-        self.install(t,encode(EPOLL,Some(e),None),2,flags!=0)
+        self.install(t,encode(EPOLL,Some(e),None),2,flags!=0,b"")
     }
 
     fn epoll_of(&self,t:usize,fd:usize)->Result<usize,i64> {
@@ -536,7 +676,12 @@ impl Vfs {
         let f=self.files[i];
         if f.backend!=Backend::Ipc { return 0 }
         let (kind,rx,tx)=decode(f.ino);
-        if kind==EPOLL { return 0 }
+        match kind {
+            EPOLL=>return 0,
+            KMSG=>return self.ipc.log.next as u32,
+            PTM|PTS=>return self.ipc.ptys[rx.unwrap()].generation,
+            _=>(),
+        }
         let g=|c:Option<usize>|c.map_or(0,|c|self.ipc.channels[c].generation);
         g(rx).wrapping_add(g(tx).rotate_left(16))
     }
@@ -550,6 +695,8 @@ impl Vfs {
         if i<=2 { return if fd==0 { IN|RDNORM } else { OUT|WRNORM } }
         if f.backend!=Backend::Ipc { return IN|OUT|RDNORM|WRNORM }
         let (kind,rx,tx)=decode(f.ino);
+        if kind==KMSG { return self.kmsg_ready(i) }
+        if matches!(kind,PTM|PTS) { return self.pty_ready(kind,rx.unwrap()) }
         if kind==EPOLL {
             let Some(e)=rx else { return 0 };
             let ep=&self.ipc.epolls[e];
@@ -577,6 +724,7 @@ impl Vfs {
     fn attempt(&mut self,c:&Call)->Reply {
         match c.number {
             63|65 if self.tables[c.t].index(c.args[0])==Ok(1) && terminal()!=0=>self.console_read(c),
+            116=>self.syslog(c),
             73=>self.ipc_poll(c),
             72=>self.ipc_select(c),
             22|441=>self.epoll_wait(c),
@@ -593,7 +741,11 @@ impl Vfs {
         let (kind,rx,tx)=decode(f.ino);
         let token=c.token;
         let socket=kind==SOCKET;
-        if kind==EPOLL { return Err(match c.number { 204..=212=>ENOTSOCK, 80=>return self.ipc_stat(f,token,b), _=>EINVAL }) }
+        if c.number==80 { return self.ipc_stat(f,token,b) }
+        if matches!(kind,KMSG|PTM|PTS) && matches!(c.number,204..=212) { return Err(ENOTSOCK) }
+        if kind==KMSG { return self.kmsg_fd(c,i) }
+        if matches!(kind,PTM|PTS) { return self.pty_fd(c,i,kind,rx.unwrap()) }
+        if kind==EPOLL { return Err(match c.number { 204..=212=>ENOTSOCK, _=>EINVAL }) }
         let nonblock=f.flags&O_NONBLOCK!=0;
         match c.number {
             63|65|207|212=>{
@@ -648,7 +800,6 @@ impl Vfs {
                 }
             }
             62|67..=70|223=>Err(ESPIPE),
-            80=>self.ipc_stat(f,token,b),
             29=>match b {
                 0x541b=>{
                     let ready=rx.map_or(0,|c|{
@@ -765,14 +916,24 @@ impl Vfs {
 
     pub(super) fn ipc_stat(&self,f:Description,token:Token,address:usize)->Reply {
         let mut out=[0u8;128];
-        let (kind,rx,tx)=decode(f.ino);
-        let mode:u32=match kind { PIPE=>(FIFO|0o600) as u32, SOCKET=>(SOCK|0o777) as u32, _=>0o600 };
-        let ino=rx.or(tx).map_or(0,|c|c as u64+1)|(kind as u64)<<32;
-        out[8..16].copy_from_slice(&ino.to_le_bytes());
-        out[16..20].copy_from_slice(&mode.to_le_bytes());
-        out[20..24].copy_from_slice(&1u32.to_le_bytes());
-        out[56..60].copy_from_slice(&(ATOMIC as u32).to_le_bytes());
+        let [dev,rdev,block,ino,mode,uid,gid,links,..]=self.ipc_info(f);
+        for (at,v) in [(0,dev),(8,ino),(32,rdev)] { out[at..at+8].copy_from_slice(&v.to_le_bytes()); }
+        for (at,v) in [(16,mode),(20,links),(24,uid),(28,gid),(56,block)] { out[at..at+4].copy_from_slice(&(v as u32).to_le_bytes()); }
         put(token,address,&out)
+    }
+
+    pub(super) fn ipc_info(&self,f:Description)->crate::handoff::Metadata {
+        let mode=match decode(f.ino).0 {
+            PTM|PTS=>return self.pty_info(f.ino),
+            KMSG=>{
+                let now=self.now() as u64;
+                return [0,0x10b,ATOMIC as u64,11,(CHR|0o644) as u64,0,0,1,0,now,now,now,0]
+            }
+            PIPE=>FIFO|0o600,
+            SOCKET=>SOCK|0o777,
+            _=>0o600,
+        };
+        [0,0,ATOMIC as u64,inode(f.ino),mode as u64,0,0,1,0,0,0,0,0]
     }
 
     fn ipc_poll(&mut self,c:&Call)->Reply {
@@ -863,7 +1024,7 @@ pub(super) const INTERRUPTED_NOHAND:usize=INTERRUPTED_SYS|1;
 // notice naming the signal and the thread, and has the thread check in
 // with it before it runs again, by when the notice has arrived.
 const NOTIFY:usize=11;
-const CHECK_IN:usize=15;
+pub(super) const CHECK_IN:usize=15;
 const SIGPIPE:usize=13;
 const MSG_NOSIGNAL:usize=0x4000;
 pub(super) fn sigpipe(number:usize,args:&[usize;6],tid:usize,result:i64)->&'static [[usize;4]] {

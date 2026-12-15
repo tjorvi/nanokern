@@ -6,6 +6,7 @@
 // The result is completion operations: the kernel maps fresh pages and
 // copies the file's bytes and the new stack into them.
 use crate::abi::Token;
+use crate::areas::{self, Area};
 use core::ptr::copy_nonoverlapping;
 
 pub const PAGE: usize = 16384;
@@ -112,8 +113,9 @@ const PHDRS: usize = 64;
 static mut HEADERS: [u8; PHDRS * 56] = [0; PHDRS * 56];
 
 // Appends the operations that map and fill the file's segments. A
-// position-independent one moves its lowest page to `base`.
-pub fn load(file: &File, ops: &mut Ops, base: usize) -> Result<Loaded, &'static [u8]> {
+// position-independent one moves its lowest page to `base`. The segments
+// are recorded as the staged program's, mapped from the file `name`.
+pub fn load(file: &File, ops: &mut Ops, base: usize, name: u16) -> Result<Loaded, &'static [u8]> {
     let mut eh = [0u8; 64];
     // ELF64, little-endian, version 1, EM_AARCH64, ET_EXEC or ET_DYN.
     if !file.copy(0, &mut eh) || eh[..7] != [0x7f, b'E', b'L', b'F', 2, 1, 1] || u16_at(&eh, 18) != 183 {
@@ -150,9 +152,14 @@ pub fn load(file: &File, ops: &mut Ops, base: usize) -> Result<Loaded, &'static 
         if let Some((page, f)) = last && page == first {
             first_flags |= f;
             ops.push([PROTECT | first_flags << 32, first, 1, 0])?;
+            let access = (first_flags & 1) << 2 | first_flags & 2 | (first_flags & 4) >> 2;
+            areas::protect(*areas::staged(), first, first + PAGE, access as u16, |_| ());
             from += PAGE;
         }
-        if top > from { ops.push(map(from, (top - from) / PAGE, flags))?; }
+        if top > from {
+            ops.push(map(from, (top - from) / PAGE, flags))?;
+            areas::segment(name, flags, from, top, va, offset, filesz);
+        }
         file.fill(ops, va, offset, filesz)?;
         last = Some((top - PAGE, if top - PAGE == first { first_flags } else { flags }));
         if (offset..offset + filesz).contains(&phoff) { phdr = va + phoff - offset; }
@@ -286,7 +293,9 @@ pub fn stack(ops: &mut Ops, strings: &Strings, argc: usize, envc: usize, program
     push(0);
     auxv.iter().for_each(|&w| push(w));
     // Below the stack's pages, as Linux leaves them, nothing is mapped.
-    ops.push(map(STACK_TOP - STACK_PAGES * PAGE, STACK_PAGES, 6)).ok()?;
+    let bottom = STACK_TOP - STACK_PAGES * PAGE;
+    ops.push(map(bottom, STACK_PAGES, 6)).ok()?;
+    areas::insert(areas::staged(), Area::new(bottom, STACK_TOP, 3 | areas::BACKED, areas::STACK, 0));
     ops.push(fill(low, STACK_TOP - low, at(low))).ok()?;
     Some((Stack { sp, low }, pointers))
 }

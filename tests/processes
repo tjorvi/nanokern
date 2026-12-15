@@ -176,9 +176,10 @@ printf '%s\n' 'signal checks passed' | diff -u - "$tmp/el0-signals"
 # libraries, standard library and extension modules all come from the
 # guest volume.
 if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
+    BUILD_DIR="$tmp" ./examples/build-linux linux-pty
     ./diskfs/pack "$tmp/python-volume" --size 256M "$build_dir/python-root:/" tests/python-el0.py:/test.py \
         linux/service:/linux/service diskfs/image.py:/diskfs/image.py tests/python-service.py:/service-test.py \
-        tests/python-delegate.py:/delegate-test.py
+        tests/python-delegate.py:/delegate-test.py tests/python-nodes.py:/nodes-test.py "$tmp/linux-pty:/linux-pty"
     perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
     tail -n 1 "$tmp/el0-python" > "$tmp/el0-python-last"
@@ -203,6 +204,17 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
         /linux/service/guest.py /usr/bin/python3.12 /service-test.py > "$tmp/guest-service" || status=$?
     test "$status" = 17
     printf '%s\n' 'guest service checks passed' | diff -u - "$tmp/guest-service"
+
+    # Memory maps, writable /proc, /proc/net, /dev/kmsg and PTYs in the
+    # guest, then the same PTY program the host service runs below.
+    perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+        --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
+        /linux/service/guest.py /usr/bin/python3.12 -W ignore /nodes-test.py > "$tmp/guest-nodes"
+    printf '%s passed\n' memory_maps writable network kernel_log terminals sessions | diff -u - "$tmp/guest-nodes"
+    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+        --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
+        /linux/service/guest.py /linux-pty > "$tmp/guest-pty"
+    printf '%s\n' 'pty checks passed' | diff -u - "$tmp/guest-pty"
     if [ -x "$build_dir/python-root/bin/bash" ] || [ -x "$build_dir/interactive/bin/bash" ]; then
         mise exec uv -- uv run --offline --no-cache python tests/guest-shell.py ./examples/guest-shell
     fi

@@ -140,6 +140,8 @@ inotify lives in EL0 for the same reason: guest file changes never reach Python,
 
 Local IPC belongs in the VFS too, since it owns the descriptors. Without the service the VFS serves pipes, socketpairs, poll, select and epoll (`linux/vfs/ipc.rs`) from one object, the channel: a ring of bytes or messages with counts of its readers and writers. A pipe is one channel and a socketpair two, so each new kind of IPC is a way of naming or connecting channels, not new storage, and readiness and blocking come from the same counts and the same list of waiting calls for every kind. FIFOs, Unix socket names, descriptor passing and eventfd should be built on it, and Python's pipes and Unix sockets can move onto it, now that signals and fork work in EL0.
 
+The log behind `/dev/kmsg` and the pseudoterminals (`linux/vfs/kmsg.rs`, `linux/vfs/pty.rs`) are further kinds of description there, so they share those waits and wakeups. The VFS decides which process group a terminal's signal is for, and the supervisor, which owns signals, delivers it. The kernel only carries the notice between the two servers and gives it no meaning.
+
 Revisit placement once we can measure the cost of the extra handoff against the benefit of keeping the supervisor responsive during I/O. Compare cached lookups and reads, image unpacking and unrelated syscall latency under load. DiskFS can move into the supervisor if that works better without changing the filesystem interface.
 
 ### Threads and futex

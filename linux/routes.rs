@@ -17,4 +17,6 @@ pub const FILES: &[usize] = &[
     22,204,205,207,208,209,210,441,
     // Unix socket paths on guest volumes: bind, connect, sendto, sendmsg.
     200,203,206,211,
+    // syslog, whose log the VFS keeps without the service.
+    116,
 ];

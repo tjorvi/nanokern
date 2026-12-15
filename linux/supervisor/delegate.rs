@@ -20,6 +20,7 @@ const TIMER_SIGNAL: usize = 10;
 const SIGNAL_STATE: usize = 11;
 const METADATA: usize = 12;
 const RECEIVE_IMAGE: usize = 13;
+const AREAS: usize = 14;
 // RECEIVE results. INTERRUPT completes an already delivered CALL.
 const CALL: usize = 1;
 const FORK: usize = 2;
@@ -507,6 +508,11 @@ pub fn control(req: Request) -> Message {
                 let [_, _, number, a, b, ..] = call.packet;
                 let group = call.packet[9];
                 let mut value = req.args[4];
+                // New contents for a proc file or directory: read them.
+                if value == ERESTARTSYS && call.interrupt.is_none() && matches!(number, 61 | 63 | 65 | 67 | 69) {
+                    signal::restart(call.caller, &[]);
+                    return token.reply_and_receive(0, &[])
+                }
                 if let Some(interrupted) = call.interrupt {
                     // A completed IPC operation has consumed data or changed
                     // semaphore values. Never replay it after a racing check.
@@ -557,6 +563,10 @@ pub fn control(req: Request) -> Message {
                 if matches!(number, 154 | 157) && value != req.args[4] { value } else { 0 }
             }
             READ | WRITE | SIGNAL_STATE | METADATA => link.copy(&req),
+            // A member's memory map, for /proc/<pid>/maps.
+            AREAS if link.service && root(address) == child =>
+                standalone::export(address, token, req.args[4], req.args[5]),
+            AREAS => ESRCH,
             _ => EINVAL,
         }
     } else { ESRCH };
@@ -637,9 +647,9 @@ pub fn forward(req: Request) -> Message {
         161..=165 | 169 | 186 => 2,
         167 if link.service && matches!(req.args[0] as u32, 38 | 39 | 47) => 5,
         167 => 2,
-        24 | 25 | 29 | 48 | 62 | 103 | 107 | 140 | 147..=150 | 187 | 190 | 193 | 283 => 3,
-        56 | 78 | 79 | 110 | 115 | 134 | 135 | 189 | 191 | 192 | 260 | 261 | 439 => 4,
-        95 | 188 | 291 => 5,
+        24 | 25 | 29 | 48 | 53 | 62 | 103 | 107 | 140 | 147..=150 | 187 | 190 | 193 | 283 => 3,
+        56 | 78 | 79 | 110 | 115 | 134 | 135 | 189 | 191 | 192 | 260 | 261 | 439 | 452 => 4,
+        54 | 95 | 188 | 291 => 5,
         _ => 0,
     };
     call.packet[3..3 + count].copy_from_slice(&req.args[..count]);

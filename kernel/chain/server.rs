@@ -350,6 +350,11 @@ impl Handler for Mailbox {
             frame.regs[0] = (index == 0 && scheduler.nudge(token)) as usize;
             return Verdict::Done;
         }
+        if call.number == ipc::POST {
+            let [a, b, c, d, ..] = frame.regs;
+            scheduler.notice(1 - index, ipc::NOTICE, [a, b, c, d]);
+            return Verdict::Done;
+        }
         let client = scheduler.servers[index].client(token, scheduler.processes());
         match call.number {
             ipc::READ | ipc::WRITE => {

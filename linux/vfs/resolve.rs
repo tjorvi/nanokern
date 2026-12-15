@@ -285,7 +285,9 @@ impl Vfs {
         let fd=rest[..end].iter().fold(0usize,|n,&b|n*10+(b-b'0') as usize);
         if self.tables[t].dispatcher!=0 && follow && end==rest.len() {
             let Ok(i)=self.tables[t].index(fd) else {return Some(Err(ENOENT))};
-            if i==1 || self.files[i].backend==Backend::Proc {
+            // Terminals and the log have names here, unlike pipes.
+            let named=self.files[i].backend==Backend::Ipc && stored(fd_path(i)).first()==Some(&b'/');
+            if i==1 || named || self.files[i].backend==Backend::Proc {
                 let name=if i==1 {b"/dev/console" as &[u8]} else {stored(fd_path(i))};
                 let len=name.len();
                 out[..len].copy_from_slice(name);
@@ -293,6 +295,9 @@ impl Vfs {
             }
         }
         let i=self.guest_fd(t,fd)?;
+        if self.files[i].backend==Backend::Ipc && follow && end==rest.len() {
+            return Some(Ok(Resolved{fs:Backend::Ipc,mount:Some(i),raw:false,..NOWHERE}))
+        }
         let name=stored(fd_path(i));
         if name.first()!=Some(&b'/') || name.len()>=PATH { return None }
         let base=name.len();
@@ -306,7 +311,7 @@ impl Vfs {
         // longer does, as after runc's pivot_root it reopens its exec FIFO.
         let f=self.files[i];
         if matches!(&found,Ok(res) if res.fs==f.backend && res.node.is_some_and(|n|n.ino==f.ino)) { return Some(found) }
-        if f.backend.proxy() || f.backend==Backend::Notify { return Some(found) }
+        if f.backend.proxy() || matches!(f.backend,Backend::Notify|Backend::Ipc) { return Some(found) }
         let node=match self.node(f.backend,f.ino) { Ok(n)=>n, Err(_)=>return Some(found) };
         let ns=self.tns[self.fx(t)] as usize;
         let mount=self.mounts(ns).find(|&m| (rec(m).kind&255)<2 && kind_backend(rec(m).kind)==f.backend);

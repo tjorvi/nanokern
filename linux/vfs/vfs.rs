@@ -188,6 +188,8 @@ const EMPTY_ROOT:Location=Location{fs:Backend::Disk,ino:0};
 #[path = "cache.rs"] mod cache;          // Page cache for mappings and exec
 #[path = "locks.rs"] mod locks;          // Record locks and flock
 #[path = "inotify.rs"] mod inotify;      // inotify
+#[path = "kmsg.rs"] mod kmsg;            // /dev/kmsg and syslog(2)
+#[path = "pty.rs"] mod pty;              // Pseudoterminals
 #[path = "ipc.rs"] mod ipc;              // Pipes, socketpairs, poll and epoll without the service
 use {mount::*, inotify::*};
 
@@ -216,11 +218,12 @@ struct Table {
     group: usize,
     dispatcher: usize,
     job: usize, // session in high half, process group in low half
+    detached: bool, // It gave up its session's terminal (TIOCNOTTY)
     creds: credentials::Credentials,
     slots: [u16; FDS],
     mask: usize,
 }
-const UNUSED: Table = Table {group:0,dispatcher:0,job:0,creds:credentials::ROOT,slots:[0;FDS],mask:0};
+const UNUSED: Table = Table {group:0,dispatcher:0,job:0,detached:false,creds:credentials::ROOT,slots:[0;FDS],mask:0};
 impl Table {
     fn free(&self, low:usize) -> Result<usize,i64> {
         (low..FDS).find(|&i| self.slots[i]==0).ok_or(-24)
@@ -488,7 +491,8 @@ impl Node {
 // Where a path led. For a guest mount, the parent directory (zero for the
 // mount's root) and the node, if it exists. `raw` says Python can take the
 // caller's own path and directory descriptor. An empty path means the base
-// was a proxy directory whose path the VFS does not know.
+// was a proxy directory whose path the VFS does not know. A pipe or socket
+// that a /proc/self/fd link leads to has no name: `mount` is its description.
 #[derive(Clone,Copy)]
 struct Resolved { fs:Backend, view:Option<overlay::View>, mount:Option<usize>, len:usize, trusted:usize, parent:i64, node:Option<Node>, raw:bool, slash:bool, ro:bool, mode:i64 }
 const NOWHERE: Resolved = Resolved{fs:Backend::Host,view:None,mount:None,len:0,trusted:0,parent:0,node:None,raw:true,slash:false,ro:false,mode:0};

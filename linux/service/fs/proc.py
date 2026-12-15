@@ -1,4 +1,7 @@
-"""/proc: a read-only tree the service generates from its own records.
+"""/proc: a tree the service generates from its own records.
+
+Most files are read-only. The ones with a writer change those records, as
+a process's name, oom_score_adj and ID maps, the host name and sysctls.
 
 Nothing here touches the root directory. linux_files asks lookup() for any
 path under /proc, opens a file as an unlinked host copy of its contents
@@ -207,6 +210,8 @@ class Memory:
 
     def __init__(self, group):
         self.group = group
+        if hasattr(service.memory, "areas"):
+            return self.recorded(service.memory.areas(group.tgid))
         with group.lock:
             space = group.space
             areas = [tuple(area) for area in space.areas]
@@ -260,10 +265,44 @@ class Memory:
         self.anon += self.stack
         self.rows = sorted(rows)
 
+    def recorded(self, areas):
+        """The same from the guest supervisor's records, which hold the
+        program, heap and stack too. Nothing maps a vDSO there."""
+        self.size = self.rss = self.text = self.data = self.anon = self.stack = 0
+        self.rows = []
+        live = {}
+        root = getattr(self.group.files, "chroot", ())
+        for start, end, offset, flags, dev, ino, name in areas:
+            perms = "".join(c if flags & bit else "-" for c, bit in (("r", 1), ("w", 2), ("x", 4)))
+            perms += "s" if flags & 8 else "p"
+            size, rss = end - start, end - start if flags & 16 else 0
+            is_anon = not name.startswith("/")
+            if ino and name not in live:
+                try:
+                    info = os.stat(name)
+                    live[name] = info.st_dev, info.st_ino
+                except OSError:
+                    live[name] = None
+            shown = below_root(name, root) if ino else name
+            if ino and live[name] != (dev, ino):
+                shown += " (deleted)"
+            device = os.major(dev), os.minor(dev)
+            self.rows.append((start, end, perms, shown, rss, is_anon, offset, device, ino))
+            self.size += size
+            self.rss += rss
+            if name == "[stack]":
+                self.stack += size
+            elif flags & 4:
+                self.text += size
+            elif flags & 2 and not flags & 8:
+                self.data += size
+            if is_anon:
+                self.anon += rss
+
     def maps(self):
         lines = []
         for start, end, perms, name, _, _, offset, dev, ino in self.rows:
-            major, minor = (dev >> 8) & 0xFF, dev & 0xFF
+            major, minor = dev if isinstance(dev, tuple) else (dev >> 8 & 0xFFF, dev & 0xFF)
             head = f"{start:08x}-{end:08x} {perms} {offset:08x} {major:02x}:{minor:02x} {ino}"
             lines.append(f"{head:<72} {name}".rstrip() if name else head)
         return "".join(line + "\n" for line in lines)
@@ -282,7 +321,7 @@ class Memory:
                     break
         out = []
         for start, end, perms, name, rss, is_anon, offset, dev, ino in self.rows:
-            major, minor = (dev >> 8) & 0xFF, dev & 0xFF
+            major, minor = dev if isinstance(dev, tuple) else (dev >> 8 & 0xFFF, dev & 0xFF)
             head = f"{start:08x}-{end:08x} {perms} {offset:08x} {major:02x}:{minor:02x} {ino}"
             out.append((f"{head:<72} {name}".rstrip() if name else head) + "\n")
             size_kb = (end - start) // 1024
@@ -343,7 +382,7 @@ def stat_line(group, tid):
     used = Memory(group)
     pending, shared, blocked, ignored, caught = signal_sets(group, thread)
     started = (group.start - service.BOOT) // (1_000_000_000 // HZ)
-    tty = group.ctty
+    tty = service.memory.terminal(group) if hasattr(service.memory, "terminal") else group.ctty
     pns = _caller_pidns() or group.ns.pid
     with service.records_lock:
         local_tid = pns.to_local(tid)
@@ -351,7 +390,7 @@ def stat_line(group, tid):
         local_pgid = pns.to_local(group.pgid)
         local_sid = pns.to_local(group.sid)
         fg = pns.to_local(tty.foreground) if (tty and tty.sid == group.sid and tty.foreground > 0) else -1
-    device, foreground = ((136 << 8) | tty.number, fg) if tty and tty.sid == group.sid else (0, -1)
+    device, foreground = (tty.device if hasattr(tty, "device") else 136 << 8 | tty.number, fg) if tty and tty.sid == group.sid else (0, -1)
     fields = [local_tid, f"({comm(group, tid)})", state(thread)[0], local_ppid, local_pgid, local_sid, device, foreground,
               0x400040, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, len(members(group)), 0, started, used.size,
               used.rss // service.PAGE, group.limits[5][0], 0, 0, 0, 0, 0, pending | shared, blocked,
@@ -616,6 +655,21 @@ def oom_score_adj_node(group):
     )
 
 
+def comm_node(group, tid):
+    """A thread's name, which its own process may set, as pthread_setname_np
+    does for other threads."""
+    def write_comm(data):
+        thread = thread_of(group, tid)
+        if thread is None:
+            return -3
+        if _caller_group() is not group:
+            return -22
+        thread.name = bytes(data[:15]).split(b"\0")[0]
+        return len(data)
+    return lambda parts: Node(parts, WRITABLE_FILE, content=lambda: os.fsencode(comm(group, tid) + "\n"),
+                              writer=write_comm)
+
+
 def id_map_node(group, is_gid=False):
     def write_map(data):
         target_user = group.ns.user
@@ -789,9 +843,10 @@ def thread_files(group, tid):
             "uid_map": id_map_node(group, is_gid=False),
             "gid_map": id_map_node(group, is_gid=True),
             "setgroups": setgroups_node(group),
-            "comm": text(lambda: comm(group, tid) + "\n"), "stat": text(lambda: stat_line(group, tid)),
+            "comm": comm_node(group, tid), "stat": text(lambda: stat_line(group, tid)),
             "wchan": text(lambda: _wchan(tid)),
             "statm": text(lambda: statm(group)), "status": text(lambda: status(group, tid)),
+            **({"net": guest_net_dir()} if hasattr(service.memory, "sockets") else {}),
             "limits": text(lambda: limits(group)), "maps": text(lambda: Memory(group).maps()),
             "smaps": text(lambda: Memory(group).smaps()),
             "mounts": text(lambda: format_mounts(group)), "mountinfo": text(lambda: format_mountinfo(group)),
@@ -1008,6 +1063,40 @@ def net_dir():
     })
 
 
+def guest_net_dir():
+    """/proc/net without the host service: the loopback interface is all
+    there is, and socketpairs in the guest VFS are the only sockets."""
+    zeros = " ".join(f"{0:>{width}}" for width in (7, 7, 4, 4, 4, 5, 10, 9))
+    sent = " ".join(f"{0:>{width}}" for width in (8, 7, 4, 4, 4, 5, 7, 10))
+    tail = "st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+
+    def inet(wide, extra=""):
+        local, remote = "local_address", "remote_address" if wide else "rem_address  "
+        return text(lambda: f"  sl  {local:<{38 if wide else 13}} {remote:<{38 if wide else 13}}{tail}{extra}\n")
+
+    def unix():
+        rows = (f"{0:016x}: {refs + 1:08X} 00000000 00000000 {kind:04X} 03 {ino:5d}\n"
+                for ino, kind, refs in service.memory.sockets())
+        return "Num       RefCount Protocol Flags    Type St Inode Path\n" + "".join(rows)
+
+    datagram = " ref pointer drops"
+    return directory({
+        "dev": text(lambda: (
+            "Inter-|   Receive                                                |  Transmit\n"
+            " face |bytes    packets errs drop fifo frame compressed multicast"
+            "|bytes    packets errs drop fifo colls carrier compressed\n"
+            f"    lo: {zeros} {sent}\n")),
+        "route": text(lambda: (
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT"
+            + " " * 55 + "\n")),
+        "arp": text(lambda: "IP address       HW type     Flags       HW address            Mask     Device\n"),
+        "unix": text(unix),
+        "tcp": inet(False), "tcp6": inet(True),
+        "udp": inet(False, datagram), "udp6": inet(True, datagram),
+        "raw": inet(False, datagram), "raw6": inet(True, datagram),
+    })
+
+
 _global_sysctls = {}
 
 
@@ -1111,6 +1200,21 @@ def _uts_field(field, default):
     return default
 
 
+def _uts_file(field, default):
+    """The host or domain name, which a privileged process may set."""
+    def write_name(data):
+        group = _caller_group()
+        thread = service.threads.get(caller.call.tid) if group is not None else None
+        if thread is None or not service.has_sys_admin(thread):
+            return -1
+        value = bytes(data).split(b"\0")[0].split(b"\n")[0][:64]
+        with group.ns.uts.lock:
+            setattr(group.ns.uts, field, value.decode("utf-8", errors="surrogateescape"))
+        return len(data)
+    return lambda parts: Node(parts, WRITABLE_FILE, writer=write_name, content=lambda: (
+        (_uts_field(field, "") or default) + "\n").encode("utf-8", errors="surrogateescape"))
+
+
 def top():
     me, thread = caller_ids()
     with service.records_lock:
@@ -1132,7 +1236,7 @@ def top():
         "meminfo": text(meminfo), "uptime": text(lambda: f"{uptime_seconds():.2f} 0.00\n"),
         "loadavg": text(loadavg), "stat": text(system_stat), "cpuinfo": text(cpuinfo),
         "locks": text(linux_locks.format_proc_locks),
-        "net": net_dir(),
+        "net": link("self/net") if hasattr(service.memory, "sockets") else net_dir(),
         "version": text(lambda: f"Linux version {RELEASE} (nano@{HOSTNAME}) {VERSION}\n"),
         "devices": text(lambda: (
             "Character devices:\n"
@@ -1153,8 +1257,8 @@ def top():
         "filesystems": text(lambda: "\text4\nnodev\tproc\nnodev\ttmpfs\nnodev\toverlay\nnodev\tsysfs\nnodev\tcgroup2\nnodev\tdevpts\nnodev\tmqueue\n"), "mounts": link("self/mounts"),
         "sys": directory({
             "kernel": directory({
-                "hostname": text(lambda: _uts_field("nodename", HOSTNAME) + "\n"),
-                "domainname": text(lambda: (_uts_field("domainname", "") or "(none)") + "\n"),
+                "hostname": _uts_file("nodename", HOSTNAME),
+                "domainname": _uts_file("domainname", "(none)"),
                 "osrelease": text(lambda: RELEASE + "\n"),
                 "ostype": text(lambda: "Linux\n"), "version": text(lambda: VERSION + "\n"),
                 "pid_max": text(lambda: "32768\n"),

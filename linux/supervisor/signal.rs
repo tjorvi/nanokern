@@ -402,7 +402,14 @@ pub fn child_exited(parent: usize, pid: usize, code: i32, status: usize) {
 }
 
 // The guest VFS's notice that a thread's write found no reader.
-pub fn notice([_group, sig, tid, _]: [usize; 4]) {
+pub fn notice([_group, sig, tid, number]: [usize; 4]) {
+    // Terminal signals from the guest VFS's line discipline.
+    let info = Info { code: 128, words: [0; 2] }; // SI_KERNEL
+    if sig == crate::handoff::NOTE_SIGNAL { state().send_group(tid, number, info); }
+    if sig == crate::handoff::NOTE_SIGNAL_GROUP {
+        let mut cursor = 0;
+        while let Some(pid) = processes().next_member(tid, &mut cursor) { state().send_group(pid, number, info); }
+    }
     if sig == SIGPIPE {
         let group = state().thread(tid).map_or(0, |t| t.group);
         state().send_thread(tid, SIGPIPE, Info::from(SI_USER, group));
@@ -496,6 +503,16 @@ pub fn check(req: Request) -> Message {
 // none, as when the signal was taken meanwhile, it starts over.
 pub fn interrupted(req: Request, restartable: bool) -> Message {
     interrupted_result(req, restartable, EINTR)
+}
+
+// Runs a delivered call again from the start, once `ops` are applied.
+pub fn restart(token: Token, ops: &[[usize; 4]]) -> bool {
+    let context = &mut state().context;
+    if !token.context(context) { return false }
+    let pc = reg(context, PC);
+    set_reg(context, PC, pc - 4);
+    let argument = reg(context, 0);
+    token.set_context(context) && token.reply(argument, ops)
 }
 
 pub fn interrupted_result(req: Request, restartable: bool, result: usize) -> Message {

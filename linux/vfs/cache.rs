@@ -205,6 +205,18 @@ impl Vfs {
         Ok(n)
     }
 
+    // Names a staged file for the supervisor's records (its mapped_file):
+    // the first is an mmap's or an exec's program, the second its loader.
+    fn stage_identity(&mut self,s:usize,which:usize,fs:Backend,ino:i64,path:&[u8])->Result<(),i64> {
+        if !self.alone { return Ok(()) }
+        let ino=self.inode_number(fs,ino)?;
+        let h=head(s);
+        h[16+2*which]=self.dev(fs) as i64;
+        h[17+2*which]=ino;
+        store(if which==0 {pending(s)} else {slot_base(s)+2*PATH},path);
+        Ok(())
+    }
+
     // Bytes of a cached entry's file from `offset`, if its pages are cached.
     fn cached(&self,e:usize,offset:u64,out:&mut [u8])->bool {
         let mut done=0;
@@ -245,6 +257,7 @@ impl Vfs {
             let count=(bytes as u64).div_ceil(PAGE) as u32;
             let Ok(i)=self.cache(res.fs,node.ino,0,count) else { return };
             self.entries[i].maps+=1;
+            if self.stage_identity(s,1,res.fs,node.ino,&out[..res.len]).is_err() { self.entries[i].maps-=1; self.settle(i); return }
             let h=head(s);
             match self.runs(s,i,0,count,h[8] as usize) {
                 Ok(n)=>{ h[26]=self.key(i); h[27]=bytes; h[28]=n as i64-h[8]; }
@@ -280,7 +293,7 @@ impl Vfs {
         if shared { let en=&mut self.entries[e]; en.reach=en.reach.max(first+pages as u32); }
         head(s)[0]|=STAGE_MAP;
         head(s)[14]=(shared && access==2) as i64;
-        if let Err(x)=self.stage_pages(s,e,first,count,data) {
+        if let Err(x)=self.stage_pages(s,e,first,count,data).and_then(|_|self.stage_identity(s,0,f.backend,f.ino,stored(fd_path(i)))) {
             self.entries[e].maps-=1;
             self.settle(e);
             return Err(x)
@@ -318,7 +331,7 @@ impl Vfs {
         };
         self.stage_path(s,0,arg,dirfd,name,res);
         head(s)[0]|=STAGE_EXEC;
-        if let Err(x)=self.stage_pages(s,e,0,count,size) {
+        if let Err(x)=self.stage_pages(s,e,0,count,size).and_then(|_|self.stage_identity(s,0,res.fs,node.ino,name)) {
             self.entries[e].maps-=1;
             self.settle(e);
             return Err(x)

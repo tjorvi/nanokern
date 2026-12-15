@@ -7,6 +7,7 @@ mod handoff;
 pub mod abi;
 #[path = "../routes.rs"]
 pub mod routes;
+mod areas;
 mod delegate;
 mod futex;
 mod load;
@@ -55,7 +56,8 @@ fn serve() -> ! {
             }
             // Without the service only the guest VFS posts notices: signals.
             abi::Message::Notice(words) => {
-                if standalone::alone() { signal::notice(words) } else { futexes.notice(words) }
+                if words[1] == standalone::NOTE_MAPPED { standalone::mapped(words[0], words[2]) }
+                else if standalone::alone() { signal::notice(words) } else { futexes.notice(words) }
                 abi::receive()
             }
             abi::Message::Exited([pid, status]) => {

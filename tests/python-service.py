@@ -34,7 +34,7 @@ def synthetic_files():
     fd = os.open("comm", os.O_RDONLY, dir_fd=directory)
     os.close(directory)
     assert os.fstat(fd).st_ino == os.stat("/proc/self/comm").st_ino
-    assert os.readlink(f"/proc/self/fd/{fd}") == "/proc/self/comm"
+    assert os.readlink(f"/proc/self/fd/{fd}") == f"/proc/{pid}/comm"
     assert str(fd) in os.listdir("/dev/fd")
     assert os.read(fd, 2) == b"py"
     twin = os.dup(fd)
