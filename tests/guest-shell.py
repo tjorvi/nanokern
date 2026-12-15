@@ -2,6 +2,7 @@
 import os
 import pty
 import select
+import shlex
 import subprocess
 import sys
 import termios
@@ -23,11 +24,93 @@ def expect(marker):
     del output[:output.index(marker) + len(marker)]
 
 
+def guest_python(source):
+    command = "python3 -c " + shlex.quote(f"exec({source!r})")
+    os.write(master, command.encode() + b"\r")
+
+
 try:
     expect(b"# ")
     time.sleep(0.2)
     os.write(master, b'test -t 0 && echo guest > /tmp/in; cat /tmp/in | tr a-z A-Z\r')
     expect(b"GUEST\r\n")
+    expect(b"# ")
+    guest_python("""
+import os, signal, termios, time
+assert termios.tcgetwinsize(0) == (24, 80)
+termios.tcsetwinsize(0, (25, 81))
+assert termios.tcgetwinsize(0) == (25, 81)
+seen = []
+signal.signal(signal.SIGWINCH, lambda *_: seen.append(termios.tcgetwinsize(0)))
+print("watching", os.getpid(), flush=True)
+while not seen:
+    time.sleep(0.05)
+print("resized", seen[0])
+""")
+    expect(b"watching ")
+    termios.tcsetwinsize(slave, (37, 105))
+    expect(b"resized (37, 105)")
+    expect(b"# ")
+    guest_python("""
+import errno, os, signal, termios, time
+attrs = termios.tcgetattr(0)
+attrs[3] |= termios.TOSTOP
+termios.tcsetattr(0, termios.TCSANOW, attrs)
+pid = os.fork()
+if not pid:
+    os.readv(0, [bytearray(1)])
+    os._exit(1)
+# Move an already waiting reader to the background.
+time.sleep(0.1)
+os.setpgid(pid, pid)
+status = os.waitpid(pid, os.WUNTRACED)[1]
+assert os.WSTOPSIG(status) == signal.SIGTTIN
+os.kill(pid, signal.SIGKILL)
+os.waitpid(pid, 0)
+pid = os.fork()
+if not pid:
+    os.setpgid(0, 0)
+    signal.signal(signal.SIGTTIN, signal.SIG_IGN)
+    try:
+        os.read(0, 1)
+        os._exit(2)
+    except OSError as e:
+        assert e.errno == errno.EIO
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
+    os.write(1, b"allowed ")
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTTOU})
+    os.write(1, b"unblocked ")
+    os._exit(3)
+status = os.waitpid(pid, os.WUNTRACED)[1]
+assert os.WSTOPSIG(status) == signal.SIGTTOU
+attrs[3] &= ~termios.TOSTOP
+termios.tcsetattr(0, termios.TCSANOW, attrs)
+os.kill(pid, signal.SIGCONT)
+assert os.waitpid(pid, 0) == (pid, 3 << 8)
+# Terminal mode changes require SIGTTOU even with TOSTOP off.
+pid = os.fork()
+if not pid:
+    os.setpgid(0, 0)
+    termios.tcsetattr(0, termios.TCSANOW, attrs)
+    os._exit(4)
+status = os.waitpid(pid, os.WUNTRACED)[1]
+assert os.WSTOPSIG(status) == signal.SIGTTOU
+os.kill(pid, signal.SIGKILL)
+os.waitpid(pid, 0)
+print("access", "passed")
+""")
+    expect(b"allowed unblocked access passed")
+    expect(b"# ")
+    os.write(master, b"cat &\r")
+    expect(b"# ")
+    time.sleep(0.2)
+    os.write(master, b"jobs\r")
+    expect(b"Stopped")
+    expect(b"# ")
+    os.write(master, b"fg\r")
+    expect(b"cat\r\n")
+    time.sleep(0.2)
+    os.write(master, b"\x04")
     expect(b"# ")
     os.write(master, b'sleep 60 | cat\r')
     expect(b"sleep 60")

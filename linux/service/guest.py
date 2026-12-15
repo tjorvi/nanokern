@@ -220,7 +220,11 @@ class Console(service.linux_tty.Pty):
         self.sid, self.foreground = root.sid, root.pgid
         self.buffer = ctypes.create_string_buffer(4096)
         self.next_poll = 0
-        self.active = self.transfer(0) > 0
+        self.host_size = self.transfer(0)
+        self.active = self.host_size > 0
+        if self.active:
+            self.winsize = (self.host_size & 65535, self.host_size >> 16, 0, 0)
+            self.publish_job()
         self.eof = False
 
     def transfer(self, op, size=0):
@@ -231,6 +235,21 @@ class Console(service.linux_tty.Pty):
             raise OSError(ctypes.get_errno(), "console transfer")
         return result
 
+    def publish_job(self):
+        foreground = self.sid << 32 | self.foreground
+        tostop = bool(self.lflag & service.linux_tty.TOSTOP)
+        if _syscall(25, 4, 0x4e545459, ctypes.c_ulong(foreground), int(tostop)) == -1:
+            raise OSError(ctypes.get_errno(), "console foreground")
+
+    def background(self, call, sig):
+        # The supervisor checked the live thread mask before forwarding.
+        return 0
+
+    def resize(self, size):
+        if size and self.host_size and self.host_size != size:
+            self.host_size = size
+            self.set_winsize(size & 65535, size >> 16, 0, 0)
+
     def send_foreground(self, sig):
         for group in list(service.groups.values()):
             if group.sid == self.sid and group.pgid == self.foreground:
@@ -240,6 +259,7 @@ class Console(service.linux_tty.Pty):
                     pass
 
     def pump(self):
+        self.resize(self.transfer(0))
         if not self.eof and len(self.ready_input) < 1024 and self._ready_bytes() < 65536:
             n = self.transfer(1, len(self.buffer))
             if n > len(self.buffer):
@@ -308,12 +328,16 @@ def guest_backend(call, thread):
     # The VFS passes through only console descriptions here.
     if call.number == 29:
         tty = service.linux_tty
-        size = call.args[5]
+        size = call.args[5] & 0xffffffff
         if not size or call.args[1] not in (tty.TCGETS, tty.TCSETS, tty.TCSETSW, tty.TCSETSF,
-                                            tty.TIOCGPGRP, tty.TIOCSPGRP, tty.TIOCGWINSZ):
+                                            tty.TIOCGPGRP, tty.TIOCSPGRP, tty.TIOCGSID,
+                                            tty.TIOCGWINSZ, tty.TIOCSWINSZ):
             return -errno.ENOTTY
-        console.winsize = (size & 65535, size >> 16, 0, 0)
-        return console.ioctl(call, call.args[1], call.args[2], False)
+        console.resize(size)
+        result = console.ioctl(call, call.args[1], call.args[2], False)
+        if console.active and result == 0 and call.args[1] in (tty.TIOCSPGRP, tty.TCSETS, tty.TCSETSW, tty.TCSETSF):
+            console.publish_job()
+        return result
     if call.number == 62:
         return -errno.ESPIPE
     if call.number == 80:

@@ -251,9 +251,10 @@ impl Link {
         let (index, size) = match (op, number) {
             (WRITE, 29) if b==0x5401 => (2, 36),
             (READ, 29) if matches!(b, 0x5402..=0x5404) => (2, 36),
-            (WRITE, 29) if b==0x540f => (2, 4),
+            (WRITE, 29) if matches!(b, 0x540f | 0x5429) => (2, 4),
             (READ, 29) if b==0x5410 => (2, 4),
             (WRITE, 29) if b==0x5413 => (2, 8),
+            (READ, 29) if b==0x5414 => (2, 8),
             (WRITE, 79) => (2, 128),
             (WRITE, 291) => (4, 256),
             (WRITE, 80) => (1, 128),
@@ -412,6 +413,14 @@ pub fn executed(group: usize, creator: usize, path: &[u8]) -> bool {
     true
 }
 
+// Fork copies the VFS table. Publish subsequent group changes before
+// the caller can resume, including setpgid on another process.
+fn job_notice(pid: usize) -> [usize; 4] {
+    let table = processes();
+    let job = table.getsid(pid, 0) << 32 | table.getpgid(pid, 0);
+    [standalone::NOTIFY_SECOND | pid << 32, handoff::NOTE_JOB, job, 0]
+}
+
 pub fn control(req: Request) -> Message {
     let [_, op, child, address, ..] = req.args;
     let token = req.token;
@@ -506,6 +515,11 @@ pub fn control(req: Request) -> Message {
                     // Signals and non-delegated relatives use this table too.
                     if number == 154 { value = processes().setpgid(group, a, b); }
                     if number == 157 { value = processes().setsid(group); }
+                    if matches!(number, 154 | 157) && (value as isize) >= 0 {
+                        let pid = if number == 154 && a as u32 != 0 { a as u32 as usize } else { group };
+                        call.caller.reply(value, &[job_notice(pid)]);
+                        return token.reply_and_receive(0, &[])
+                    }
                 }
                 call.caller.reply(value, &[]);
                 if matches!(number, 154 | 157) && value != req.args[4] { value } else { 0 }
@@ -516,7 +530,7 @@ pub fn control(req: Request) -> Message {
     } else { ESRCH };
     if op == BIND_SERVICE && result == 0 {
         // NOTIFY_SECOND: mark this VFS table and future forks.
-        return token.reply_and_receive(0, &[[standalone::NOTIFY_SECOND, handoff::NOTE_DELEGATE, child, 0]])
+        return token.reply_and_receive(0, &[[standalone::NOTIFY_SECOND, handoff::NOTE_DELEGATE, child, 0], job_notice(child)])
     }
     token.reply_and_receive(result, &[])
 }

@@ -286,6 +286,13 @@ impl Vfs {
             if let Some(table)=self.tables.iter_mut().find(|t|t.group==arg) { table.dispatcher=group; }
             return
         }
+        if self.alone && op==crate::handoff::NOTE_JOB {
+            if let Some(table)=self.tables.iter_mut().find(|t|t.group==kind && kind!=0) {
+                table.job=arg;
+                self.console_changed();
+            }
+            return
+        }
         if self.alone && matches!(op,crate::handoff::NOTE_UID|crate::handoff::NOTE_GID) {
             let t=self.table(group);
             let creds=&mut self.tables[t].creds;

@@ -436,6 +436,27 @@ pub fn timer(group: usize, tid: usize, bytes: [u8; 32]) -> usize {
     if sent { 0 } else { ESRCH }
 }
 
+// Check the live thread mask, including any temporary signal-handler mask.
+// A background read with SIGTTIN suppressed fails, while suppressed
+// SIGTTOU permits the terminal write or mode change.
+pub fn background(req: Request) -> Result<Request, Message> {
+    let reading = matches!(req.number, 63 | 65);
+    let sig = if reading { 21 } else { 22 };
+    let s = state();
+    let blocked = s.thread(req.tid).is_some_and(|t| t.mask & bit(sig) != 0);
+    let eio = (-5isize) as usize;
+    if blocked || s.ignores(req.group, sig) {
+        return if reading { Err(req.token.reply_and_receive(eio, &[])) } else { Ok(req) }
+    }
+    let Some(pgid) = processes().pgid(req.group) else { return Err(req.token.reply_and_receive(ESRCH, &[])) };
+    if processes().orphaned(pgid) { return Err(req.token.reply_and_receive(eio, &[])) }
+    let mut cursor = 0;
+    while let Some(pid) = processes().next_member(pgid, &mut cursor) {
+        s.send_group(pid, sig, Info { code: 128, words: [0; 2] });
+    }
+    Err(interrupted(req, true))
+}
+
 // Acting on signals at a reply.
 
 enum Act { Nothing, Stop, Kill(usize), Handle(usize, Info) }

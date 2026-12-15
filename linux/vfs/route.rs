@@ -220,8 +220,16 @@ impl Vfs {
                 let cloexec=(self.tables[t].slots[fd]&CLOEXEC!=0) as usize;
                 return Ok(Step::Snapshot(flags | cloexec<<32))
             }
-            if n==29 && self.tables[t].dispatcher!=0 && self.tables[t].index(a)==Ok(1) {
-                return Ok(Step::Snapshot(ipc::terminal()))
+            if matches!(n,29|64|66) && self.tables[t].dispatcher!=0 && self.tables[t].index(a)==Ok(1) {
+                let size=ipc::terminal();
+                if n==29 {
+                    let change=matches!(b,0x5402..=0x5404|0x5410);
+                    let flag=if change && self.background(t,false) { crate::handoff::BACKGROUND } else { 0 };
+                    return Ok(Step::Snapshot(size | flag))
+                }
+                if size!=0 && c!=0 && self.background(t,true) {
+                    return Ok(Step::Snapshot(crate::handoff::BACKGROUND))
+                }
             }
             if let Some(step)=self.ipc_route(t,r)? { return Ok(step) }
             if let Some(step)=self.console_fd(t,r)? { return Ok(step) }

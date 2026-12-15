@@ -54,11 +54,7 @@ func writeKernelLog(_ buffer: UnsafeRawPointer, count: Int) -> Bool {
 // A single producer for the second EL0 window page. The guest publishes
 // an empty slot only after copying the previous chunk out of the page.
 func startConsole(_ page: UnsafeMutableRawPointer) {
-    var size = winsize()
-    _ = ioctl(STDIN_FILENO, TIOCGWINSZ, &size)
-    let rows = size.ws_row == 0 ? 24 : Int(size.ws_row)
-    let cols = size.ws_col == 0 ? 80 : Int(size.ws_col)
-    page.storeBytes(of: rows | (cols << 16), as: Int.self)
+    nano_console_size(page)
     let address = UInt(bitPattern: page)
     DispatchQueue.global(qos: .userInitiated).async {
         nano_console_input(UnsafeMutableRawPointer(bitPattern: address))

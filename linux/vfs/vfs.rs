@@ -214,11 +214,12 @@ const EMPTY: Description = Description { view:None, backend:Backend::Disk, ino:0
 struct Table {
     group: usize,
     dispatcher: usize,
+    job: usize, // session in high half, process group in low half
     creds: credentials::Credentials,
     slots: [u16; FDS],
     mask: usize,
 }
-const UNUSED: Table = Table {group:0,dispatcher:0,creds:credentials::ROOT,slots:[0;FDS],mask:0};
+const UNUSED: Table = Table {group:0,dispatcher:0,job:0,creds:credentials::ROOT,slots:[0;FDS],mask:0};
 impl Table {
     fn free(&self, low:usize) -> Result<usize,i64> {
         (low..FDS).find(|&i| self.slots[i]==0).ok_or(-24)

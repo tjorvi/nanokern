@@ -146,6 +146,16 @@ pub fn handle(req: Request) -> Message {
     if req.handoff & !handoff::VALUE == handoff::INTERRUPTED { return delegate::io(req, false) }
     if req.handoff & !handoff::VALUE == handoff::READY { return delegate::io(req, true) }
     if req.handoff & !handoff::VALUE == handoff::SNAPSHOT {
+        let req = if matches!(req.number, 29 | 63..=66) && req.handoff & handoff::BACKGROUND != 0 {
+            let req = match signal::background(req) {
+                Err(message) => return message,
+                Ok(req) => req,
+            };
+            let [fd, addr, count, ..] = req.args;
+            if req.number == 64 { return req.token.reply_and_receive(write(&req, fd, addr, count), &[]) }
+            if req.number == 66 { return req.token.reply_and_receive(writev(&req, fd, addr, count), &[]) }
+            req
+        } else { req };
         if delegate::service(req.group) { return delegate::forward(req) }
         let value = req.handoff & handoff::VALUE;
         let result = match (req.number, req.args[1]) {

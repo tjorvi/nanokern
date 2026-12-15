@@ -167,6 +167,13 @@ impl Processes {
         None
     }
 
+    pub fn orphaned(&self, pgid: usize) -> bool {
+        !self.table.iter().any(|p| p.pgid == pgid && !p.exited && self.find(p.parent).is_some_and(|i| {
+            let parent = self.table[i];
+            !parent.exited && parent.sid == p.sid && parent.pgid != pgid
+        }))
+    }
+
     pub fn job_change(&mut self, pid: usize, status: usize) -> usize {
         let Some(i) = self.find(pid) else { return 0 };
         let parent = self.table[i].parent;

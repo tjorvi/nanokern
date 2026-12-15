@@ -40,16 +40,35 @@ static inline int nano_send_fds(int socket, const int *fds, int count) {
     return sendmsg(socket, &message, 0) == 1 ? 0 : -1;
 }
 #include "VirtQueue.h"
+#include <poll.h>
+#include <sys/ioctl.h>
+
+static inline void nano_console_size(void *page) {
+    struct winsize size = {0};
+    if (ioctl(STDIN_FILENO, TIOCGWINSZ, &size) < 0) return;
+    uint32_t rows = size.ws_row ? size.ws_row : 24;
+    uint32_t cols = size.ws_col ? size.ws_col : 80;
+    atomic_store_explicit((_Atomic uint32_t *)page, rows | (cols << 16), memory_order_release);
+}
 
 // One producer and one guest consumer. A guest-provided count is only
 // tested for zero and never used as a length or address on the host.
 static inline void nano_console_input(void *page) {
     _Atomic uint64_t *available = (_Atomic uint64_t *)page + 1;
     for (;;) {
+        // A PTY need not be our controlling terminal, so SIGWINCH
+        // alone cannot tell us when the host changed its dimensions.
+        struct pollfd input = {STDIN_FILENO, POLLIN, 0};
+        int ready = poll(&input, 1, 100);
+        nano_console_size(page);
+        if (!ready || (ready < 0 && errno == EINTR)) continue;
         char chunk[4096];
         ssize_t n = read(STDIN_FILENO, chunk, sizeof chunk);
         if (n < 0 && errno == EINTR) continue;
-        while (atomic_load_explicit(available, memory_order_acquire)) usleep(2000);
+        while (atomic_load_explicit(available, memory_order_acquire)) {
+            usleep(2000);
+            nano_console_size(page);
+        }
         if (n > 0) memcpy((char *)page + 16, chunk, (size_t)n);
         atomic_store_explicit(available, n > 0 ? (uint64_t)n : UINT64_MAX, memory_order_release);
         if (n <= 0) return;

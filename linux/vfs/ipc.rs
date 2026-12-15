@@ -13,7 +13,7 @@
 // and waits later.
 
 use super::*;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use crate::handoff::{INTERRUPTED, READY};
 use crate::abi::events::TIMER;
 
@@ -27,6 +27,7 @@ const PENDING: usize = 128;
 const IOVS: usize = 64;
 // A call that cannot finish yet.
 const BLOCK: i64 = i64::MIN;
+const BACKGROUND_READ: i64 = i64::MIN+1;
 
 // A description's ino: the kind, then the channel it reads from and the
 // one it writes to, each plus one, or its epoll instance; its shutdowns;
@@ -94,6 +95,8 @@ pub(super) struct State {
     input_end:usize,
     input_ready:bool,
     hangup:bool,
+    foreground:usize,
+    tostop:bool,
 }
 
 fn ring(c:usize)->&'static mut [u8] { area(GRANT+BUFFERS+c*CAPACITY,CAPACITY) }
@@ -193,10 +196,21 @@ fn available()->&'static AtomicUsize {
 }
 
 pub(super) fn terminal()->usize {
-    unsafe { ((CONSOLE) as *const u32).read() as usize }
+    unsafe { (*(CONSOLE as *const AtomicU32)).load(Ordering::Acquire) as usize }
 }
 
 impl Vfs {
+    pub(super) fn background(&self,t:usize,write:bool)->bool {
+        let job=self.tables[t].job;
+        let fg=self.ipc.foreground;
+        fg!=0 && job>>32==fg>>32 && job!=fg && (!write || self.ipc.tostop)
+    }
+
+    pub(super) fn console_changed(&mut self) {
+        self.ipc.changed=true;
+        self.ipc_wake();
+    }
+
     // Only the initial dispatcher can pump the runner mailbox. Hand
     // processed input back in bounded chunks, one canonical line or
     // one raw batch at a time. A zero-length chunk is a single VEOF.
@@ -214,6 +228,12 @@ impl Vfs {
                 if !r.token.write(addr,area(CONSOLE+16,n)) { return Err(EFAULT) }
                 available().store(0,Ordering::Release);
                 Ok(n as i64)
+            }
+            4=>{
+                self.ipc.foreground=addr;
+                self.ipc.tostop=len!=0;
+                self.console_changed();
+                Ok(0)
             }
             2|3=>{
                 if self.ipc.input_ready { return Err(EAGAIN) }
@@ -234,11 +254,23 @@ impl Vfs {
     fn console_read(&mut self,c:&Call)->Reply {
         let [_,addr,len,..]=c.args;
         if len==0 { return Ok(0) }
+        if self.background(c.t,false) { return Err(BACKGROUND_READ) }
+        let buffers=if c.number==65 { Iovs::read(c.token,addr,len)? } else { Iovs::one(addr,len) };
+        if buffers.total==0 { return Ok(0) }
         if !self.ipc.input_ready { return Err(BLOCK) }
         let start=self.ipc.input_at;
-        let n=len.min(self.ipc.input_end-start);
-        if n!=0 && !c.token.write(addr,&self.ipc.input[start..start+n]) { return Err(EFAULT) }
-        self.ipc.input_at+=n;
+        for &(address,size) in &buffers.list[..buffers.n] {
+            let at=self.ipc.input_at;
+            let n=size.min(self.ipc.input_end-at);
+            if n==0 { continue }
+            if !c.token.write(address,&self.ipc.input[at..at+n]) {
+                if at==start { return Err(EFAULT) }
+                break
+            }
+            self.ipc.input_at+=n;
+            if self.ipc.input_at==self.ipc.input_end { break }
+        }
+        let n=self.ipc.input_at-start;
         if self.ipc.input_at==self.ipc.input_end { self.ipc.input_ready=self.ipc.hangup; }
         Ok(n as i64)
     }
@@ -315,7 +347,7 @@ impl Vfs {
         };
         let call=Call{token:r.token,t,tid:r.tid,number:n,args:r.args,deadline:deadline(timeout)};
         let result=match n {
-            63 if self.tables[t].index(a)==Ok(1) && terminal()!=0 && self.tables[t].dispatcher!=0=>self.console_read(&call),
+            63|65 if self.tables[t].index(a)==Ok(1) && terminal()!=0 && self.tables[t].dispatcher!=0=>self.console_read(&call),
             59=>self.pipe(t,r.token,a,b),
             199=>self.socketpair(t,r),
             20=>self.epoll_create(t,a),
@@ -333,6 +365,7 @@ impl Vfs {
                 self.ipc.npending+=1;
                 Ok(Some(Step::Until(call.deadline)))
             }
+            Err(BACKGROUND_READ)=>Ok(Some(Step::Snapshot(crate::handoff::BACKGROUND))),
             Ok(v)=>Ok(Some(Step::Reply(v))),
             Err(e)=>Err(e),
         }
@@ -384,7 +417,9 @@ impl Vfs {
                         self.ipc.pending.copy_within(k+1..self.ipc.npending,k);
                         self.ipc.npending-=1;
                         let result=match result { Ok(v)=>v, Err(e)=>e };
-                        if self.tables[w.t].dispatcher!=0 && result>=0 {
+                        if result==BACKGROUND_READ {
+                            w.token.forward(crate::handoff::SNAPSHOT | crate::handoff::BACKGROUND);
+                        } else if self.tables[w.t].dispatcher!=0 && result>=0 {
                             // A different request is in progress. Forward
                             // the completed wait without receiving over it.
                             w.token.forward(READY | result as usize);
@@ -529,7 +564,7 @@ impl Vfs {
     // Runs a call; Err(BLOCK) means it must wait.
     fn attempt(&mut self,c:&Call)->Reply {
         match c.number {
-            63 if self.tables[c.t].index(c.args[0])==Ok(1) && terminal()!=0=>self.console_read(c),
+            63|65 if self.tables[c.t].index(c.args[0])==Ok(1) && terminal()!=0=>self.console_read(c),
             73=>self.ipc_poll(c),
             72=>self.ipc_select(c),
             22|441=>self.epoll_wait(c),
