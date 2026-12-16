@@ -1,10 +1,12 @@
 # The cgroup v2 hierarchy, sysfs and mounts of both, under the guest dispatcher.
 import ctypes
 import errno
+import mmap
 import os
 import select
 import signal
 import struct
+import time
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
@@ -179,6 +181,101 @@ for fd in (folder, other):
 
 # The namespace's link opens, though /proc/<pid>/cgroup is another file.
 os.close(os.open("/proc/self/ns/cgroup", os.O_RDONLY))
+
+# pids.max enforces task counts across the subtree and increments pids.events.
+two = f"{TOP}/pods/two"
+os.mkdir(two)
+put(f"{two}/pids.max", 2)
+
+
+def pids_test():
+    put(f"{two}/cgroup.procs", 0)
+    r, w = os.pipe()
+    grand = os.fork()
+    if grand == 0:
+        os.close(w)
+        os.read(r, 1)
+        os._exit(0)
+    os.close(r)
+    fails(errno.EAGAIN, os.fork)
+    os.write(w, b"x")
+    os.close(w)
+    assert os.waitpid(grand, 0) == (grand, 0)
+
+
+pid = clone(0, pids_test)
+assert os.waitpid(pid, 0) == (pid, 0)
+assert int(get(f"{two}/pids.events").split()[1]) >= 1
+put(f"{two}/pids.max", "max")
+
+# cgroup.freeze stops members (ignoring SIGCONT), thaws them, and still allows SIGKILL.
+fr, fw = os.pipe()
+os.set_blocking(fr, False)
+
+
+def ticker():
+    put(f"{two}/cgroup.procs", 0)
+    os.close(fr)
+    while True:
+        os.write(fw, b".")
+        time.sleep(0.02)
+
+
+pid = clone(0, ticker)
+os.close(fw)
+assert select.select([fr], [], [], 5)[0] and os.read(fr, 64)
+put(f"{two}/cgroup.freeze", 1)
+assert get(f"{two}/cgroup.freeze") == "1\n" and "frozen 1\n" in get(f"{two}/cgroup.events")
+time.sleep(0.05)
+try:
+    os.read(fr, 4096)
+except BlockingIOError:
+    pass
+os.kill(pid, signal.SIGCONT)
+assert not select.select([fr], [], [], 0.1)[0], "frozen process kept running"
+put(f"{two}/cgroup.freeze", 0)
+assert get(f"{two}/cgroup.freeze") == "0\n" and "frozen 0\n" in get(f"{two}/cgroup.events")
+assert select.select([fr], [], [], 5)[0] and os.read(fr, 64)
+put(f"{two}/cgroup.freeze", 1)
+os.kill(pid, signal.SIGKILL)
+assert os.waitpid(pid, 0) == (pid, 9)
+put(f"{two}/cgroup.freeze", 0)
+os.close(fr)
+
+# memory.max OOM-kills a process that touches past its limit (both private
+# anonymous and shared mappings), and memory.oom.group kills every member.
+def oom_hog(flags=mmap.MAP_PRIVATE):
+    put(f"{two}/cgroup.procs", 0)
+    os.write(up[1], b"r")
+    os.read(down[0], 1)
+    buf = mmap.mmap(-1, 8 << 20, flags=flags)
+    for off in range(0, 8 << 20, 4096):
+        buf[off] = 1
+
+
+pid = clone(0, lambda: oom_hog(mmap.MAP_PRIVATE))
+assert os.read(up[0], 1) == b"r"
+base_mem = int(get(f"{two}/memory.current"))
+put(f"{two}/memory.max", base_mem + (2 << 20))
+os.write(down[1], b"g")
+assert os.waitpid(pid, 0) == (pid, 9)
+ev = dict(line.split() for line in get(f"{two}/memory.events").splitlines())
+assert int(ev["max"]) >= 1 and int(ev["oom"]) >= 1 and int(ev["oom_kill"]) >= 1, ev
+
+put(f"{two}/memory.oom.group", 1)
+bystander = clone(0, lambda: (put(f"{two}/cgroup.procs", 0), os.write(up[1], b"b"), signal.pause()))
+assert os.read(up[0], 1) == b"b"
+hog = clone(0, lambda: oom_hog(mmap.MAP_SHARED))
+assert os.read(up[0], 1) == b"r"
+put(f"{two}/memory.max", int(get(f"{two}/memory.current")) + (2 << 20))
+os.write(down[1], b"g")
+assert os.waitpid(hog, 0) == (hog, 9)
+assert os.waitpid(bystander, 0) == (bystander, 9)
+ev = dict(line.split() for line in get(f"{two}/memory.events").splitlines())
+assert int(ev["oom_group_kill"]) >= 1, ev
+put(f"{two}/memory.oom.group", 0)
+put(f"{two}/memory.max", "max")
+os.rmdir(two)
 
 fails(errno.EPERM, os.unlink, f"{one}/cgroup.procs")
 fails(errno.EBUSY, os.rmdir, one)

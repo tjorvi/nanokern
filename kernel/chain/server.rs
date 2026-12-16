@@ -399,6 +399,19 @@ impl Handler for Mailbox {
                 frame.regs[0] = found.map_or(0, |base| memory::resident(unsafe { (*process(base)).root }, from, pages));
                 return Verdict::Done;
             }
+            ipc::BUDGET => {
+                let [id, limit, ..] = frame.regs;
+                let mut found = false;
+                for base in scheduler.processes() {
+                    let p = unsafe { &mut *process(base) };
+                    if p.id != 0 && p.group == id && calls::lifecycle(p).is_some() {
+                        p.budget = limit;
+                        found = true;
+                    }
+                }
+                frame.regs[0] = if found { 0 } else { usize::MAX };
+                return Verdict::Done;
+            }
             ipc::LIVE => {
                 frame.regs[0] = client.is_some() as usize;
                 return Verdict::Done;

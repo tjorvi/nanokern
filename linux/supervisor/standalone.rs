@@ -13,7 +13,7 @@ use crate::areas::{self, Area};
 use crate::random;
 use crate::{delegate, handoff};
 use crate::process::{self, processes};
-use crate::{pids, seccomp, signal};
+use crate::{cgroup, pids, seccomp, signal};
 use crate::load::{self, map, reserve, File, Loaded, PAGE, PROTECT, RESERVED, STACK_PAGES, STACK_TOP, UNMAP};
 use core::arch::{asm, global_asm};
 
@@ -141,6 +141,7 @@ pub fn exited(pid: usize, status: usize) {
     processes().exited(pid, status);
     delegate::exited(pid, status, heir);
     signal::exited(pid);
+    cgroup::exited(pid);
 }
 
 // Linux PROT_READ, PROT_WRITE and PROT_EXEC as the kernel's R, W and X bits.
@@ -519,6 +520,10 @@ fn mmap(req: Request, address: usize, len: usize, prot: usize, flags: usize, off
         return token.reply_and_receive(va, &ops.list[..ops.n])
     }
     staged_file(data, slot, 0, word(slot + 56), word(slot + 64));
+    if !cgroup::check_map(req.group, pages * PAGE) {
+        let _ = ops.push(release.unwrap());
+        return signal::kill(token, signal::SIGKILL)
+    }
     if ops.push(map(va, pages, protection(prot))).is_err() || data.fill(ops, va, 0, data.size).is_err()
         || ops.push(release.unwrap()).is_err() || large && ops.push(confirm).is_err() {
         return fail(ENOMEM)
@@ -624,12 +629,43 @@ fn page_in(req: &Request, address: usize, write: bool, execute: bool) -> Option<
     Some(handoff::PAGE_IN | areas::page_in(req.tid, area, address, protection(access)))
 }
 
+fn reserved_fault(group_id: usize, address: usize, write: bool, execute: bool) -> bool {
+    let groups = unsafe { &*(&raw const GROUPS) };
+    let Some(g) = groups.iter().find(|g| g.id == group_id) else { return false };
+    let Some(area) = areas::find(g.areas, address) else { return false };
+    if area.object != 0 || area.flags & areas::BACKED == 0 { return false }
+    let access = area.flags as usize & 7;
+    access != 0 && (!write || access & 2 != 0) && (!execute || access & 4 != 0)
+}
+
+pub fn resident_bytes(id: usize) -> usize {
+    let groups = unsafe { &*(&raw const GROUPS) };
+    let Some(g) = groups.iter().find(|g| g.id == id) else { return 0 };
+    let mut total = 0usize;
+    for area in areas::each(g.areas) {
+        total = total.saturating_add(abi::resident(id, area.start, (area.end - area.start) / PAGE) * PAGE);
+    }
+    total
+}
+
 fn shared_fault(req: Request) -> Message {
     let [esr, address, ..] = req.args;
     // A page that is not there (a translation fault), for data or code.
-    if matches!(esr >> 26, 0x20 | 0x24) && esr & 0x3c == 4
-        && let Some(word) = page_in(&req, address, esr >> 26 == 0x24 && esr & 0x40 != 0, esr >> 26 == 0x20) {
-        return req.token.forward_with(word)
+    if matches!(esr >> 26, 0x20 | 0x24) && esr & 0x3c == 4 {
+        let write = esr >> 26 == 0x24 && esr & 0x40 != 0;
+        let execute = esr >> 26 == 0x20;
+        if let Some(word) = page_in(&req, address, write, execute) {
+            if !cgroup::check_map(req.group, PAGE) {
+                return signal::kill(req.token, signal::SIGKILL)
+            }
+            return req.token.forward_with(word)
+        }
+        if reserved_fault(req.group, address, write, execute) {
+            if cgroup::charge_fault(req.group) {
+                return req.token.reply_and_receive(0, &[])
+            }
+            return signal::kill(req.token, signal::SIGKILL)
+        }
     }
     signal::fault(req)
 }
@@ -761,6 +797,7 @@ const THREAD_EXTRAS: usize = CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID 
 // Without CLONE_THREAD it forks.
 fn clone(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize, child_tid: usize) -> Message {
     let token = req.token;
+    if !cgroup::check_pids(req.group) { return token.reply_and_receive(EAGAIN, &[]) }
     if flags & CLONE_THREAD == 0 { return fork(req, flags, stack, parent_tid, tls, child_tid) }
     if flags & THREAD != THREAD || flags & 0xff != 0 || flags & !(THREAD | THREAD_EXTRAS) != 0 {
         return token.reply_and_receive(ENOSYS, &[])
@@ -854,6 +891,7 @@ fn start(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize
         exited(pid, usize::MAX);
         return token.reply_and_receive(EAGAIN, &[])
     }
+    cgroup::forked(req.group, pid);
     let mut fork_flags = if vfork { VFORK_WAIT } else { 0 };
     if flags & CLONE_SETTLS != 0 { fork_flags |= SET_TLS; }
     let fork = [FORK | fork_flags << 32, stack, tls, 0];
@@ -1105,6 +1143,7 @@ fn begin(id: usize, entry: usize, end: usize, sp: usize, exec: Option<(usize, &l
     areas::clear(&mut g.areas);
     let areas = core::mem::take(areas::staged());
     *g = Group { id, brk_start: BRK_BASE, brk: BRK_BASE, brk_mapped: BRK_BASE, mmap_next: MMAP_BASE, areas };
+    cgroup::started(id);
     ops().list[0] = [load::EXEC, entry, sp, 0];
     Ok(())
 }

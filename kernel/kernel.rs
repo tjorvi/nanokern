@@ -242,6 +242,7 @@ struct Process {
     // translation tables. A single-threaded process is its own group.
     group: usize,
     reserved: usize, // ID set aside for the thread a pending clone creates.
+    budget: usize,   // Reserved-page first-touch budget (usize::MAX = unlimited).
     zombie: bool,    // A group leader that exited while its threads run on.
     call: usize,     // Call number of the pending request.
     check: bool,     // The supervisor asked to see this thread before it returns to EL0.
@@ -365,7 +366,7 @@ impl Scheduler {
         if supervised { [frame.regs[0], frame.regs[1]] = [image.name, image.name_len]; }
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         unsafe {
-            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, slice: ready::slice(), busy: false, given: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
+            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, slice: ready::slice(), busy: false, given: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, budget: usize::MAX, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
         }
         Some(base)
     }

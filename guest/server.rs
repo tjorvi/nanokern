@@ -161,6 +161,17 @@ pub fn resident(group: usize, address: usize, pages: usize) -> usize {
     count
 }
 
+// Sets a thread group's first-touch page budget; usize::MAX disables the cap.
+#[allow(dead_code)]
+pub fn set_budget(group: usize, pages: usize) -> bool {
+    let result: usize;
+    unsafe {
+        asm!("svc {op}", op = const ipc::BUDGET, inlateout("x0") group => result, in("x1") pages,
+             options(nostack));
+    }
+    result == 0
+}
+
 // Posts a notice to the other private server, which receives the words as
 // they are, in order with the notices and requests that reach it.
 #[allow(dead_code)]

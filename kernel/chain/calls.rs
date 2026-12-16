@@ -144,9 +144,12 @@ impl Handler for FirstTouch {
         if call.number != FAULTED || !matches!(syndrome >> 26, 0x20 | 0x24) || syndrome & 0x3c != 4 {
             return Verdict::Next;
         }
-        match memory::touch(unsafe { (*process(call.caller)).root }, address) {
+        let p = unsafe { &mut *process(call.caller) };
+        if p.budget == 0 { return Verdict::Next }
+        match memory::touch(p.root, address) {
             memory::Touch::Present => Verdict::Next,
             memory::Touch::Backed => {
+                if p.budget != usize::MAX { p.budget -= 1; }
                 call.number = FIRST_TOUCH;
                 Verdict::Done
             }

@@ -30,6 +30,7 @@ const MOURN: usize = 17; // PR_SET_PDEATHSIG
 // A seccomp filter for the thread of a call: its program here and how many
 // instructions, with bit 32 set for the thread's whole group.
 const SECCOMP: usize = 18;
+const CGROUP: usize = 19;
 // RECEIVE results. INTERRUPT completes an already delivered CALL.
 const CALL: usize = 1;
 const FORK: usize = 2;
@@ -621,6 +622,8 @@ pub fn control(req: Request) -> Message {
                 },
                 None => ESRCH,
             },
+            CGROUP if !link.service => EINVAL,
+            CGROUP => crate::cgroup::control(&req) as usize,
             // A member's memory map, for /proc/<pid>/maps.
             AREAS if link.service && root(address) == child =>
                 standalone::export(address, token, req.args[4], req.args[5]),

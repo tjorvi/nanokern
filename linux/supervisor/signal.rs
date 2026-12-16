@@ -84,8 +84,8 @@ struct Action { group: usize, sig: usize, handler: usize, flags: usize, restorer
 const NO_ACTION: Action = Action { group: 0, sig: 0, handler: 0, flags: 0, restorer: 0, mask: 0 };
 
 #[derive(Clone, Copy)]
-struct Group { id: usize, pending: u64, stopped: bool }
-const NO_GROUP: Group = Group { id: 0, pending: 0, stopped: false };
+struct Group { id: usize, pending: u64, stopped: bool, frozen: bool }
+const NO_GROUP: Group = Group { id: 0, pending: 0, stopped: false, frozen: false };
 
 // waiting is the set an rt_sigtimedwait takes, which it unblocks while it
 // waits. saved is the mask an rt_sigsuspend replaced, for its handler's
@@ -540,6 +540,20 @@ pub fn bereaved(group: usize, parent: usize, sig: usize) { send(group, sig, Info
 // Sends to a live process, as kill does.
 pub fn send(group: usize, sig: usize, info: Info) -> bool { state().send_group(group, sig, info) }
 
+pub fn set_frozen(group: usize, frozen: bool) {
+    let s = state();
+    let Some(g) = s.group(group) else { return };
+    if g.frozen == frozen { return }
+    g.frozen = frozen;
+    for t in s.threads.iter().filter(|t| t.tid != 0 && t.group == group) {
+        abi::nudge(t.tid);
+    }
+}
+
+pub fn count_threads(pred: impl Fn(usize) -> bool) -> usize {
+    state().threads.iter().filter(|t| t.tid != 0 && pred(t.group)).count()
+}
+
 // Python owns the timers. Signal masks, pending sets and handler frames
 // still belong to the supervisor, including for SIGEV_THREAD_ID.
 pub fn timer(group: usize, tid: usize, bytes: [u8; 32]) -> usize {
@@ -583,7 +597,14 @@ enum Act { Nothing, Stop, Kill(usize), Handle(usize, Info) }
 fn next(tid: usize) -> Act {
     let s = state();
     let group = s.thread(tid).map_or(0, |t| t.group);
-    if s.group(group).is_some_and(|g| g.stopped) { return Act::Stop }
+    if s.group(group).is_some_and(|g| g.stopped || g.frozen) {
+        if s.group(group).is_some_and(|g| g.pending & bit(SIGKILL) != 0)
+            || s.thread(tid).is_some_and(|t| t.pending & bit(SIGKILL) != 0)
+        {
+            return Act::Kill(SIGKILL)
+        }
+        return Act::Stop
+    }
     let Some((sig, info)) = s.take(tid) else { return Act::Nothing };
     if s.action(group, sig).handler != SIG_DFL { return Act::Handle(sig, info) }
     if stops(sig) {

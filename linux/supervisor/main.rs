@@ -10,6 +10,7 @@ pub mod abi;
 #[path = "../routes.rs"]
 pub mod routes;
 mod areas;
+mod cgroup;
 mod delegate;
 mod futex;
 mod load;

@@ -46,6 +46,10 @@ pub mod processes {
     // (unshare CLONE_FS) counts as one more, and running out there ends the
     // VFS, and so the guest.
     pub const PROCESSES: usize = 1024;
+    // Cgroups tracked in the supervisor for pids.max, memory.max and freeze.
+    // RAM: 48 bytes each (12 KiB total). Time: fork and OOM walk ancestors
+    // up to the root. Excess cgroups inherit their parent's limits.
+    pub const CGROUPS: usize = 256;
     // RAM: 190 bytes each. Window: 64 bytes each, at most 1024. clone
     // returns -EAGAIN. Under the dispatcher dispatcher::TASKS is reached first.
     pub const THREADS: usize = 1024;

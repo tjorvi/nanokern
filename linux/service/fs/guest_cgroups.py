@@ -1,13 +1,15 @@
 """The cgroup v2 hierarchy and sysfs under the guest dispatcher.
 
-Membership, population, cgroup.kill and delegation through
-cgroup.subtree_control work. Limits are checked and kept, but nothing
-enforces them, and processor time is not accounted.
+Membership, population, cgroup.kill, delegation through cgroup.subtree_control,
+pids.max, memory.max (with OOM kill and memory.oom.group), and cgroup.freeze
+are enforced in the EL0 supervisor. Processor time is not yet accounted.
 """
+import ctypes
 import errno
 import os
 import signal
 import stat
+import struct
 import types
 
 from fs import proc
@@ -20,6 +22,7 @@ CONTROLLERS = ("cpuset", "cpu", "io", "memory", "pids")
 PAGE = 4096
 service = None
 notify = None  # notify(ino, parent ino, own mask, parent's mask, name, gone, directory)
+enforce = None  # enforce(sub, a, b) -> supervisor PR_NANO CGROUP control
 
 
 class Refused(Exception):
@@ -110,6 +113,7 @@ class Cgroup:
         self.children, self.members = {}, set()
         self.enabled = set()  # What cgroup.subtree_control gives its children.
         self.values = {key: first for _, key, first, _ in SETTINGS}
+        self.frozen = False
         self.number = Cgroup.last
         Cgroup.last += 100  # Its files are numbered from its own.
 
@@ -131,6 +135,14 @@ class Cgroup:
 
     def populated(self):
         return any(cgroup.members for cgroup in self.subtree())
+
+    def effective_frozen(self):
+        cur = self
+        while cur is not None:
+            if cur.frozen:
+                return True
+            cur = cur.parent
+        return False
 
 
 root = Cgroup()
@@ -159,6 +171,8 @@ def move(tgid, cgroup):
     if cgroup:
         cgroup.members.add(tgid)
         homes[tgid] = cgroup
+        if enforce is not None:
+            enforce(3, tgid, cgroup.number)
     else:
         homes.pop(tgid, None)
     for each, was in zip(ancestors, before):
@@ -215,6 +229,23 @@ def memory_stat(cgroup):
             "pgfault 0\npgmajfault 0\n")
 
 
+def cgroup_events(cgroup):
+    if enforce is None:
+        return (0, 0, 0, 0, 0)
+    buf = ctypes.create_string_buffer(20)
+    enforce(8, cgroup.number, ctypes.addressof(buf))
+    return struct.unpack("<5I", buf.raw)
+
+
+def memory_events(cgroup):
+    _, mx, oom, kill_n, group_kill = cgroup_events(cgroup)
+    return f"low 0\nhigh 0\nmax {mx}\noom {oom}\noom_kill {kill_n}\noom_group_kill {group_kill}\n"
+
+
+def pids_events(cgroup):
+    return f"max {cgroup_events(cgroup)[0]}\n"
+
+
 def files(cgroup):
     """The files of a cgroup: name -> (what it reads as, what takes writes)."""
     found = {
@@ -230,8 +261,8 @@ def files(cgroup):
     if cgroup.parent:
         found.update({
             "cgroup.type": (lambda: "domain\n", None),
-            "cgroup.events": (lambda: f"populated {int(cgroup.populated())}\nfrozen 0\n", None),
-            "cgroup.freeze": (lambda: "0\n", freeze),
+            "cgroup.events": (lambda: f"populated {int(cgroup.populated())}\nfrozen {int(cgroup.effective_frozen())}\n", None),
+            "cgroup.freeze": (lambda: f"{int(cgroup.frozen)}\n", freeze),
             "cgroup.kill": (None, kill),
         })
     on = cgroup.controllers()
@@ -245,10 +276,10 @@ def files(cgroup):
             found["memory.current"] = lambda: f"{usage(cgroup)[0]}\n", None
             found["memory.stat"] = lambda: memory_stat(cgroup), None
             found["memory.swap.current"] = lambda: "0\n", None
-            found["memory.events"] = lambda: "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n", None
+            found["memory.events"] = lambda: memory_events(cgroup), None
         if "pids" in on:
             found["pids.current"] = lambda: f"{sum(len(service.members(g)) for g in cgroup.groups())}\n", None
-            found["pids.events"] = lambda: "max 0\n", None
+            found["pids.events"] = lambda: pids_events(cgroup), None
         for controller, key, _, check in SETTINGS:
             if controller is None or controller in on:
                 found[key] = ((lambda key=key: cgroup.values[key] + "\n" if cgroup.values[key] else "\n"),
@@ -258,9 +289,17 @@ def files(cgroup):
 
 def keep(cgroup, key, check, text):
     try:
-        cgroup.values[key] = check(text, cgroup.values[key])
+        val = check(text, cgroup.values[key])
+        cgroup.values[key] = val
     except (ValueError, IndexError):
         raise Refused(errno.EINVAL) from None
+    if enforce is not None:
+        if key == "pids.max":
+            enforce(4, cgroup.number, (1 << 64) - 1 if val == "max" else int(val))
+        elif key == "memory.max":
+            enforce(5, cgroup.number, (1 << 64) - 1 if val == "max" else int(val))
+        elif key == "memory.oom.group":
+            enforce(6, cgroup.number, int(val))
 
 
 def control(cgroup, text):
@@ -309,8 +348,19 @@ def join_thread(cgroup, text):
 
 
 def freeze(cgroup, text):
-    if text != "0":
-        raise Refused(errno.EOPNOTSUPP if text == "1" else errno.EINVAL)
+    if text not in ("0", "1"):
+        raise Refused(errno.EINVAL)
+    want = text == "1"
+    if cgroup.frozen == want:
+        return
+    sub = list(cgroup.subtree())
+    before = [each.effective_frozen() for each in sub]
+    cgroup.frozen = want
+    if enforce is not None:
+        enforce(7, cgroup.number, int(want))
+    for each, was in zip(sub, before):
+        if each.effective_frozen() != was:
+            modified(each, "cgroup.events")
 
 
 def kill(cgroup, text):
@@ -393,6 +443,8 @@ def make(parts):
     if "\n" in name:
         return -errno.EINVAL
     cgroup = parent.cgroup.children[name] = Cgroup(parent.cgroup, name)
+    if enforce is not None:
+        enforce(1, cgroup.number, parent.cgroup.number)
     notify(cgroup.number, parent.cgroup.number, 0, IN_CREATE, name, False, True)
     return 0
 
@@ -405,6 +457,8 @@ def remove(node):
     for name in files(cgroup):
         notify(cgroup.number + place(name), 0, IN_DELETE_SELF, 0, "", True, False)
     del cgroup.parent.children[cgroup.name]
+    if enforce is not None:
+        enforce(2, cgroup.number, 0)
     notify(cgroup.number, cgroup.parent.number, IN_DELETE_SELF, IN_DELETE, cgroup.name, True, True)
     return 0
 

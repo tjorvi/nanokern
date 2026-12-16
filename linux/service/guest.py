@@ -24,7 +24,7 @@ from process import guest_namespaces
 _syscall = ctypes.CDLL(None, use_errno=True).syscall
 _syscall.restype = ctypes.c_long
 TIMER_SIGNAL, SIGNAL_STATE, METADATA, RECEIVE_IMAGE, AREAS = 10, 11, 12, 13, 14
-ADOPT, MOURN, SECCOMP = 16, 17, 18
+ADOPT, MOURN, SECCOMP, CGROUP = 16, 17, 18, 19
 PR_NANO = 0x4e414e4f
 BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC, BIND_LIFECYCLE, BIND_SERVICE = range(1, 10)
 CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC, INTERRUPT, IO_READY, IO_INTERRUPTED, JOB_CHANGE = range(1, 13)
@@ -488,6 +488,7 @@ def serve(pid):
     guest_namespaces.service, guest_namespaces.control = service, control
     guest_namespaces.networks = guest_netlink
     guest_cgroups.service, guest_cgroups.notify = service, guest_nodes.notify
+    guest_cgroups.enforce = lambda sub, a, b: control(CGROUP, pid, sub, a, b)
     guest_cgroups.move(pid, guest_cgroups.root)
     service.control.install = install_filter
     service.root_ns = service.linux_ns.Namespaces(mnt=guest_namespaces.MountNamespace(guest_namespaces.MOUNTS_OF + pid))
