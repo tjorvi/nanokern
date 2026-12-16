@@ -14,6 +14,7 @@ import os
 import stat
 import struct
 
+import limits
 from abi import EXEC, LOAD
 from fs import files as linux_files
 from fs import proc as linux_proc
@@ -32,8 +33,8 @@ MMAP_BASE = 1 << 36
 PROGRAM_BASE = 0x4_0000_0000
 INTERPRETER_BASE = 0x8_0000_0000
 PF_X, PF_W, PF_R = 1, 2, 4
-START_LIMIT = 64 * 1024  # Arguments, environment, and their pointers.
-FILE_LIMIT = 256 << 20
+START_LIMIT = limits.ARGUMENT_BYTES
+FILE_LIMIT = limits.PROGRAM_BYTES
 # One read-execute page below the stack reservation. linux/vdso/vdso.ld fixes
 # the signal restorer and clock data offsets within the ELF image.
 VDSO = STACK_TOP - STACK_LIMIT - PAGE

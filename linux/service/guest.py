@@ -13,6 +13,7 @@ import time
 from types import SimpleNamespace
 
 import main as service
+import limits
 from fs import guest_cgroups, guest_nodes
 from process import guest_namespaces
 
@@ -483,7 +484,7 @@ def serve(pid):
     timers = service.timers = GuestTimers()
     status = None
     packet = (ctypes.c_ulong * 10)()
-    image = ctypes.create_string_buffer(4096)
+    image = ctypes.create_string_buffer(limits.EXEC_RECORD_BYTES)
     while True:
         try:
             kind = control(RECEIVE_IMAGE, pid, ctypes.addressof(packet), timers.next_deadline(), ctypes.addressof(image))

@@ -15,7 +15,7 @@ pub static SERVER: Personality = Personality {
 // One-way notices wait here until the server receives: a supervisor's, the
 // kernel's lifecycle notices and exits. They carry no token. A full ring
 // drops the rest and reports the loss.
-const NOTICES: usize = 64;
+use limits::native::SERVER_NOTICES as NOTICES;
 
 pub struct Endpoint {
     pub(super) base: usize,
@@ -241,7 +241,7 @@ impl Handler for Forward {
 // Copies between the client's and the server's memory through the kernel's
 // alias of physical memory: the client's pages are translated (and made
 // writable) once in its address space, then copied in the server's.
-pub const TRANSFER: usize = 256 * 1024;
+pub use limits::native::TRANSFER_BYTES as TRANSFER;
 
 // A failure names the client's address the copy could not reach.
 fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> Result<(), usize> {

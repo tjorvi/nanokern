@@ -7,8 +7,7 @@ use crate::load::PAGE;
 use crate::handoff::{MAX_OBJECTS, MAX_PAGE_INS, OBJECTS, PAGE_INS, PageIn, RELEASED};
 use crate::standalone::WINDOW;
 
-const AREAS: usize = 16384;
-const FILES: usize = 1024;
+use crate::limits::memory::{MAPPED_FILES as FILES, MAPPINGS as AREAS};
 const PATH: usize = 992;
 
 // Linux's protection bits, then whether the mapping is shared, whether the

@@ -9,9 +9,7 @@ use super::*;
 use crate::handoff::{self, PageIn};
 
 // Pages mapped at mmap, and the most a fault brings in: an aligned group.
-const FIRST: u64 = 64;
-const FIRST_ANONYMOUS: u64 = 256;
-const GROUP: u32 = 16;
+use crate::limits::memory::{FAULT_PAGES as GROUP, FIRST_ANONYMOUS_PAGES as FIRST_ANONYMOUS, FIRST_FILE_PAGES as FIRST};
 const SHARE: usize = 9; // kernel/chain/supervisor.rs
 const SHARED_BASE: usize = 0x2_8000_0000; // sharedMemoryBase in the runner
 const PC: usize = 32; // In a caller's saved registers (guest/server.rs)

@@ -8,6 +8,8 @@ mod user;
 use user::{HOST, MESSAGE_LIMIT, receive, send};
 #[path = "../guest/block.rs"]
 mod block;
+#[path = "../limits.rs"]
+mod limits;
 mod storage;
 mod volume;
 use storage::*;

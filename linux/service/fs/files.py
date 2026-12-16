@@ -23,6 +23,7 @@ import threading
 import time
 import types
 
+import limits
 from fs import vfs as linux_fs
 from fs import locks as linux_locks
 from process import namespaces as linux_ns
@@ -81,9 +82,9 @@ memfd_fs = linux_tmpfs.TmpFS(max_bytes=0)
 FIONREAD, FIONBIO, FIONCLEX, FIOCLEX = 0x541B, 0x5421, 0x5450, 0x5451
 
 PATH_MAX, NAME_MAX, MAX_LINKS = 4096, 255, 40
-MAX_FDS = 1024
-IO_LIMIT = 1 << 20  # Longer reads and writes return a short count.
-MAP_LIMIT = 256 << 20  # File bytes one mmap may copy.
+MAX_FDS = limits.DESCRIPTORS
+IO_LIMIT = limits.TRANSFER_BYTES  # Longer reads and writes return a short count.
+MAP_LIMIT = limits.MAPPED_FILE_BYTES
 IOV_MAX = 1024
 IOVEC = struct.Struct("<QQ")
 # struct stat on arm64 (asm-generic layout).

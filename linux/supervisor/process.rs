@@ -63,9 +63,7 @@ const NO_WAITER: Waiter = Waiter { token: Token::NONE, group: 0, wanted: Wanted:
 struct Vfork { child: usize, tid: usize, group: usize, token: Token, result: usize, done: bool }
 const NO_VFORK: Vfork = Vfork { child: 0, tid: 0, group: 0, token: Token::NONE, result: 0, done: false };
 
-const PROCESSES: usize = 1024;
-const WAITERS: usize = 256;
-const VFORKS: usize = 64;
+use crate::limits::processes::{PROCESSES, VFORKS, WAITING_PARENTS as WAITERS};
 
 pub struct Processes {
     table: [Process; PROCESSES],

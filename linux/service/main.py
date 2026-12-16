@@ -42,6 +42,7 @@ from mm.memory import (
     ANONYMOUS, AddressSpace, BRK_BASE, COW_WRITE, FILE_SHARED, GuestMemory, HOST_BASE, PAGE,
     SHARE, SHARED, STACK_TOP, USER, VDSO)
 from process.control import bpf_call, prctl, seccomp_check, seccomp_op
+from limits import WORKERS
 from process.credentials import (
     CAP_SETGID, CAP_SETUID, capget, capset, credentials, current_creds, has_cap,
     has_sys_admin)
@@ -934,7 +935,7 @@ def serve(channel):
             linux_net.cleanup()
             os._exit(1)  # Disconnect the runner instead of stranding a pending call.
 
-    with channel.makefile("rb") as stream, concurrent.futures.ThreadPoolExecutor(512) as pool:
+    with channel.makefile("rb") as stream, concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
         while header := stream.read(HEADER.size):
             if len(header) != HEADER.size:
                 raise EOFError("truncated syscall request")

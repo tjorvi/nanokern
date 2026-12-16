@@ -12,6 +12,7 @@ use core::ptr::write_volatile;
 //   personality/  how each kind of process's traps become calls
 // The contract with EL0 servers lives in the top-level abi/, shared with
 // guest/server.rs.
+#[path = "../limits.rs"] mod limits;
 #[path = "machine/gic.rs"] mod gic;
 #[path = "machine/device.rs"] mod device;
 #[path = "machine/memory.rs"] mod memory;

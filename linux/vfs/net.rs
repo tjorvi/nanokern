@@ -16,12 +16,10 @@ use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
 
-pub(super) const SOCKETS: usize = 1024;
-// Each way. A datagram fits in one buffer.
-pub(super) const BUFFER: usize = 32768;
+pub(super) use crate::limits::net::{BUFFER_BYTES as BUFFER, SOCKETS};
+use crate::limits::net::DATAGRAMS;
 const FRAME: usize = 65536;
 const FRAMES: usize = 8;
-const DATAGRAMS: usize = 64;
 
 // The grant before the channels' rings, where the page cache is with the
 // service: the sockets' buffers, the link's frames and one for staging a copy.

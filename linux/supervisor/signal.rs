@@ -106,10 +106,7 @@ struct Pending { target: usize, sig: usize, info: Info }
 const NO_PENDING: Pending = Pending { target: 0, sig: 0, info: Info { code: 0, words: [0; 2] } };
 const GROUP: usize = 1 << 63;
 
-const ACTIONS: usize = 2048;
-const GROUPS: usize = 1024;
-const THREADS: usize = 1024;
-const INFOS: usize = 512;
+use crate::limits::processes::{PENDING_SIGNALS as INFOS, PROCESSES as GROUPS, SIGNAL_ACTIONS as ACTIONS, THREADS};
 
 pub struct Signals {
     actions: [Action; ACTIONS],

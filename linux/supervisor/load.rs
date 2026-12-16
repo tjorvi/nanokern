@@ -12,7 +12,7 @@ use core::ptr::copy_nonoverlapping;
 pub const PAGE: usize = 16384;
 pub const STACK_TOP: usize = 1 << 47;
 // 8 MiB, Linux's default RLIMIT_STACK, mapped up front: nothing grows it.
-pub const STACK_PAGES: usize = 512;
+pub use crate::limits::processes::STACK_PAGES;
 // The vDSO's page, right below the stack's, and what linux/vdso/vdso.ld fixes
 // in it: the signal return trampoline, then two words the loader fills in.
 pub const VDSO: usize = STACK_TOP - (STACK_PAGES + 1) * PAGE;
@@ -178,7 +178,7 @@ pub fn load(file: &File, ops: &mut Ops, base: usize, name: u16) -> Result<Loaded
 
 // The strings a new stack holds, each NUL-terminated: the arguments, then
 // the environment, then any the caller adds after them.
-const STRING_BYTES: usize = 128 * 1024;
+use crate::limits::processes::ARGUMENT_BYTES as STRING_BYTES;
 // `full` records that a read ran out of room rather than into a bad address.
 pub struct Strings { bytes: [u8; STRING_BYTES], pub len: usize, pub count: usize, pub full: bool }
 pub static mut STRINGS: Strings = Strings { bytes: [0; STRING_BYTES], len: 0, count: 0, full: false };

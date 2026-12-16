@@ -115,7 +115,9 @@ pub fn pipe_close(end: usize) -> usize {
 }
 
 pub const HOST: usize = 0;
-pub const MESSAGE_LIMIT: usize = 256;
+pub use limits::native::MESSAGE_BYTES as MESSAGE_LIMIT;
+#[path = "../limits.rs"]
+mod limits;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SendError { WouldBlock, InvalidOrUnavailable }

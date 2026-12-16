@@ -45,6 +45,7 @@ The tree is split by system, and each system by subsystem. A directory names who
 | --- | --- | --- | --- |
 | Kernel core | `kernel/` | EL1 | `machine/` (GIC, device slot, page tables), `sched/` (ready queues, selective waits, messages, pipes), `chain/` (the call chain, profiler, supervisor and EL0 server endpoints), `personality/` (native and Linux trap decoding) |
 | Server ABI | `abi/` | EL1 and EL0 | `ipc.rs` and `events.rs`: the call numbers and wait kinds the kernel and EL0 servers share. It depends on nothing. |
+| Limits | `limits.rs` | EL1 and EL0 | Every chosen size and count, with its costs. The kernel uses only `limits::native`; the other groups are Linux's. `linux/service/limits.py` is the Python service's. |
 | Native runtime | `guest/` | EL0 | `user.rs` (native app calls), `server.rs` (the EL0 server side of `abi/`), `block.rs` (virtio-blk driver) |
 | Linux personality | `linux/` | EL0 and host | `routes.rs` (which calls each EL0 endpoint owns), `supervisor/` (the Rust EL0 server: getpid, sleep, private futexes, and with `--no-linux-service` an ELF loader, execve and file mmap from guest volumes, threads, fork and wait4, signals and process groups, and minimal calls), `vfs/` (the EL0 file server), `vdso/`, `service/` (the Python dispatcher and its host and guest entry points) |
 | Storage | `diskfs/` | EL0 and host | the DiskFS image format, its SQLite glue, the private disk worker, and the host's SQLite VFS |

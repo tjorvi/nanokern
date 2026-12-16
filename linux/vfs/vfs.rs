@@ -15,8 +15,10 @@ use core::arch::asm;
 
 const CONFIG: usize = 0x2fff_c000;
 const PATH: usize = 4096;
-const FDS: usize = 1024;
-const GROUPS: usize = 1024;
+use crate::limits::files::{DESCRIPTIONS, DESCRIPTORS as FDS, DIRECTORIES as DIR_SLOTS, LOCKS, LOCK_WAITS as WAITS, MOUNTS,
+    MOUNT_NAMESPACES as NSES, NOTIFIERS, NOTIFIER_BYTES as QUEUE, NOTIFIER_READERS as READERS, STAGING_SLOTS as SLOTS, WATCHES};
+use crate::limits::processes::PROCESSES as GROUPS;
+use crate::limits::memory::FILE_EXTENTS as EXTENTS;
 const CLOEXEC: u16 = 1 << 15;
 const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
@@ -79,7 +81,6 @@ const INIT: usize = GRANT + 0x1030_0000;        // Python's initial mounts, read
 const CWDS: usize = GRANT + 0x1040_0000;        // A working directory per table
 const ROOTS: usize = GRANT + 0x1080_0000;       // A root directory per table
 const DIR_PATHS: usize = GRANT + 0x10c0_0000;   // A path per directory description
-const DIR_SLOTS: usize = 1024;
 // inotify. Python appends its host paths' events to a ring; each instance
 // queues events in the grant and reports how many bytes wait there.
 const NOTIFY_INFO: usize = GRANT + 0x1031_0000;  // Ring head, tail, lost; per instance: serial, queued, Python waits
@@ -87,13 +88,8 @@ const EVENT_RING: usize = GRANT + 0x1031_1000;   // EVENT_RECS records of 512 by
 const EVENT_RECS: u64 = 256;
 const NOTIFY_QUEUES: usize = GRANT + 0x1020_0000; // NOTIFIERS queues of QUEUE bytes
 const NAMES: usize = GRANT + 0x1038_0000;        // Per description: the length of its name, then the name
-const NOTIFIERS: usize = 128; // Linux allows 128 per user; kubelet, containerd and kube-proxy each hold several
-const QUEUE: usize = 8192;
-const WATCHES: usize = 512;
-const READERS: usize = 64;
 const SLOT_OFFSET: usize = 0x1100_0000;         // A staging page per calling thread
 const SLOT_SIZE: usize = 16384;
-const SLOTS: usize = 4096;
 // /proc/<pid>/fd for guest descriptors. The VFS refreshes the tables before
 // it hands a call to /proc; the paths change only when a description opens.
 const FD_TABLES: usize = GRANT + 0x1500_0000;   // Per table: FDS u16 slots
@@ -106,8 +102,6 @@ const MAP_RECORD: usize = 1024;
 const HEAP: usize = GRANT + 0x1580_0000;        // SQLite's heap
 const HEAP_SIZE: usize = 0x200_0000;
 const CACHE_OFFSET: usize = 0x1780_0000;        // Mapped and executed file pages
-const NSES: usize = 256;
-const MOUNTS: usize = 4096;
 const MOUNT_PATH: usize = 480;
 const MOUNT_RO: u32 = 1;      // Mounted read-only
 const BACKEND_RO: u32 = 2;    // The backend itself cannot write
@@ -120,13 +114,24 @@ const LARGE_CACHE: usize = 0xb000_0000;
 const LARGE_OFFSET: usize = 0x3000_0000;
 // Open descriptions: with the service, as many as Python has room for, and
 // without it more, whose paths and names take the smaller cache's place.
-const DESCRIPTIONS: usize = 8192;
 const LARGE_PATHS: usize = GRANT + CACHE_OFFSET;
 const LARGE_NAMES: usize = LARGE_PATHS + DESCRIPTIONS*PATH;
 const _: () = assert!(LARGE_NAMES + DESCRIPTIONS*256 <= GRANT + net::MEMORY);
+// Each table in the grant ends before the next begins, and the numbers
+// stored elsewhere fit their fields.
+const _: () = {
+    assert!(GROUP_INFO + GROUPS*16 <= NS_INFO && NS_INFO + NSES*64 <= MOUNT_TABLE);
+    assert!(MOUNT_TABLE + MOUNTS*512 <= NOTIFY_QUEUES);
+    assert!(NOTIFY_QUEUES + NOTIFIERS*QUEUE <= INIT);
+    assert!(EVENT_RING + EVENT_RECS as usize*512 <= NAMES && NAMES + (FDS+3)*256 <= CWDS);
+    assert!(CWDS + GROUPS*PATH <= ROOTS && ROOTS + GROUPS*PATH <= DIR_PATHS);
+    assert!(DIR_PATHS + DIR_SLOTS*PATH <= GRANT + SLOT_OFFSET && GRANT + SLOT_OFFSET + SLOTS*SLOT_SIZE <= FD_TABLES);
+    assert!(FD_TABLES + GROUPS*FDS*2 <= FD_PATHS && FD_PATHS + (FDS+3)*PATH <= MAP_TABLE);
+    assert!(MAP_TABLE + ENTRIES*MAP_RECORD <= GRANT + crate::handoff::OBJECTS);
+    assert!(DESCRIPTIONS < 1<<15 && SLOTS <= 1<<12 && MOUNTS < 1<<16);
+};
 const LARGE_PAGES: usize = 0x5000_0000 / PAGE_SIZE;
 const ENTRIES: usize = crate::handoff::MAX_OBJECTS;
-const EXTENTS: usize = 256;
 const RUNS: usize = 240;
 const HEAD: usize = 256;
 // Shared mappings up to this many pages get a cache page each. Longer
@@ -261,8 +266,6 @@ const NO_ENTRY: Entry = Entry { used:false, fs:Backend::Disk, ino:0, handle:-1, 
 const POSIX: u8 = 0;
 const OFD: u8 = 1;
 const FLOCK: u8 = 2;
-const LOCKS: usize = 256;
-const WAITS: usize = 64;
 const END: u64 = u64::MAX;
 #[derive(Clone,Copy)]
 struct Lock { fs: Backend, ino: i64, start: u64, end: u64, write: bool, owner: usize, kind: u8, pid: usize }
@@ -478,7 +481,7 @@ fn path(token:Token,addr:usize,out:&mut [u8])->Result<usize,i64>{
 }
 
 // The kernel moves up to 256 KiB per transfer.
-const TRANSFER: usize = 256*1024;
+use crate::limits::native::TRANSFER_BYTES as TRANSFER;
 
 fn copy(token:Token,addr:usize,bytes:&mut [u8],out:bool)->Result<(),i64>{
     for (i,chunk) in bytes.chunks_mut(TRANSFER).enumerate(){

@@ -20,6 +20,7 @@ import random
 import struct
 import weakref
 
+import limits
 from net import netfilter as linux_netfilter
 from net import nfnetlink as nf
 from net.nfnetlink import attributes, text
@@ -70,7 +71,7 @@ PASSIVE = {b"counter", b"log", b"limit", b"quota", b"objref", b"connlimit", b"la
 CONTINUING = linux_netfilter.CONTINUING
 
 ANY, NONE = "any", "none"  # register contents: unknown and matching anything, unknown and matching nothing
-MAX_STEPS = 100000
+MAX_STEPS = limits.NETFILTER_STEPS
 
 
 class Stop(Exception):

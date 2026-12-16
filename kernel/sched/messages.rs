@@ -3,8 +3,8 @@
 use super::*;
 use waits::events::{MESSAGE, TIMER};
 
-pub const LIMIT: usize = 256;
-const DEPTH: usize = 8;
+pub use limits::native::MESSAGE_BYTES as LIMIT;
+use limits::native::MESSAGES as DEPTH;
 const FULL: usize = 1;
 const ERROR: usize = usize::MAX;
 const TIMEOUT: usize = usize::MAX - 1;

@@ -1,6 +1,5 @@
 // Each endpoint has one owner and therefore at most one blocked caller.
-pub(super) const COUNT: usize = 16;
-pub(super) const CAPACITY: usize = 256;
+pub(super) use super::limits::native::{PIPES as COUNT, PIPE_BYTES as CAPACITY};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum End { Read, Write }

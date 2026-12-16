@@ -43,7 +43,7 @@ const O_NONBLOCK: usize = 0o4000;
 const O_CLOEXEC: usize = 0o2000000;
 const RDHUP: u32 = 0x2000;
 const DATAGRAM: usize = BUFFER;
-const SOMAXCONN: usize = 64;
+use crate::limits::net::BACKLOG as SOMAXCONN;
 // What Linux picks local ports from.
 const EPHEMERAL: core::ops::Range<u16> = 32768..61000;
 

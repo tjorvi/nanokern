@@ -508,6 +508,7 @@ perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --mount "$tmp:/run-te
 printf '%s\n' 'namespace checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/ns-out"
 
+"$build_dir/nano-python" tests/test_limits.py
 "$build_dir/nano-python" tests/test_overlay.py
 "$build_dir/nano-python" tests/disk-image.py
 "$build_dir/nano-python" tests/test_vnet.py

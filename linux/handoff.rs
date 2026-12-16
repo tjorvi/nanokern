@@ -36,14 +36,14 @@ pub type Metadata = [u64; 13];
 // Per object two u32s: how many areas map it, and whether any of them could
 // ever write. Then one u32: an object lost its last area since the VFS looked.
 pub const OBJECTS: usize = 0x157c_0000;
-pub const MAX_OBJECTS: usize = 256;
+pub const MAX_OBJECTS: usize = crate::limits::memory::CACHED_FILES;
 pub const RELEASED: usize = OBJECTS + MAX_OBJECTS * 8;
 pub const NOTE_OBJECTS: usize = 18;
 // Requests for a page: thread, address, object, page in the object, pages of
 // the area before and after it, and access in the kernel's bits. The record
 // is void once its thread is zero, as after any shared area changed.
 pub const PAGE_INS: usize = 0x157d_0000;
-pub const MAX_PAGE_INS: usize = 1024;
+pub const MAX_PAGE_INS: usize = crate::limits::processes::THREADS; // A thread has one call at a time
 pub type PageIn = [usize; 8];
 // A call the VFS could not copy for: the address, and bit 47 for a write.
 pub const COPY_FAULT: usize = 0x4346 << 48;
@@ -57,7 +57,11 @@ pub const NO_PAGE: usize = 0x4e50 << 48;
 // the kernel's number, the namespace, the number there, and whether that is
 // the task's own namespace rather than one around it.
 pub const PIDS: usize = 0x157e_0000;
-pub const MAX_PIDS: usize = 4095;
+pub const MAX_PIDS: usize = crate::limits::processes::PID_RECORDS;
 pub type Pid = [u32; 4];
 // In word 14 of a staged shared mapping: its descriptor may write.
 pub const MAP_WRITABLE: i64 = 1;
+
+// Each table ends before the next begins (SPEC.md lists the window).
+const _: () = assert!(RELEASED + 4 <= PAGE_INS && PAGE_INS + MAX_PAGE_INS * size_of::<PageIn>() <= PIDS
+    && PIDS + 16 + MAX_PIDS * size_of::<Pid>() <= 0x1580_0000);

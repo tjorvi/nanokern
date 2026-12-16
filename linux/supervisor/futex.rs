@@ -23,8 +23,7 @@ const EFAULT: usize = (-14isize) as usize;
 const ENOSYS: usize = (-38isize) as usize;
 const ETIMEDOUT: usize = (-110isize) as usize;
 
-const WAITERS: usize = 3072;
-const FORWARDED: usize = 1024;
+use crate::limits::processes::{FUTEXES_FORWARDED as FORWARDED, FUTEX_WAITERS as WAITERS};
 
 #[derive(Clone, Copy)]
 struct Waiter {

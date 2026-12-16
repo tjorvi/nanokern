@@ -16,6 +16,7 @@ import threading
 import time
 import types
 
+import limits
 from fs import files as linux_files
 from fs import proc as linux_proc
 from fs.files import (EBADF, EAGAIN, EEXIST, EFAULT, EINVAL, ENOENT, EPERM, ERESTARTSYS,
@@ -966,7 +967,7 @@ IN_MASK_ADD = 0x20000000
 IN_ISDIR = 0x40000000
 IN_ONESHOT = 0x80000000
 IN_ALL_EVENTS = 0x00000FFF
-INOTIFY_MAX_QUEUE = 16384
+INOTIFY_MAX_QUEUE = limits.INOTIFY_EVENTS
 
 
 def _pack_inotify_event(wd, mask, cookie, name_bytes):

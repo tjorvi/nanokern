@@ -18,10 +18,11 @@ import threading
 import time
 import weakref
 
+import limits
 from mm import shared as linux_shared
 
 PAGE = linux_shared.PAGE  # 16384
-DEFAULT_MAX_BYTES = 256 << 20  # 256 MiB default cap per tmpfs mount.
+DEFAULT_MAX_BYTES = limits.TMPFS_BYTES
 TMPFS_MAGIC = 0x01021994
 CGROUP2_SUPER_MAGIC = 0x63677270
 SYSFS_MAGIC = 0x62656572

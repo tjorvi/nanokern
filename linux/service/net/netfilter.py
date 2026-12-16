@@ -13,6 +13,8 @@ import struct
 import threading
 import time
 
+import limits
+
 ENOENT, EFAULT, EAGAIN, EINVAL, ENOPROTOOPT = 2, 14, 11, 22, 92
 SOL_IP, SOL_IPV6 = 0, 41
 SO_SET_REPLACE, SO_SET_ADD_COUNTERS = 64, 65
@@ -31,7 +33,7 @@ ACCEPT = -2  # -NF_ACCEPT - 1
 # the counters sit inside it.
 LAYOUT = {SOL_IP: (112, 88, 90, 96), SOL_IPV6: (168, 140, 142, 152)}
 TABLES = {"filter": 0b01110, "nat": 0b11011, "mangle": 0b11111, "raw": 0b01001, "security": 0b01110}
-MAX_TABLE = 64 << 20
+MAX_TABLE = limits.NETFILTER_TABLE_BYTES
 
 
 class Table:
@@ -212,7 +214,7 @@ INV_SRCIP, INV_DSTIP, INV_PROTO = 0x08, 0x10, 0x40
 IPV6_PROTO = 0x01
 ADDRTYPE_UNICAST, ADDRTYPE_LOCAL = 1 << 1, 1 << 2
 CONTINUING = {"MARK", "CONNMARK", "LOG", "NFLOG", "TRACE", "CT"}
-MAX_STEPS = 100000
+MAX_STEPS = limits.NETFILTER_STEPS
 
 
 def _masked(address, value, mask):

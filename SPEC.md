@@ -33,6 +33,10 @@ One AArch64 vCPU boots in EL1h with interrupts masked. The runner supplies 256 M
 
 The catalog starts with a little-endian u64 total size including the header. Each consecutive record contains a little-endian u32 UTF-8 name length, a u32 region count, a u32 kind naming the app's personality (0 for a native app, 1 for a Linux app, 2 for the private EL0 server, 3 for the guest VFS, 4 for a Linux app with no host service), the name bytes, and the regions, without padding. Linux records have no regions: the Linux service builds their images. Bit 8 of the kind word grants the device slot to a native app. Each region has a u64 page-aligned virtual address, a u32 page count, u32 flags (ELF PF_X = 1, PF_W = 2, PF_R = 4), a u32 byte count of at most the region's size, and those bytes. The rest of the region starts zeroed. The first entry is the initial process. For a catalog containing Linux apps, the runner appends an anonymous server record from `linux.bin`. Its empty name excludes it from app launches. The built server is a static ELF whose load segments become the record's regions, as for a `.nano` file (`linux/supervisor/server.ld`): a read-execute entry page at 0x20000000 holding only the entry point, a zeroed read-write completion page at 0x20004000, eight zeroed read-write pages of state at 0x20010000 for its `.data` and `.bss`, and its code and constants from 0x20030000, below 0x30000000. It also gets the usual native stack. A flat binary of at most one page is accepted instead, as one read-execute page at 0x20000000 with the same completion and state pages. The runner rejects empty or duplicate names, invalid image sizes, and catalogs that leave insufficient room for the first process.
 
+## Limits
+
+`limits.rs` holds every size in the guest that was chosen rather than given, with its cost in memory and time and what a program sees past it. `linux/service/limits.py` does the same for the Python service, and `tests/test_limits.py` checks the values both have. Numbers in this document that also appear there describe the current values.
+
 ## Memory
 
 Pages are 16 KiB everywhere: the translation granule, the pool, and the size Linux programs see. The page pool is every page from the end of the catalog to the end of RAM. A kernel bitmap tracks which pool pages are in use. All EL1 code, data, the console buffer, and the pool are identity mapped in the shared tables, and EL0 has no access to them. Each process has its own root table, copied from the shared root. Mapping a user page copies a shared next-level table into the pool where the process needs a private one. The kernel never maps a user page over a kernel mapping, so EL0 addresses avoid 0x10000000–0x15FFFFFF, 0x40000000–0x4FFFFFFF, and the host memory window. Only the kernel image's own pages are executable at EL1. TTBR0_EL1 covers 47 bits, so EL0 addresses end below 0x800000000000. Physical addresses use 36 bits. The shared tables are a root, one L2 table for the first 64 GiB, and one L3 table for the first 32 MiB of RAM, which hold the kernel image. The L2 table holds 32 MiB EL1-only blocks over the rest of RAM, 32 MiB device blocks for MMIO, the GIC distributor and its redistributors, and 32 MiB EL1-only blocks over the host memory window. All user pages are privileged-execute-never and carry software bit 55, which marks them as the process's own. Pages without PF_W are read-only at EL0, and pages without PF_X are execute-never. A page with no permission bits stays mapped, keeping its contents, but EL0 cannot access it. Tearing down an address space returns its pool pages to the bitmap and drops its references to private host window pages.
@@ -124,7 +128,7 @@ SERVICE_BASE plus the same offset:
 | 0x00000000–0x0FFFFFFF | Shared 256 MiB pool for guest tmpfs data |
 | 0x10000000–0x1000FFFF | Per descriptor table: u64 thread group, u64 mount namespace index |
 | 0x10010000–0x1001FFFF | 256 namespaces of 64 bytes: u64 Python id, u64 generation (odd while changing), u32 flags |
-| 0x10020000–0x101FFFFF | 4096 mount records of 512 bytes |
+| 0x10020000–0x101FFFFF | 3840 mount records of 512 bytes |
 | 0x10200000–0x102FFFFF | inotify: 128 instance queues of 8 KiB |
 | 0x10300000–0x1030FFFF | Python's initial mounts, read once |
 | 0x10310000–0x103BFFFF | inotify: host event ring, per-instance state, open-file names |
@@ -185,7 +189,7 @@ An overlay view has one optional upper and ordered lower directories,
 leftmost first. A lower can be another view. Mounts and open directories
 share immutable runs in a pool of 65,536 additional layer entries. The
 same pool holds intermediate path walks. EL0 compacts it between requests.
-There are 4,096 mount slots. The mount option string including its NUL must
+There are 3,840 mount slots. The mount option string including its NUL must
 fit in one 16 KiB guest page. Each individual path is limited to 4,095 bytes.
 Directory listing merges bounded sorted prefixes in priority order. Its
 stack storage is independent of layer count.

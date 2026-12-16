@@ -3,8 +3,7 @@
 // keep the number of their next record in their description.
 use super::*;
 
-const BYTES:usize=65536;
-const RECORDS:usize=512;
+use crate::limits::files::{LOG_BYTES as BYTES, LOG_RECORDS as RECORDS};
 const LINE:usize=992; // Linux's limit on a record's text
 const KMSG_INFO:(u8,&[u8])=(5,b"Linux version 6.1.0-nano (nano@nano) #1 Nano");
 

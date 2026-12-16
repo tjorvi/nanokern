@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../limits.rs"]
+mod limits;
 #[path = "../handoff.rs"]
 mod handoff;
 #[path = "../../guest/server.rs"]

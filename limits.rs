@@ -1,0 +1,256 @@
+// Every size in the guest that was chosen rather than given: how many of
+// each thing there can be, what one costs, and what a program sees when they
+// run out. linux/service/limits.py has those of the Python service. Sizes
+// that Linux's ABI or the hardware fixes stay beside the code they belong to.
+//
+// Memory is of two kinds.
+// - "RAM" is part of the guest's 256 MiB, taken at startup whether used or
+//   not. With the values here the VFS takes 27 MB and the supervisor 7 MB.
+// - "Window" is an address range in the runner's host memory window. macOS
+//   commits its pages when they are first touched, so an unused entry is
+//   free, but the room is fixed: "at most" gives what fits before the next
+//   table (SPEC.md, the grant's layout). Raising a limit past that means
+//   moving a table, and an assertion in linux/handoff.rs or
+//   linux/vfs/vfs.rs stops the build until it is done.
+//
+// Time is what the table's size adds to a call even when the table is nearly
+// empty, because the call looks through all of it. Where none is given the
+// calls tried showed none above the noise, about 10 %. For scale, getpid
+// takes 1.4 µs, a one-byte write and read on a pipe 10 µs together, and fork,
+// exit and wait 130 µs. Measured on 2026-12-16 on Apple silicon by building
+// with each limit at a quarter to four times its value.
+#![allow(dead_code)]
+
+// The kernel's own objects, for native programs and servers.
+pub mod native {
+    // A datagram between native processes, and how many wait in an inbox.
+    // They live in the free end of each process's bookkeeping page.
+    pub const MESSAGE_BYTES: usize = 256;
+    pub const MESSAGES: usize = 8;
+    // RAM: about 256 bytes each. Linux pipes are ipc::CHANNELS.
+    pub const PIPES: usize = 16;
+    pub const PIPE_BYTES: usize = 256;
+    // One-way notices waiting for each EL0 server. RAM: 40 bytes each. Past
+    // it they are dropped and the server is told; a lost exit notice leaves
+    // a parent waiting for good.
+    pub const SERVER_NOTICES: usize = 64;
+    // The most a server copies to or from a caller at once. The kernel does
+    // not take interrupts during a copy, so more means longer delays.
+    pub const TRANSFER_BYTES: usize = 256 * 1024;
+}
+
+pub mod processes {
+    // RAM: 2.3 KB each, of which 2 KB is the descriptor table
+    // (files::DESCRIPTORS). Window: 10 KiB each, at most 1024. fork returns
+    // -EAGAIN past it. In the VFS a thread with its own working directory
+    // (unshare CLONE_FS) counts as one more, and running out there ends the
+    // VFS, and so the guest.
+    pub const PROCESSES: usize = 1024;
+    // RAM: 190 bytes each. Window: 64 bytes each, at most 1024. clone
+    // returns -EAGAIN. Under the dispatcher dispatcher::TASKS is reached first.
+    pub const THREADS: usize = 1024;
+    // Besides the first. RAM: 43 bytes each.
+    pub const PID_NAMESPACES: usize = 256;
+    // Below the first. RAM: 4 bytes for each of dispatcher::TASKS. The
+    // notice of a new task has room for three numbers.
+    pub const PID_NAMESPACE_DEPTH: usize = 3;
+    // One per task for each namespace it is in below the first. Window: 16
+    // bytes each, at most 4095. Only records in use are looked at.
+    pub const PID_RECORDS: usize = 4095;
+    // Calls blocked in wait4 or waitid. RAM: 64 bytes each. -EAGAIN.
+    pub const WAITING_PARENTS: usize = 256;
+    // Parents held up by vfork. RAM: 85 bytes each. -EAGAIN.
+    pub const VFORKS: usize = 64;
+    // Signal actions other than the default, of all processes together; a
+    // Go program sets about 60. RAM: 48 bytes each. Time: 0.7 ns each per
+    // sigaction (1.4 µs now) and 4 ns each per fork (9 µs now). -ENOMEM, and
+    // -EAGAIN from fork.
+    pub const SIGNAL_ACTIONS: usize = 2048;
+    // Pending signals with a siginfo. RAM: 43 bytes each. Past it a signal
+    // still arrives, without its sender or value.
+    pub const PENDING_SIGNALS: usize = 512;
+    // Threads blocked on a futex. RAM: 32 bytes each. A wake looks through
+    // those in use. More than THREADS, so it does not run out.
+    pub const FUTEX_WAITERS: usize = 3072;
+    // With the host service only: futexes Python may hold a waiter of. RAM:
+    // 16 bytes each. Past it every wake goes to Python too.
+    pub const FUTEXES_FORWARDED: usize = 1024;
+    // An exec's arguments and environment; Linux allows 2 MiB. RAM: this
+    // plus 32 KiB, once. -E2BIG.
+    pub const ARGUMENT_BYTES: usize = 128 * 1024;
+    // A stack's size. Its pages come from the window's private part, all of
+    // them at exec.
+    pub const STACK_PAGES: usize = 512;
+}
+
+// Process trees under guest.py (linux/supervisor/delegate.rs).
+pub mod dispatcher {
+    // RAM: 170 bytes each. -EAGAIN from the bind.
+    pub const TREES: usize = 32;
+    // Processes, threads and their notices not yet delivered, of all trees.
+    // RAM: 4.3 KB each, nearly all EXEC_RECORD_BYTES. Time, per call of the
+    // supervisor's that checks for a dispatcher: 1.4 ns each (1.5 µs now),
+    // and 11 ns each per fork (11 µs now). -EAGAIN from fork and clone.
+    pub const TASKS: usize = 1024;
+    // Calls waiting for Python. RAM: 363 bytes each. -EAGAIN.
+    pub const CALLS: usize = 256;
+    // What /proc/<pid>/cmdline and environ show, for each of TASKS. Longer
+    // ones are cut short.
+    pub const EXEC_RECORD_BYTES: usize = 4096;
+}
+
+pub mod memory {
+    // Areas of all processes together; a Go program has 50 to 100 and a fork
+    // copies them. RAM: 32 bytes each. A process's own are looked through
+    // one by one, so time grows with its areas, not with this. -ENOMEM.
+    pub const MAPPINGS: usize = 16384;
+    // Different files mapped, for /proc/<pid>/maps. RAM: 1 KB each. Time:
+    // 1 ns each per mmap of a file (1 µs now). -ENOMEM.
+    pub const MAPPED_FILES: usize = 1024;
+    // Files with pages in the cache: mapped, shared or being run. RAM: 3 KB
+    // each, nearly all FILE_EXTENTS. Window: 1 KiB each, at most 768.
+    // -ENOMEM from mmap and exec.
+    pub const CACHED_FILES: usize = 256;
+    // Pieces a cached file may lie in. RAM: 12 bytes for each of
+    // CACHED_FILES. Time: reads look through the entries, and four times the
+    // extents, which spreads them out, adds 0.8 µs. -ENOMEM when the cache
+    // is too broken up.
+    pub const FILE_EXTENTS: usize = 256;
+    // Pages (16 KiB) that a shared mapping of a file, or of no file, gets at
+    // once, and that a later fault brings in. Higher takes fewer faults and
+    // more reading and zeroing of pages that may never be used. A fault's
+    // pages also have to fit in one reply.
+    pub const FIRST_FILE_PAGES: u64 = 64;
+    pub const FIRST_ANONYMOUS_PAGES: u64 = 256;
+    pub const FAULT_PAGES: u32 = 16;
+    // A PROT_NONE mapping this long gets no pages until mprotect opens part
+    // of it. Shorter ones get all of theirs at once.
+    pub const RESERVED_BYTES: usize = 64 << 20;
+}
+
+pub mod files {
+    // Per process, and what RLIMIT_NOFILE says. RAM: 2 bytes for each of
+    // PROCESSES, so 2 MiB in all now. Window: the same again, at most 1024.
+    // -EMFILE.
+    pub const DESCRIPTORS: usize = 1024;
+    // Open descriptions of all processes. RAM: 117 bytes each. Window:
+    // 4.25 KiB each, at most 9637. Opening takes the first free one, so
+    // time grows with those open. With the host service only the first 1024
+    // are used. -ENFILE.
+    pub const DESCRIPTIONS: usize = 8192;
+    // Files open inside a volume; an open description holds one. RAM: 32
+    // bytes each, for both volumes. -ENFILE.
+    pub const STORAGE_HANDLES: usize = 8192;
+    // Open directories whose path is kept, for calls relative to them.
+    // Window: 4 KiB each, at most 1024. Past it a directory still opens, but
+    // calls relative to it fail with -ENOTDIR; one in /proc or /sys does not
+    // open (-ENFILE).
+    pub const DIRECTORIES: usize = 1024;
+    // A page for each thread with a call that Python or the supervisor
+    // finishes. RAM: 41 bytes each. Window: 16 KiB each, at most 4096. Time,
+    // per VFS call of a thread without one, which is any outside the
+    // dispatcher: 0.3 ns each (1 µs now, a fifth of a pipe write). -EAGAIN.
+    pub const STAGING_SLOTS: usize = 4096;
+    // Of all mount namespaces together; a copy of a namespace copies its
+    // mounts. Also how many tmpfs and overlays there can be. RAM: 78 bytes
+    // each. Window: 512 bytes each, at most 3840. -ENOMEM.
+    pub const MOUNTS: usize = 3840;
+    // RAM: 6 bytes each. Window: 64 bytes each, at most 1024. -ENOSPC.
+    pub const MOUNT_NAMESPACES: usize = 256;
+    // Layers of all overlays, counting each directory merged from several.
+    // RAM: 56 bytes each, 3.7 MB now. -ENOMEM.
+    pub const OVERLAY_LAYERS: usize = 65536;
+    // Record locks and flocks held, and calls waiting for one. RAM: 56 and
+    // 64 bytes each. Changing a lock goes through all that are held.
+    // -ENOLCK.
+    pub const LOCKS: usize = 256;
+    pub const LOCK_WAITS: usize = 64;
+    // inotify instances; Linux allows 128 a user, and kubelet, containerd
+    // and kube-proxy hold several each. Window: NOTIFIER_BYTES each, at most
+    // 128, which is also the width of a bit mask. -EMFILE.
+    pub const NOTIFIERS: usize = 128;
+    // Events queued per instance, 16 bytes and the name each. Then
+    // IN_Q_OVERFLOW.
+    pub const NOTIFIER_BYTES: usize = 8192;
+    // RAM: 32 bytes each. While there is any watch, every change to a file
+    // goes through the whole table twice (not measured). -ENOSPC.
+    pub const WATCHES: usize = 512;
+    // Reads waiting for an event. RAM: 32 bytes each. -ENOMEM.
+    pub const NOTIFIER_READERS: usize = 64;
+    // Open files in /proc, /sys, /dev and cgroups. RAM: 640 bytes each.
+    // -ENFILE.
+    pub const SYNTHETIC_FILES: usize = 2048;
+    // One such file's contents, which take cache pages while it is open.
+    // -EFBIG.
+    pub const SYNTHETIC_BYTES: usize = 4 << 20;
+    // Different files and directories of those mounted elsewhere, as a
+    // container's /dev/null is. RAM: 516 bytes each. -ENOMEM.
+    pub const SYNTHETIC_MOUNTS: usize = 512;
+    // timerfds. RAM: 24 bytes each. Every call that waits looks through
+    // them. -ENFILE.
+    pub const TIMERS: usize = 256;
+    // Pseudoterminals. RAM: 13 KB each, nearly all of it these two buffers.
+    // A program that writes more than the output holds waits for the reader.
+    // -ENOSPC.
+    pub const TERMINALS: usize = 64;
+    pub const TERMINAL_INPUT: usize = 4096;
+    pub const TERMINAL_OUTPUT: usize = 8192;
+    // /dev/kmsg. RAM: LOG_BYTES, and 16 bytes a record. The oldest go first.
+    pub const LOG_BYTES: usize = 65536;
+    pub const LOG_RECORDS: usize = 512;
+}
+
+// Pipes, Unix sockets and epoll, which are Python's with the host service.
+pub mod ipc {
+    // One for a pipe and two for a connected socket pair. RAM: 40 bytes
+    // each. At most 65534. Creating one takes the first free. -ENFILE.
+    pub const CHANNELS: usize = 4096;
+    // What a pipe or one direction of a socket holds. A Linux Unix socket
+    // holds about 200 KiB.
+    pub const CHANNEL_BYTES: usize = 65536;
+    // What they hold all together, in parts of 16 KiB. Window: this much, at
+    // the end of the grant. When it is used up writers wait as if their
+    // channel were full, so 512 channels with a byte each stop the rest.
+    pub const CHANNEL_MEMORY: usize = 8 << 20;
+    // RAM: 25 KB each, nearly all EPOLL_INTERESTS. Time, per close of any
+    // pipe, socket or the like: 6 ns each (0.4 µs now). -ENFILE.
+    pub const EPOLLS: usize = 64;
+    // Per instance. RAM: 24 bytes for each of EPOLLS. A wait looks through
+    // those in use. -ENOSPC.
+    pub const EPOLL_INTERESTS: usize = 1024;
+    // Epoll instances inside each other, as on Linux. -ELOOP.
+    pub const EPOLL_DEPTH: usize = 5;
+    // Pieces a readv, writev, sendmsg or recvmsg uses of its list; Linux
+    // takes 1024. The rest is left out: a short count on a stream, but a
+    // message sent is cut. Stack: 16 bytes each.
+    pub const BUFFERS_PER_CALL: usize = 64;
+    // Calls blocked in the VFS. A thread has one, so this cannot run out.
+    // Each change to a channel tries every waiting call again, so time grows
+    // with how many wait.
+    pub const WAITING_CALLS: usize = super::processes::THREADS;
+    // Counting connections not yet accepted. RAM: 392 bytes each. Time, per
+    // close of one: 1.6 ns each (3.3 µs now). At most 65534. -ENFILE.
+    pub const UNIX_SOCKETS: usize = 2048;
+    // Messages on their way with descriptors or credentials. RAM: 568 bytes
+    // each. -ETOOMANYREFS.
+    pub const UNIX_CONTROLS: usize = 512;
+    // The most listen's backlog counts for, as on Linux.
+    pub const UNIX_BACKLOG: usize = 4096;
+}
+
+// TCP and UDP without the host service.
+pub mod net {
+    // Counting connections not yet accepted and closed ones with bytes left.
+    // RAM: 6.8 KB each, nearly all DATAGRAMS. Window: two BUFFER_BYTES each,
+    // at most 1399. Time, per connect, accept and close together: 10 ns
+    // each (10 µs of 37 now). -ENOBUFS.
+    pub const SOCKETS: usize = 1024;
+    // Each way. Also the largest datagram. A sender that fills it waits.
+    pub const BUFFER_BYTES: usize = 32768;
+    // Datagrams a UDP socket holds each way. RAM: 96 bytes for each of
+    // SOCKETS, TCP ones too. The rest are dropped.
+    pub const DATAGRAMS: usize = 64;
+    // The most listen's backlog counts for; Linux has 4096. Connecting past
+    // it waits. Each connection in it is one of SOCKETS.
+    pub const BACKLOG: usize = 64;
+}

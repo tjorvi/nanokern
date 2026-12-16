@@ -20,7 +20,7 @@ use core::arch::{asm, global_asm};
 // The window in the server's address space (el0WindowAddress in the runner).
 pub const WINDOW: usize = 0x10_0000_0000;
 const MMAP_BASE: usize = 0x20_0000_0000;
-const RESERVATION: usize = 64 << 20;
+use crate::limits::memory::RESERVED_BYTES as RESERVATION;
 // The program break grows from here, as with the host service, clear of the
 // kernel's own ranges below.
 const BRK_BASE: usize = 0x10_0000_0000;
@@ -90,7 +90,7 @@ struct Group { id: usize, brk_start: usize, brk: usize, brk_mapped: usize, mmap_
 
 // Zero-initialized, so they live in the server's state region.
 static mut ACTIVE: bool = false;
-static mut GROUPS: [Group; 1024] = [Group { id: 0, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: 0, areas: 0 }; 1024];
+static mut GROUPS: [Group; PROCESSES] = [Group { id: 0, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: 0, areas: 0 }; PROCESSES];
 
 // Whether this server ends the chain: no host service follows it.
 pub fn alone() -> bool { unsafe { ACTIVE } }
@@ -99,7 +99,7 @@ pub fn alone() -> bool { unsafe { ACTIVE } }
 // (CLONE_CHILD_CLEARTID, set_tid_address), by thread and group ID.
 #[derive(Clone, Copy)]
 struct Thread { tid: usize, group: usize, clear: usize }
-const THREADS: usize = 1024;
+use crate::limits::processes::{PROCESSES, THREADS};
 static mut CLEARS: [Thread; THREADS] = [Thread { tid: 0, group: 0, clear: 0 }; THREADS];
 
 fn clears() -> &'static mut [Thread; THREADS] { unsafe { &mut *(&raw mut CLEARS) } }
@@ -328,9 +328,10 @@ fn console_stat(req: &Request, _fd: usize, address: usize) -> usize {
 // enforces them, and a new limit is checked but not kept. The descriptor
 // limit is the size of the guest VFS's tables.
 const INFINITY: u64 = u64::MAX;
+const DESCRIPTORS: u64 = crate::limits::files::DESCRIPTORS as u64;
 const LIMITS: [[u64; 2]; 16] = [
     [INFINITY; 2], [INFINITY; 2], [INFINITY; 2], [8 << 20, INFINITY], // CPU, FSIZE, DATA, STACK
-    [0, INFINITY], [INFINITY; 2], [INFINITY; 2], [1024, 1024],         // CORE, RSS, NPROC, NOFILE
+    [0, INFINITY], [INFINITY; 2], [INFINITY; 2], [DESCRIPTORS; 2],         // CORE, RSS, NPROC, NOFILE
     [8 << 20, 8 << 20], [INFINITY; 2], [INFINITY; 2], [INFINITY; 2],   // MEMLOCK, AS, LOCKS, SIGPENDING
     [819200, 819200], [0, 0], [0, 0], [INFINITY; 2],                   // MSGQUEUE, NICE, RTPRIO, RTTIME
 ];

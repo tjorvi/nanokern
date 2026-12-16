@@ -7,9 +7,9 @@
 use crate::handoff::{MAX_PIDS, PIDS, Pid};
 use crate::standalone::WINDOW;
 
-const SPACES: usize = 256;
+use crate::limits::processes::PID_NAMESPACES as SPACES;
 // How many namespaces deep a process may be, below the first.
-pub const LEVELS: usize = 3;
+pub use crate::limits::processes::PID_NAMESPACE_DEPTH as LEVELS;
 
 // `init` is the first process: zero until there is one. Once it has exited
 // the namespace takes no more.

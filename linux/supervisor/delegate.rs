@@ -62,7 +62,8 @@ struct Link {
 }
 
 const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false, lifecycle: false, service: false, exec_buffer: 0 };
-static mut LINKS: [Link; 32] = [const { EMPTY }; 32];
+use crate::limits::dispatcher::{CALLS as MOST_CALLS, EXEC_RECORD_BYTES as EXEC_BYTES, TASKS, TREES};
+static mut LINKS: [Link; TREES] = [const { EMPTY }; TREES];
 
 fn links() -> &'static mut [Link] { unsafe { &mut *(&raw mut LINKS) } }
 
@@ -71,8 +72,7 @@ fn links() -> &'static mut [Link] { unsafe { &mut *(&raw mut LINKS) } }
 // but their earlier start notices must still reach the dispatcher.
 // Bounded exec records survive until the corresponding ordered notice.
 // Keep the bytes off the server stack when recycling a Member.
-const EXEC_BYTES: usize = 4096;
-static mut IMAGES: [[u8; EXEC_BYTES]; 1024] = [[0; EXEC_BYTES]; 1024];
+static mut IMAGES: [[u8; EXEC_BYTES]; TASKS] = [[0; EXEC_BYTES]; TASKS];
 struct Member {
     image: usize,
     size: usize,
@@ -138,7 +138,7 @@ const UNUSED: Member = Member {
     root: 0, group: 0, tid: 0, parent: 0, creator: 0, kind: 0, start: 0, change: 0, transition: 0, exit: 0, status: 0, retired: false, name: [0; 16],
     flags: 0, space: 0, numbers: [0; pids::LEVELS], heir: 0,
 };
-static mut MEMBERS: [Member; 1024] = [const { UNUSED }; 1024];
+static mut MEMBERS: [Member; TASKS] = [const { UNUSED }; TASKS];
 fn members() -> &'static mut [Member] { unsafe { &mut *(&raw mut MEMBERS) } }
 
 fn join(root: usize, group: usize, parent: usize, creator: usize, lifecycle: bool,
@@ -178,7 +178,7 @@ struct Pending {
     packet: [usize; 10], // sequence, tid, syscall, six argument slots, tgid
 }
 const FREE: Pending = Pending { child: 0, caller: Token::NONE, delivered: false, interrupt: None, metadata: None, kind: CALL, packet: [0; 10] };
-static mut CALLS: [Pending; 256] = [const { FREE }; 256];
+static mut CALLS: [Pending; MOST_CALLS] = [const { FREE }; MOST_CALLS];
 static mut NEXT: usize = 1;
 
 fn calls() -> &'static mut [Pending] { unsafe { &mut *(&raw mut CALLS) } }

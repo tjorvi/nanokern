@@ -6,7 +6,7 @@
 use super::*;
 use crate::handoff;
 
-const LIMIT:usize=4<<20;
+use crate::limits::files::{SYNTHETIC_BYTES as LIMIT, SYNTHETIC_FILES, SYNTHETIC_MOUNTS};
 const PAYLOAD:usize=2*PATH; // The most one write passes on
 struct Snapshot {
     used:bool,
@@ -17,7 +17,7 @@ struct Snapshot {
     pages:u32,
     name:[u8;NAME], // What the dispatcher calls it, wherever it is mounted
 }
-static mut POOL:[Snapshot;2048]=[const { Snapshot{used:false,fresh:false,info:[0;13],len:0,page:0,pages:0,name:[0;NAME]} };2048];
+static mut POOL:[Snapshot;SYNTHETIC_FILES]=[const { Snapshot{used:false,fresh:false,info:[0;13],len:0,page:0,pages:0,name:[0;NAME]} };SYNTHETIC_FILES];
 
 // The dispatcher's nodes are mounts of kind 3. The second byte of the kind
 // says which file system, whose nodes the dispatcher knows below this name.
@@ -27,8 +27,8 @@ pub(super) const KINDS:[(&[u8],&[u8]);7]=[(b"proc",b"/proc"),(b"devtmpfs",b"/dev
 const NAME:usize=512;
 #[derive(Clone,Copy)]
 struct Root { mounts:u32, name:[u8;NAME] }
-static mut ROOTS_BOUND:[Root;512]=[Root{mounts:0,name:[0;NAME]};512];
-fn bound_roots()->&'static mut [Root;512] { unsafe { &mut *(&raw mut ROOTS_BOUND) } }
+static mut ROOTS_BOUND:[Root;SYNTHETIC_MOUNTS]=[Root{mounts:0,name:[0;NAME]};SYNTHETIC_MOUNTS];
+fn bound_roots()->&'static mut [Root;SYNTHETIC_MOUNTS] { unsafe { &mut *(&raw mut ROOTS_BOUND) } }
 
 fn text(name:&[u8;NAME])->&[u8] { &name[..name.iter().position(|&b|b==0).unwrap_or(NAME)] }
 fn set_text(to:&mut [u8;NAME],name:&[u8])->Result<(),i64> {

@@ -4,7 +4,7 @@
 use super::*;
 
 pub(super) const STACKS:usize=MOUNTS;
-const CAPACITY:usize=65536;
+use crate::limits::files::OVERLAY_LAYERS as CAPACITY;
 
 #[derive(Clone,Copy)]
 struct Layer {

@@ -18,6 +18,7 @@ import stat
 import struct
 import threading
 
+import limits
 from fs import backend as linux_backend
 from fs import files as linux_files
 from fs import vfs as linux_fs
@@ -40,10 +41,10 @@ FD_DIR = 1 << 14
 # Shared with linux/vfs/vfs.rs.
 GROUP_INFO, NS_INFO, MOUNT_TABLE, INIT = 0x1000_0000, 0x1001_0000, 0x1002_0000, 0x1030_0000
 CWDS, ROOTS = 0x1040_0000, 0x1080_0000
-FD_TABLES, FD_PATHS, FDS, CLOEXEC = 0x1500_0000, 0x1520_0000, 1024, 1 << 15
+FD_TABLES, FD_PATHS, FDS, CLOEXEC = 0x1500_0000, 0x1520_0000, limits.DESCRIPTORS, 1 << 15
 # Per VFS cache entry: generation and whether used, extent count, extents.
 MAP_TABLE, MAP_RECORD, CACHE_OFFSET = 0x1570_0000, 1024, 0x1780_0000
-GROUPS, NSES, MOUNTS, MOUNT_PATH = 1024, 256, 4096, 480
+GROUPS, NSES, MOUNTS, MOUNT_PATH = limits.PROCESSES, limits.MOUNT_NAMESPACES, limits.MOUNTS, 480
 SLOT_BASE = linux_shared.SERVICE_BASE + 0x1100_0000
 SLOT_SIZE = 16384
 PATH = 4096

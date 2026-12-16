@@ -18,20 +18,16 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use crate::handoff::{INTERRUPTED, READY};
 use crate::abi::events::TIMER;
 
-const CHANNELS: usize = 4096;
-pub(super) const CAPACITY: usize = 65536;
+use crate::limits::ipc::{BUFFERS_PER_CALL as IOVS, CHANNELS, CHANNEL_MEMORY, EPOLLS, EPOLL_DEPTH as NESTED, EPOLL_INTERESTS as INTERESTS, WAITING_CALLS as PENDING};
+pub(super) use crate::limits::ipc::CHANNEL_BYTES as CAPACITY;
 // The channels' bytes take the last 8 MiB of the grant, after the cache. A
 // channel holds parts of it only where it has bytes, so idle ones are free.
 pub(super) const BUFFERS: usize = 0x1f80_0000;
 const PART: usize = 16384;
 const PARTS: usize = CAPACITY/PART;
-const POOL: usize = 0x80_0000/PART;
+const POOL: usize = CHANNEL_MEMORY/PART;
 // A message's head: its length and its sender's name's, then the name.
 const HEAD: usize = 8;
-const EPOLLS: usize = 64;
-const INTERESTS: usize = 1024;
-const PENDING: usize = 1024; // One for every thread there can be
-const IOVS: usize = 64;
 // A call that cannot finish yet.
 pub(super) const BLOCK: i64 = i64::MIN;
 // Job control has a say in a call on a terminal.
@@ -74,7 +70,6 @@ pub(super) const RDNORM: u32 = 0x40;
 pub(super) const WRNORM: u32 = 0x100;
 const RDHUP: u32 = 0x2000;
 const ELOOP: i64 = -40;
-const NESTED: usize = 5;
 const EPOLLET: u32 = 1 << 31;
 const EPOLLONESHOT: u32 = 1 << 30;
 

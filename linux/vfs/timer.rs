@@ -7,7 +7,7 @@
 use super::*;
 use super::ipc::{self,BLOCK};
 
-pub(super) const TIMERS: usize = 256;
+pub(super) use crate::limits::files::TIMERS;
 const O_NONBLOCK: usize = 0o4000;
 const O_CLOEXEC: usize = 0o2000000;
 const SECOND: u64 = 1_000_000_000;

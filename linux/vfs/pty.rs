@@ -8,9 +8,8 @@ use super::*;
 use super::ipc::{Call,Iovs,BLOCK,BACKGROUND_IO,PTM,PTS,ALIAS};
 use crate::handoff;
 
-pub(super) const PTYS:usize=64;
-const IN:usize=4096;
-const OUT:usize=8192;
+pub(super) use crate::limits::files::TERMINALS as PTYS;
+use crate::limits::files::{TERMINAL_INPUT as IN, TERMINAL_OUTPUT as OUT};
 
 // Input flags.
 const ISTRIP:u32=0o40; const INLCR:u32=0o100; const IGNCR:u32=0o200; const ICRNL:u32=0o400;

@@ -4,6 +4,8 @@
 // chain that owns descriptors, mounts and path resolution. It keeps DiskFS
 // volumes and tmpfs in its own process through the diskfs/ storage library.
 #![allow(dead_code)]
+#[path = "../../limits.rs"]
+mod limits;
 #[path = "../handoff.rs"]
 mod handoff;
 #[path = "../../guest/server.rs"]

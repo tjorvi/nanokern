@@ -14,10 +14,8 @@
 use super::*;
 use super::ipc::*;
 
-const SOCKETS: usize = 2048;
-const NOTES: usize = 512;
+use crate::limits::ipc::{UNIX_BACKLOG as SOMAXCONN, UNIX_CONTROLS as NOTES, UNIX_SOCKETS as SOCKETS};
 const MOST_FILES: usize = 253; // SCM_MAX_FD
-const SOMAXCONN: usize = 4096;
 
 const EPIPE: i64 = -32;
 const EINVAL: i64 = -22;

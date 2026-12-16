@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 
+import limits
 from mm import shared as linux_shared
 from diskfs import image as linux_disk_image
 from diskfs.image import VOLUME_VERSION, data_offset
@@ -699,13 +700,13 @@ class DiskFS:
             return None
         node = DiskNode(self, row)
         self._nodes[ino] = node
-        if len(self._nodes) > 4096:
+        if len(self._nodes) > limits.CACHED_INODES:
             # Evict cold unreferenced nodes to keep memory bounded.
             for k in list(self._nodes):
                 cand = self._nodes[k]
                 if k != 1 and cand.open_refs == 0 and cand.obj is None and cand is not node:
                     del self._nodes[k]
-                    if len(self._nodes) <= 2048:
+                    if len(self._nodes) <= limits.CACHED_INODES // 2:
                         break
         return node
 

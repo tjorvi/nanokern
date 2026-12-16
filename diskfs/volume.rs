@@ -46,8 +46,7 @@ pub(crate) const EIO: i64 = -5;
 pub(crate) const EINVAL: i64 = -22;
 pub(crate) type Reply = Result<i64, i64>;
 
-// Objects open at once, for all processes together.
-pub(crate) const FILES: usize = 8192;
+pub(crate) use crate::limits::files::STORAGE_HANDLES as FILES;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct File { pub(crate) ino: i64, pub(crate) pos: i64 }
