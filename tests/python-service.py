@@ -24,7 +24,7 @@ def synthetic_files():
     assert "MemTotal:" in open("/proc/meminfo").read()
     assert "processor" in open("/proc/cpuinfo").read()
     mounts = open("/proc/mounts").read()
-    assert "/tmp tmpfs rw" in mounts and "/ diskfs ro" in mounts
+    assert "/tmp tmpfs rw" in mounts and "/ ext4 ro" in mounts
     assert os.statvfs("/proc").f_namemax == 255
     here = os.getcwd()
     os.chdir("/tmp")
@@ -116,7 +116,6 @@ assert libc.syscall(167, 3, 0) == 1
 assert libc.syscall(167, 4, 0) == 0 and libc.syscall(167, 3, 0) == 0
 assert libc.syscall(167, 4, 1) == 0
 assert libc.syscall(167, 38, 1, 0, 0, 1) == -1 and ctypes.get_errno() == errno.EINVAL
-assert libc.syscall(277, 0, 0, 0) == -1 and ctypes.get_errno() == errno.ENOSYS
 assert libc.syscall(999) == -1 and ctypes.get_errno() == errno.ENOSYS
 assert libc.syscall(283, 0, 0, 0) > 0
 tv = (ctypes.c_long * 2)()

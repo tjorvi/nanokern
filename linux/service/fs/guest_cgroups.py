@@ -424,6 +424,11 @@ def processor(number):
         "thread_siblings_list": file(lambda: f"{number}\n")})})
 
 
+def link(target, path):
+    """A link, and the full path of what it leads to."""
+    return lambda parts: Place(parts, proc.LINK, SYSFS_DEV, target=target, path=path)
+
+
 def processors_here():
     present = file(lambda: all_processors() + "\n")
     found = {f"cpu{n}": processor(n) for n in range(os.cpu_count())}
@@ -435,13 +440,19 @@ SYSFS = directory({
     "devices": directory({"system": directory({
         "cpu": directory(processors_here),
         "node": directory({"online": file(lambda: "0\n"), "possible": file(lambda: "0\n"), "node0": directory({
-            "cpulist": file(lambda: all_processors() + "\n"), "distance": file(lambda: "10\n")})})})}),
+            "cpulist": file(lambda: all_processors() + "\n"), "distance": file(lambda: "10\n"),
+            **{f"cpu{n}": link(f"../../cpu/cpu{n}", f"/sys/devices/system/cpu/cpu{n}") for n in range(os.cpu_count())}})})})}),
     "fs": directory({"cgroup": directory({})}), "kernel": directory({}), "module": directory({}),
 })
 
 
-def sysfs(parts):
-    return walk(SYSFS(["sys"]), parts[1:])
+def sysfs(parts, follow=False):
+    node = SYSFS(["sys"])
+    for k, name in enumerate(parts[1:], 2):
+        node = walk(node, [name])
+        if node and node.mode == proc.LINK and (k < len(parts) or follow):
+            return sysfs(node.path.split("/")[1:] + parts[k:], follow)
+    return node
 
 
 def queues(parts):

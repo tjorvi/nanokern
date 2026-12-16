@@ -24,7 +24,7 @@ from process import guest_namespaces
 _syscall = ctypes.CDLL(None, use_errno=True).syscall
 _syscall.restype = ctypes.c_long
 TIMER_SIGNAL, SIGNAL_STATE, METADATA, RECEIVE_IMAGE, AREAS = 10, 11, 12, 13, 14
-ADOPT, MOURN = 16, 17
+ADOPT, MOURN, SECCOMP = 16, 17, 18
 PR_NANO = 0x4e414e4f
 BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC, BIND_LIFECYCLE, BIND_SERVICE = range(1, 10)
 CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC, INTERRUPT, IO_READY, IO_INTERRUPTED, JOB_CHANGE = range(1, 13)
@@ -91,6 +91,9 @@ class CallMemory:
             size |= (index + 1) << 56
         if number == 169:
             size |= (1 if size == 16 else 2) << 56
+        # A filter's instructions are where its struct sock_fprog says.
+        if number in (167, 277) and op == READ and size % 8 == 0 and (size != 16 or address != args[2]):
+            size |= 4 << 56
         if number in (148, 150):
             size |= (1 + args[:3].index(address)) << 56
         try:
@@ -122,7 +125,8 @@ class GuestCall(service.Call):
         super().__init__(sequence, tid, number, args, root, tgid, 0, 0)
         self.pid = pid
 
-    def reply(self, result):
+    def reply(self, result, _ops=()):
+        # The supervisor knows what goes with a reply.
         if self.done:
             return
         self.done = True
@@ -409,6 +413,16 @@ def discard_wait(thread):
         thread.call = thread.cancel = None
 
 
+def install_filter(call, instructions, everyone):
+    """Has the supervisor check the thread's calls from its next one on."""
+    program = b"".join(service.linux_seccomp.SOCK_FILTER.pack(*i) for i in instructions)
+    buffer = ctypes.create_string_buffer(program, len(program))
+    try:
+        control(SECCOMP, call.pid, call.request, ctypes.addressof(buffer), len(instructions) | everyone << 32)
+    except OSError as error:
+        return -error.errno
+
+
 def dispatch(call):
     group = service.threads[call.tid].group
     if call.args[5] & guest_nodes.SYNTHETIC and call.number in guest_nodes.CALLS:
@@ -450,8 +464,6 @@ def dispatch(call):
     if call.number == 167:
         # These options need hooks in Rust before their effects can be enforced.
         ctl = service.control
-        if call.args[0] == ctl.PR_SET_SECCOMP:
-            return -errno.ENOSYS
         if call.args[0] in (ctl.PR_SET_PDEATHSIG, ctl.PR_SET_CHILD_SUBREAPER):
             result = service.dispatch(call, guest_backend)
             if result == 0:
@@ -474,6 +486,7 @@ def serve(pid):
     guest_namespaces.networks = guest_netlink
     guest_cgroups.service, guest_cgroups.notify = service, guest_nodes.notify
     guest_cgroups.move(pid, guest_cgroups.root)
+    service.control.install = install_filter
     service.root_ns = service.linux_ns.Namespaces(mnt=guest_namespaces.MountNamespace(guest_namespaces.MOUNTS_OF + pid))
     guest_netlink.serve(service)
     root = service.groups[pid] = service.Group(pid)

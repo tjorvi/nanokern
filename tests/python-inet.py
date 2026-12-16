@@ -232,6 +232,39 @@ def datagrams():
     b.close()
 
 
+def addressed():
+    """Which address a datagram came to, and answering from that one."""
+    IP_PKTINFO, IPV6_RECVPKTINFO, IPV6_PKTINFO = 8, 49, 50
+    wide = lambda address: socket.inet_pton(socket.AF_INET6, address)
+    a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    a.bind(("0.0.0.0", 0))
+    a.setsockopt(socket.IPPROTO_IP, IP_PKTINFO, 1)
+    assert a.getsockopt(socket.IPPROTO_IP, IP_PKTINFO) == 1
+    c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    to = ("127.0.0.9", a.getsockname()[1])
+    c.sendto(b"to nine", to)
+    data, control, flags, sender = a.recvmsg(64, 64)
+    nine = socket.inet_aton("127.0.0.9")
+    assert (data, control, flags) == (b"to nine", [(0, IP_PKTINFO, struct.pack("<I", 1) + nine + nine)], 0), control
+    a.sendmsg([b"from nine"], [(0, IP_PKTINFO, struct.pack("<I4s4x", 0, nine))], 0, sender)
+    assert c.recvfrom(64) == (b"from nine", to)
+    fails(errno.EINVAL, a.sendmsg, [b"x"], [(0, IP_PKTINFO, struct.pack("<I4s4x", 0, bytes((10, 9, 8, 7))))], 0, sender)
+    c.sendto(b"no room", to)
+    assert a.recvmsg(64, 0)[1:3] == ([], socket.MSG_CTRUNC)
+    b = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    b.bind(("::", 0))
+    b.setsockopt(socket.IPPROTO_IPV6, IPV6_RECVPKTINFO, 1)
+    for family, host, seen in ((socket.AF_INET, "127.0.0.9", "::ffff:127.0.0.9"), (socket.AF_INET6, "::1", "::1")):
+        with socket.socket(family, socket.SOCK_DGRAM) as d:
+            d.sendto(b"x", (host, b.getsockname()[1]))
+            _, control, _, sender = b.recvmsg(64, 64)
+            assert control == [(41, IPV6_PKTINFO, wide(seen) + struct.pack("<I", 1))], control
+            b.sendmsg([b"y"], [(41, IPV6_PKTINFO, wide(seen) + bytes(4))], 0, sender)
+            assert d.recvfrom(9)[1][0] == host
+    for s in (a, b, c):
+        s.close()
+
+
 def six():
     server = listener(socket.AF_INET6, "::")
     port = server.getsockname()[1]
@@ -422,7 +455,7 @@ async def loops():
         await asyncio.gather(*(client(k, server.sockets[0].getsockname()[1]) for k in range(20)))
 
 
-for test in (streams, bulk, half_closed, one_way, errors, backlog, datagrams, six, inherited, events, many, exhausted, web):
+for test in (streams, bulk, half_closed, one_way, errors, backlog, datagrams, addressed, six, inherited, events, many, exhausted, web):
     test()
 asyncio.run(loops())
 if os.path.exists("/proc/net/tcp"):

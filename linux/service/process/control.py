@@ -25,6 +25,11 @@ CAP_LAST_CAP = 40
 CAP_SETPCAP = 8
 
 
+# Puts a checked program to work, or returns an error, where this service does
+# not check each call itself: install(call, instructions, whole group).
+install = None
+
+
 def seccomp_op(call, thread, op, flags, args_addr):
     op &= 0xFFFFFFFF
     flags &= 0xFFFFFFFF
@@ -34,6 +39,8 @@ def seccomp_op(call, thread, op, flags, args_addr):
         with service.records_lock:
             if thread.seccomp_mode != linux_seccomp.SECCOMP_MODE_DISABLED:
                 return -EINVAL
+            if install and (error := install(call, linux_seccomp.STRICT_PROGRAM, False)):
+                return error
             thread.seccomp_mode = linux_seccomp.SECCOMP_MODE_STRICT
         call.reply(0, [(FILTER, 0, call.tgid, SECCOMP_HANDOFF)])
         return None
@@ -60,6 +67,8 @@ def seccomp_op(call, thread, op, flags, args_addr):
         with service.records_lock:
             if thread.seccomp_mode == linux_seccomp.SECCOMP_MODE_STRICT:
                 return -EINVAL
+            if install and (error := install(call, insns, bool(flags & linux_seccomp.SECCOMP_FILTER_FLAG_TSYNC))):
+                return error
             thread.seccomp_mode = linux_seccomp.SECCOMP_MODE_FILTER
             thread.seccomp_filters.append(insns)
             if flags & linux_seccomp.SECCOMP_FILTER_FLAG_TSYNC:

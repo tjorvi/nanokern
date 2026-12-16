@@ -186,6 +186,42 @@ impl Scheduler {
 // every call, checks and faults included, for a chain the server ends.
 pub enum Routes { Listed(&'static [usize]), All }
 
+// Brings the calls of a group with a FILTER word to a server before the rest
+// of the chain sees them, as supervisor::Filter does for the host. The
+// server's forward passes one on; any other reply ends it.
+pub struct Filter(pub usize);
+impl Handler for Filter {
+    fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
+        let p = unsafe { &mut *process(call.caller) };
+        if call.number >= calls::CHECK || p.hooks[calls::FILTER] == 0 { return Verdict::Next }
+        p.hooks[calls::FILTER_STATE] = supervisor::FILTER_PENDING;
+        p.hooks[HANDOFF] = p.hooks[calls::FILTER];
+        submit(scheduler, self.0, frame, call);
+        Verdict::Pending
+    }
+}
+
+// Queues a call for a server that has started, and goes on with the server
+// or whoever is next.
+fn submit(scheduler: &mut Scheduler, index: usize, frame: &mut Frame, call: &Call) {
+    let server = &mut scheduler.servers[index];
+    let p = unsafe { &mut *process(call.caller) };
+    server.serial = server.serial.checked_add(1).unwrap();
+    p.hooks[calls::ENDPOINT] = server.base;
+    p.hooks[TICKET] = server.serial;
+    [p.hooks[ARG0], p.hooks[ARG1]] = call.args;
+    p.frame = *frame;
+    p.call = call.number;
+    let dest = server.base;
+    if server.receiving {
+        server.deliver(call.caller);
+        scheduler.switch_to(dest, frame);
+    } else {
+        server.queued += 1;
+        scheduler.resume_next(frame);
+    }
+}
+
 pub struct Forward(pub usize, pub Routes);
 impl Handler for Forward {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
@@ -196,22 +232,7 @@ impl Handler for Forward {
             let image = find_image(|kind, name| kind == 2 && name.is_empty()).unwrap();
             scheduler.start_endpoint(self.0, image);
         }
-        let server = &mut scheduler.servers[self.0];
-        let p = unsafe { &mut *process(call.caller) };
-        server.serial = server.serial.checked_add(1).unwrap();
-        p.hooks[calls::ENDPOINT] = server.base;
-        p.hooks[TICKET] = server.serial;
-        [p.hooks[ARG0], p.hooks[ARG1]] = call.args;
-        p.frame = *frame;
-        p.call = call.number;
-        let dest = server.base;
-        if server.receiving {
-            server.deliver(call.caller);
-            scheduler.switch_to(dest, frame);
-        } else {
-            server.queued += 1;
-            scheduler.resume_next(frame);
-        }
+        submit(scheduler, self.0, frame, call);
         Verdict::Pending
     }
 
@@ -398,7 +419,10 @@ impl Handler for Mailbox {
             scheduler.servers[index].forget(base);
             if forward {
                 // The next endpoint receives the server's continuation word.
-                unsafe { (*process(base)).hooks[HANDOFF] = result; }
+                unsafe {
+                    (*process(base)).hooks[HANDOFF] = result;
+                    (*process(base)).hooks[calls::FILTER_STATE] = 0;
+                }
                 return Some(base)
             }
             let server = unsafe { (*process(call.caller)).root };

@@ -2,10 +2,11 @@
 // Keep the kernel tokens here. A parent can only answer a selected call
 // from its bound tree, and access only that call's declared input and output buffers.
 use crate::abi::{self, Message, Request, Token, events::{CHECK, TIMER}};
-use crate::{handoff, pids, process::processes, signal, standalone::{self, ENOSYS}};
+use crate::{handoff, pids, process::processes, seccomp, signal, standalone::{self, ENOSYS}};
 
 const PR_SET_NAME: u32 = 15;
 const PR_GET_NAME: u32 = 16;
+const PR_SET_SECCOMP: u32 = 22;
 pub const PR_NANO: usize = 0x4e414e4f;
 const BIND: usize = 1;
 const RECEIVE: usize = 2;
@@ -26,6 +27,9 @@ const AREAS: usize = 14;
 const NEST: usize = 15;
 const ADOPT: usize = 16; // PR_SET_CHILD_SUBREAPER
 const MOURN: usize = 17; // PR_SET_PDEATHSIG
+// A seccomp filter for the thread of a call: its program here and how many
+// instructions, with bit 32 set for the thread's whole group.
+const SECCOMP: usize = 18;
 // RECEIVE results. INTERRUPT completes an already delivered CALL.
 const CALL: usize = 1;
 const FORK: usize = 2;
@@ -45,6 +49,7 @@ const ECHILD: usize = (-10isize) as usize;
 const EFAULT: usize = (-14isize) as usize;
 const EBUSY: usize = (-16isize) as usize;
 const EINVAL: usize = (-22isize) as usize;
+const ENOMEM: usize = (-12isize) as usize;
 const ESRCH: usize = (-3isize) as usize;
 const EAGAIN: usize = (-11isize) as usize;
 const ENOSPC: usize = (-28isize) as usize;
@@ -326,6 +331,12 @@ impl Link {
             (WRITE, 163) | (READ, 164) => (1, 16),
             (WRITE, 165) => (1, 144),
             (READ, 167) if a as u32 == PR_SET_NAME => (1, 15),
+            // A filter's struct sock_fprog, or the action to ask about, and
+            // below the instructions that the former points to.
+            (READ, 167) if a as u32 == PR_SET_SECCOMP && selector == 0 => (2, 16),
+            (READ, 277) if selector == 0 && matches!(length, 4 | 16) => (2, length),
+            (READ, 167 | 277) if selector == 4 && length % 8 == 0 && length <= 8 * seccomp::MAX_PROGRAM
+                && (number == 277 || a as u32 == PR_SET_SECCOMP) => (3, length),
             (WRITE, 167) if a as u32 == PR_GET_NAME => (1, 16),
             (WRITE, 167) if matches!(a as u32, 2 | 37) => (1, 4), // PR_GET_PDEATHSIG, PR_GET_CHILD_SUBREAPER
             (WRITE, 169) if selector == 1 => (0, 16),
@@ -350,12 +361,17 @@ impl Link {
             _ => return EINVAL,
         };
         if length != size || (selector != 0 && selector != index + 1) { return EINVAL }
-        let address = slot.packet[3 + index];
+        let mut address = slot.packet[3 + index];
+        if matches!(number, 167 | 277) && index == 3 {
+            let mut program = [0u8; 16];
+            if !slot.caller.read(c, &mut program) { return EFAULT }
+            address = usize::from_le_bytes(program[8..].try_into().unwrap());
+        }
         if size == 0 { return 0 }
         if address == 0 { return EFAULT }
         // Group lists can span 256 KiB. Bound stack use regardless of size.
         let mut buffer = [0; 1024];
-        if op == READ && number == 167 {
+        if op == READ && number == 167 && a as u32 == PR_SET_NAME {
             let bytes = &mut buffer[..size];
             // A short name can end just before an unmapped page. Never
             // expose bytes following its terminator to the dispatcher.
@@ -588,10 +604,23 @@ pub fn control(req: Request) -> Message {
                         return token.reply_and_receive(0, &[])
                     }
                 }
+                if matches!(number, 167 | 277) && signal::policy(call.packet[1]) != 0 {
+                    call.caller.reply(value, &[seccomp::subscribe(group, call.packet[1])]);
+                    return token.reply_and_receive(0, &[])
+                }
                 call.caller.reply(value, &[]);
                 if matches!(number, 154 | 157) && (value as isize) < 0 && value != req.args[4] { value } else { 0 }
             }
             READ | WRITE | SIGNAL_STATE | METADATA => link.copy(&req),
+            SECCOMP if !link.service => EINVAL,
+            SECCOMP => match calls().iter().find(|c| c.accepts(child, address)) {
+                Some(call) => match seccomp::install(token, req.args[4], req.args[5] as u32 as usize, call.packet[9], call.packet[1], req.args[5] >> 32 != 0) {
+                    Some(true) => 0,
+                    Some(false) => ENOMEM,
+                    None => EFAULT,
+                },
+                None => ESRCH,
+            },
             // A member's memory map, for /proc/<pid>/maps.
             AREAS if link.service && root(address) == child =>
                 standalone::export(address, token, req.args[4], req.args[5]),
@@ -687,8 +716,9 @@ pub fn forward(req: Request) -> Message {
         43 | 44 | 80 | 268 | 90 | 91 | 101 | 102 | 108 | 141 | 143 | 145 | 154 | 158..=159 |
         161..=165 | 169 | 186 => 2,
         167 if link.service && matches!(req.args[0] as u32, 38 | 39 | 47) => 5,
+        167 if req.args[0] as u32 == PR_SET_SECCOMP => 3,
         167 => 2,
-        24 | 25 | 27 | 29 | 34 | 35 | 48 | 53 | 62 | 103 | 107 | 140 | 147..=150 | 187 | 190 | 193 | 283 => 3,
+        24 | 25 | 27 | 29 | 34 | 35 | 48 | 53 | 62 | 103 | 107 | 140 | 147..=150 | 187 | 190 | 193 | 277 | 283 => 3,
         56 | 78 | 79 | 110 | 115 | 134 | 135 | 189 | 191 | 192 | 260 | 261 | 439 | 452 => 4,
         54 | 95 | 188 | 291 => 5,
         _ => 0,

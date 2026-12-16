@@ -49,6 +49,7 @@ const EINPROGRESS: i64 = -115;
 
 const MSG_PEEK: usize = 2;
 const MSG_TRUNC: usize = 0x20;
+const MSG_CTRUNC: u32 = 8;
 const MSG_DONTWAIT: usize = 0x40;
 const MSG_WAITALL: usize = 0x100;
 const O_NONBLOCK: usize = 0o4000;
@@ -92,6 +93,7 @@ struct Socket {
     error:i64,
     generation:u32, seen:u64,
     reuse:bool, share:bool, nodelay:bool, keep:bool, broadcast:bool,
+    tells:[bool;2],            // IP_PKTINFO and IPV6_RECVPKTINFO
     linger:Option<u32>,
     timeouts:[i64;2],          // Receive and send, in microseconds; zero for none
     uid:u32, net:u32,
@@ -101,7 +103,7 @@ struct Socket {
 const UNUSED: Socket = Socket{used:false,udp:false,six:false,only6:false,phase:Phase::Open,made:false,
     address:None,port:0,bound:None,peer:None,parent:None,order:0,backlog:0,told:false,fin:false,reset:false,
     orphan:false,ending:false,shut_rd:false,shut_wr:false,error:0,generation:0,seen:0,reuse:false,share:false,
-    nodelay:false,keep:false,broadcast:false,linger:None,timeouts:[0;2],uid:0,net:0,answer:None};
+    nodelay:false,keep:false,broadcast:false,tells:[false;2],linger:None,timeouts:[0;2],uid:0,net:0,answer:None};
 
 // Packets from one address to another in a namespace, and where they arrive
 // with which addresses. Those back go the other way. `error` is for an
@@ -639,6 +641,62 @@ fn return_address(token:Token,address:usize,length:usize,six:bool,a:Option<IpAdd
     put(token,length,&size.to_le_bytes()).map(|_|())
 }
 
+// Gives recvmsg the messages that say which address a datagram came to, as
+// far as there is room: their length, and MSG_CTRUNC if that was not enough.
+fn tell(token:Token,header:usize,s:&Socket,to:IpAddress)->Result<(u64,u32),i64> {
+    let mut h=[0u8;48];
+    if !token.read(header,&mut h) { return Err(EFAULT) }
+    let (at,room)=(word(&h,4) as usize,word(&h,5) as usize);
+    let link=topology::link(s.net,to);
+    let mut raw=[0u8;72];
+    let mut n=0;
+    let mut add=|level:u32,kind:u32,parts:&[&[u8]]| {
+        let size:usize=parts.iter().map(|p|p.len()).sum();
+        raw[n..n+8].copy_from_slice(&(16+size as u64).to_le_bytes());
+        raw[n+8..n+12].copy_from_slice(&level.to_le_bytes());
+        raw[n+12..n+16].copy_from_slice(&kind.to_le_bytes());
+        let mut k=n+16;
+        for p in parts { raw[k..k+p.len()].copy_from_slice(p); k+=p.len(); }
+        n+=(16+size).next_multiple_of(8);
+    };
+    if s.tells[1] { add(41,50,&[&octets(true,Some(to)),&link.to_le_bytes()]); }
+    if let (true,IpAddress::Ipv4(a))=(s.tells[0],to) { add(0,8,&[&link.to_le_bytes(),&a.octets(),&a.octets()]); }
+    let given=n.min(room);
+    if given>0 { put(token,at,&raw[..given])?; }
+    Ok((given as u64,if given<n {MSG_CTRUNC} else {0}))
+}
+
+// The address that sendmsg's control data says to send from. What it says
+// of hops and classes changes nothing here.
+fn told(token:Token,address:usize,len:usize,s:&Socket)->Result<Option<IpAddress>,i64> {
+    let mut raw=[0u8;256];
+    if len>raw.len() { return Err(ENOBUFS) }
+    if !token.read(address,&mut raw[..len]) { return Err(EFAULT) }
+    let mut from=None;
+    let mut at=0;
+    while at+16<=len {
+        let size=word(&raw[at..],0) as usize;
+        if size<16 || size>len-at { return Err(EINVAL) }
+        let data=&raw[at+16..at+size];
+        let kind=word(&raw[at..],1);
+        let a=match (kind as u32,kind>>32,size) {
+            (0,8,28)=>{ // IP_PKTINFO: interface, source, unused
+                let a:[u8;4]=data[4..8].try_into().unwrap();
+                (a!=[0;4]).then_some(IpAddress::Ipv4(a.into()))
+            }
+            (41,50,36) if s.six=>{ // IPV6_PKTINFO: source, interface
+                let a:[u8;16]=data[..16].try_into().unwrap();
+                (a!=[0;16]).then(||topology::address(a))
+            }
+            (0,1|2,20)|(41,52|67,20)=>None, // IP_TOS, IP_TTL, IPV6_HOPLIMIT, IPV6_TCLASS
+            _=>return Err(EINVAL),
+        };
+        from=a.or(from);
+        at+=size.next_multiple_of(8);
+    }
+    Ok(from)
+}
+
 impl Vfs {
     // socket(2) for the families here. Others go on as before.
     pub(super) fn inet_socket(&mut self,t:usize,r:&Request)->Result<Option<Step>,i64> {
@@ -813,6 +871,10 @@ impl Vfs {
                     207=>(Iovs::one(b,cc),d,0),
                     _=>{ let (v,_)=Iovs::message(token,b)?; (v,cc,b) }
                 };
+                // Where the datagram came to, for IP_PKTINFO.
+                let to=if header!=0 && s.made && s.tells!=[false;2] {
+                    inet().stack.udp_mut(i).peek().ok().and_then(|(_,m)|m.local_address)
+                } else { None };
                 let received=if s.udp { self.datagram_in(token,i,&iovs,message) }
                     else { self.stream_in(token,i,&iovs,message,wait(message)) };
                 let (n,size,from)=match received {
@@ -832,25 +894,27 @@ impl Vfs {
                         _=>0,
                     };
                     if name!=0 { put(token,header+8,&length.to_le_bytes())?; }
-                    put(token,header+40,&0u64.to_le_bytes())?; // msg_controllen
-                    put(token,header+48,&if size>n {MSG_TRUNC as u32} else {0}.to_le_bytes())?;
+                    let (told,cut)=match to { Some(a)=>tell(token,header,&s,a)?, None=>(0,0) };
+                    put(token,header+40,&told.to_le_bytes())?; // msg_controllen
+                    put(token,header+48,&(cut|if size>n {MSG_TRUNC as u32} else {0}).to_le_bytes())?;
                 }
                 Ok(if s.udp && message&MSG_TRUNC!=0 {size} else {n} as i64)
             }
             64|66|206|211=>{
-                let (iovs,message,name,length)=match c.number {
-                    64|66=>(Iovs::of(c)?,0,0,0),
-                    206=>(Iovs::one(b,cc),d,e,g),
+                let (iovs,message,name,length,from)=match c.number {
+                    64|66=>(Iovs::of(c)?,0,0,0,None),
+                    206=>(Iovs::one(b,cc),d,e,g,None),
                     _=>{
                         let (v,h)=Iovs::message(token,b)?;
-                        // No control message means anything here yet.
-                        if word(&h,5)!=0 { return Err(EINVAL) }
-                        (v,cc,word(&h,0) as usize,word(&h,1) as u32 as usize)
+                        let from=if word(&h,5)==0 { None }
+                            else if s.udp { told(token,word(&h,4) as usize,word(&h,5) as usize,&s)? }
+                            else { return Err(EINVAL) };
+                        (v,cc,word(&h,0) as usize,word(&h,1) as u32 as usize,from)
                     }
                 };
                 let sent=if s.udp {
                     let to=if name==0 { None } else { read_address(token,name,length,&s)? };
-                    self.datagram_out(c,i,&iovs,to)
+                    self.datagram_out(c,i,&iovs,to,from)
                 } else { self.stream_out(token,i,&iovs,wait(message)) };
                 match sent { Err(BLOCK) if !wait(message)=>Err(EAGAIN), other=>other }
             }
@@ -1047,7 +1111,7 @@ impl Vfs {
         Ok((n,size,Some(from)))
     }
 
-    fn datagram_out(&mut self,c:&Call,i:usize,iovs:&Iovs,to:Option<(Option<IpAddress>,u16)>)->Reply {
+    fn datagram_out(&mut self,c:&Call,i:usize,iovs:&Iovs,to:Option<(Option<IpAddress>,u16)>,from:Option<IpAddress>)->Reply {
         let net=inet();
         let s=net.list[i];
         if s.error!=0 { net.list[i].error=0; return Err(s.error) }
@@ -1061,8 +1125,9 @@ impl Vfs {
         if s.address.is_some_and(|a|four(a)!=four(to.addr)) { return Err(ENETUNREACH) }
         let source=topology::source(s.net,to.addr)?;
         if iovs.total>DATAGRAM { return Err(EMSGSIZE) }
+        if from.is_some_and(|a|four(a)!=four(to.addr) || !topology::local(s.net,a)) { return Err(EINVAL) }
         if s.port==0 { net.bind(i,None,0)?; }
-        let here=s.address.unwrap_or(source);
+        let here=from.or(s.address).unwrap_or(source);
         if loopback(here) && !topology::local(s.net,to.addr) { return Err(EINVAL) }
         let from=IpEndpoint::new(here,net.list[i].port);
         // Linux hears of these from ICMP, and tells connected sockets.
@@ -1120,6 +1185,8 @@ impl Vfs {
             (1,1|5|7|8|10|11|12|18|29|32|33|35|36|46|63|64)=>(),
             (6,1) if !s.udp=>s.nodelay=on,
             (6,2..=10|12|13|18|23|25|30) if !s.udp=>(),
+            (0,8)=>s.tells[0]=on,
+            (41,49) if s.six=>s.tells[1]=on,
             (0,1|2|6|10|11|12|13|24|33|34)=>(),
             (41,26)=>{
                 if !s.six { return Err(ENOPROTOOPT) }
@@ -1168,6 +1235,8 @@ impl Vfs {
             (6,6) if !s.udp=>9,
             (0,1|10..=13|24)=>0,
             (0,2)=>64,
+            (0,8)=>s.tells[0] as i32,
+            (41,49) if s.six=>s.tells[1] as i32,
             (41,26) if s.six=>s.only6 as i32,
             (41,16) if s.six=>64,
             _=>return Err(ENOPROTOOPT),

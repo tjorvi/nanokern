@@ -69,7 +69,7 @@ def container():
     bundle("echo hello; id -u; hostname; cat /proc/self/cgroup; ps; mount; touch /x || exit 7")
     text = run("runc", "run", "one", code=7)
     assert text.startswith("hello\n0\nrunc\n0::/\n"), text
-    assert "    1 0 " in text and "diskfs on / type diskfs (ro)" in text, text
+    assert "    1 0 " in text and "/dev/root on / type ext4 (ro)" in text, text
     # Files of /proc to hide that are not there stay that way.
     assert "/proc/kcore" not in text and "Read-only file system" in text, text
 

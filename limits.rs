@@ -99,6 +99,18 @@ pub mod dispatcher {
     pub const EXEC_RECORD_BYTES: usize = 4096;
 }
 
+// seccomp filters without the host service (linux/supervisor/seccomp.rs).
+// Each call of a process with one goes to the supervisor first.
+pub mod seccomp {
+    // Programs of all filters, which containers with the same one share;
+    // containerd's default profile has a few hundred instructions. RAM: 8
+    // bytes each. -ENOMEM, after those no thread has any more are gone.
+    pub const INSTRUCTIONS: usize = 65536;
+    // Filters, each on top of the ones its process already had. RAM: 12
+    // bytes each. -ENOMEM, as above.
+    pub const POLICIES: usize = 256;
+}
+
 pub mod memory {
     // Areas of all processes together; a Go program has 50 to 100 and a fork
     // copies them. RAM: 32 bytes each. A process's own are looked through

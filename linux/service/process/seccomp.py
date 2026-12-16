@@ -50,6 +50,10 @@ SUPPORTED_ACTIONS = {
 STRICT_SYSCALLS = {63, 64, 93, 139}
 
 BPF_MAXINSNS = 4096
+# SECCOMP_MODE_STRICT as a program, for the guest's supervisor: load the
+# number, and allow those of STRICT_SYSCALLS.
+STRICT_PROGRAM = ((0x20, 0, 0, 0), (0x15, 3, 0, 63), (0x15, 2, 0, 64), (0x15, 1, 0, 93), (0x15, 0, 1, 139),
+                  (0x06, 0, 0, SECCOMP_RET_ALLOW), (0x06, 0, 0, SECCOMP_RET_KILL_THREAD))
 SOCK_FILTER = struct.Struct("<HBBI")
 SOCK_FPROG = struct.Struct("<H6xQ")
 SECCOMP_DATA = struct.Struct("<iIQ6Q")  # nr, arch, instruction_pointer, args[6] (64 bytes)

@@ -155,6 +155,9 @@ def device(parts):
 MOUNTED = (("proc", ",nosuid,nodev,noexec"), ("devtmpfs", ",nosuid"),
            ("devpts", ",nosuid,noexec,mode=620,ptmxmode=000"), ("sysfs", ",nosuid,nodev,noexec"),
            ("cgroup2", ",nosuid,nodev,noexec"), ("mqueue", ",nosuid,nodev,noexec"), ("nsfs", ""))
+# What stat says for those.
+NUMBERS = {"proc": proc.PROC_DEV, "devpts": DEVPTS_DEV, "sysfs": guest_cgroups.SYSFS_DEV,
+           "cgroup2": guest_cgroups.CGROUP_DEV, "mqueue": guest_cgroups.MQUEUE_DEV}
 
 
 def mounts(group, detailed):
@@ -164,8 +167,8 @@ def mounts(group, detailed):
     found = []
     at = 0
     while at < length:
-        mid, parent, kind, flags, size = struct.unpack_from("<5I", data, at)
-        at += 20
+        mid, parent, kind, flags, dev, size = struct.unpack_from("<6I", data, at)
+        at += 24
         target = os.fsdecode(data[at:at + size])
         at += size
         opts = "ro" if flags else "rw"
@@ -173,15 +176,17 @@ def mounts(group, detailed):
             fs, more = MOUNTED[kind >> 8]
             opts += more
         else:
-            fs = {0: "diskfs", 1: "tmpfs", 4: "overlay"}.get(kind, "none")
-        found.append((mid, parent, target, fs, opts))
+            fs = {0: "ext4", 1: "tmpfs", 4: "overlay"}.get(kind, "none")
+        dev = dev or NUMBERS.get(fs)
+        number = "{}:{}".format(*files.linux_major_minor(dev)) if dev else f"0:{mid}"
+        found.append((mid, parent, number, target, "/dev/root" if fs == "ext4" else fs, fs, opts))
     lines = []
-    for mid, parent, target, fs, opts in found:
+    for mid, parent, number, target, source, fs, opts in found:
         target = target.replace("\\", r"\134").replace(" ", r"\040").replace("\t", r"\011").replace("\n", r"\012")
         if detailed:
-            lines.append(f"{mid} {parent} 0:{mid} / {target} {opts} - {fs} {fs} {opts}\n")
+            lines.append(f"{mid} {parent} {number} / {target} {opts} - {fs} {source} {opts}\n")
         else:
-            lines.append(f"{fs} {target} {fs} {opts} 0 0\n")
+            lines.append(f"{source} {target} {fs} {opts} 0 0\n")
     return os.fsencode("".join(lines))
 
 
@@ -238,6 +243,8 @@ def notify(ino, parent, own, up, name, gone, directory):
 def lookup(parts, follow):
     if parts[0] == "dev":
         return device(parts)
+    if parts[0] == "sys":
+        return guest_cgroups.sysfs(parts, follow)
     if parts[0] in FILE_SYSTEMS:
         return FILE_SYSTEMS[parts[0]](parts)
     if parts[0] != "proc":

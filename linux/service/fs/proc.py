@@ -437,7 +437,8 @@ def status(group, tid):
             ("SigBlk", f"{blocked:016x}"), ("SigIgn", f"{ignored:016x}"), ("SigCgt", f"{caught:016x}"),
             ("CapInh", f"{inh:016x}"), ("CapPrm", f"{perm:016x}"), ("CapEff", f"{eff:016x}"),
             ("CapBnd", f"{service.ALL_CAPS:016x}"), ("CapAmb", "0" * 16),
-            ("NoNewPrivs", int(bool(thread and thread.no_new_privs))), ("Seccomp", 0),
+            ("NoNewPrivs", int(bool(thread and thread.no_new_privs))), ("Seccomp", thread.seccomp_mode if thread else 0),
+            ("Seccomp_filters", len(thread.seccomp_filters) if thread else 0),
             ("Cpus_allowed", 1), ("Cpus_allowed_list", 0), ("Mems_allowed", 1), ("Mems_allowed_list", 0),
             ("voluntary_ctxt_switches", 0), ("nonvoluntary_ctxt_switches", 0)]
     return "".join(f"{name}:\t{value}\n" for name, value in rows)

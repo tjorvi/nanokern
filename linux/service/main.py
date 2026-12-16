@@ -505,6 +505,8 @@ def dispatch(call, backend):
         return signal_calls(call, thread)
     if number == 167:
         return prctl(call, thread)
+    if number == 277:
+        return seccomp_op(call, thread, args[0], args[1], args[2])
     if number == 95:
         return waitid(call, thread.group)
     if number == 260:
@@ -553,8 +555,6 @@ def dispatch(call, backend):
 def host_backend(call, thread):
     """Handlers that need runner operations, host descriptors or host mappings."""
     number, args, root = call.number, call.args, call.root
-    if number == 277:
-        return seccomp_op(call, thread, args[0], args[1], args[2])
     module = FILE_MODULES.get(number)
     if module:
         mask_at = WAIT_MASKS.get(number)

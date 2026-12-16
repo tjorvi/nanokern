@@ -61,6 +61,8 @@ def magic(path):
 
 assert magic(TOP) == 0x63677270 and magic("/sys") == 0x62656572
 assert get("/sys/devices/system/cpu/online") == ("0\n" if os.cpu_count() == 1 else f"0-{os.cpu_count() - 1}\n")
+assert os.path.realpath("/sys/devices/system/node/node0/cpu0") == "/sys/devices/system/cpu/cpu0"
+assert get("/sys/devices/system/node/node0/cpu0/topology/core_id") == "0\n"
 assert get("/proc/self/cgroup") == "0::/\n"
 assert get(f"{TOP}/cgroup.controllers") == "cpuset cpu io memory pids\n"
 assert str(os.getpid()) in get(f"{TOP}/cgroup.procs").split()

@@ -94,9 +94,10 @@ const NO_GROUP: Group = Group { id: 0, pending: 0, stopped: false };
 struct Thread {
     tid: usize, group: usize, mask: u64, pending: u64, waiting: u64,
     saved: u64, has_saved: bool, alt_sp: usize, alt_size: usize, alt_flags: u32,
+    policy: u16, // Its seccomp policy (seccomp.rs), or zero.
 }
 const NO_THREAD: Thread = Thread { tid: 0, group: 0, mask: 0, pending: 0, waiting: 0, saved: 0,
-                                   has_saved: false, alt_sp: 0, alt_size: 0, alt_flags: SS_DISABLE };
+                                   has_saved: false, alt_sp: 0, alt_size: 0, alt_flags: SS_DISABLE, policy: 0 };
 
 // The siginfo of a pending signal, by target: a thread's ID, or a process's
 // with GROUP set. Signals do not queue: a second one while the first is
@@ -302,6 +303,11 @@ impl Signals {
         true
     }
 
+    fn catches(&mut self, tid: usize, sig: usize) -> bool {
+        let Some(t) = self.thread(tid).copied() else { return false };
+        t.mask & bit(sig) == 0 && !matches!(self.action(t.group, sig).handler, SIG_IGN | SIG_DFL)
+    }
+
     // A signal for a process: the first thread that does not block it
     // takes it, or it waits until one unblocks it.
     fn send_group(&mut self, group: usize, sig: usize, info: Info) -> bool {
@@ -316,6 +322,28 @@ impl Signals {
         if let Some(tid) = open { abi::nudge(tid); }
         true
     }
+}
+
+// The seccomp policies, which stay with their threads.
+
+pub fn policy(tid: usize) -> usize { state().thread(tid).map_or(0, |t| t.policy as usize) }
+
+// Tells of the policy of each thread that has one.
+pub fn policies(mut each: impl FnMut(usize)) {
+    state().threads.iter().filter(|t| t.tid != 0 && t.policy != 0).for_each(|t| each(t.policy as usize));
+}
+
+// For one thread, or with tid zero the whole group.
+pub fn set_policy(group: usize, tid: usize, policy: usize) {
+    for t in state().threads.iter_mut().filter(|t| t.tid != 0 && t.group == group && (tid == 0 || t.tid == tid)) {
+        t.policy = policy as u16;
+    }
+}
+
+pub fn one_policy(group: usize) -> bool {
+    let mut found = state().threads.iter().filter(|t| t.tid != 0 && t.group == group).map(|t| t.policy);
+    let first = found.next();
+    found.all(|p| Some(p) == first)
 }
 
 // Bookkeeping as processes and threads come and go.
@@ -336,9 +364,9 @@ pub fn launched(group: usize) -> bool {
 // A new thread starts with its creator's mask and no alternate stack.
 pub fn cloned(parent: usize, tid: usize, group: usize) -> bool {
     let s = state();
-    let mask = s.thread(parent).map_or(0, |t| t.mask);
+    let (mask, policy) = s.thread(parent).map_or((0, 0), |t| (t.mask, t.policy));
     let Some(t) = s.threads.iter_mut().find(|t| t.tid == 0) else { return false };
-    *t = Thread { tid, group, mask, ..NO_THREAD };
+    *t = Thread { tid, group, mask, policy, ..NO_THREAD };
     true
 }
 
@@ -501,7 +529,7 @@ fn next(tid: usize) -> Act {
     Act::Kill(sig)
 }
 
-fn kill(token: Token, sig: usize) -> Message {
+pub fn kill(token: Token, sig: usize) -> Message {
     token.reply_and_receive(0, &[[crate::standalone::KILL, sig, 0, 0]])
 }
 
@@ -668,14 +696,16 @@ pub fn fault(req: Request) -> Message {
         0x2c => (SIGFPE, 0, pc),
         _ => (SIGILL, 1, pc),
     };
-    let Some(t) = s.thread(req.tid).copied() else { return kill(token, sig) };
-    let action = s.action(t.group, sig);
-    if t.mask & bit(sig) != 0 || action.handler == SIG_IGN || action.handler == SIG_DFL {
-        abi::log(b"nano: Linux app faulted\n");
-        return kill(token, sig)
-    }
-    // The frame keeps x0 as it was: the fault was no call.
-    deliver(req, sig, Info { code, words: [address as u64, 0] }, None)
+    if !s.catches(req.tid, sig) { abi::log(b"nano: Linux app faulted\n"); }
+    denied(req, sig, Info { code, words: [address as u64, 0] })
+}
+
+// A signal the thread brought on itself and cannot put off: the handler
+// runs, or if it is blocked or ignored the process ends. The frame keeps x0
+// as it was, as if there had been no call.
+pub fn denied(req: Request, sig: usize, info: Info) -> Message {
+    if !state().catches(req.tid, sig) { return kill(req.token, sig) }
+    deliver(req, sig, info, None)
 }
 
 // The signal calls.

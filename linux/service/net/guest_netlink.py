@@ -107,11 +107,11 @@ def records():
     states = [vnet.ensure_state(ns) for ns in namespaces._net_namespaces]
     up = [link for state in states for link in state.links_by_idx.values() if link.is_up()]
     wire = wires(up)
-    layout = struct.Struct("<2B2x2I4x16s16s16s")
+    layout = struct.Struct("<2B2x3I16s16s16s")
     found, routes = [], []
     for link in up:
         for a in link.addrs:
-            found.append(layout.pack(0, 0, number(link.netns), 0 if link.kind == "loopback" else wire.get(link, 0),
+            found.append(layout.pack(0, 0, number(link.netns), 0 if link.kind == "loopback" else wire.get(link, 0), link.index,
                                      wide(a.family, a.address), b"", b""))
     for state in states:
         net = number(state.netns)
@@ -124,11 +124,11 @@ def records():
             own.sort(key=lambda a: not vnet._ip_matches(r.family, r.gateway or r.dst, a.address, a.prefix))
             source = r.prefsrc or (own[0].address if own else None)
             routes.append(((net, -r.dst_len, r.priority), layout.pack(
-                1, r.dst_len + (96 if r.family == vnet.AF_INET else 0), net, wire[link], wide(r.family, r.dst),
+                1, r.dst_len + (96 if r.family == vnet.AF_INET else 0), net, wire[link], 0, wide(r.family, r.dst),
                 wide(r.family, r.gateway) if r.gateway else b"", wide(r.family, source) if source else b"")))
         forwards = sum(bit for bit, key in zip((1, 2), FORWARDING) if state.sysctls.get(key) != "0")
         if forwards:
-            found.append(layout.pack(2, forwards, net, 0, b"", b"", b""))
+            found.append(layout.pack(2, forwards, net, 0, 0, b"", b"", b""))
     return b"".join(found + [record for _, record in sorted(routes, key=lambda item: item[0])])
 
 

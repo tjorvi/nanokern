@@ -13,7 +13,7 @@ use crate::areas::{self, Area};
 use crate::random;
 use crate::{delegate, handoff};
 use crate::process::{self, processes};
-use crate::{pids, signal};
+use crate::{pids, seccomp, signal};
 use crate::load::{self, map, reserve, File, Loaded, PAGE, PROTECT, RESERVED, STACK_PAGES, STACK_TOP, UNMAP};
 use core::arch::{asm, global_asm};
 
@@ -1059,12 +1059,16 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
         return fail(E2BIG)
     };
     if releases.iter().any(|&r| ops.push(r).is_err()) { return fail(ENOEXEC) }
+    let filtered = signal::policy(req.tid) != 0;
+    if filtered && ops.push([0; 4]).is_err() { return fail(ENOEXEC) }
     if let Err(error) = begin(req.group, entry, program.end, stack.sp, Some((req.tid, strings, argc, mapped_path(slot, 0)))) {
         return fail(error)
     }
     clears().iter_mut().filter(|t| t.group == req.group).for_each(|t| t.tid = 0);
     processes().released(req.group);
     signal::executed(req.tid, req.group);
+    // Alone now, whatever policies other threads had.
+    if filtered { ops.list[ops.n - 1] = seccomp::subscribe(req.group, req.group); }
     token.reply_and_receive(0, &ops.list[..ops.n])
 }
 

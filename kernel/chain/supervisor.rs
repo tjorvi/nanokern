@@ -60,7 +60,7 @@ const CONTINUE: usize = 14;
 const CHECK: usize = 15;
 // Reserves pages that get fresh zeroed memory when first touched.
 const RESERVE: usize = 16;
-const FILTER_PENDING: usize = 1;
+pub const FILTER_PENDING: usize = 1;
 const FILTER_PASSED: usize = 2;
 // Request ID of a reply that only asks to check the thread in its result.
 const NUDGE: usize = usize::MAX;

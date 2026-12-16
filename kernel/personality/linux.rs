@@ -22,7 +22,7 @@ pub static LINUX: Personality = Personality {
 // VFS back to it when there is no such page.
 pub static LINUX_EL0: Personality = Personality {
     decode,
-    handlers: &[&profile::Profile, &Yield, &calls::FirstTouch, &calls::CopyOnWrite, &server::Forward(1, Listed(routes::FILES)),
+    handlers: &[&profile::Profile, &server::Filter(0), &Yield, &calls::FirstTouch, &calls::CopyOnWrite, &server::Forward(1, Listed(routes::FILES)),
                 &server::Forward(0, All), &server::Forward(1, All), &server::Forward(0, All)],
     supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94, server_exits: true }),
 };

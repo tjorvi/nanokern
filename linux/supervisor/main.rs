@@ -15,6 +15,7 @@ mod futex;
 mod load;
 mod process;
 mod random;
+mod seccomp;
 mod signal;
 mod sleep;
 mod pids;
@@ -26,6 +27,8 @@ fn handle(futexes: &mut futex::Futexes, req: abi::Request) -> abi::Message {
     match req.handoff & !handoff::VALUE {
         handoff::COPY_FAULT => return standalone::copy_fault(req),
         handoff::NO_PAGE => return standalone::no_page(req),
+        // The host's service has its own filters, at its own endpoint.
+        handoff::SECCOMP if standalone::alone() => return seccomp::check(req),
         _ => {}
     }
     match req.number {

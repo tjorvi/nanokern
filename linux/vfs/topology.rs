@@ -20,12 +20,13 @@ const ROUTE: u8 = 1;
 const FORWARDS: u8 = 2; // prefix is 1 for IPv4, 2 for IPv6, 3 for both
 
 // IPv4 addresses are mapped ones, and their prefixes count from there. No
-// gateway or source is all zero. Nothing else is on wire zero.
+// gateway or source is all zero. Nothing else is on wire zero. An address
+// comes with the number of its link.
 #[repr(C)]
 #[derive(Clone,Copy)]
-struct Record { kind:u8, prefix:u8, _pad:[u8;2], net:u32, wire:u32, _more:u32, to:[u8;16], gateway:[u8;16], source:[u8;16] }
+struct Record { kind:u8, prefix:u8, _pad:[u8;2], net:u32, wire:u32, link:u32, to:[u8;16], gateway:[u8;16], source:[u8;16] }
 const SIZE: usize = size_of::<Record>();
-const NONE: Record = Record{kind:ADDRESS,prefix:0,_pad:[0;2],net:0,wire:0,_more:0,to:[0;16],gateway:[0;16],source:[0;16]};
+const NONE: Record = Record{kind:ADDRESS,prefix:0,_pad:[0;2],net:0,wire:0,link:0,to:[0;16],gateway:[0;16],source:[0;16]};
 
 static mut TABLE: [Record;RECORDS] = [NONE;RECORDS];
 static mut USED: usize = 0;
@@ -68,6 +69,12 @@ pub(super) fn local(net:u32,a:IpAddress)->bool {
     let one=if loopback(a) && matches!(a,IpAddress::Ipv4(_)) { IpAddress::v4(127,0,0,1) } else { a };
     let one=octets(one);
     records(ADDRESS).any(|r|r.net==net && r.to==one)
+}
+
+// The number of the link that has an address; the loopback's is 1.
+pub(super) fn link(net:u32,a:IpAddress)->u32 {
+    let one=octets(a);
+    records(ADDRESS).find(|r|r.net==net && r.to==one).map_or(1,|r|r.link)
 }
 
 fn route(net:u32,to:&[u8;16])->Option<&'static Record> {

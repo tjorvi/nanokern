@@ -191,6 +191,7 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
         tests/python-delegate.py:/delegate-test.py tests/python-nodes.py:/nodes-test.py "$tmp/linux-pty:/linux-pty" \
         tests/python-inet.py:/inet-test.py tests/python-unix.py:/unix-test.py tests/python-busy.py:/busy-test.py \
         tests/python-namespaces.py:/namespaces-test.py tests/python-networks.py:/networks-test.py tests/python-cgroups.py:/cgroups-test.py \
+        tests/python-seccomp.py:/seccomp-test.py \
         tests/python-scripts.py:/scripts-test.py tests/python-events.py:/events-test.py tests/python-memory.py:/memory-test.py "$tmp/hosts:/etc/hosts"
     perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
@@ -213,9 +214,9 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
         done
     done
 
-    # Namespaces, networks, cgroups, scripts' names and how much memory is in use,
+    # Namespaces, networks, cgroups, seccomp, scripts' names and how much memory is in use,
     # which only the dispatcher has.
-    for name in namespaces networks cgroups scripts memory; do
+    for name in namespaces networks cgroups seccomp scripts memory; do
         perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
             --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
             /linux/service/guest.py /usr/bin/python3.12 -W ignore /$name-test.py > "$tmp/$name"

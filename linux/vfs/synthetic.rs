@@ -221,12 +221,13 @@ impl Vfs {
             for m in self.mounts(self.tns[self.fx(t)] as usize) {
                 let mount=rec(m);
                 let path=mount.path();
-                let size=20+path.len();
+                let size=24+path.len();
                 if used+size>len { return Err(ERANGE) }
-                let fields=[mount.id,mount.parent,if mount.kind&255==3 {mount.kind&0xffff} else {mount.kind&255},mount.flags&3,path.len() as u32];
+                let fields=[mount.id,mount.parent,if mount.kind&255==3 {mount.kind&0xffff} else {mount.kind&255},mount.flags&3,
+                    if mount.kind&255<2 {self.dev(kind_backend(mount.kind)) as u32} else {0},path.len() as u32];
                 let at=addr.checked_add(used).ok_or(EFAULT)?;
                 copy_out(r.token,at,fields.map(u32::to_le_bytes).as_flattened())?;
-                copy_out(r.token,at.checked_add(20).ok_or(EFAULT)?,path)?;
+                copy_out(r.token,at.checked_add(24).ok_or(EFAULT)?,path)?;
                 used+=size;
             }
             return Ok(used as i64)

@@ -25,6 +25,9 @@ pub const VALUE: usize = (1 << 48) - 1;
 pub const READY: usize = 0x5244 << 48;
 pub const SNAPSHOT: usize = 0x4644 << 48;
 pub const INTERRUPTED: usize = 0x5349 << 48;
+// A call to check against seccomp filters first. The value is the policy,
+// or zero to look for the thread's. The host's service uses the same word.
+pub const SECCOMP: usize = 0x5343 << 48;
 pub const STAGE_STAT: i64 = 1 << 20;
 
 // Inode information in words 16..29 of the calling thread's staging
