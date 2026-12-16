@@ -7,7 +7,7 @@ use core::ptr::write_volatile;
 // The EL1 core is mechanism only. Modules keep one flat namespace; the
 // directories group them by subsystem:
 //   machine/      interrupts, devices, page tables
-//   sched/        selective waits, messages, pipes
+//   sched/        the ready queues, selective waits, messages, pipes
 //   chain/        the per-process call chain and its generic endpoints
 //   personality/  how each kind of process's traps become calls
 // The contract with EL0 servers lives in the top-level abi/, shared with
@@ -16,6 +16,7 @@ use core::ptr::write_volatile;
 #[path = "machine/device.rs"] mod device;
 #[path = "machine/memory.rs"] mod memory;
 #[path = "machine/frames.rs"] mod frames;
+#[path = "sched/ready.rs"] mod ready;
 #[path = "sched/waits.rs"] mod waits;
 #[path = "sched/messages.rs"] mod messages;
 #[path = "sched/pipes.rs"] mod pipes;
@@ -69,7 +70,7 @@ extern "C" fn stop_guest(status: u8) -> ! {
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Only the idle assembly routine unmasks IRQs in EL1.
-static mut SCHEDULER: Scheduler = Scheduler { device_owner: 0, current: 0, processes: 0, head: 0, tail: 0, sleeping: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler { device_owner: 0, current: 0, processes: 0, woken: ready::Queue::EMPTY, busy: ready::Queue::EMPTY, payer: 0, charged: 0, given: 0, sleeping: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -223,6 +224,9 @@ struct Process {
     fp: FpState,
     waiter: usize,
     next: usize,
+    slice: usize,    // Counter ticks it may still run before it counts as busy.
+    busy: bool,      // It used a slice up and has not waited since.
+    given: usize,    // Scheduler.given when it last ran.
     id: usize,       // Zero denotes a free slot.
     owner: usize,    // Parent entitled to collect the exit status, or zero.
     exit_status: Option<u16>,
@@ -269,8 +273,11 @@ struct Scheduler {
     device_owner: usize,
     current: usize,
     processes: usize,
-    head: usize,
-    tail: usize,
+    woken: ready::Queue,
+    busy: ready::Queue,
+    payer: usize,    // The thread that the time since `charged` is charged to.
+    charged: usize,
+    given: usize,    // Time that busy threads ran, or nobody.
     sleeping: usize, // Sorted by deadline, using Process.next while asleep.
     retry_host: bool,
     host_pending: bool, // The last host poll stopped before the runner ran dry.
@@ -293,48 +300,30 @@ impl Scheduler {
             *link = (*process(base)).link;
         }
         if self.current == base { self.current = 0; }
+        if self.payer == base { self.payer = 0; }
         memory::free_page(base);
     }
 
-    fn enqueue(&mut self, base: usize) {
-        unsafe {
-            (*process(base)).next = 0;
-            if self.tail == 0 {
-                self.head = base;
-            } else {
-                (*process(self.tail)).next = base;
-            }
-        }
-        self.tail = base;
-    }
-
-    fn dequeue(&mut self, base: usize) {
-        let mut previous = 0;
-        let mut cursor = self.head;
-        while cursor != 0 && cursor != base {
-            previous = cursor;
-            cursor = unsafe { (*process(cursor)).next };
-        }
-        if cursor == 0 { return }
-        let next = unsafe { (*process(base)).next };
-        if previous == 0 { self.head = next } else { unsafe { (*process(previous)).next = next } }
-        if self.tail == base { self.tail = previous; }
-    }
-
     fn resume_next(&mut self, frame: &mut Frame) {
-        while self.head == 0 {
-            unsafe { idle_until_irq(); }
-            self.timer_elapsed();
-        }
-        let next = self.head;
-        self.head = unsafe { (*process(next)).next };
-        if self.head == 0 { self.tail = 0; }
+        let next = match self.next_ready() {
+            Some(next) => next,
+            None => {
+                self.pay(0); // Nobody pays for the wait.
+                while self.idle() {
+                    unsafe { idle_until_irq(); }
+                    self.charge();
+                    self.timer_elapsed();
+                }
+                self.next_ready().unwrap()
+            }
+        };
         self.switch_to(next, frame);
     }
 
     // Select a process that is off the run queue. The caller has already
     // saved the outgoing frame, whether scheduling or handing off directly.
     fn switch_to(&mut self, next: usize, frame: &mut Frame) {
+        self.pay(next);
         unsafe {
             // EL1 Rust uses the soft-float target, so hardware retains the
             // outgoing process's FP state until we select a different one.
@@ -375,7 +364,7 @@ impl Scheduler {
         if supervised { [frame.regs[0], frame.regs[1]] = [image.name, image.name_len]; }
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         unsafe {
-            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
+            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, slice: ready::slice(), busy: false, given: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
         }
         Some(base)
     }
@@ -477,15 +466,10 @@ impl Scheduler {
     }
 
     fn tick(&mut self, frame: &mut Frame) {
+        self.charge();
         self.timer_elapsed();
         // A completed exit_group may have ended the interrupted thread.
-        if self.current == 0 {
-            self.resume_next(frame);
-        } else if self.head != 0 {
-            unsafe { (*process(self.current)).frame = *frame; }
-            self.enqueue(self.current);
-            self.resume_next(frame);
-        }
+        if self.current == 0 { self.resume_next(frame); }
     }
 
     fn finish(&mut self, frame: &mut Frame, status: usize) {
@@ -552,6 +536,7 @@ impl Scheduler {
         let base = memory::alloc_page()?;
         unsafe {
             if parent == self.current { save_fp(&raw mut (*process(parent)).fp); }
+            self.share_slice(parent);
             let mut child = *process(parent);
             child.frame.regs[0] = 0;
             if stack != 0 { child.frame.sp = stack; }
@@ -592,6 +577,7 @@ impl Scheduler {
         };
         unsafe {
             if parent == self.current { save_fp(&raw mut (*process(parent)).fp); }
+            self.share_slice(parent);
             let mut child = *process(parent);
             child.frame.regs[0] = 0;
             if stack != 0 { child.frame.sp = stack; }
@@ -740,6 +726,7 @@ fn arm_timer(deadline: usize) {
 extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     handle(scheduler, frame, syndrome);
+    scheduler.reschedule(frame);
     check_flagged(scheduler, frame);
 }
 

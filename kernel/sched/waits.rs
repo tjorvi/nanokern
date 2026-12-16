@@ -66,7 +66,7 @@ impl Scheduler {
 
     pub fn expire_timers(&mut self) {
         let time = now();
-        let quantum = time + (frequency() / 100).max(1);
+        let quantum = time + self.remaining();
         while self.sleeping != 0 {
             let deadline = unsafe { (*process(self.sleeping)).wait.unwrap().deadline };
             if deadline > time { return arm_timer(quantum.min(deadline)) }

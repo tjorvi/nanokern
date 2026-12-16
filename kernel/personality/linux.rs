@@ -35,9 +35,9 @@ impl Handler for Yield {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
         if call.number != 124 { return Verdict::Next }
         frame.regs[0] = 0;
-        if scheduler.head != 0 {
+        if !scheduler.idle() {
             unsafe { (*process(call.caller)).frame = *frame; }
-            scheduler.enqueue(call.caller);
+            scheduler.enqueue_last(call.caller);
             scheduler.resume_next(frame);
         }
         Verdict::Done

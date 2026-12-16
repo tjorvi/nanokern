@@ -181,7 +181,7 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     ./diskfs/pack "$tmp/python-volume" --size 256M "$build_dir/python-root:/" tests/python-el0.py:/test.py \
         linux/service:/linux/service diskfs/image.py:/diskfs/image.py tests/python-service.py:/service-test.py \
         tests/python-delegate.py:/delegate-test.py tests/python-nodes.py:/nodes-test.py "$tmp/linux-pty:/linux-pty" \
-        tests/python-inet.py:/inet-test.py tests/python-unix.py:/unix-test.py "$tmp/hosts:/etc/hosts"
+        tests/python-inet.py:/inet-test.py tests/python-unix.py:/unix-test.py tests/python-busy.py:/busy-test.py "$tmp/hosts:/etc/hosts"
     perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
     tail -n 1 "$tmp/el0-python" > "$tmp/el0-python-last"
@@ -192,8 +192,9 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     printf '%s\n' 'delegate checks passed' | diff -u - "$tmp/delegate"
 
     # TCP and UDP over loopback, then Unix sockets, eventfd and descriptor
-    # passing, each by itself and under the dispatcher.
-    for name in inet unix; do
+    # passing, then busy processes beside waiting ones, each by itself and
+    # under the dispatcher.
+    for name in inet unix busy; do
         for dispatcher in "" "/linux/service/guest.py /usr/bin/python3.12"; do
             perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
                 --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
