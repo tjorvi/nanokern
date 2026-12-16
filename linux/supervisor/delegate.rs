@@ -533,8 +533,9 @@ pub fn control(req: Request) -> Message {
                 let [_, _, number, a, b, ..] = call.packet;
                 let group = call.packet[9];
                 let mut value = req.args[4];
-                // New contents for a proc file or directory: read them.
-                if value == ERESTARTSYS && call.interrupt.is_none() && matches!(number, 40 | 61 | 63 | 65 | 67 | 69) {
+                // New contents for a proc file or directory: read them. Or
+                // what netfilter has said of a connection or datagram.
+                if value == ERESTARTSYS && call.interrupt.is_none() && matches!(number, 40 | 61 | 63..=67 | 69 | 203 | 206 | 211 | 269) {
                     signal::restart(call.caller, &[]);
                     return token.reply_and_receive(0, &[])
                 }

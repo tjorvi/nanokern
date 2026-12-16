@@ -32,6 +32,8 @@ const HEAD: usize = 8;
 pub(super) const BLOCK: i64 = i64::MIN;
 // Job control has a say in a call on a terminal.
 pub(super) const BACKGROUND_IO: i64 = i64::MIN+1;
+// The dispatcher's rules decide about a connection or datagram first.
+pub(super) const ASK: i64 = i64::MIN+2;
 
 // A description's ino: the kind, then the channel it reads from and the
 // one it writes to, each plus one, or its epoll instance, pty or socket; and
@@ -332,7 +334,7 @@ impl Iovs {
 
     // Fills `out` from `at` bytes into the pieces on: how much there was.
     pub(super) fn gather(&self,token:Token,at:usize,out:&mut [u8])->Result<usize,i64> {
-        self.walk(at,out.len(),|address,k,n|token.read(address,&mut out[k..k+n]))
+        self.walk(at,out.len(),|address,k,n|copy(token,address,&mut out[k..k+n],false).is_ok())
     }
 
     fn walk(&self,mut at:usize,len:usize,mut each:impl FnMut(usize,usize,usize)->bool)->Result<usize,i64> {
@@ -624,6 +626,7 @@ impl Vfs {
                 Ok(Some(Step::Until(call.wake)))
             }
             Err(BACKGROUND_IO)=>Ok(Some(Step::Snapshot(self.background_word(&call)))),
+            Err(ASK)=>self.inet_ask(r,self.ipc_index(t,a).ok_or(EBADF)?).map(Some),
             Ok(v)=>Ok(Some(Step::Reply(v))),
             Err(e)=>Err(e),
         }
@@ -1170,6 +1173,19 @@ impl Vfs {
             self.touch(c);
         }
         Ok((n,size))
+    }
+
+    // Puts a message that is here already into channel c, if it fits.
+    pub(super) fn push(&mut self,c:usize,bytes:&[u8])->bool {
+        let ch=self.ipc.channels[c];
+        let end=ch.start as usize+ch.len as usize;
+        if self.ipc.room(c)<HEAD+bytes.len() { return false }
+        self.ipc.back(c,HEAD+bytes.len());
+        self.ipc.ring_put(c,end,&(bytes.len() as u64).to_le_bytes());
+        self.ipc.ring_put(c,end+HEAD,bytes);
+        self.ipc.channels[c].len+=(HEAD+bytes.len()) as u32;
+        self.touch(c);
+        true
     }
 
     // Puts bytes, or one message, into channel c, from `skip` bytes into

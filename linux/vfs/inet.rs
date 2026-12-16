@@ -6,6 +6,11 @@
 // stack knows nothing of network namespaces: everything that looks for a
 // socket here goes by its namespace first, packets on the link are marked
 // with the one they come from, and topology.rs says where they arrive.
+// nftables rules are the dispatcher's. While there are any, a connection or
+// the first datagram between two addresses waits for its word (inet_ask),
+// and what that changes of the addresses is a flow here, which every packet
+// between them then goes by.
+//
 // A call that touches a socket marks it, and pump drives the marked ones and
 // whatever their packets reach.
 //
@@ -18,6 +23,7 @@ use super::*;
 use super::ipc::*;
 use super::net::{self, BUFFER, SOCKETS, Stack};
 use super::topology::{self, loopback};
+use crate::limits::net::FLOWS;
 use smoltcp::socket::tcp::State as Tcp;
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
 
@@ -36,6 +42,7 @@ const ECONNRESET: i64 = -104;
 const ENOBUFS: i64 = -105;
 const EISCONN: i64 = -106;
 const ENOTCONN: i64 = -107;
+const ETIMEDOUT: i64 = -110;
 const EHOSTUNREACH: i64 = -113;
 const EALREADY: i64 = -114;
 const EINPROGRESS: i64 = -115;
@@ -88,12 +95,86 @@ struct Socket {
     linger:Option<u32>,
     timeouts:[i64;2],          // Receive and send, in microseconds; zero for none
     uid:u32, net:u32,
+    answer:Option<Flow>,       // What the rules say of what the socket does next
 }
 
 const UNUSED: Socket = Socket{used:false,udp:false,six:false,only6:false,phase:Phase::Open,made:false,
     address:None,port:0,bound:None,peer:None,parent:None,order:0,backlog:0,told:false,fin:false,reset:false,
     orphan:false,ending:false,shut_rd:false,shut_wr:false,error:0,generation:0,seen:0,reuse:false,share:false,
-    nodelay:false,keep:false,broadcast:false,linger:None,timeouts:[0;2],uid:0,net:0};
+    nodelay:false,keep:false,broadcast:false,linger:None,timeouts:[0;2],uid:0,net:0,answer:None};
+
+// Packets from one address to another in a namespace, and where they arrive
+// with which addresses. Those back go the other way. `error` is for an
+// answer only: the rules let nothing through.
+#[derive(Clone,Copy)]
+struct Flow {
+    net:u32, at:u32,
+    udp:bool, plain:bool,      // Nothing changes
+    owner:Option<usize>,       // The connecting socket, whose flow ends with it
+    order:u32, error:i64,
+    from:IpEndpoint, to:IpEndpoint,
+    seen_from:IpEndpoint, seen_to:IpEndpoint,
+}
+const NOWHERE_YET: IpEndpoint = IpEndpoint{addr:IpAddress::Ipv4(core::net::Ipv4Addr::UNSPECIFIED),port:0};
+const NO_FLOW: Flow = Flow{net:0,at:0,udp:false,plain:false,owner:None,order:0,error:0,
+    from:NOWHERE_YET,to:NOWHERE_YET,seen_from:NOWHERE_YET,seen_to:NOWHERE_YET};
+struct Flows { list:[Flow;FLOWS], n:usize, order:u32, rules:bool, question:[u8;QUESTION] }
+static mut FLOW: Flows = Flows{list:[NO_FLOW;FLOWS],n:0,order:0,rules:false,question:[0;QUESTION]};
+fn flows()->&'static mut Flows { unsafe { &mut *(&raw mut FLOW) } }
+// What the dispatcher gets and gives: net and UDP, then an address, its port
+// and two zero bytes for each end; and an error or whether anything changes,
+// and net, then the same as the other end sees it.
+const QUESTION: usize = 48;
+
+impl Flows {
+    fn all(&self)->&[Flow] { &self.list[..self.n] }
+
+    fn drop(&mut self,gone:impl Fn(&Flow)->bool) {
+        let mut k=0;
+        while k<self.n {
+            if gone(&self.list[k]) { self.n-=1; self.list[k]=self.list[self.n]; } else { k+=1; }
+        }
+    }
+
+    fn add(&mut self,f:Flow) {
+        self.drop(|g|g.net==f.net && g.udp==f.udp && g.from==f.from && g.to==f.to);
+        self.order=self.order.wrapping_add(1);
+        let k=if self.n<FLOWS { self.n+=1; self.n-1 } else {
+            // Connections cannot fill it.
+            (0..FLOWS).filter(|&k|self.list[k].owner.is_none())
+                .min_by_key(|&k|self.list[k].order.wrapping_sub(self.order).wrapping_sub(1)).unwrap()
+        };
+        self.list[k]=Flow{order:self.order,..f};
+    }
+}
+
+// The dispatcher has rules, or has none left, or others.
+pub(super) fn set_rules(any:bool) {
+    flows().rules=any;
+    flows().drop(|f|f.plain);
+}
+
+// Where a packet arrives, and between which addresses.
+fn passage(net:u32,udp:bool,from:IpEndpoint,to:IpEndpoint)->Result<(u32,IpEndpoint,IpEndpoint),i64> {
+    for f in flows().all().iter().filter(|f|f.udp==udp && !f.plain) {
+        if f.net==net && f.from==from && f.to==to {
+            return topology::travel(net,f.seen_to.addr).map(|_|(f.at,f.seen_from,f.seen_to))
+        }
+        if f.at==net && f.seen_to==from && f.seen_from==to {
+            return topology::travel(net,f.seen_from.addr).map(|_|(f.net,f.to,f.from))
+        }
+    }
+    topology::travel(net,to.addr).map(|at|(at,from,to))
+}
+
+fn put_end(out:&mut [u8],end:IpEndpoint) {
+    out[..16].copy_from_slice(&topology::octets(end.addr));
+    out[16..18].copy_from_slice(&end.port.to_le_bytes());
+}
+
+fn get_end(raw:&[u8])->IpEndpoint {
+    IpEndpoint::new(topology::address(raw[..16].try_into().unwrap()),u16::from_le_bytes([raw[16],raw[17]]))
+}
 
 struct Inet { stack:Stack, list:[Socket;SOCKETS], order:u32, port:u16, marks:Marks, changed:bool }
 
@@ -175,6 +256,7 @@ impl Inet {
     fn free(&mut self,i:usize) {
         if core::mem::take(&mut self.list[i].made) { self.stack.remove(i); }
         self.list[i].used=false;
+        if !self.list[i].udp { flows().drop(|f|f.owner==Some(i)); }
         if let Some(l)=self.list[i].parent { self.marks.add(l); }
     }
 
@@ -217,7 +299,8 @@ impl Inet {
         let (udp,net)=(self.list[i].udp,self.list[i].net);
         for _ in EPHEMERAL {
             self.port=if self.port+1>=EPHEMERAL.end {EPHEMERAL.start} else {self.port+1};
-            if !self.list.iter().any(|s|s.used && s.net==net && s.udp==udp && s.port==self.port) { return Ok(self.port) }
+            if !self.list.iter().any(|s|s.used && s.net==net && s.udp==udp && s.port==self.port)
+                && !flows().all().iter().any(|f|!f.plain && f.udp==udp && f.seen_from.port==self.port) { return Ok(self.port) }
         }
         Err(EADDRINUSE)
     }
@@ -238,8 +321,37 @@ impl Inet {
 
     // The listener a connecting socket will reach, if there is a way there.
     fn target(&self,i:usize)->Result<Option<usize>,i64> {
-        let to=self.list[i].peer.unwrap();
-        Ok(self.listener(topology::travel(self.list[i].net,to.addr)?,to))
+        let s=&self.list[i];
+        let (at,_,to)=passage(s.net,false,IpEndpoint::new(s.address.unwrap(),s.port),s.peer.unwrap())?;
+        Ok(self.listener(at,to))
+    }
+
+    // What the rules said about this, once. None is for asking them.
+    fn answered(&mut self,i:usize,from:IpEndpoint,to:IpEndpoint)->Option<Flow> {
+        let s=self.list[i];
+        if let Some(f)=self.list[i].answer.take().filter(|f|f.from==from && f.to==to) { return Some(f) }
+        let q=&mut flows().question;
+        *q=[0;QUESTION];
+        q[..4].copy_from_slice(&s.net.to_le_bytes());
+        q[4]=s.udp as u8;
+        put_end(&mut q[8..],from);
+        put_end(&mut q[28..],to);
+        None
+    }
+
+    // Keeps a flow. Its sender gets another port if somebody there already
+    // sees this one talk to the same address.
+    fn remember(&mut self,mut f:Flow) {
+        for _ in EPHEMERAL {
+            let taken=flows().all().iter().any(|g|g.udp==f.udp && g.at==f.at && g.seen_from==f.seen_from && g.seen_to==f.seen_to
+                    && (g.net,g.from,g.to)!=(f.net,f.from,f.to))
+                || !f.udp && self.list.iter().any(|s|s.used && !s.udp && s.net==f.at && s.port==f.seen_to.port
+                    && s.address==Some(f.seen_to.addr) && s.peer==Some(f.seen_from));
+            if f.plain || !taken { break }
+            self.port=if self.port+1>=EPHEMERAL.end {EPHEMERAL.start} else {self.port+1};
+            f.seen_from.port=self.port;
+        }
+        flows().add(f);
     }
 
     // Sends the SYN, or waits for the listener to have room for it.
@@ -257,6 +369,7 @@ impl Inet {
 
     fn failed(&mut self,i:usize) {
         if core::mem::take(&mut self.list[i].made) { self.stack.remove(i); }
+        flows().drop(|f|f.owner==Some(i));
         let s=&mut self.list[i];
         s.phase=Phase::Open;
         s.peer=None;
@@ -295,8 +408,12 @@ impl Inet {
     fn deliver(&mut self) {
         while self.stack.waiting() {
             let from=self.stack.marked();
-            let way=self.stack.head().and_then(|h|topology::travel(from,h.to.addr).ok().map(|net|(h,net)));
-            let Some((h,net))=way.filter(|(h,net)|*net==from || !loopback(h.from.addr)) else { self.stack.skip(); continue };
+            let way=self.stack.head().and_then(|h|passage(from,h.udp,h.from,h.to).ok().map(|way|(h,way)));
+            let Some((mut h,(net,seen_from,seen_to)))=way.filter(|(_,(net,seen,_))|*net==from || !loopback(seen.addr)) else { self.stack.skip(); continue };
+            if (seen_from,seen_to)!=(h.from,h.to) {
+                self.stack.rewrite(seen_from,seen_to);
+                (h.from,h.to)=(seen_from,seen_to);
+            }
             let to=match self.route(net,&h) {
                 None if h.syn=>match self.arrive(net,&h) { Ok(to)=>to, Err(())=>{ self.stack.skip(); continue } },
                 to=>to,
@@ -374,7 +491,7 @@ impl Inet {
                 // Nobody will read this, which the peer hears as a reset.
                 _ if unread>0=>{ self.stack.tcp_mut(i).abort(); self.marks.add(i); }
                 // Nor can what is left reach the peer any more.
-                _ if s.peer.is_some_and(|p|topology::travel(s.net,p.addr).is_err())=>self.free(i),
+                _ if s.peer.zip(s.address).is_some_and(|(p,a)|passage(s.net,false,IpEndpoint::new(a,s.port),p).is_err())=>self.free(i),
                 _=>(),
             }
             return
@@ -551,6 +668,32 @@ impl Vfs {
         self.pump();
     }
 
+    // Hands a question to the dispatcher. The call starts over with the
+    // answer in the socket.
+    pub(super) fn inet_ask(&mut self,r:&Request,i:usize)->Result<Step,i64> {
+        let s=self.slot(r.tid,r.group).ok_or(EAGAIN)?;
+        area(slot_base(s)+PATH,QUESTION).copy_from_slice(&flows().question);
+        self.synthetic_send(r,i,QUESTION,b"/nat")
+    }
+
+    pub(super) fn inet_answer(&mut self,token:Token,s:usize,address:usize)->Reply {
+        let mut raw=[0u8;QUESTION];
+        if !token.read(address,&mut raw) { return Err(EFAULT) }
+        let q=area(slot_base(s)+PATH,QUESTION);
+        let h=head(s);
+        let file=self.files[h[4] as usize];
+        let number=|b:&[u8]|u32::from_le_bytes(b[..4].try_into().unwrap());
+        let (kind,i,_)=decode(file.ino);
+        h[0]=0;
+        // Another thread may have closed the descriptor meanwhile.
+        let Some(i)=i.filter(|_|file.refs>0 && file.serial==h[5] as u32 && file.backend==Backend::Ipc && kind==INET) else { return Ok(0) };
+        let status=number(&raw) as i32;
+        inet().list[i].answer=Some(Flow{net:number(q),at:number(&raw[4..]),udp:q[4]!=0,plain:status<=0,
+            owner:(q[4]==0).then_some(i),order:0,error:status.min(0) as i64,from:get_end(&q[8..]),to:get_end(&q[28..]),
+            seen_from:get_end(&raw[8..]),seen_to:get_end(&raw[28..])});
+        Ok(0)
+    }
+
     // Links or routes have changed. What was lost on the way may go out
     // again now, and what waits for nothing can end.
     pub(super) fn inet_rerouted(&mut self) {
@@ -707,7 +850,7 @@ impl Vfs {
                 };
                 let sent=if s.udp {
                     let to=if name==0 { None } else { read_address(token,name,length,&s)? };
-                    self.datagram_out(token,i,&iovs,to)
+                    self.datagram_out(c,i,&iovs,to)
                 } else { self.stream_out(token,i,&iovs,wait(message)) };
                 match sent { Err(BLOCK) if !wait(message)=>Err(EAGAIN), other=>other }
             }
@@ -784,9 +927,14 @@ impl Vfs {
         if net.list.iter().any(|o|o.used && o.net==s.net && !o.udp && o.port==local && o.peer==Some(to) && o.address==Some(here)) {
             return Err(EADDRNOTAVAIL)
         }
+        if flows().rules && self.tables[c.t].dispatcher!=0 {
+            let Some(f)=net.answered(i,IpEndpoint::new(here,local),to) else { return Err(ASK) };
+            if f.error<0 { net.failed(i); return Err(f.error) }
+            if !f.plain { net.remember(f); }
+        }
         // The other end needs a socket too. Nothing would send a dropped
         // SYN again, so one is only sent when there is room.
-        if net.vacant().is_none() { return Err(ENOBUFS) }
+        if net.vacant().is_none() { net.failed(i); return Err(ENOBUFS) }
         net.list[i]=Socket{address:Some(here),peer:Some(to),told:false,fin:false,reset:false,shut_rd:false,shut_wr:false,..net.list[i]};
         let started=net.start(i);
         self.pump();
@@ -899,7 +1047,7 @@ impl Vfs {
         Ok((n,size,Some(from)))
     }
 
-    fn datagram_out(&mut self,token:Token,i:usize,iovs:&Iovs,to:Option<(Option<IpAddress>,u16)>)->Reply {
+    fn datagram_out(&mut self,c:&Call,i:usize,iovs:&Iovs,to:Option<(Option<IpAddress>,u16)>)->Reply {
         let net=inet();
         let s=net.list[i];
         if s.error!=0 { net.list[i].error=0; return Err(s.error) }
@@ -913,21 +1061,30 @@ impl Vfs {
         if s.address.is_some_and(|a|four(a)!=four(to.addr)) { return Err(ENETUNREACH) }
         let source=topology::source(s.net,to.addr)?;
         if iovs.total>DATAGRAM { return Err(EMSGSIZE) }
-        let out=&mut net::staging()[..iovs.total];
-        iovs.gather(token,0,out)?;
         if s.port==0 { net.bind(i,None,0)?; }
         let here=s.address.unwrap_or(source);
         if loopback(here) && !topology::local(s.net,to.addr) { return Err(EINVAL) }
         let from=IpEndpoint::new(here,net.list[i].port);
         // Linux hears of these from ICMP, and tells connected sockets.
-        let lost=match topology::travel(s.net,to.addr) {
-            Ok(at)=>net.route(at,&net::Head{udp:true,syn:false,from,to}).is_none().then_some(ECONNREFUSED),
+        let mut said=None;
+        if flows().rules && self.tables[c.t].dispatcher!=0 && !flows().all().iter().any(|f|f.udp
+            && (f.net==s.net && f.from==from && f.to==to || f.at==s.net && f.seen_to==from && f.seen_from==to)) {
+            let Some(f)=net.answered(i,from,to) else { return Err(ASK) };
+            if f.error<0 { said=Some(f.error); } else { net.remember(f); }
+        }
+        let lost=said.or_else(||match passage(s.net,true,from,to) {
+            Ok((at,seen_from,seen_to))=>net.route(at,&net::Head{udp:true,syn:false,from:seen_from,to:seen_to}).is_none().then_some(ECONNREFUSED),
             Err(_)=>Some(EHOSTUNREACH),
-        };
+        });
         if let Some(e)=lost {
-            if s.peer==Some(to) { net.list[i].error=e; self.ipc.changed=true; }
+            // The rules may have somebody else for the next one.
+            flows().drop(|f|f.udp && f.net==s.net && f.from==from && f.to==to);
+            // One that the rules dropped is just gone.
+            if s.peer==Some(to) && e!=ETIMEDOUT { net.list[i].error=e; self.ipc.changed=true; }
             return Ok(iovs.total as i64)
         }
+        let out=&mut net::staging()[..iovs.total];
+        iovs.gather(c.token,0,out)?;
         let to=smoltcp::socket::udp::UdpMetadata{local_address:Some(here),..to.into()};
         if net.stack.udp_mut(i).send_slice(out,to).is_err() { return Err(BLOCK) }
         net.marks.add(i);

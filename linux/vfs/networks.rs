@@ -4,14 +4,16 @@
 // the numbers and has the interfaces, addresses and routes. What the VFS
 // needs of those is in topology.rs.
 //
-// A netlink socket is a channel of messages. What a program sends goes to
-// the dispatcher, which puts its answers in the channel before the call
-// returns, so receiving and waiting need nothing more.
+// A netlink socket, of the route or the netfilter kind, is a channel of
+// messages. What a program sends goes to the dispatcher, which puts its
+// answers in the channel before the call returns, so receiving and waiting
+// need nothing more.
 
 use super::*;
 use super::ipc::*;
 use super::synthetic::PAYLOAD;
 use crate::limits::processes::THREADS;
+use crate::limits::net::{ANSWERS, NETFILTER_BYTES};
 
 const EINVAL: i64 = -22;
 const EPROTONOSUPPORT: i64 = -93;
@@ -30,6 +32,13 @@ const O_NONBLOCK: usize = 0o4000;
 const O_CLOEXEC: usize = 0o2000000;
 const ADDRESS: usize = 12; // sockaddr_nl
 const BEFORE: usize = 16;  // What the dispatcher is told before the message
+const NETFILTER: usize = 12;
+
+// Answers that wait for room in a channel, each after its length.
+#[derive(Clone,Copy)]
+struct Waiting { channel:usize, page:u32, pages:u32, at:usize, len:usize }
+static mut WAITING: [Option<Waiting>;ANSWERS] = [None;ANSWERS];
+fn waiting()->&'static mut [Option<Waiting>;ANSWERS] { unsafe { &mut *(&raw mut WAITING) } }
 
 pub(super) struct Networks {
     // Threads in another namespace than their process: thread, process and
@@ -91,12 +100,12 @@ impl Vfs {
         let [_,kind,protocol,..]=r.args;
         if kind&!(0xf|O_NONBLOCK|O_CLOEXEC)!=0 { return Err(EINVAL) }
         if !matches!(kind&0xf,2|3) { return Err(ESOCKTNOSUPPORT) }
-        if protocol!=0 { return Err(EPROTONOSUPPORT) } // NETLINK_ROUTE
+        if protocol!=0 && protocol!=NETFILTER { return Err(EPROTONOSUPPORT) }
         let net=self.net_of(t,r.tid);
         let c=self.channel(true)?;
         let ch=&mut self.ipc.channels[c];
         (ch.readers,ch.writers,ch.ends)=(1,1,1);
-        let made=self.install(t,encode(NETLINK,Some(c),None),2|kind&O_NONBLOCK,kind&O_CLOEXEC!=0,b"");
+        let made=self.install(t,encode(NETLINK,Some(c),(protocol==NETFILTER).then_some(c)),2|kind&O_NONBLOCK,kind&O_CLOEXEC!=0,b"");
         match made {
             Ok(fd)=>{
                 let i=self.tables[t].index(fd as usize)?;
@@ -108,6 +117,7 @@ impl Vfs {
     }
 
     pub(super) fn netlink_release(&mut self,c:usize) {
+        self.drop_waiting(c);
         let ch=&mut self.ipc.channels[c];
         (ch.readers,ch.writers,ch.ends)=(0,0,0);
         self.touch(c);
@@ -116,8 +126,9 @@ impl Vfs {
     // A port is the process's number, or one nobody has if that is taken.
     fn netlink_bind(&mut self,t:usize,i:usize,port:u32)->Reply {
         let net=self.files[i].cursor>>32;
+        let netfilter=decode(self.files[i].ino).2.is_some();
         let taken=|port:u32|self.files.iter().any(|f|f.refs>0 && f.backend==Backend::Ipc
-            && decode(f.ino).0==NETLINK && f.cursor==net<<32|port as usize);
+            && decode(f.ino).0==NETLINK && decode(f.ino).2.is_some()==netfilter && f.cursor==net<<32|port as usize);
         let port=if port!=0 {
             if taken(port) { return Err(EADDRINUSE) }
             port
@@ -141,14 +152,34 @@ impl Vfs {
             }
         };
         if name!=0 && netlink_port(r.token,name,size)?!=0 { return Err(ECONNREFUSED) }
-        if iovs.total>PAYLOAD-BEFORE { return Err(EMSGSIZE) }
+        let netfilter=decode(self.files[i].ino).2.is_some();
+        if iovs.total>if netfilter {NETFILTER_BYTES} else {PAYLOAD-BEFORE} { return Err(EMSGSIZE) }
         if self.files[i].cursor as u32==0 { self.netlink_bind(t,i,0)?; }
         let s=self.slot(r.tid,r.group).ok_or(EAGAIN)?;
-        let out=area(slot_base(s)+PATH,BEFORE+iovs.total);
-        iovs.gather(r.token,0,&mut out[BEFORE..])?;
+        // A long message goes by pages, which the dispatcher asks for next.
+        let long=if iovs.total>PAYLOAD-BEFORE {iovs.total} else {0};
+        let out=area(slot_base(s)+PATH,BEFORE+iovs.total-long);
+        if long>0 {
+            self.release_bulk(s);
+            let need=long.div_ceil(PAGE_SIZE) as u32;
+            let (first,count)=self.take(need).ok_or(ENOBUFS)?;
+            self.scratch[s]=hostfs::Scratch{first,count,node:0,backend:0};
+            if count<need { self.release_bulk(s); return Err(ENOBUFS) }
+            if let Err(e)=iovs.gather(r.token,0,cache_bytes(first,long)) { self.release_bulk(s); return Err(e) }
+        } else { iovs.gather(r.token,0,&mut out[BEFORE..])?; }
         out[..8].copy_from_slice(&self.files[i].cursor.to_le_bytes());
-        out[8..BEFORE].fill(0);
-        self.synthetic_send(r,i,BEFORE+iovs.total,b"/netlink")
+        out[8..12].copy_from_slice(&if netfilter {NETFILTER as u32} else {0}.to_le_bytes());
+        out[12..BEFORE].copy_from_slice(&(long as u32).to_le_bytes());
+        self.synthetic_send(r,i,out.len(),b"/netlink")
+    }
+
+    // The long message a slot has, which only goes once.
+    pub(super) fn netlink_rest(&mut self,token:Token,s:usize,address:usize,len:usize)->Reply {
+        let pages=self.scratch[s];
+        if len>pages.count as usize*PAGE_SIZE { return Err(EINVAL) }
+        let done=copy_out(token,address,cache_bytes(pages.first,len));
+        self.release_bulk(s);
+        done.map(|_|len as i64)
     }
 
     // Hands on an ioctl about interfaces, with the socket's namespace.
@@ -165,6 +196,42 @@ impl Vfs {
         match self.send(token,c,&Iovs::one(address,len),0,&[]) {
             Err(BLOCK)=>Err(ENOBUFS),
             other=>other.map(|n|n as i64),
+        }
+    }
+
+    // Answers the channel has no room for, each after its length.
+    pub(super) fn netlink_answers(&mut self,token:Token,i:usize,address:usize,len:usize)->Reply {
+        let (kind,c,_)=decode(self.files[i].ino);
+        let Some(channel)=c.filter(|_|kind==NETLINK && self.files[i].backend==Backend::Ipc) else { return Err(EINVAL) };
+        if waiting().iter().flatten().any(|w|w.channel==channel) { return Err(ENOBUFS) }
+        let k=waiting().iter().position(Option::is_none).ok_or(ENOBUFS)?;
+        let need=len.div_ceil(PAGE_SIZE) as u32;
+        let (page,pages)=self.take(need).ok_or(ENOBUFS)?;
+        waiting()[k]=Some(Waiting{channel,page,pages,at:0,len});
+        if pages<need { self.drop_waiting(channel); return Err(ENOBUFS) }
+        if let Err(e)=copy(token,address,cache_bytes(page,len),false) { self.drop_waiting(channel); return Err(e) }
+        self.netlink_refill(channel);
+        Ok(0)
+    }
+
+    fn netlink_refill(&mut self,c:usize) {
+        let Some(k)=waiting().iter().position(|w|w.is_some_and(|w|w.channel==c)) else { return };
+        let mut w=waiting()[k].unwrap();
+        let all=cache_bytes(w.page,w.len);
+        while let Some(head)=all.get(w.at..w.at+4) {
+            let n=u32::from_le_bytes(head.try_into().unwrap()) as usize;
+            let Some(one)=all.get(w.at+4..(w.at+4).saturating_add(n)) else { w.at=w.len; break };
+            if !self.push(c,one) { break }
+            w.at+=4+n;
+        }
+        waiting()[k]=Some(w);
+        if w.at>=w.len { self.drop_waiting(c); }
+    }
+
+    fn drop_waiting(&mut self,c:usize) {
+        for w in waiting().iter_mut().filter(|w|w.is_some_and(|w|w.channel==c)) {
+            let w=w.take().unwrap();
+            for page in w.page..w.page+w.pages { self.mark(page as usize,false); }
         }
     }
 
@@ -209,6 +276,7 @@ impl Vfs {
                     return Err(if f.flags&O_NONBLOCK==0 && flags&MSG_DONTWAIT==0 {BLOCK} else {EAGAIN})
                 }
                 let (n,size)=self.receive(token,ch,&iovs,0,usize::MAX,flags&MSG_PEEK!=0)?;
+                if flags&MSG_PEEK==0 { self.netlink_refill(ch); }
                 if c.number==207 && e!=0 { give(0,e,g)?; }
                 if c.number==212 {
                     let mut raw=[0u8;16];

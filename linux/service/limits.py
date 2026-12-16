@@ -27,4 +27,5 @@ NETFILTER_TABLE_BYTES = 64 << 20  # One iptables-legacy replacement.
 NETFILTER_STEPS = 100000  # Rules looked at for one connect or send, which bounds its time.
 
 # With the guest dispatcher only.
+NETWORK_HOPS = 64  # Namespaces a connection's first packet may go through when rules are asked about it; then -EHOSTUNREACH. As HOPS in limits.rs.
 NETLINK_ANSWER_BYTES = 4096  # One datagram of answers, as on Linux: programs read at least that much. Longer ones are cut between messages.

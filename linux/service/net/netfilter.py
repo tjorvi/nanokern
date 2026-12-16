@@ -299,6 +299,14 @@ def _matches(blob, offset, end, packet):
             proto = IPPROTO_TCP if name == "tcp" else IPPROTO_UDP
             if packet["proto"] != proto or (low <= packet["port"] <= high) == bool(invert):
                 return False
+            if packet.get("full"):
+                low, high = struct.unpack_from("<HH", blob, data)
+                flags = blob[data + (11 if name == "tcp" else 8)]
+                if (low <= packet["sport"] <= high) == bool(flags & 0x01):
+                    return False
+                # Only a connection's first packet comes here, a SYN.
+                if name == "tcp" and (blob[data + 9] & 0x02 == blob[data + 10]) == bool(flags & 0x04):
+                    return False
         elif name == "statistic":
             mode, flags, value = struct.unpack_from("<HHI", blob, data)
             chance = value / 0x80000000 if mode == 0 else 1 / max(value + 1, 1)
@@ -315,10 +323,17 @@ def _matches(blob, offset, end, packet):
                 if bool(kind & source) == bool(flags & 0x01):
                     return False
         elif name == "mark":
-            # Nothing carries a mark.
             mark, mask, invert = struct.unpack_from("<IIB", blob, data)
-            if (0 & mask == mark) == bool(invert):
+            if (packet.get("mark", 0) & mask == mark) == bool(invert):
                 return False
+        elif name == "conntrack" and packet.get("full") and blob[offset + 31] in (2, 3):
+            match, invert, state = struct.unpack_from("<HHH", blob, data + 146)
+            if match & 1 and bool(state & 0x08) == bool(invert & 1):  # XT_CONNTRACK_STATE, new
+                return False
+            if match & ~1:
+                packet["guessed"] = True
+        elif name != "comment":
+            packet["guessed"] = True
         offset += size
     return True
 

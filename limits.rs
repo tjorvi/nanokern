@@ -266,6 +266,21 @@ pub mod net {
     // a change over netlink is -ENOBUFS, and no later ones count until
     // enough links are gone.
     pub const RECORDS: usize = 4096;
+    // Connections and exchanges of datagrams whose addresses nftables rules
+    // changed or were asked about. RAM: 120 bytes each. Time, per packet
+    // once there are any: a look through those in use (491 MB/s without,
+    // 439 with them all in use). Asking about a new one takes 120–160 µs.
+    // Connections have at most SOCKETS of them, so there is always room: the
+    // oldest datagram one goes, and its next datagram asks again.
+    pub const FLOWS: usize = 2*SOCKETS;
+    // One message sent to netfilter; iptables-restore sends a table as one.
+    // It is in the page cache until the dispatcher has read it. -EMSGSIZE,
+    // or -ENOBUFS without that many free pages in a row.
+    pub const NETFILTER_BYTES: usize = 4 << 20;
+    // Netlink sockets with more answers than CHANNEL_BYTES holds, which wait
+    // in the page cache. RAM: 32 bytes each. The answers are lost, which the
+    // send says with -ENOBUFS.
+    pub const ANSWERS: usize = 32;
     // How many namespaces a packet may go through, as the TTL of 64 that
     // smoltcp gives it would allow. Costs nothing but the time of a loop in
     // the routes. The packet is lost.

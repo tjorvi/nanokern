@@ -193,7 +193,7 @@ pub(super) const DEFER:i64=-4096;
 const RECORD:usize=48;
 
 #[derive(Clone,Copy,Default)]
-pub(super) struct Scratch { first:u32, count:u32, node:i64, backend:u32 }
+pub(super) struct Scratch { pub first:u32, pub count:u32, pub node:i64, pub backend:u32 }
 
 #[derive(Clone,Copy,Default)]
 pub(super) struct Journal { first:u32, count:u32 }
@@ -234,7 +234,7 @@ impl Vfs {
         self.release_bulk(s);
     }
 
-    fn release_bulk(&mut self,s:usize) {
+    pub(super) fn release_bulk(&mut self,s:usize) {
         let tmp=core::mem::take(&mut self.scratch[s]);
         for p in tmp.first..tmp.first+tmp.count {self.mark(p as usize,false)}
     }

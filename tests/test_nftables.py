@@ -253,6 +253,32 @@ def test_unknowns_stop_without_translating():
     assert translate(netns, "10.0.0.4", 1) == ("1.1.1.4", 4)
 
 
+def test_first_packets():
+    """What the guest asks: marks, masquerading, refusals, and fields cut short."""
+    def run(address, hook=OUTPUT, kind=b"nat", source="10.0.0.5", **interfaces):
+        packet = nft.Packet(socket.AF_INET, TCP, ip(address), 80, hook, lambda a: False, ip(source), 5555)
+        packet.interfaces = {7: interfaces.get("out")}
+        return nft.run(netns, kind, packet), packet.mark
+    netns = linux_ns.NetNamespace()
+    b = Builder(netns)
+    b.chain(b"KUBE-MARK-MASQ")
+    b.chain(b"OUTPUT", OUTPUT)
+    b.chain(b"POSTROUTING", 4)
+    b.rule(b"KUBE-MARK-MASQ", xt(b"target", b"MARK", 2, struct.pack("<II", 0x4000, 0x4000)))
+    b.rule(b"OUTPUT", payload(1, 12, 4), cmp(ip("10.0.0.5")), *daddr("10.96.0.1"), jump(b"KUBE-MARK-MASQ"))
+    b.rule(b"OUTPUT", *daddr("10.96.0.1"), native_dnat("10.0.0.9", 8080))
+    b.rule(b"OUTPUT", *daddr("10.96.0.2"), expr(b"immediate", attr(1, be32(0)), nested(2, verdict(0))))
+    b.rule(b"POSTROUTING", expr(b"meta", attr(2, be32(7)), attr(1, be32(REG1))), cmp(b"eth0".ljust(16, b"\0")), expr(b"masq"))
+    b.commit()
+    assert run("10.96.0.1") == (("dnat", (ip("10.0.0.9"), 8080)), 0x4000)
+    assert run("10.96.0.1", source="10.0.0.6") == (("dnat", (ip("10.0.0.9"), 8080)), 0)
+    assert run("10.96.0.2")[0] == "drop" and run("10.96.0.3")[0] is None
+    assert run("1.1.1.1", 4, out="eth0")[0][0] == "snat" and run("1.1.1.1", 4, out="cni0")[0] is None
+    b.rule(b"OUTPUT", expr(b"payload", attr(1, b"\0"), attr(2, b""), attr(3, b""), attr(4, b"")), cmp(b""), expr(b"masq"))
+    b.commit()
+    run("10.96.0.3")
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):

@@ -180,6 +180,20 @@ impl Stack {
     pub fn mark(&mut self,mark:u32) { self.link.mark=mark; }
     pub fn marked(&self)->u32 { self.link.marks[self.link.first] }
 
+    // Gives the next packet, which head took apart, other addresses of the
+    // same family. Nothing here has checksums.
+    pub fn rewrite(&mut self,from:IpEndpoint,to:IpEndpoint) {
+        let p=frame(self.link.first);
+        let (at,body)=if p[0]>>4==4 {(12,(p[0]&15) as usize*4)} else {(8,40)};
+        for (k,end) in [from,to].iter().enumerate() {
+            match end.addr {
+                IpAddress::Ipv4(a)=>p[at+4*k..at+4*k+4].copy_from_slice(&a.octets()),
+                IpAddress::Ipv6(a)=>p[at+16*k..at+16*k+16].copy_from_slice(&a.octets()),
+            }
+            p[body+2*k..body+2*k+2].copy_from_slice(&end.port.to_be_bytes());
+        }
+    }
+
     // Gives the next packet to a socket, or has it refused.
     pub fn ingress(&mut self,to:Option<usize>) {
         let set=match to { Some(i)=>&mut self.sets[i], None=>&mut self.nobody };

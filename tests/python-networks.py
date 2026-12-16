@@ -1,4 +1,4 @@
-# Network namespaces and route netlink under the guest dispatcher. Each check
+# Network namespaces, route netlink and nftables under the guest dispatcher. Each check
 # runs in a child, which keeps its changes to itself.
 import ctypes
 import errno
@@ -400,6 +400,179 @@ def bridges():
     fails(errno.EHOSTUNREACH, c.socket().connect, ("10.2.0.3", 80))
 
 
+class Rules:
+    """nftables rules for one namespace, the way nft sends them."""
+    # Types of messages, and what they say about a chain's place.
+    TABLE, CHAIN, RULE, DELTABLE = 0, 3, 6, 2
+
+    def __init__(self, place):
+        setns(place.fd)
+        self.socket = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12)
+        self.messages = []
+
+    def add(self, kind, *attributes, flags=CREATE):
+        self.messages.append((10 << 8 | kind, flags, struct.pack("<BBH", 2, 0, 0) + b"".join(attributes)))
+
+    def table(self): self.add(self.TABLE, attribute(1, b"t\0"))
+
+    def chain(self, name, hook=None, kind="nat", priority=0):
+        place = [] if hook is None else [attribute(4, attribute(1, struct.pack(">I", hook)) + attribute(2, struct.pack(">i", priority))),
+                                         attribute(7, kind.encode() + b"\0")]
+        self.add(self.CHAIN, attribute(1, b"t\0"), attribute(3, name.encode() + b"\0"), *place)
+
+    def rule(self, chain, *expressions):
+        self.add(self.RULE, attribute(1, b"t\0"), attribute(2, chain.encode() + b"\0"),
+                 attribute(4, b"".join(attribute(1, e) for e in expressions)), flags=CREATE | 0x800)
+
+    def commit(self):
+        batch = [(16, 0, struct.pack("<BBH", 0, 0, 0x0a00)), *self.messages, (17, 0, struct.pack("<BBH", 0, 0, 0x0a00))]
+        self.messages = []
+        data = b"".join(struct.pack("<IHHII", 16 + len(body), kind, flags | 1 | (ACK if kind > 17 else 0), k, 0) + body
+                        for k, (kind, flags, body) in enumerate(batch))
+        assert self.socket.send(data) == len(data)
+        for _ in batch[2:]:
+            answer = self.socket.recv(8192)
+            assert struct.unpack_from("<H", answer, 4)[0] == ERROR and struct.unpack_from("<i", answer, 16)[0] == 0, answer
+
+
+def expression(name, *values):
+    return attribute(1, name.encode() + b"\0") + attribute(2, b"".join(
+        attribute(k, struct.pack(">I", v) if isinstance(v, int) else v) for k, v in values))
+
+
+def field(base, offset, data, differs=False, mask=None):
+    """Looks at bytes of the packet: its IP header (1) or ports (2)."""
+    found = [expression("payload", (1, 1), (2, base), (3, offset), (4, len(data)))]
+    if mask: found.append(expression("bitwise", (1, 1), (2, 1), (3, 4), (4, attribute(1, mask)), (5, attribute(1, bytes(4)))))
+    return found + [expression("cmp", (1, 1), (2, int(differs)), (3, attribute(1, data)))]
+
+
+def source(address, **more): return field(1, 12, socket.inet_aton(address), **more)
+def destination(address, **more): return field(1, 16, socket.inet_aton(address), **more)
+def port(number, protocol=6): return field(1, 9, bytes([protocol])) + field(2, 2, struct.pack(">H", number))
+def jump(chain): return expression("immediate", (1, 0), (2, attribute(2, attribute(1, struct.pack(">i", -3)) + attribute(2, chain.encode() + b"\0"))))
+def turns(count): return [expression("numgen", (1, 1), (2, count), (3, 0), (4, 0)), expression("cmp", (1, 1), (2, 0), (3, attribute(1, bytes(4))))]
+
+
+def dnat(address, number):
+    return [expression("immediate", (1, 1), (2, attribute(1, socket.inet_aton(address)))),
+            expression("immediate", (1, 2), (2, attribute(1, struct.pack(">H", number)))), expression("nat", (1, 1), (2, 2), (3, 1), (5, 2))]
+
+
+def translated():
+    """Services and masquerading, as kube-proxy and network plugins set them
+    up: two pods on a node's bridge, and a world that knows only the node."""
+    node, world = Place(), Place()
+    node.add("cni0", "bridge")
+    node.up("cni0")
+    node.address("cni0", "10.1.0.1", 24)
+    world.veth("eth0", "eth0", node)
+    for place, last in ((node, 1), (world, 2)):
+        place.address("eth0", f"192.168.0.{last}", 24)
+        place.up("eth0")
+    node.route("192.168.0.2")
+    pods = []
+    for k in 2, 3:
+        pod = Place()
+        pod.veth("eth0", f"veth{k}", node)
+        node.master(f"veth{k}", "cni0")
+        node.up(f"veth{k}")
+        pod.address("eth0", f"10.1.0.{k}", 24)
+        pod.up("eth0")
+        pod.route("10.1.0.1")
+        pods.append(pod)
+    a, b = pods
+    setns(node.fd)
+    open("/proc/sys/net/ipv4/ip_forward", "w").write("1")
+
+    rules = Rules(node)
+    rules.table()
+    for name, hook in (("in", 0), ("out", 3), ("post", 4), ("services", None)): rules.chain(name, hook)
+    rules.chain("forward", 2, "filter")
+    for name in "in", "out": rules.rule(name, jump("services"))
+    rules.rule("services", *destination("10.96.0.1"), *port(80), *turns(2), *dnat("10.1.0.2", 8080))
+    rules.rule("services", *destination("10.96.0.1"), *port(80), *dnat("10.1.0.3", 8080))
+    rules.rule("services", *destination("10.96.0.1"), *port(53, 17), *dnat("10.1.0.3", 5353))
+    # One that comes back to its own pod, and all that leaves the pods.
+    rules.rule("post", *source("10.1.0.2"), *destination("10.1.0.2"), expression("masq"))
+    net = bytes((255, 255, 255, 0))
+    rules.rule("post", *source("10.1.0.0", mask=net), *destination("10.1.0.0", mask=net, differs=True), expression("masq"))
+    rules.rule("forward", *destination("10.96.0.9"), expression("reject", (1, 0)))
+    rules.commit()
+
+    servers = [pod.listen("0.0.0.0", 8080) for pod in pods]
+
+    def visit(place, seen):
+        """Which pod answers at the service, after data both ways."""
+        client = place.socket()
+        client.connect(("10.96.0.1", 80))
+        assert client.getpeername() == ("10.96.0.1", 80)
+        ready = select.select(servers, [], [], 5)[0]
+        k = servers.index(ready[0])
+        taken, peer = ready[0].accept()
+        assert peer[0] == seen[k] and taken.getsockname() == (f"10.1.0.{k + 2}", 8080), (peer, k)
+        data = os.urandom(200000)
+        for x, y in ((client, taken), (taken, client)):
+            sender = threading.Thread(target=lambda: (x.sendall(data), x.shutdown(socket.SHUT_WR)))
+            sender.start()
+            got = b""
+            while part := y.recv(65536): got += part
+            sender.join()
+            assert got == data
+        return k
+    assert {visit(a, ("10.1.0.1", "10.1.0.2")) for _ in range(6)} == {0, 1}
+    assert {visit(b, ("10.1.0.3", "10.1.0.3")) for _ in range(6)} == {0, 1}
+    # The node goes by its route to the service, not to the pod.
+    assert {visit(node, ("192.168.0.1", "192.168.0.1")) for _ in range(6)} == {0, 1}
+    fails(errno.ECONNREFUSED, a.socket().connect, ("10.96.0.9", 80))
+    fails(errno.EHOSTUNREACH, a.socket().connect, ("10.96.0.2", 80))
+
+    # The world sees the node, and tells two pods with one port apart.
+    outside = world.listen("0.0.0.0")
+    fails(errno.ENETUNREACH, world.socket().connect, ("10.1.0.2", 8080))
+    peers, open_ = set(), []
+    for pod in pods:
+        client = pod.socket()
+        client.bind(("0.0.0.0", 5555))
+        client.connect(("192.168.0.2", 80))
+        taken, peer = outside.accept()
+        assert peer[0] == "192.168.0.1"
+        peers.add(peer)
+        open_.append((client, taken))
+    assert len(peers) == 2
+    for k, (client, taken) in enumerate(open_): taken.send(bytes([k]))
+    assert [client.recv(9) for client, _ in open_] == [b"\0", b"\1"]
+
+    # Datagrams: a name server at the service's address.
+    names = b.socket(kind=socket.SOCK_DGRAM)
+    names.bind(("0.0.0.0", 5353))
+    for connect in False, True:
+        client = a.socket(kind=socket.SOCK_DGRAM)
+        if connect: client.connect(("10.96.0.1", 53))
+        for query in b"one", b"two":
+            client.send(query) if connect else client.sendto(query, ("10.96.0.1", 53))
+            data, peer = names.recvfrom(9)
+            assert data == query and peer[0] == "10.1.0.2"
+            names.sendto(b"answer", peer)
+            assert client.recvfrom(9) == (b"answer", ("10.96.0.1", 53))
+    # The server goes, and one that comes after it is found.
+    names.close()
+    client.send(b"lost")
+    fails(errno.ECONNREFUSED, client.send, b"lost")
+    names = b.socket(kind=socket.SOCK_DGRAM)
+    names.bind(("0.0.0.0", 5353))
+    client.send(b"found")
+    assert names.recv(9) == b"found"
+
+    # A connection outlives the rules that made it.
+    rules.add(rules.DELTABLE, attribute(1, b"t\0"), flags=0)
+    rules.commit()
+    fails(errno.EHOSTUNREACH, a.socket().connect, ("10.96.0.1", 80))
+    client, taken = open_[0]
+    client.send(b"still")
+    assert taken.recv(9) == b"still"
+
+
 def ioctls():
     """Interfaces as the C library looks them up, on sockets of any kind."""
     place = Place()
@@ -448,7 +621,7 @@ def sockets():
     b.bind((0, 0))
     assert a.getsockname() == (os.getpid(), 0) and b.getsockname()[0] not in (0, os.getpid())
     fails(errno.EADDRINUSE, socket.socket(16, socket.SOCK_RAW).bind, (os.getpid(), 0))
-    fails(errno.EPROTONOSUPPORT, socket.socket, 16, socket.SOCK_RAW, 12)
+    fails(errno.EPROTONOSUPPORT, socket.socket, 16, socket.SOCK_RAW, 9)
     fails(errno.ECONNREFUSED, a.sendto, b"", (77, 0))
     fails(errno.EAGAIN, b.recv, 1)
     epoll = select.epoll()
@@ -469,6 +642,6 @@ def many():
     for _ in range(300): run(lambda: Netlink().set(1, True), NET)
 
 
-for check in (separate, threads, execs, names, permission, devices, pair, bridges, ioctls, replaced, sockets, many):
+for check in (separate, threads, execs, names, permission, devices, pair, bridges, translated, ioctls, replaced, sockets, many):
     if len(sys.argv) < 2 or check.__name__ in sys.argv[1:]: run(check)
 print("network checks passed")

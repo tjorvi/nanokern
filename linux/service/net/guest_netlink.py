@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import limits
 from fs import files, guest_nodes
-from net import sockets, vnet
+from net import guest_nat, sockets, vnet
 from process import credentials, guest_namespaces, namespaces
 
 NODE = "/netlink"         # What the VFS calls the socket in place of a node
@@ -166,6 +166,8 @@ def sweep():
                 vnet.delete_link(netns, link.index)
         namespaces._net_namespaces.remove(netns)
         guest_namespaces.known.pop(("net", netns.id), None)
+        if guest_nat.active:
+            guest_nat.changed()  # its rules may have been the last
 
 
 def set_sysctl(netns, path, value, original=vnet.set_sysctl):
@@ -285,17 +287,39 @@ def handle(call, group, key):
     length = guest_nodes.control(group.tgid, 7, key, buffer, len(buffer))
     if call.number == 29:
         return ioctl(call, thread, find(struct.unpack_from("<I", buffer.raw)[0]))
-    port, net = struct.unpack_from("<2I", buffer.raw)
+    port, net, protocol, long = struct.unpack_from("<4I", buffer.raw)
     data = buffer.raw[16:length]
+    if long:
+        rest = ctypes.create_string_buffer(long)
+        guest_nodes.control(group.tgid, 22, key, rest, long)
+        data = rest.raw
     netns = find(net)
     if netns is None:
         return -errno.EINVAL
-    packets = [b""]
-    for header, message in messages(data):
-        for reply in answer(thread, netns, port, header, message):
-            if packets[-1] and len(packets[-1]) + len(reply) > limits.NETLINK_ANSWER_BYTES:
-                packets.append(b"")
-            packets[-1] += reply
-    for packet in filter(None, packets):
-        guest_nodes.control(group.tgid, 17, key, ctypes.create_string_buffer(packet, len(packet)), len(packet))
+    if protocol == sockets.NETLINK_NETFILTER:
+        if not credentials.has_cap(thread, CAP_NET_ADMIN):
+            return -errno.EPERM
+        packets = guest_nat.request(netns, port, group, data)
+    else:
+        packets = [b""]
+        for header, message in messages(data):
+            for reply in answer(thread, netns, port, header, message):
+                if packets[-1] and len(packets[-1]) + len(reply) > limits.NETLINK_ANSWER_BYTES:
+                    packets.append(b"")
+                packets[-1] += reply
+    for k, packet in enumerate(packets):
+        if not packet:
+            continue
+        try:
+            guest_nodes.control(group.tgid, 17, key, ctypes.create_string_buffer(packet, len(packet)), len(packet))
+        except OSError as error:
+            if error.errno != errno.ENOBUFS:
+                raise
+            # The VFS keeps the rest until there is room.
+            rest = b"".join(struct.pack("<I", len(p)) + p for p in packets[k:])
+            try:
+                guest_nodes.control(group.tgid, 23, key, ctypes.create_string_buffer(rest, len(rest)), len(rest))
+            except OSError as error:
+                return -error.errno
+            break
     return len(data)

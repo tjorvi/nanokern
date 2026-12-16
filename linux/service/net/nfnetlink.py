@@ -3,7 +3,8 @@ query, conntrack and nfqueue, enough for nft, iptables-nft, kube-proxy and
 kindnet.
 
 Like the legacy tables in linux/service/net/netfilter.py this is bookkeeping:
-packets in nano do not pass through netfilter. nf_tables keeps each network
+packets in nano do not pass through netfilter, though under the guest dispatcher
+the filter chains decide about connections too (linux/service/net/guest_nat.py). nf_tables keeps each network
 namespace's tables, chains, rules, sets, elements, objects and flowtables and
 reads them back as written, rule expressions included; linux/service/net/nftables.py
 reads them to apply nat chains' DNAT, and nothing else evaluates them.

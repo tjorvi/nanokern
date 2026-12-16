@@ -34,8 +34,13 @@ fn records(kind:u8)->impl Iterator<Item=&'static Record> {
     unsafe { &(&*(&raw const TABLE))[..USED] }.iter().filter(move |r|r.kind==kind)
 }
 
-fn octets(a:IpAddress)->[u8;16] {
+pub(super) fn octets(a:IpAddress)->[u8;16] {
     match a { IpAddress::Ipv4(a)=>a.to_ipv6_mapped().octets(), IpAddress::Ipv6(a)=>a.octets() }
+}
+
+pub(super) fn address(a:[u8;16])->IpAddress {
+    let a=core::net::Ipv6Addr::from(a);
+    a.to_ipv4_mapped().map_or(IpAddress::Ipv6(a),IpAddress::Ipv4)
 }
 
 fn four(a:&[u8;16])->bool { a[..12]==[0,0,0,0,0,0,0,0,0,0,0xff,0xff] }
@@ -51,7 +56,7 @@ pub(super) fn replace(token:Token,address:usize,len:usize)->Reply {
     if len>RECORDS*SIZE { return Err(ENOBUFS) }
     unsafe { USED=0; }
     let raw=unsafe { core::slice::from_raw_parts_mut((&raw mut TABLE).cast::<u8>(),len) };
-    if len>0 && !token.read(address,raw) { return Err(EFAULT) }
+    copy(token,address,raw,false)?;
     unsafe { USED=len/SIZE; }
     Ok(0)
 }
@@ -82,8 +87,7 @@ pub(super) fn source(net:u32,to:IpAddress)->Result<IpAddress,i64> {
     if loopback(to) { return Err(ENETUNREACH) }
     let from=route(net,&octets(to)).ok_or(ENETUNREACH)?.source;
     if from==[0;16] { return Err(ENETUNREACH) }
-    let from=core::net::Ipv6Addr::from(from);
-    Ok(from.to_ipv4_mapped().map_or(IpAddress::Ipv6(from),IpAddress::Ipv4))
+    Ok(address(from))
 }
 
 // The namespace a packet to an address arrives in. It goes over the wire of

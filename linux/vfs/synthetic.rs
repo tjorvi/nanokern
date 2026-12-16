@@ -244,6 +244,7 @@ impl Vfs {
             10=>return self.list_unix(r.token,addr,len,key as u32),
             19=>{ let done=topology::replace(r.token,addr,len); self.inet_rerouted(); return done }
             20=>return Ok(self.net_used(key as u32) as i64),
+            24=>{ inet::set_rules(key!=0); return Ok(0) }
             11=>return self.list_ptys(r.token,addr,len),
             13=>return self.list_inet(r.token,addr,len,key as u32),
             12=>{
@@ -327,15 +328,17 @@ impl Vfs {
         let path=stored(slot_base(s)+PATH);
         if op==7 {
             let n=h[6] as usize;
-            if !matches!(h[2],29|64|66|68|70|206|211) || n>len { return Err(EINVAL) }
+            if !matches!(h[2],29|64|66|68|70|203|206|211|269) || n>len { return Err(EINVAL) }
             copy_out(r.token,addr,area(slot_base(s)+PATH,n))?;
             return Ok(n as i64)
         }
-        if op==17 {
+        if op==21 { return self.inet_answer(r.token,s,addr) }
+        if op==22 { return self.netlink_rest(r.token,s,addr,len) }
+        if op==17 || op==23 {
             let i=h[4] as usize;
             if i<3 || i>=self.files.len() || !matches!(h[2],64|66|206|211) { return Err(EINVAL) }
             if self.files[i].refs==0 || self.files[i].serial!=h[5] as u32 { return Err(EBADF) }
-            return self.netlink_answer(r.token,i,addr,len)
+            return if op==17 { self.netlink_answer(r.token,i,addr,len) } else { self.netlink_answers(r.token,i,addr,len) }
         }
         if op==8 {
             let i=h[4] as usize;
