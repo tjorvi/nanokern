@@ -61,6 +61,8 @@ pub const PAGE_IN: usize = 0x5047 << 48;
 pub const NO_PAGE: usize = 0x4e50 << 48;
 // A signalfd read under SNAPSHOT; its mask sits in word 16 of the staging page.
 pub const SIGNALFD: usize = 1 << 43;
+// A pidfd_send_signal under SNAPSHOT; low 32 bits hold the target group ID.
+pub const PIDFD_SIGNAL: usize = 1 << 42;
 // Pending signal masks per process group, published by the supervisor for
 // signalfd readiness in the VFS: [group_id, pending_bits] per group slot.
 pub const SIGNALS: usize = 0x157c_1000;

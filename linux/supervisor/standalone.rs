@@ -168,6 +168,10 @@ pub fn handle(req: Request) -> Message {
             let mask = word(slot + 16 * 8) as u64;
             return req.token.reply_and_receive(signal::read_signalfd(&req, mask), &[])
         }
+        if req.handoff & handoff::PIDFD_SIGNAL != 0 {
+            let target = req.handoff & 0xffff_ffff;
+            return req.token.reply_and_receive(signal::pidfd_send_signal(&req, target, req.args[1], req.args[2]), &[])
+        }
         if matches!(req.number, 65 | 69) && req.handoff & handoff::ENTROPY != 0 {
             return req.token.reply_and_receive(vector_io(&req, req.args[0], req.args[1], req.args[2], true), &[])
         }
@@ -257,6 +261,7 @@ pub fn handle(req: Request) -> Message {
         174..=177 => 0, // getuid, geteuid, getgid, getegid
         214 => return brk(req, a),
         215 => return munmap(req, a, b),
+        216 => return mremap(req, a, b, c, d, e),
         222 => return mmap(req, a, b, c, d, f),
         226 => return mprotect(req, a, b, c),
         227 => msync(&req, a, b, c),
@@ -548,6 +553,91 @@ fn munmap(req: Request, address: usize, len: usize) -> Message {
     let Some(g) = group(req.group).filter(|_| areas::room(1)) else { return req.token.reply_and_receive(ENOMEM, &[]) };
     areas::remove(&mut g.areas, address, end);
     req.token.reply_and_receive(0, &[[UNMAP, address, (end - address) / PAGE, 0]])
+}
+
+fn mremap(req: Request, old_addr: usize, old_size: usize, new_size: usize, flags: usize, new_addr: usize) -> Message {
+    const MAYMOVE: usize = 1;
+    const FIXED: usize = 2;
+    let token = req.token;
+    if old_addr % PAGE != 0 || old_size == 0 || new_size == 0 || flags & !(MAYMOVE | FIXED) != 0
+        || flags & FIXED != 0 && flags & MAYMOVE == 0 {
+        return token.reply_and_receive(EINVAL, &[])
+    }
+    let limit = STACK_TOP - STACK_PAGES * PAGE;
+    let Some(old_len) = old_size.checked_next_multiple_of(PAGE) else { return token.reply_and_receive(EINVAL, &[]) };
+    let Some(new_len) = new_size.checked_next_multiple_of(PAGE).filter(|&n| n <= limit) else {
+        return token.reply_and_receive(ENOMEM, &[])
+    };
+    let Some(old_end) = old_addr.checked_add(old_len) else { return token.reply_and_receive(EFAULT, &[]) };
+    let Some(g) = group(req.group) else { return token.reply_and_receive(ENOMEM, &[]) };
+    let Some(&area) = areas::find(g.areas, old_addr).filter(|a| a.start <= old_addr && a.end >= old_end) else {
+        return token.reply_and_receive(EFAULT, &[])
+    };
+    if !areas::room(3) { return token.reply_and_receive(ENOMEM, &[]) }
+    let placed = area.file >= 4 || area.object != 0;
+    let base_off = if placed { area.offset + (old_addr - area.start) } else { 0 };
+    if flags & FIXED == 0 {
+        if new_len == old_len { return token.reply_and_receive(old_addr, &[]) }
+        if new_len < old_len {
+            let cut = old_addr + new_len;
+            areas::remove(&mut g.areas, cut, old_end);
+            return token.reply_and_receive(old_addr, &[[UNMAP, cut, (old_end - cut) / PAGE, 0]])
+        }
+        if let Some(grow_end) = old_addr.checked_add(new_len).filter(|&e| e <= limit)
+            && !RESERVED.iter().any(|&(l, r)| old_end < r && l < grow_end)
+            && !areas::each(g.areas).any(|a| old_end < a.end && a.start < grow_end) {
+            let mut grow = Area::new(old_end, grow_end, area.flags & !areas::TENTATIVE, area.file,
+                                     if placed { base_off + old_len } else { 0 });
+            grow.object = area.object;
+            areas::insert(&mut g.areas, grow);
+            if area.object == 0 && area.flags & areas::BACKED != 0 {
+                let op = reserve(old_end, (grow_end - old_end) / PAGE, protection(area.flags as usize & 7));
+                return token.reply_and_receive(old_addr, &[op])
+            }
+            return token.reply_and_receive(old_addr, &[])
+        }
+    }
+    if flags & MAYMOVE == 0 { return token.reply_and_receive(ENOMEM, &[]) }
+    let dest = if flags & FIXED != 0 {
+        let Some(end) = new_addr.checked_add(new_len).filter(|&e| new_addr % PAGE == 0 && e <= limit) else {
+            return token.reply_and_receive(EINVAL, &[])
+        };
+        if RESERVED.iter().any(|&(l, r)| new_addr < r && l < end) || new_addr < old_end && old_addr < end {
+            return token.reply_and_receive(EINVAL, &[])
+        }
+        new_addr
+    } else {
+        let va = g.mmap_next;
+        let Some(next) = va.checked_add(new_len + PAGE).filter(|&e| e <= limit) else {
+            return token.reply_and_receive(ENOMEM, &[])
+        };
+        g.mmap_next = next;
+        va
+    };
+    let mut moved = Area::new(dest, dest + new_len, area.flags & !areas::TENTATIVE, area.file, base_off);
+    moved.object = area.object;
+    let ops = ops();
+    ops.n = 0;
+    if area.object != 0 {
+        let _ = ops.push([UNMAP, old_addr, old_len / PAGE, 0]);
+        if flags & FIXED != 0 { let _ = ops.push([UNMAP, dest, new_len / PAGE, 0]); }
+    } else {
+        let copy_len = old_len.min(new_len);
+        let _ = ops.push([load::REMAP, dest, copy_len / PAGE, old_addr]);
+        if old_len > copy_len {
+            let _ = ops.push([UNMAP, old_addr + copy_len, (old_len - copy_len) / PAGE, 0]);
+        }
+        if new_len > copy_len {
+            if area.flags & areas::BACKED != 0 {
+                let _ = ops.push(reserve(dest + copy_len, (new_len - copy_len) / PAGE, protection(area.flags as usize & 7)));
+            } else if flags & FIXED != 0 {
+                let _ = ops.push([UNMAP, dest + copy_len, (new_len - copy_len) / PAGE, 0]);
+            }
+        }
+    }
+    areas::insert(&mut g.areas, moved);
+    areas::remove(&mut g.areas, old_addr, old_end);
+    token.reply_and_receive(dest, &ops.list[..ops.n])
 }
 
 // Unlike Linux, a range with a hole in it changes nothing before the hole.

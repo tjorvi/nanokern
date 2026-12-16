@@ -60,6 +60,8 @@ const CONTINUE: usize = 14;
 const CHECK: usize = 15;
 // Reserves pages that get fresh zeroed memory when first touched.
 const RESERVE: usize = 16;
+// Moves user page-table entries from physical (src VA) to va (dst VA).
+const REMAP: usize = 17;
 pub const FILTER_PENDING: usize = 1;
 const FILTER_PASSED: usize = 2;
 // Request ID of a reply that only asks to check the thread in its result.
@@ -174,6 +176,7 @@ impl Scheduler {
                 UNMAP => memory::unmap(root, va, pages),
                 MAP => memory::map_window(root, va, pages, flags)?,
                 RESERVE => memory::reserve(root, va, pages, flags)?,
+                REMAP => memory::remap(root, physical, va, pages)?,
                 FILL => fill(root, va, pages, source, physical, i)?,
                 SHARE => memory::share(root, va, pages, flags, physical)?,
                 PROTECT => memory::protect(root, va, pages, flags),

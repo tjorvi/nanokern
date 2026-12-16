@@ -36,6 +36,7 @@ pub const PROTECT: usize = 3;
 pub const EXEC: usize = 6;
 pub const FILL: usize = 7;
 const RESERVE: usize = 16;
+pub const REMAP: usize = 17;
 
 // Fresh zeroed pages in the client at `va`.
 pub fn map(va: usize, pages: usize, flags: usize) -> [usize; 4] { [MAP | flags << 32, va, pages, 0] }

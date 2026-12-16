@@ -375,6 +375,7 @@ pub fn launched(group: usize) -> bool {
     if s.group(group).is_none() {
         let Some(g) = s.groups.iter_mut().find(|g| g.id == 0) else { return false };
         *g = Group { id: group, ..NO_GROUP };
+        s.publish(group);
     }
     if s.thread(group).is_some() { return true }
     let Some(t) = s.threads.iter_mut().find(|t| t.tid == 0) else { return false };
@@ -409,6 +410,7 @@ pub fn forked(parent_tid: usize, parent: usize, child: usize) -> bool {
     *s.groups.iter_mut().find(|g| g.id == 0).unwrap() = Group { id: child, ..NO_GROUP };
     *s.threads.iter_mut().find(|t| t.tid == 0).unwrap() =
         Thread { tid: child, group: child, pending: 0, waiting: 0, has_saved: false, ..from };
+    s.publish(child);
     true
 }
 
@@ -432,6 +434,7 @@ pub fn exited(group: usize) {
     if let Some(idx) = s.groups.iter().position(|g| g.id == group && group != 0) {
         s.groups[idx] = NO_GROUP;
         s.publish_slot(idx);
+        abi::post([0, crate::handoff::NOTE_SIGNAL_WAKE, group, 0]);
     }
 }
 
@@ -854,6 +857,23 @@ fn kill_one(req: &Request, pid: usize, sig: usize, info: Option<Info>) -> usize 
     if !processes().known(pid) && !exists(pid) { return ESRCH }
     if !processes().may_signal(req.group, pid, sig) { return EPERM }
     if exists(pid) && !refused(req.group, pid, sig) { send(pid, sig, info.unwrap_or(Info::from(SI_USER, req.group, pid))); }
+    0
+}
+
+pub fn pidfd_send_signal(req: &Request, target: usize, sig: usize, info_addr: usize) -> usize {
+    if !valid(sig) { return EINVAL }
+    let info = if info_addr != 0 {
+        let mut raw = [0u8; 32];
+        if !req.token.read(info_addr, &mut raw) { return EFAULT }
+        let code = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+        if (code >= 0 || code == SI_TKILL) && target != req.group { return EPERM }
+        Some(Info { code, words: [get(&raw, 16), get(&raw, 24)] })
+    } else {
+        None
+    };
+    if !exists(target) { return ESRCH }
+    if !processes().may_signal(req.group, target, sig) { return EPERM }
+    if !refused(req.group, target, sig) { send(target, sig, info.unwrap_or(Info::from(SI_USER, req.group, target))); }
     0
 }
 

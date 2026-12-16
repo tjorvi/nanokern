@@ -50,6 +50,7 @@ pub(super) const INET: i64 = 7; // inet.rs: which socket
 const EVENT: i64 = 8; // Its count is the description's cursor, its generation the parent
 pub(super) const NETLINK: i64 = 11; // networks.rs: the channel of its answers
 const SIGNAL_FD: i64 = 12; // Its mask is cursor, its group is parent
+const PID_FD: i64 = 13; // Its target group ID is cursor
 pub(super) const TIMER_FD: i64 = 9; // timer.rs: which timer
 pub(super) const PROGRAM: i64 = 10; // timer.rs
 pub(super) const ALIAS: i64 = 1 << 42;
@@ -275,6 +276,15 @@ fn pending_signals(group:usize)->u64 {
     0
 }
 
+fn pid_alive(group:usize)->bool {
+    if group==0 { return false }
+    let table=unsafe { core::slice::from_raw_parts((GRANT+crate::handoff::SIGNALS) as *const crate::handoff::SignalMask,crate::handoff::MAX_SIGNALS) };
+    for entry in table {
+        if unsafe { core::ptr::read_volatile(&entry[0]) } as usize == group { return true }
+    }
+    false
+}
+
 // What /proc/<pid>/fd shows for a pipe, a socket or an epoll instance.
 fn label(ino:i64,out:&mut [u8;40])->&[u8] {
     let head:&[u8]=match decode(ino).0 {
@@ -283,6 +293,7 @@ fn label(ino:i64,out:&mut [u8;40])->&[u8] {
         EVENT=>return b"anon_inode:[eventfd]",
         TIMER_FD=>return b"anon_inode:[timerfd]",
         SIGNAL_FD=>return b"anon_inode:[signalfd]",
+        PID_FD=>return b"anon_inode:[pidfd]",
         PROGRAM=>return b"anon_inode:bpf-prog",
         _=>return b"anon_inode:[eventpoll]",
     };
@@ -610,6 +621,9 @@ impl Vfs {
             19=>self.eventfd(t,a,b),
             20=>self.epoll_create(t,a),
             74=>self.signalfd(t,r),
+            434=>self.pidfd_open(t,a,b),
+            424=>return self.pidfd_send_signal(t,r),
+            438=>self.pidfd_getfd(t,a,b,r.args[2]),
             85=>self.timerfd(t,a,b),
             86|87=>{
                 let k=self.socket_index(t,a,TIMER_FD).ok_or(if self.tables[t].index(a).is_ok() {EINVAL} else {EBADF})?;
@@ -944,6 +958,52 @@ impl Vfs {
         Ok(crate::handoff::SIGNALFD | (s&4095))
     }
 
+    fn pidfd_open(&mut self,t:usize,pid:usize,flags:usize)->Reply {
+        if flags&!O_NONBLOCK!=0 || pid==0 || pid>i32::MAX as usize { return Err(EINVAL) }
+        let gid=self.pid_from(t,pid as u32) as usize;
+        if !pid_alive(gid) { return Err(-3) }
+        let fd=self.install(t,encode(PID_FD,None,None),flags&O_NONBLOCK,true,b"")?;
+        let i=self.tables[t].index(fd as usize)?;
+        self.files[i].cursor=gid;
+        Ok(fd)
+    }
+
+    fn pidfd_send_signal(&mut self,t:usize,r:&Request)->Result<Option<Step>,i64> {
+        let [pidfd,_,_,flags,..]=r.args;
+        if flags!=0 { return Err(EINVAL) }
+        let i=self.ipc_index(t,pidfd).ok_or(EBADF)?;
+        if decode(self.files[i].ino).0!=PID_FD { return Err(EBADF) }
+        let gid=self.files[i].cursor;
+        if !pid_alive(gid) { return Err(-3) }
+        Ok(Some(Step::Snapshot(crate::handoff::PIDFD_SIGNAL | (gid&0xffff_ffff))))
+    }
+
+    fn pidfd_getfd(&mut self,t:usize,pidfd:usize,targetfd:usize,flags:usize)->Reply {
+        if flags!=0 { return Err(EINVAL) }
+        let i=self.ipc_index(t,pidfd).ok_or(EBADF)?;
+        if decode(self.files[i].ino).0!=PID_FD { return Err(EBADF) }
+        let gid=self.files[i].cursor;
+        if !pid_alive(gid) { return Err(-3) }
+        let tt=self.tables.iter().position(|tab|tab.group==gid).ok_or(-3)?;
+        let me=self.tables[t].creds.fs.0;
+        if me!=0 && me!=self.tables[tt].creds.fs.0 { return Err(EPERM) }
+        let src_i=self.tables[tt].index(targetfd)?;
+        let fd=self.tables[t].free(0)?;
+        if src_i>2 { self.files[src_i].refs+=1; }
+        self.tables[t].slots[fd]=src_i as u16|CLOEXEC;
+        Ok(fd as i64)
+    }
+
+    fn pidfd_fd(&mut self,c:&Call,i:usize)->Reply {
+        match c.number {
+            62|67..=70|223=>Err(ESPIPE),
+            29 if c.args[1]==0x5421=>self.set_nonblock(i,c.token,c.args[2]),
+            29=>Err(ENOTTY),
+            50|61=>Err(ENOTDIR),
+            _=>Err(EINVAL),
+        }
+    }
+
     pub(super) fn signal_wake(&mut self) {
         self.ipc.signal_gen=self.ipc.signal_gen.wrapping_add(1);
         self.ipc.changed=true;
@@ -1090,7 +1150,7 @@ impl Vfs {
             INET=>return self.inet_generation(rx.unwrap()),
             SOCKET=>return self.unix_generation(rx.unwrap()),
             EVENT=>return f.parent as u32,
-            SIGNAL_FD=>return self.ipc.signal_gen,
+            SIGNAL_FD|PID_FD=>return self.ipc.signal_gen,
             _=>(),
         }
         let g=|c:Option<usize>|c.map_or(0,|c|self.ipc.channels[c].generation);
@@ -1119,6 +1179,9 @@ impl Vfs {
         }
         if kind==SIGNAL_FD {
             return if pending_signals(f.parent as usize) & (f.cursor as u64) != 0 {IN|RDNORM} else {0}
+        }
+        if kind==PID_FD {
+            return if !pid_alive(f.cursor) {IN|RDNORM} else {0}
         }
         if kind==EPOLL {
             let Some(e)=rx else { return 0 };
@@ -1180,6 +1243,7 @@ impl Vfs {
             EVENT=>return self.event_fd(c,i),
             TIMER_FD=>return self.timer_fd(c,i,rx.unwrap()),
             SIGNAL_FD=>return self.signalfd_fd(c,i),
+            PID_FD=>return self.pidfd_fd(c,i),
             EPOLL|PROGRAM=>return Err(EINVAL),
             _=>(),
         }

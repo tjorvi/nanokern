@@ -394,6 +394,45 @@ pub fn unmap(root: usize, va: usize, pages: usize) {
     });
 }
 
+// Moves `pages` user mappings from `from` to `to` without copying frames,
+// preserving owned, COW, and reserved descriptors.
+pub fn remap(root: usize, from: usize, to: usize, pages: usize) -> Option<()> {
+    if from % PAGE != 0 || to % PAGE != 0 { return None }
+    let len = pages.checked_mul(PAGE)?;
+    if from.checked_add(len)? >> 47 != 0 || to.checked_add(len)? >> 47 != 0 { return None }
+    if from == to || pages == 0 { return Some(()) }
+    let reverse = to > from && to < from + len;
+    for step in 0..pages {
+        let i = if reverse { pages - 1 - step } else { step };
+        let src_va = from + i * PAGE;
+        let dst_va = to + i * PAGE;
+        match slot(root, src_va, false) {
+            Some((sl3, sidx)) => {
+                let old = unsafe { table(sl3).add(sidx).read() };
+                if old != 0 {
+                    if old & (OWNED | RESERVED) == 0 { return None }
+                    let (dl3, didx) = slot(root, dst_va, true)?;
+                    let prev = unsafe { table(dl3).add(didx).read() };
+                    if prev != 0 && prev & (OWNED | RESERVED) == 0 { return None }
+                    release_leaf(prev);
+                    entry(dl3, didx, old);
+                    entry(sl3, sidx, 0);
+                    continue
+                }
+            }
+            None => {}
+        }
+        if let Some((dl3, didx)) = slot(root, dst_va, false) {
+            let prev = unsafe { table(dl3).add(didx).read() };
+            if prev != 0 && prev & (OWNED | RESERVED) == 0 { return None }
+            release_leaf(prev);
+            entry(dl3, didx, 0);
+        }
+    }
+    flush();
+    Some(())
+}
+
 pub fn protect(root: usize, va: usize, pages: usize, flags: u32) {
     each_owned(root, va, pages, |l3, index, descriptor| {
         if descriptor & RESERVED != 0 { return entry(l3, index, reserved(flags)) }
