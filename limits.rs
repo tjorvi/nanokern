@@ -123,6 +123,12 @@ pub mod memory {
     pub const FIRST_FILE_PAGES: u64 = 64;
     pub const FIRST_ANONYMOUS_PAGES: u64 = 256;
     pub const FAULT_PAGES: u32 = 16;
+    // Private memory asked for in pieces of up to this many pages (16 KiB
+    // each) comes at once; more comes page by page when first touched, at 3 µs
+    // a page. Memory: what a program asks for and never touches is free.
+    // Time: touching all of a large piece takes 10 % longer than if it had
+    // come at once, and 0 to 64 pages here made no difference to programs.
+    pub const EAGER_PAGES: usize = 4;
     // A PROT_NONE mapping this long gets no pages until mprotect opens part
     // of it. Shorter ones get all of theirs at once.
     pub const RESERVED_BYTES: usize = 64 << 20;

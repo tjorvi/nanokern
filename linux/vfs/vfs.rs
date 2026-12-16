@@ -274,8 +274,8 @@ const NO_LOCK: Lock = Lock { fs:Backend::Disk, ino:0, start:0, end:0, write:fals
 struct Wait { token: Token, lock: Lock }
 
 #[derive(Clone,Copy)]
-struct Notifier { used:bool, serial:u32, len:usize, last:usize, wd:i32, host:bool }
-const NO_NOTIFIER: Notifier = Notifier { used:false, serial:0, len:0, last:usize::MAX, wd:1, host:false };
+struct Notifier { used:bool, serial:u32, generation:u32, len:usize, last:usize, wd:i32, host:bool }
+const NO_NOTIFIER: Notifier = Notifier { used:false, serial:0, generation:0, len:0, last:usize::MAX, wd:1, host:false };
 #[derive(Clone,Copy)]
 struct Watch { inst:u8, wd:i32, mask:u32, fs:Backend, ino:i64 }
 #[derive(Clone,Copy)]

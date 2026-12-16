@@ -151,6 +151,16 @@ pub fn nudge(tid: usize) -> bool {
     found != 0
 }
 
+// How many of `pages` pages from `address` on have memory in a process.
+pub fn resident(group: usize, address: usize, pages: usize) -> usize {
+    let count: usize;
+    unsafe {
+        asm!("svc {op}", op = const ipc::RESIDENT, inlateout("x0") group => count, in("x1") address, in("x2") pages,
+             options(nostack));
+    }
+    count
+}
+
 // Posts a notice to the other private server, which receives the words as
 // they are, in order with the notices and requests that reach it.
 #[allow(dead_code)]

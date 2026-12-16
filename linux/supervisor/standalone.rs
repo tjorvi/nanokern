@@ -14,7 +14,7 @@ use crate::random;
 use crate::{delegate, handoff};
 use crate::process::{self, processes};
 use crate::{pids, signal};
-use crate::load::{self, map, File, Loaded, PAGE, PROTECT, RESERVED, STACK_PAGES, STACK_TOP, UNMAP};
+use crate::load::{self, map, reserve, File, Loaded, PAGE, PROTECT, RESERVED, STACK_PAGES, STACK_TOP, UNMAP};
 use core::arch::{asm, global_asm};
 
 // The window in the server's address space (el0WindowAddress in the runner).
@@ -431,7 +431,7 @@ fn brk(req: Request, address: usize) -> Message {
     if !areas::room(2) { return req.token.reply_and_receive(g.brk, &[]) }
     let op = if end > g.brk_mapped {
         areas::insert(&mut g.areas, Area::new(g.brk_mapped, end, 3 | areas::BACKED, areas::HEAP, 0));
-        map(g.brk_mapped, (end - g.brk_mapped) / PAGE, 6)
+        reserve(g.brk_mapped, (end - g.brk_mapped) / PAGE, 6)
     } else {
         areas::remove(&mut g.areas, end, g.brk_mapped);
         [UNMAP, end, (g.brk_mapped - end) / PAGE, 0]
@@ -494,7 +494,7 @@ fn mmap(req: Request, address: usize, len: usize, prot: usize, flags: usize, off
     let Some(slot) = slot else {
         areas::insert(&mut g.areas, record);
         if !backed { return token.reply_and_receive(va, &[[UNMAP, va, pages, 0]]) }
-        let ops = [map(va, pages, protection(prot)), confirm];
+        let ops = [reserve(va, pages, protection(prot)), confirm];
         return token.reply_and_receive(va, if large { &ops } else { &ops[..1] })
     };
     let (ops, data) = (ops(), file());
@@ -566,7 +566,7 @@ fn mprotect(req: Request, address: usize, len: usize, prot: usize) -> Message {
     ops.list[0] = [PROTECT | protection(prot) << 32, address, pages, 0];
     ops.n = 1;
     areas::protect(g.areas, address, end, prot as u16, |area| if area.flags & areas::BACKED == 0 {
-        ops.list[ops.n] = map(area.start, (area.end - area.start) / PAGE, protection(prot));
+        ops.list[ops.n] = reserve(area.start, (area.end - area.start) / PAGE, protection(prot));
         ops.n += 1;
     });
     token.reply_and_receive(0, &ops.list[..ops.n])
@@ -601,7 +601,7 @@ fn madvise(req: Request, address: usize, len: usize, advice: usize) -> Message {
         if area.flags & areas::BACKED == 0 || area.object != 0 { continue }
         if area.file > areas::STACK { return token.reply_and_receive(EINVAL, &[]) }
         let (from, to) = (area.start.max(address), area.end.min(end));
-        if ops.push(map(from, (to - from) / PAGE, protection(area.flags as usize & 7))).is_err() {
+        if ops.push(reserve(from, (to - from) / PAGE, protection(area.flags as usize & 7))).is_err() {
             return token.reply_and_receive(ENOMEM, &[])
         }
     }
@@ -683,7 +683,8 @@ pub fn export(id: usize, token: abi::Token, address: usize, room: usize) -> usiz
         let name = area.name();
         let [dev, ino] = area.identity();
         let flags = (area.flags & !areas::READ_ONLY) as usize;
-        let words = [area.start, area.end, area.offset, flags, dev, ino, name.len()].map(usize::to_le_bytes);
+        let resident = abi::resident(id, area.start, (area.end - area.start) / PAGE) * PAGE;
+        let words = [area.start, area.end, area.offset, flags, dev, ino, resident, name.len()].map(usize::to_le_bytes);
         let size = words.as_flattened().len() + name.len().next_multiple_of(8);
         if at + size <= room && !(token.write(address + at, words.as_flattened())
             && (name.is_empty() || token.write(address + at + words.as_flattened().len(), name))) {

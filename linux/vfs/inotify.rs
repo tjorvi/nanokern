@@ -228,7 +228,9 @@ impl Vfs {
         let n=&mut self.notifiers[k];
         n.last=n.len;
         n.len+=size;
+        n.generation=n.generation.wrapping_add(1);
         info(k)[1]=n.len as u32;
+        self.ipc_touch();
     }
 
     // Waiting readers take what arrived; Python hears of it if it waits.

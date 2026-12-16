@@ -255,6 +255,7 @@ fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> Result<
     memory::activate(p.root);
     let missing = (0..pages).map(|i| ((address & !(PAGE - 1)) + i * PAGE).max(address)).enumerate().find(|&(i, va)| {
         if write && !memory::make_writable(p.root, va) { return true }
+        if !write { memory::touch(p.root, va); }
         memory::translate(va, write).map(|pa| physical[i] = pa & !(PAGE - 1)).is_none()
     });
     memory::activate(unsafe { (*process(server)).root });
@@ -366,6 +367,15 @@ impl Handler for Mailbox {
             ipc::CONTEXT => {
                 let ok = client.is_some_and(|b| context(b, frame.regs[1], frame.regs[2] != 0));
                 frame.regs[0] = if ok { 0 } else { usize::MAX };
+                return Verdict::Done;
+            }
+            ipc::RESIDENT => {
+                let [id, from, pages, ..] = frame.regs;
+                let found = scheduler.processes().find(|&base| {
+                    let p = unsafe { &*process(base) };
+                    p.id != 0 && p.group == id && p.root != 0 && calls::lifecycle(p).is_some()
+                });
+                frame.regs[0] = found.map_or(0, |base| memory::resident(unsafe { (*process(base)).root }, from, pages));
                 return Verdict::Done;
             }
             ipc::LIVE => {

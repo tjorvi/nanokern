@@ -21,6 +21,9 @@ pub const NUDGE: usize = 9;
 pub const FORWARD: usize = 10;
 // Posts the words in x0-x3 as a notice to the other private server.
 pub const POST: usize = 11;
+// How many of x2 pages from address x1 on have memory in the thread group
+// with ID x0.
+pub const RESIDENT: usize = 17;
 // With token zero, x1 says what a receive returned instead of a request.
 pub const REVOKED: usize = 0; // Recheck retained tokens.
 pub const NOTICE: usize = 1;  // A supervisor's notice in x5-x8.

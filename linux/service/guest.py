@@ -52,7 +52,7 @@ class CallMemory:
 
     def areas(self, tgid):
         """What a process maps, from the supervisor's records: (start, end,
-        offset, flags, device, inode, name) in order. The flags are Linux's
+        offset, flags, device, inode, resident bytes, name) in order. The flags are Linux's
         protection bits, 8 for shared and 16 for backed."""
         size = 16384
         while True:
@@ -66,8 +66,8 @@ class CallMemory:
             size = length
         found, at, data = [], 0, buffer.raw
         while at < length:
-            *words, count = struct.unpack_from("<7Q", data, at)
-            at += 56
+            *words, count = struct.unpack_from("<8Q", data, at)
+            at += 64
             found.append((*words, os.fsdecode(data[at:at + count])))
             at += count + 7 & ~7
         return found

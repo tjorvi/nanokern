@@ -35,9 +35,17 @@ pub const MAP: usize = 2;
 pub const PROTECT: usize = 3;
 pub const EXEC: usize = 6;
 pub const FILL: usize = 7;
+const RESERVE: usize = 16;
 
 // Fresh zeroed pages in the client at `va`.
 pub fn map(va: usize, pages: usize, flags: usize) -> [usize; 4] { [MAP | flags << 32, va, pages, 0] }
+
+// The same, but past the first few pages a process asks for at once they
+// get their memory when it first touches them.
+pub fn reserve(va: usize, pages: usize, flags: usize) -> [usize; 4] {
+    let op = if pages > crate::limits::memory::EAGER_PAGES { RESERVE } else { MAP };
+    [op | flags << 32, va, pages, 0]
+}
 
 // Copies `len` bytes from this server's `from` into the client at `va`.
 pub fn fill(va: usize, len: usize, from: usize) -> [usize; 4] { [FILL, va, len, from] }

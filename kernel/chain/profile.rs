@@ -32,6 +32,7 @@ pub const COPYOUT: usize = 503; // A page the service made writable to copy out.
 pub const FILL: usize = 504; // A demand-paged page filled for the service.
 pub const INTERRUPT: usize = 505; // The kernel's work for one interrupt: any polls and timer expiry.
 pub const LATENESS: usize = 506; // From a timer deadline to the kernel handling it.
+pub const FIRST_TOUCH: usize = 507; // A reserved page given its memory at EL1.
 const OTHER: usize = SLOTS - 1;
 
 #[repr(C)]
@@ -65,6 +66,7 @@ pub fn index(call: usize) -> usize {
         super::calls::CHECK => CHECK,
         super::calls::FAULTED => FAULTED,
         super::calls::WRITE_FAULT => WRITE_FAULT,
+        super::calls::FIRST_TOUCH => FIRST_TOUCH,
         _ => OTHER,
     }
 }

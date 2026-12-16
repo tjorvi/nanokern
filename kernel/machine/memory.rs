@@ -47,6 +47,12 @@ const COW_WRITE: usize = 1 << 57;
 // the private part below is EL1's (frames.rs).
 pub const SHARED_MEMORY: usize = 0x2_8000_0000; // sharedMemoryBase in HostMemory.swift
 const UXN: usize = 1 << 54;
+// An invalid descriptor that stands for memory reserved and not yet touched:
+// a page in an L3 table, or all 32 MiB of an entry in an L2 table. Its page
+// permissions are in bits 2-4. The first access swaps in a zeroed page.
+const RESERVED: usize = 1 << 58;
+const BLOCK: usize = 1 << 25;
+fn reserved(flags: u32) -> usize { RESERVED | (flags as usize & 7) << 2 }
 const ADDRESS: usize = 0x0000_ffff_ffff_c000;
 const ENTRIES: usize = PAGE / 8;
 
@@ -145,6 +151,7 @@ fn descend(parent: usize, index: usize) -> Option<usize> {
     if descriptor & 3 == TABLE {
         unsafe { table(child).copy_from_nonoverlapping(table(descriptor & ADDRESS), ENTRIES); }
     }
+    if descriptor & RESERVED != 0 { (0..ENTRIES).for_each(|i| entry(child, i, descriptor)); }
     entry(parent, index, child | TABLE);
     Some(child)
 }
@@ -178,7 +185,7 @@ fn slot(root: usize, va: usize, create: bool) -> Option<(usize, usize)> {
     let lookup = |parent: usize, index: usize| -> Option<usize> {
         let descriptor = unsafe { table(parent).add(index).read() };
         if private(descriptor) { Some(descriptor & ADDRESS) }
-        else if create { descend(parent, index) }
+        else if create || descriptor & RESERVED != 0 { descend(parent, index) }
         else { None }
     };
     let l2 = lookup(root, (va >> 36) & 2047)?;
@@ -236,10 +243,60 @@ pub fn map_window(root: usize, va: usize, pages: usize, flags: u32) -> Option<()
     Some(())
 }
 
+// Reserves pages that get their memory when first touched, replacing any
+// owned page.
+pub fn reserve(root: usize, va: usize, pages: usize, flags: u32) -> Option<()> {
+    let end = pages.checked_mul(PAGE).and_then(|n| n.checked_add(va)).filter(|end| end >> 47 == 0)?;
+    unmap(root, va, pages);
+    let mut at = va;
+    while at < end {
+        if at % BLOCK == 0 && end - at >= BLOCK {
+            let l2 = descend(root, at >> 36)?;
+            let index = (at >> 25) & 2047;
+            if unsafe { table(l2).add(index).read() } == 0 {
+                entry(l2, index, reserved(flags));
+                at += BLOCK;
+                continue;
+            }
+        }
+        replace(root, at, reserved(flags))?;
+        at += PAGE;
+    }
+    Some(())
+}
+
+// Gives the reserved page at va its memory. None if none is left.
+fn back(l3: usize, index: usize, descriptor: usize) -> Option<usize> {
+    let new = leaf(frames::alloc()?, (descriptor >> 2) as u32 & 7);
+    if new & UXN == 0 { clean_for_execution(new & ADDRESS); }
+    entry(l3, index, new);
+    // No translation of an invalid entry is cached, so none needs dropping.
+    unsafe { asm!("dsb ishst", "isb", options(nostack)) }
+    Some(new)
+}
+
+#[derive(PartialEq)]
+pub enum Touch { Present, Backed, Full }
+
+// Backs the page at va if it is reserved and EL0 may use it.
+pub fn touch(root: usize, va: usize) -> Touch {
+    let Some((l3, index)) = slot(root, va, false) else { return Touch::Present };
+    let descriptor = unsafe { table(l3).add(index).read() };
+    if descriptor & RESERVED == 0 || descriptor & 7 << 2 == 0 { return Touch::Present }
+    if back(l3, index, descriptor).is_some() { Touch::Backed } else { Touch::Full }
+}
+
+// How many of the pages have memory.
+pub fn resident(root: usize, va: usize, pages: usize) -> usize {
+    let mut count = 0;
+    each_owned(root, va, pages, |_, _, descriptor| count += (descriptor & OWNED != 0) as usize);
+    count
+}
+
 fn replace(root: usize, va: usize, new: usize) -> Option<()> {
     let (l3, index) = slot(root, va, true)?;
     let old = unsafe { table(l3).add(index).read() };
-    if old != 0 && old & OWNED == 0 { return None } // A kernel mapping.
+    if old != 0 && old & (OWNED | RESERVED) == 0 { return None } // A kernel mapping.
     release_leaf(old);
     entry(l3, index, new);
     Some(())
@@ -250,7 +307,8 @@ fn replace(root: usize, va: usize, new: usize) -> Option<()> {
 // one of the process's pages.
 fn private_page(root: usize, va: usize) -> Option<(usize, usize, usize)> {
     let (l3, index) = slot(root, va, false)?;
-    let old = unsafe { table(l3).add(index).read() };
+    let mut old = unsafe { table(l3).add(index).read() };
+    if old & RESERVED != 0 { old = back(l3, index, old)?; }
     if old & OWNED == 0 { return None }
     let page = old & ADDRESS;
     if !frames::shared(page) { return Some((l3, index, old)) }
@@ -302,17 +360,28 @@ pub fn read_user(root: usize, va: usize, length: usize, mut sink: impl FnMut(&[u
     Some(())
 }
 
-// Applies f to each owned page in [va, va + pages), skipping absent tables.
+// Applies f to the entry of each owned or reserved page in [va, va + pages),
+// skipping absent tables. A wholly reserved block is one entry.
 fn each_owned(root: usize, va: usize, pages: usize, mut f: impl FnMut(usize, usize, usize)) {
     let Some(end) = pages.checked_mul(PAGE).and_then(|n| n.checked_add(va)) else { return };
     let mut address = va;
     while address < end && address >> 47 == 0 {
+        if address % BLOCK == 0 && end - address >= BLOCK {
+            let l1 = unsafe { table(root).add(address >> 36).read() };
+            let (l2, index) = (l1 & ADDRESS, (address >> 25) & 2047);
+            let descriptor = if private(l1) { unsafe { table(l2).add(index).read() } } else { 0 };
+            if descriptor & RESERVED != 0 {
+                f(l2, index, descriptor);
+                address += BLOCK;
+                continue;
+            }
+        }
         let Some((l3, index)) = slot(root, address, false) else {
             address = (address | ((1 << 25) - 1)) + 1; // Next L3 table's range.
             continue;
         };
         let descriptor = unsafe { table(l3).add(index).read() };
-        if descriptor & OWNED != 0 { f(l3, index, descriptor) }
+        if descriptor & (OWNED | RESERVED) != 0 { f(l3, index, descriptor) }
         address += PAGE;
     }
 }
@@ -326,6 +395,7 @@ pub fn unmap(root: usize, va: usize, pages: usize) {
 
 pub fn protect(root: usize, va: usize, pages: usize, flags: u32) {
     each_owned(root, va, pages, |l3, index, descriptor| {
+        if descriptor & RESERVED != 0 { return entry(l3, index, reserved(flags)) }
         let new = leaf(descriptor & ADDRESS, flags);
         entry(l3, index, if descriptor & COW != 0 { inherited(new) } else { new });
     });
@@ -361,7 +431,11 @@ fn inherited(descriptor: usize) -> usize {
 // A sibling may already have resolved the fault before a copyout is polled.
 pub fn make_writable(root: usize, va: usize) -> bool {
     let Some((l3, index)) = slot(root, va, false) else { return false };
-    let old = unsafe { table(l3).add(index).read() };
+    let mut old = unsafe { table(l3).add(index).read() };
+    if old & RESERVED != 0 && old >> 2 & WRITE as usize != 0 {
+        let Some(new) = back(l3, index, old) else { return false };
+        old = new;
+    }
     if old & COW_WRITE == 0 { return old & (OWNED | USER | READ_ONLY) == OWNED | USER }
     let Some((_, _, private)) = private_page(root, va & !(PAGE - 1)) else { return false };
     entry(l3, index, private & !(READ_ONLY | COW | COW_WRITE));
@@ -395,9 +469,15 @@ pub fn copy_space(source: usize) -> Option<usize> {
             if !private(d1) { continue }
             for j in 0..ENTRIES {
                 let d2 = unsafe { table(d1 & ADDRESS).add(j).read() };
+                if d2 & RESERVED != 0 { entry(descend(root, i)?, j, d2); }
                 if !private(d2) { continue }
                 for k in 0..ENTRIES {
                     let leaf = unsafe { table(d2 & ADDRESS).add(k).read() };
+                    if leaf & RESERVED != 0 {
+                        let (l3, index) = slot(root, i << 36 | j << 25 | k << 14, true)?;
+                        entry(l3, index, leaf);
+                        continue
+                    }
                     if leaf & OWNED == 0 { continue }
                     let va = i << 36 | j << 25 | k << 14;
                     let page = leaf & ADDRESS;

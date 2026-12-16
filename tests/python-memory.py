@@ -1,0 +1,143 @@
+# Private memory that comes when it is first touched: by the program, by
+# system calls for it, across fork, and as mprotect, munmap and madvise
+# change parts of it.
+import ctypes
+import errno
+import os
+import signal
+import threading
+
+PAGE, BLOCK, GIB = 16384, 32 << 20, 1 << 30
+READ, WRITE = 1, 2
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+for name in ("munmap", "mprotect", "madvise"):
+    getattr(libc, name).argtypes = [ctypes.c_void_p, ctypes.c_size_t] + [ctypes.c_int] * (name != "munmap")
+for name in ("read", "write"):
+    getattr(libc, name).argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+
+
+def check(result):
+    if result in (-1, 2**64 - 1):
+        raise OSError(ctypes.get_errno(), "call failed")
+    return result
+
+
+def reserve(size, access=READ | WRITE):
+    return check(libc.mmap(None, size, access, 0x22, -1, 0))
+
+
+def resident():
+    with open("/proc/self/status") as status:
+        return next(int(line.split()[1]) for line in status if line.startswith("VmRSS")) << 10
+
+
+def byte(address): return ctypes.c_ubyte.from_address(address)
+
+
+def dies(work):
+    child = os.fork()
+    if not child:
+        work()
+        os._exit(0)
+    return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+
+
+# Far more than the 6 GiB there is, as long as little of it is touched.
+before = resident()
+large = [reserve(4 * GIB) for _ in range(4)]
+assert resident() - before < 1 << 20
+for start in large:
+    for at in (0, BLOCK - 1, BLOCK, GIB + 5, 4 * GIB - 1):
+        assert byte(start + at).value == 0
+        byte(start + at).value = 7
+assert 4 * 4 * PAGE <= resident() - before < 2 << 20
+
+# One writable piece larger than all there is gets refused.
+try:
+    reserve(64 * GIB)
+except OSError as error:
+    assert error.errno == errno.ENOMEM
+else:
+    raise AssertionError("64 GiB fit")
+
+# System calls reach untouched memory on either side of a block boundary.
+r, w = os.pipe()
+at = large[0] + 3 * BLOCK - 100
+os.write(w, b"x" * 200)
+assert check(libc.read(r, at, 200)) == 200 and ctypes.string_at(at, 200) == b"x" * 200
+assert check(libc.write(w, large[0] + 5 * BLOCK - 100, 200)) == 200 and os.read(r, 500) == bytes(200)
+
+# A fork has the touched and the untouched, and neither side sees the other's.
+at = large[1] + 7 * BLOCK
+byte(at).value = 1
+
+
+def child():
+    assert byte(at).value == 1 and byte(at + PAGE).value == 0
+    byte(at).value = byte(at + PAGE).value = byte(at + BLOCK).value = 9
+
+
+assert dies(child) == 0
+assert byte(at).value == 1 and byte(at + PAGE).value == 0 and byte(at + BLOCK).value == 0
+
+# Parts change access, and go away, without the rest of their block.
+at = large[2] + 9 * BLOCK
+check(libc.mprotect(at + PAGE, PAGE, READ))
+check(libc.mprotect(at + 4 * PAGE, 2 * BLOCK, 0))
+assert byte(at + PAGE).value == 0
+assert dies(lambda: setattr(byte(at + PAGE), "value", 1)) == -signal.SIGSEGV
+assert dies(lambda: byte(at + 4 * PAGE).value) == -signal.SIGSEGV
+assert libc.read(r, at + BLOCK + PAGE, 1) == -1 if os.write(w, b"y") else False
+assert ctypes.get_errno() == errno.EFAULT and os.read(r, 1) == b"y"
+check(libc.mprotect(at + 4 * PAGE, 2 * BLOCK, READ | WRITE))
+for offset in (0, 4 * PAGE, BLOCK + PAGE, 2 * BLOCK + 3 * PAGE):
+    byte(at + offset).value = 3
+check(libc.munmap(at + 8 * PAGE, BLOCK))
+assert dies(lambda: byte(at + 8 * PAGE).value) == -signal.SIGSEGV
+assert dies(lambda: byte(at + BLOCK + 7 * PAGE).value) == -signal.SIGSEGV
+assert byte(at + BLOCK + 8 * PAGE).value == 0 and byte(at + 4 * PAGE).value == 3
+
+# MADV_DONTNEED gives memory back, which reads as zero again.
+size = 64 << 20
+at = reserve(size)
+ctypes.memset(at, 5, size)
+full = resident()
+check(libc.madvise(at, size, 4))
+assert full - resident() >= size - PAGE
+assert byte(at + 12345).value == 0 and ctypes.string_at(at + size - 10, 10) == bytes(10)
+check(libc.munmap(at, size))
+
+# Threads that touch the same pages at once.
+at = reserve(size)
+
+
+def stripe(k):
+    for offset in range(k, size, PAGE):
+        byte(at + offset).value = k + 1
+
+
+threads = [threading.Thread(target=stripe, args=(k,)) for k in range(4)]
+for thread in threads: thread.start()
+for thread in threads: thread.join()
+assert all(ctypes.string_at(at + offset, 4) == b"\1\2\3\4" for offset in range(0, size, PAGE))
+
+# Reused memory is zeroed.
+check(libc.munmap(at, size))
+at = reserve(size)
+assert ctypes.string_at(at, size) == bytes(size)
+
+
+# Touching more than there is ends the process, and gives it all back.
+def hog():
+    for _ in range(2):
+        start = reserve(4 * GIB)
+        for offset in range(0, 4 * GIB, PAGE):
+            byte(start + offset).value = 1
+
+
+assert dies(hog) == -signal.SIGKILL
+at = reserve(size)
+ctypes.memset(at, 1, size)
+print("memory checks passed")

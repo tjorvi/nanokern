@@ -509,6 +509,11 @@ impl Vfs {
             if let Some(c)=rx { self.ipc.channels[c].readers-=1; self.touch(c); }
             if let Some(c)=tx { self.ipc.channels[c].writers-=1; self.touch(c); }
         }
+        self.drop_interests(i);
+    }
+
+    // Every epoll instance forgets description i, which is gone.
+    pub(super) fn drop_interests(&mut self,i:usize) {
         for e in 0..EPOLLS {
             let ep=&mut self.ipc.epolls[e];
             let mut kept=0;
@@ -665,6 +670,9 @@ impl Vfs {
         }
         self.ipc.npending=kept;
     }
+
+    // Something a call may wait for changed outside this module.
+    pub(super) fn ipc_touch(&mut self) { self.ipc.changed=true; }
 
     // Wakes waiting calls that a change outside a call allows to finish.
     pub(super) fn ipc_settle(&mut self) {
@@ -861,7 +869,7 @@ impl Vfs {
         if fd==epfd { return Err(EINVAL) }
         let f=self.files[i];
         // Regular files are always ready, so Linux refuses them.
-        if i>2 && f.backend!=Backend::Ipc || f.backend==Backend::Ipc && decode(f.ino).0==PROGRAM { return Err(EPERM) }
+        if i>2 && !matches!(f.backend,Backend::Ipc|Backend::Notify) || f.backend==Backend::Ipc && decode(f.ino).0==PROGRAM { return Err(EPERM) }
         if op==1 && f.backend==Backend::Ipc && let (EPOLL,Some(inner),_)=decode(f.ino) {
             if inner==e { return Err(EINVAL) }
             // No loops, and as deep as Linux lets them go.
@@ -894,6 +902,7 @@ impl Vfs {
 
     fn generation(&self,i:usize)->u32 {
         let f=self.files[i];
+        if f.backend==Backend::Notify { return self.notifiers[f.ino as usize].generation }
         if f.backend!=Backend::Ipc { return 0 }
         let (kind,rx,tx)=decode(f.ino);
         match kind {
@@ -922,6 +931,7 @@ impl Vfs {
             return OUT|WRNORM|if self.ipc.input_ready { IN|RDNORM } else { 0 }
         }
         if i<=2 { return if fd==0 { IN|RDNORM } else { OUT|WRNORM } }
+        if f.backend==Backend::Notify { return if self.notifiers[f.ino as usize].len>0 {IN|RDNORM} else {0} }
         if f.backend!=Backend::Ipc { return IN|OUT|RDNORM|WRNORM }
         let (kind,rx,tx)=decode(f.ino);
         if kind==KMSG { return self.kmsg_ready(i) }

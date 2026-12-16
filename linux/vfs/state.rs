@@ -211,7 +211,11 @@ impl Vfs {
         }
         if f.refs>1 { self.collect_sockets(i); return Ok(0) }
         if self.alone && f.backend==Backend::Proc { self.release_synthetic(f); }
-        if f.backend==Backend::Notify { self.free_notifier(f.ino as usize); return Ok(0) }
+        if f.backend==Backend::Notify {
+            self.free_notifier(f.ino as usize);
+            if self.alone { self.drop_interests(i); }
+            return Ok(0)
+        }
         if f.backend==Backend::Ipc { self.ipc_release(i); return Ok(0) }
         if !f.backend.proxy() && f.flags&O_PATH==0 {
             self.fd_event(i,if f.flags&3!=0 {IN_CLOSE_WRITE} else {IN_CLOSE_NOWRITE});

@@ -34,6 +34,7 @@ pub trait Handler: Sync {
 pub const CHECK: usize = 0x1000; // The supervisor asked to see a thread before it returns to EL0.
 pub const FAULTED: usize = 0x1001; // A synchronous exception, with ESR and FAR as the arguments.
 pub const WRITE_FAULT: usize = 0x1002; // A fault resolved at EL1 by copying a page.
+pub const FIRST_TOUCH: usize = 0x1003; // A fault resolved at EL1 by backing a reserved page.
 
 // The call numbers a supervisor's completions act on: clone learns the
 // new thread's ID before it exists, and exit and exit_group end the caller
@@ -131,6 +132,30 @@ pub fn complete(caller: usize, number: usize) {
     let handlers = personality(unsafe { &*process(caller) }).handlers;
     let end = unsafe { (*process(caller)).hooks[CONTINUATION] };
     handlers[..end].iter().rev().for_each(|h| h.exit(caller, number));
+}
+
+// The first access to a reserved page: a translation fault from EL0 for data
+// or an instruction. Give it a zeroed page and retry. With none left the
+// thread group ends as if killed.
+pub struct FirstTouch;
+impl Handler for FirstTouch {
+    fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
+        let [syndrome, address] = call.args;
+        if call.number != FAULTED || !matches!(syndrome >> 26, 0x20 | 0x24) || syndrome & 0x3c != 4 {
+            return Verdict::Next;
+        }
+        match memory::touch(unsafe { (*process(call.caller)).root }, address) {
+            memory::Touch::Present => Verdict::Next,
+            memory::Touch::Backed => {
+                call.number = FIRST_TOUCH;
+                Verdict::Done
+            }
+            memory::Touch::Full => {
+                scheduler.finish(frame, FAULT + 9);
+                Verdict::Pending
+            }
+        }
+    }
 }
 
 // A store to a page shared copy-on-write since fork: a lower-EL data abort

@@ -58,6 +58,8 @@ const CONTINUE: usize = 14;
 // a nudge does. Coming after a NOTIFY, the check reaches the EL0 server
 // after the notice.
 const CHECK: usize = 15;
+// Reserves pages that get fresh zeroed memory when first touched.
+const RESERVE: usize = 16;
 const FILTER_PENDING: usize = 1;
 const FILTER_PASSED: usize = 2;
 // Request ID of a reply that only asks to check the thread in its result.
@@ -171,6 +173,7 @@ impl Scheduler {
             match word as u32 as usize {
                 UNMAP => memory::unmap(root, va, pages),
                 MAP => memory::map_window(root, va, pages, flags)?,
+                RESERVE => memory::reserve(root, va, pages, flags)?,
                 FILL => fill(root, va, pages, source, physical, i)?,
                 SHARE => memory::share(root, va, pages, flags, physical)?,
                 PROTECT => memory::protect(root, va, pages, flags),
@@ -357,6 +360,8 @@ unsafe fn demand(page: *const usize) -> (usize, bool) {
         let [word, pages] = unsafe { [op.read_volatile(), op.add(2).read_volatile()] };
         match word as u32 as usize {
             MAP => (needed.saturating_add(pages), exec),
+            // More than there could ever be, as Linux refuses it too.
+            RESERVE if word >> 32 & memory::WRITE as usize != 0 && pages > frames::USABLE => (usize::MAX, exec),
             EXEC => (needed, true),
             _ => (needed, exec),
         }

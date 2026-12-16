@@ -20,7 +20,7 @@ const DISCARD_CAPACITY: usize = PAGE / 4;
 const STACK: usize = DISCARDS - FRAMES * 4;
 const COUNTS: usize = STACK - FRAMES * 4;
 // Pages from HOST_MEMORY up to here are handed out.
-const USABLE: usize = (COUNTS - HOST_MEMORY) / PAGE;
+pub const USABLE: usize = (COUNTS - HOST_MEMORY) / PAGE;
 const _: () = assert!(COUNTS % PAGE == 0);
 
 // Sent with the number of page indices at DISCARDS.

@@ -272,10 +272,10 @@ class Memory:
         self.rows = []
         live = {}
         root = getattr(self.group.files, "chroot", ())
-        for start, end, offset, flags, dev, ino, name in areas:
+        for start, end, offset, flags, dev, ino, rss, name in areas:
             perms = "".join(c if flags & bit else "-" for c, bit in (("r", 1), ("w", 2), ("x", 4)))
             perms += "s" if flags & 8 else "p"
-            size, rss = end - start, end - start if flags & 16 else 0
+            size = end - start
             is_anon = not name.startswith("/") and name != "[vdso]"
             if ino and name not in live:
                 try:

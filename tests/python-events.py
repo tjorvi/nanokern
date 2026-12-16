@@ -155,4 +155,43 @@ call(280, 16, query, 32)
 assert struct.unpack_from("<I", query, 24)[0] == 0
 fails(errno.EINVAL, call, 280, 5, struct.pack("<2I5Q", 1, 2, 0, 0, 0, 0, 0), 48)
 fails(errno.EBADF, call, 280, 8, struct.pack("<4I", 999, program, 6, 0), 16)
+
+# inotify through poll, select and epoll, as Go's file watchers use it.
+folder = "/tmp/watched"
+os.mkdir(folder)
+watch = call(26, 0o4000)
+assert call(27, watch, folder.encode(), 0x100 | 0x200) == 1
+level, edge, poller = select.epoll(), select.epoll(), select.poll()
+level.register(watch, select.EPOLLIN)
+edge.register(watch, select.EPOLLIN | select.EPOLLET)
+poller.register(watch, select.POLLIN)
+fails(errno.EAGAIN, os.read, watch, 4096)
+assert not level.poll(0) and not edge.poll(0) and not poller.poll(0)
+assert not select.select([watch], [], [], 0)[0]
+
+
+def touch():
+    time.sleep(0.1)
+    open(f"{folder}/file", "w").close()
+
+
+for wait in (lambda: level.poll(5), lambda: edge.poll(5), lambda: poller.poll(5000),
+             lambda: select.select([watch], [], [], 5)[0]):
+    thread = threading.Thread(target=touch)
+    thread.start()
+    start = time.monotonic()
+    assert wait(), "no event"
+    assert time.monotonic() - start < 2
+    thread.join()
+    assert level.poll(0) and os.read(watch, 4096)[4:8] == struct.pack("<I", 0x100)
+    edge.poll(0)
+    assert not level.poll(0) and not edge.poll(0)
+    os.unlink(f"{folder}/file")
+    assert edge.poll(0) and not edge.poll(0)  # One edge, though it stays readable
+    assert os.read(watch, 4096)[4:8] == struct.pack("<I", 0x200)
+os.close(watch)
+assert not level.poll(0)
+again = call(26, 0o4000)
+fails(errno.ENOENT, level.modify, again, select.EPOLLIN)  # The old interest is gone
+os.close(again)
 print("events checks passed")
