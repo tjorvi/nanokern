@@ -208,7 +208,7 @@ def names():
     here = os.uname().nodename
     run(lambda: (socket.sethostname("box"), os.uname().nodename == "box" or 1 / 0)[0], UTS)
     assert os.uname().nodename == here
-    for kind, flag in (("uts", UTS), ("ipc", IPC), ("user", USER), ("cgroup", CGROUP)):
+    for kind, flag in (("uts", UTS), ("ipc", IPC), ("user", USER), ("cgroup", CGROUP), ("net", NET)):
         old = label(kind)
         run(lambda: int(label(kind) == old), flag)
         run(lambda: (unshare(flag), int(label(kind) == old))[1])
@@ -217,9 +217,6 @@ def names():
     call(190, key, 1, 0o1600)
     run(lambda: fails(errno.ENOENT, call, 190, key, 1, 0), IPC)
     call(190, key, 1, 0)
-    # One network stack serves everybody, so there are no others to have.
-    fails(errno.EINVAL, unshare, NET)
-    fails(errno.EINVAL, call, 220, NET | CHLD, 0, 0, 0, 0)
 
 
 def unprivileged():

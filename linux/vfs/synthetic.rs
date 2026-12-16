@@ -7,7 +7,7 @@ use super::*;
 use crate::handoff;
 
 use crate::limits::files::{SYNTHETIC_BYTES as LIMIT, SYNTHETIC_FILES, SYNTHETIC_MOUNTS};
-const PAYLOAD:usize=2*PATH; // The most one write passes on
+pub(super) const PAYLOAD:usize=2*PATH; // The most one write passes on
 struct Snapshot {
     used:bool,
     fresh:bool, // The contents just came, for the read that asked
@@ -30,6 +30,12 @@ const TARGET:i64=-1; // In place of a bind's flags: the node is what to mount on
 struct Root { mounts:u32, name:[u8;NAME] }
 static mut ROOTS_BOUND:[Root;SYNTHETIC_MOUNTS]=[Root{mounts:0,name:[0;NAME]};SYNTHETIC_MOUNTS];
 fn bound_roots()->&'static mut [Root;SYNTHETIC_MOUNTS] { unsafe { &mut *(&raw mut ROOTS_BOUND) } }
+
+// Whether any open node's name, or mounted one's, is such a one.
+pub(super) fn named(is:impl Fn(&[u8])->bool)->bool {
+    bound_roots().iter().any(|b|b.mounts>0 && is(text(&b.name)))
+        || unsafe { &*(&raw const POOL) }.iter().any(|p|p.used && is(text(&p.name)))
+}
 
 fn text(name:&[u8;NAME])->&[u8] { &name[..name.iter().position(|&b|b==0).unwrap_or(NAME)] }
 fn set_text(to:&mut [u8;NAME],name:&[u8])->Result<(),i64> {
@@ -162,6 +168,10 @@ impl Vfs {
 
     // Hands a call on an open node to the dispatcher, by its name.
     fn synthetic_call(&mut self,r:&Request,i:usize,payload:usize)->Result<Step,i64> {
+        self.synthetic_send(r,i,payload,text(unsafe { &(&*(&raw const POOL))[self.files[i].ino as usize].name }))
+    }
+
+    pub(super) fn synthetic_send(&mut self,r:&Request,i:usize,payload:usize,name:&[u8])->Result<Step,i64> {
         // The payload is in the page already, which staging leaves alone.
         let s=self.stage(r)?;
         let h=head(s);
@@ -170,7 +180,7 @@ impl Vfs {
         h[4]=i as i64;
         h[5]=self.files[i].serial as i64;
         h[6]=payload as i64;
-        store(pending(s),text(unsafe { &(&*(&raw const POOL))[self.files[i].ino as usize].name }));
+        store(pending(s),name);
         Ok(Step::Snapshot(handoff::SYNTHETIC | (h[15] as u32 as usize)<<12 | s))
     }
 
@@ -231,9 +241,9 @@ impl Vfs {
             return Ok(0)
         }
         match op {
-            10=>return self.list_unix(r.token,addr,len),
+            10=>return self.list_unix(r.token,addr,len,key as u32),
             11=>return self.list_ptys(r.token,addr,len),
-            13=>return self.list_inet(r.token,addr,len),
+            13=>return self.list_inet(r.token,addr,len,key as u32),
             12=>{
                 let mut raw=[0u8;12];
                 if !r.token.read(addr,&mut raw) { return Err(EFAULT) }
@@ -248,6 +258,13 @@ impl Vfs {
             }
             copy_out(r.token,addr,&bits)?;
             return Ok(0)
+        }
+        if op==18 {
+            // The node behind a descriptor, wherever it is mounted.
+            let i=self.tables[t].index(key)?;
+            let name=self.opened_name(self.files[i]).filter(|_|i>2).ok_or(EINVAL)?;
+            copy_out(r.token,addr,name)?;
+            return Ok(name.len() as i64)
         }
         if op==3 || op==4 {
             let path=if op==4 {stored(cwd(self.fx(t)))} else {
@@ -308,9 +325,15 @@ impl Vfs {
         let path=stored(slot_base(s)+PATH);
         if op==7 {
             let n=h[6] as usize;
-            if !matches!(h[2],64|66|68|70) || n>len { return Err(EINVAL) }
+            if !matches!(h[2],64|66|68|70|206|211) || n>len { return Err(EINVAL) }
             copy_out(r.token,addr,area(slot_base(s)+PATH,n))?;
             return Ok(n as i64)
+        }
+        if op==17 {
+            let i=h[4] as usize;
+            if i<3 || i>=self.files.len() || !matches!(h[2],64|66|206|211) { return Err(EINVAL) }
+            if self.files[i].refs==0 || self.files[i].serial!=h[5] as u32 { return Err(EBADF) }
+            return self.netlink_answer(r.token,i,addr,len)
         }
         if op==8 {
             let i=h[4] as usize;

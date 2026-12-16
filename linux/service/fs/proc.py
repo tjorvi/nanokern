@@ -846,7 +846,7 @@ def thread_files(group, tid):
             "comm": comm_node(group, tid), "stat": text(lambda: stat_line(group, tid)),
             "wchan": text(lambda: _wchan(tid)),
             "statm": text(lambda: statm(group)), "status": text(lambda: status(group, tid)),
-            **({"net": guest_net_dir()} if hasattr(service.memory, "sockets") else {}),
+            **({"net": guest_net_dir(group, tid)} if hasattr(service.memory, "sockets") else {}),
             "limits": text(lambda: limits(group)), "maps": text(lambda: Memory(group).maps()),
             "smaps": text(lambda: Memory(group).smaps()),
             "mounts": text(lambda: format_mounts(group)), "mountinfo": text(lambda: format_mountinfo(group)),
@@ -941,8 +941,8 @@ def net_dev():
     return "".join(lines)
 
 
-def net_route():
-    netns = _caller_netns()
+def net_route(netns=None):
+    netns = netns or _caller_netns()
     lines = ["Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"]
     ifaces = service.linux_net._all_interfaces(loopback_only=bool(netns and netns.loopback_only), netns=netns)
     by_idx = {item[0]: (item[1].decode("ascii", errors="replace"), item[3]) for item in ifaces}
@@ -1063,9 +1063,13 @@ def net_dir():
     })
 
 
-def guest_net_dir():
-    """/proc/net without the host service: the loopback interface is all
-    there is, and the guest VFS has the sockets."""
+def guest_net_dir(group, tid):
+    """/proc/net without the host service, of a thread's namespace: the
+    interfaces are vnet's, and the guest VFS has the sockets."""
+    def netns():
+        thread = service.threads.get(tid)
+        return (thread.ns if thread is not None else group.ns).net
+
     zeros = " ".join(f"{0:>{width}}" for width in (7, 7, 4, 4, 4, 5, 10, 9))
     sent = " ".join(f"{0:>{width}}" for width in (8, 7, 4, 4, 4, 5, 7, 10))
     tail = "st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
@@ -1078,7 +1082,7 @@ def guest_net_dir():
             return "".join(f"{word:08X}" for word in struct.unpack("<4I" if wide else "<I12x", raw)) + f":{port:04X}"
 
         def rows():
-            found = service.memory.internet_sockets() if datagram is not False else []
+            found = service.memory.internet_sockets(netns()) if datagram is not False else []
             slot = 0
             for ino, flags, state, uid, rx, tx, port, peer_port, here, peer in found:
                 if flags != bool(datagram) | wide << 1:
@@ -1097,7 +1101,7 @@ def guest_net_dir():
             return " " + os.fsdecode(shown) if shown else ""
 
         rows = (f"{0:016x}: {refs + 1:08X} 00000000 {flags:08X} {kind:04X} {state:02X} {ino:5d}{path(name)}\n"
-                for ino, kind, refs, state, flags, name in service.memory.sockets())
+                for ino, kind, refs, state, flags, name in service.memory.sockets(netns()))
         return "Num       RefCount Protocol Flags    Type St Inode Path\n" + "".join(rows)
 
     return directory({
@@ -1105,10 +1109,8 @@ def guest_net_dir():
             "Inter-|   Receive                                                |  Transmit\n"
             " face |bytes    packets errs drop fifo frame compressed multicast"
             "|bytes    packets errs drop fifo colls carrier compressed\n"
-            f"    lo: {zeros} {sent}\n")),
-        "route": text(lambda: (
-            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT"
-            + " " * 55 + "\n")),
+            + "".join(f"{link.name:>6}: {zeros} {sent}\n" for link in linux_vnet.list_links(netns())))),
+        "route": text(lambda: "".join(f"{line:<127}\n" for line in net_route(netns()).splitlines())),
         "arp": text(lambda: "IP address       HW type     Flags       HW address            Mask     Device\n"),
         "unix": text(unix),
         "tcp": inet(False), "tcp6": inet(True),

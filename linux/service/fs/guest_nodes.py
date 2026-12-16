@@ -7,6 +7,7 @@ import struct
 import types
 
 from fs import files, guest_cgroups, proc
+from net import guest_netlink
 from process import guest_namespaces
 
 SYNTHETIC = 1 << 46
@@ -17,8 +18,8 @@ DEVICES = ("null", "zero", "full", "random", "urandom", "kmsg")
 TERMINALS = {"tty": 0x500, "console": 0x501, "ptmx": 0x502}
 DEVPTS_DEV, DEVPTS_MAGIC = 14, 0x1CD1
 # Calls the VFS passes on by a node's name: those on a path, then reads
-# and writes of an open node.
-CALLS = (27, 34, 35, 40, 43, 44, 48, 49, 53, 54, 56, 78, 79, 291, 439, 452, *range(61, 71))
+# and writes of an open node or a netlink socket.
+CALLS = (27, 34, 35, 40, 43, 44, 48, 49, 53, 54, 56, 78, 79, 291, 439, 452, *range(61, 71), 206, 211)
 console = None  # The dispatcher's Console, set when it starts serving.
 
 ALIASES = {"fd": "/proc/self/fd", "stdin": "/proc/self/fd/0",
@@ -79,13 +80,13 @@ class TerminalNode(proc.Node):
         return info
 
 
-def records(op, layout):
+def records(op, layout, key=0):
     """Fixed-size records the VFS keeps, of the caller's dispatcher."""
     size = 32768
     while True:
         buffer = ctypes.create_string_buffer(size)
         try:
-            length = control(proc.caller.call.tgid, op, 0, buffer, size)
+            length = control(proc.caller.call.tgid, op, key, buffer, size)
         except OSError as error:
             if error.errno != errno.ERANGE:
                 raise
@@ -94,19 +95,20 @@ def records(op, layout):
         return list(layout.iter_unpack(buffer.raw[:length]))
 
 
-def sockets():
-    """(inode, type, references, state, flags, name) of each Unix socket with
-    a descriptor. The state and flags are /proc/net/unix's, and the name is
-    as in a socket address."""
+def sockets(netns):
+    """(inode, type, references, state, flags, name) of each Unix socket of
+    a network namespace with a descriptor. The state and flags are
+    /proc/net/unix's, and the name is as in a socket address."""
     return [(ino, kind, refs, state, flags, name[:length])
-            for ino, kind, refs, state, flags, length, name in records(10, struct.Struct("<Q5I109s7x"))]
+            for ino, kind, refs, state, flags, length, name
+            in records(10, struct.Struct("<Q5I109s7x"), guest_netlink.number(netns))]
 
 
-def internet_sockets():
+def internet_sockets(netns):
     """(inode, flags, state, owner, receive queue, send queue, port, peer's
-    port, address, peer's address) of each TCP and UDP socket. The flags
-    are 1 for UDP and 2 for IPv6."""
-    return records(13, struct.Struct("<Q5I2H16s16s"))
+    port, address, peer's address) of each TCP and UDP socket of a
+    network namespace. The flags are 1 for UDP and 2 for IPv6."""
+    return records(13, struct.Struct("<Q5I2H16s16s"), guest_netlink.number(netns))
 
 
 def terminals():
@@ -367,6 +369,8 @@ def change(call, group, node, info):
 def dispatch(call, group):
     number = call.number
     _, address, arg, size, buf, key = call.args
+    if number in (64, 66, 206, 211) and path(group.tgid, 0, key) == guest_netlink.NODE:
+        return guest_netlink.handle(call, group, key)
     if 61 <= number <= 70:
         return open_node(call, group, key)
     if number == 44:

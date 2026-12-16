@@ -489,16 +489,15 @@ pub const CLONE_CHILD_SETTID: usize = 0x1000000;
 pub const FORK_FLAGS: usize = 0xff | CLONE_VM | CLONE_VFORK | CLONE_SETTLS | CLONE_PARENT_SETTID
     | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
 // And with the dispatcher, which keeps all namespaces but those of mounts
-// and PIDs. The VFS has one network stack, so there is no CLONE_NEWNET.
+// and PIDs. The VFS keeps apart the sockets of those of networks.
 pub const CLONE_PARENT: usize = 0x8000;
 pub const CLONE_NEWNS: usize = 0x20000;
 pub const CLONE_NEWUSER: usize = 0x1000_0000;
 pub const CLONE_NEWPID: usize = 0x2000_0000;
-pub const NAMESPACES: usize = CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID | 0x0200_0000 | 0x0400_0000 | 0x0800_0000;
-const CLONE_NEWNET: usize = 0x4000_0000;
+pub const NAMESPACES: usize = CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID | 0x0200_0000 | 0x0400_0000 | 0x0800_0000 | CLONE_NEWNET;
+pub const CLONE_NEWNET: usize = 0x4000_0000;
 
 pub fn unsupported(flags: usize, bound: bool, euid: u32) -> Option<usize> {
-    if bound && flags & CLONE_NEWNET != 0 { return Some(EINVAL) }
     let known = if bound { FORK_FLAGS | CLONE_PARENT | NAMESPACES } else { FORK_FLAGS };
     if flags & !known != 0 { return Some(ENOSYS) }
     // A new user namespace gives its creator the right to the others.

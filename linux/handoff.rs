@@ -10,6 +10,9 @@ pub const NOTE_PASS: usize = 17;
 // one a clone makes is numbered after the child, MOUNTS_OF plus its PID.
 pub const NOTE_NS: usize = 8;
 pub const MOUNTS_OF: usize = 0xc000_0000;
+// A clone made a network namespace, and unless `kind` is zero one of mounts
+// too, as with NOTE_NS.
+pub const NOTE_NET: usize = 19;
 pub const NOTE_SIGNAL_GROUP: usize = 0x101;
 pub const NOTE_SIGNAL: usize = 0x102;
 pub const NOTE_RETRY: usize = 0x103;

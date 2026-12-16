@@ -25,3 +25,6 @@ INOTIFY_EVENTS = 16384  # Queued per instance, then IN_Q_OVERFLOW, as on Linux.
 QUEUED_SIGNALS = 1024  # Real-time signals waiting per process.
 NETFILTER_TABLE_BYTES = 64 << 20  # One iptables-legacy replacement.
 NETFILTER_STEPS = 100000  # Rules looked at for one connect or send, which bounds its time.
+
+# With the guest dispatcher only.
+NETLINK_ANSWER_BYTES = 4096  # One datagram of answers, as on Linux: programs read at least that much. Longer ones are cut between messages.

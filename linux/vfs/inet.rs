@@ -2,7 +2,9 @@
 // service: Linux's side of them, over the stack in net.rs. A socket here is
 // a description of kind INET naming a record in a fixed table, and calls
 // that must wait do so in ipc.rs's list with the pipes and pseudoterminals.
-// Only loopback addresses exist so far, so every peer is in this table too.
+// Only loopback addresses exist so far, so every peer is in this table too,
+// in the same network namespace: the stack knows nothing of those, so
+// everything that looks for a socket here goes by its namespace first.
 // A call that touches a socket marks it, and pump drives the marked ones and
 // whatever their packets reach.
 //
@@ -81,13 +83,13 @@ struct Socket {
     reuse:bool, share:bool, nodelay:bool, keep:bool, broadcast:bool,
     linger:Option<u32>,
     timeouts:[i64;2],          // Receive and send, in microseconds; zero for none
-    uid:u32,
+    uid:u32, net:u32,
 }
 
 const UNUSED: Socket = Socket{used:false,udp:false,six:false,only6:false,phase:Phase::Open,made:false,
     address:None,port:0,bound:None,peer:None,parent:None,order:0,backlog:0,told:false,fin:false,reset:false,
     orphan:false,shut_rd:false,shut_wr:false,error:0,generation:0,seen:0,reuse:false,share:false,
-    nodelay:false,keep:false,broadcast:false,linger:None,timeouts:[0;2],uid:0};
+    nodelay:false,keep:false,broadcast:false,linger:None,timeouts:[0;2],uid:0,net:0};
 
 struct Inet { stack:Stack, list:[Socket;SOCKETS], order:u32, port:u16, marks:Marks, changed:bool }
 
@@ -116,6 +118,8 @@ fn inet()->&'static mut Inet {
     unsafe { (*(&raw mut NET)).get_or_insert_with(||Inet{
         stack:Stack::new(),list:[UNUSED;SOCKETS],order:0,port:EPHEMERAL.start+(counter()%20000) as u16,marks:Marks::NONE,changed:false}) }
 }
+
+pub(super) fn net_used(net:u32)->bool { unsafe { &*(&raw const NET) }.as_ref().is_some_and(|n|n.list.iter().any(|s|s.used && s.net==net)) }
 
 fn loopback(a:IpAddress)->bool {
     match a { IpAddress::Ipv4(a)=>a.is_loopback(), IpAddress::Ipv6(a)=>a.is_loopback() }
@@ -179,10 +183,10 @@ impl Inet {
 
     // The listener for a destination: one bound to the address itself
     // before one bound to any.
-    fn listener(&self,to:IpEndpoint)->Option<usize> {
+    fn listener(&self,net:u32,to:IpEndpoint)->Option<usize> {
         (0..SOCKETS).filter(|&i|{
             let s=&self.list[i];
-            s.used && s.phase==Phase::Listening && s.port==to.port && s.covers(to.addr)
+            s.used && s.net==net && s.phase==Phase::Listening && s.port==to.port && s.covers(to.addr)
         }).max_by_key(|&i|(self.list[i].address.is_some(),!self.full(i)))
     }
 
@@ -201,7 +205,7 @@ impl Inet {
     fn conflict(&self,i:usize,address:Option<IpAddress>,port:u16,listen:bool)->bool {
         let s=self.list[i];
         self.list.iter().enumerate().any(|(k,o)|{
-            k!=i && o.used && o.udp==s.udp && o.port==port && !o.orphan
+            k!=i && o.used && o.net==s.net && o.udp==s.udp && o.port==port && !o.orphan
                 && o.overlaps(s.six,s.only6,address)
                 && !(o.share && s.share)
                 && !if listen { o.phase!=Phase::Listening } else { o.reuse && s.reuse && o.phase!=Phase::Listening }
@@ -209,10 +213,10 @@ impl Inet {
     }
 
     fn pick_port(&mut self,i:usize)->Result<u16,i64> {
-        let udp=self.list[i].udp;
+        let (udp,net)=(self.list[i].udp,self.list[i].net);
         for _ in EPHEMERAL {
             self.port=if self.port+1>=EPHEMERAL.end {EPHEMERAL.start} else {self.port+1};
-            if !self.list.iter().any(|s|s.used && s.udp==udp && s.port==self.port) { return Ok(self.port) }
+            if !self.list.iter().any(|s|s.used && s.net==net && s.udp==udp && s.port==self.port) { return Ok(self.port) }
         }
         Err(EADDRINUSE)
     }
@@ -235,7 +239,7 @@ impl Inet {
     fn start(&mut self,i:usize)->Result<(),i64> {
         let to=self.list[i].peer.unwrap();
         self.list[i].phase=Phase::Queued;
-        if self.listener(to).is_some_and(|l|self.full(l)) { return Ok(()) }
+        if self.listener(self.list[i].net,to).is_some_and(|l|self.full(l)) { return Ok(()) }
         self.stack.add_tcp(i);
         self.list[i].made=true;
         self.list[i].phase=Phase::Connecting;
@@ -254,8 +258,8 @@ impl Inet {
     // Which socket a packet is for. A datagram goes to the socket connected
     // to its sender before one bound to its address, and that before one
     // bound to any.
-    fn route(&self,h:&net::Head)->Option<usize> {
-        let all=self.list.iter().enumerate().filter(|(_,s)|s.used && s.made && s.udp==h.udp && s.port==h.to.port);
+    fn route(&self,net:u32,h:&net::Head)->Option<usize> {
+        let all=self.list.iter().enumerate().filter(|(_,s)|s.used && s.net==net && s.made && s.udp==h.udp && s.port==h.to.port);
         if h.udp {
             all.filter(|(_,s)|s.covers(h.to.addr) && s.peer.is_none_or(|p|p==h.from))
                 .max_by_key(|(_,s)|(s.peer.is_some(),s.address.is_some())).map(|(i,_)|i)
@@ -266,8 +270,8 @@ impl Inet {
 
     // A child record for an attempt to connect, before the stack sees its
     // SYN. None if there is no listener, and an error if there is no room.
-    fn arrive(&mut self,h:&net::Head)->Result<Option<usize>,()> {
-        let Some(l)=self.listener(h.to) else { return Ok(None) };
+    fn arrive(&mut self,net:u32,h:&net::Head)->Result<Option<usize>,()> {
+        let Some(l)=self.listener(net,h.to) else { return Ok(None) };
         if self.full(l) { return Err(()) }
         let child=Socket{phase:Phase::Connected,told:true,address:Some(h.to.addr),peer:Some(h.from),bound:None,
             parent:Some(l),generation:0,seen:0,error:0,backlog:0,..self.list[l]};
@@ -278,12 +282,14 @@ impl Inet {
         Ok(Some(i))
     }
 
-    fn deliver(&mut self) {
+    // The packets on the link all started with one socket's, and stay in its
+    // namespace.
+    fn deliver(&mut self,net:u32) {
         while self.stack.waiting() {
             let head=self.stack.head();
             let to=match &head {
-                Some(h)=>match self.route(h) {
-                    None if h.syn=>match self.arrive(h) { Ok(to)=>to, Err(())=>{ self.stack.skip(); continue } },
+                Some(h)=>match self.route(net,h) {
+                    None if h.syn=>match self.arrive(net,h) { Ok(to)=>to, Err(())=>{ self.stack.skip(); continue } },
                     to=>to,
                 },
                 None=>None,
@@ -300,13 +306,13 @@ impl Inet {
             while let Some(i)=self.marks.take() {
                 if self.list[i].used && self.list[i].made && self.stack.egress(i) {
                     self.marks.add(i);
-                    self.deliver();
+                    self.deliver(self.list[i].net);
                 } else { self.settle(i); }
             }
             // An accept or a close may have made room for these.
             for i in 0..SOCKETS {
                 if self.list[i].used && self.list[i].phase==Phase::Queued
-                    && !self.listener(self.list[i].peer.unwrap()).is_some_and(|l|self.full(l))
+                    && !self.listener(self.list[i].net,self.list[i].peer.unwrap()).is_some_and(|l|self.full(l))
                     && self.vacant().is_some() {
                     if let Err(e)=self.start(i) { self.list[i].error=e; }
                 }
@@ -505,7 +511,7 @@ impl Vfs {
             (3,_)=>return Err(EPERM),
             _=>return Err(ESOCKTNOSUPPORT),
         };
-        let s=Socket{udp,six:domain==10,uid:self.tables[t].creds.fs.0,..UNUSED};
+        let s=Socket{udp,six:domain==10,uid:self.tables[t].creds.fs.0,net:self.net_of(t,r.tid),..UNUSED};
         let i=inet().add(s).ok_or(ENOBUFS)?;
         self.inet_install(t,i,kind).map(|fd|Some(Step::Reply(fd)))
     }
@@ -536,10 +542,10 @@ impl Vfs {
 
     // The sockets that /proc/net/tcp and its like show, 64 bytes each:
     // inode, flags (datagram, IPv6), state, owner, queues, ports, addresses.
-    pub(super) fn list_inet(&self,token:Token,address:usize,room:usize)->Reply {
+    pub(super) fn list_inet(&self,token:Token,address:usize,room:usize,of:u32)->Reply {
         let net=inet();
         let mut used=0;
-        for (i,s) in net.list.iter().enumerate().filter(|(_,s)|s.used && s.port!=0) {
+        for (i,s) in net.list.iter().enumerate().filter(|(_,s)|s.used && s.net==of && s.port!=0) {
             if used+64>room { return Err(ERANGE) }
             let (mut rx,mut tx)=(0,0);
             let state=match (s.phase,s.made) {
@@ -585,7 +591,7 @@ impl Vfs {
             200=>{
                 let (address,port)=read_address(token,b,cc,&s)?.unwrap_or((None,0));
                 if s.port!=0 { return Err(EINVAL) }
-                if address.is_some_and(|a|!loopback(a)) { return Err(EADDRNOTAVAIL) }
+                if address.is_some_and(|a|!loopback(a) || !self.net_up(s.net)) { return Err(EADDRNOTAVAIL) }
                 if (1..1024).contains(&port) && self.tables[c.t].creds.fs.0!=0 { return Err(EACCES) }
                 inet().bind(i,address,port)?;
                 inet().list[i].bound=Some((address,inet().list[i].port));
@@ -727,7 +733,7 @@ impl Vfs {
         // Any address means this host.
         let any=if s.six && s.address.is_none_or(|a|!four(a)) {IpAddress::v6(0,0,0,0,0,0,0,1)} else {IpAddress::v4(127,0,0,1)};
         let address=address.unwrap_or(any);
-        if !loopback(address) || s.address.is_some_and(|a|four(a)!=four(address)) { return Err(ENETUNREACH) }
+        if !loopback(address) || !self.net_up(s.net) || s.address.is_some_and(|a|four(a)!=four(address)) { return Err(ENETUNREACH) }
         if port==0 { return Err(if s.udp {EINVAL} else {ECONNREFUSED}) }
         let to=IpEndpoint::new(address,port);
         let here=s.address.unwrap_or(if four(address) {IpAddress::v4(127,0,0,1)} else {IpAddress::v6(0,0,0,0,0,0,0,1)});
@@ -737,7 +743,7 @@ impl Vfs {
             return Ok(0)
         }
         let local=net.list[i].port;
-        if net.list.iter().any(|o|o.used && !o.udp && o.port==local && o.peer==Some(to) && o.address==Some(here)) {
+        if net.list.iter().any(|o|o.used && o.net==s.net && !o.udp && o.port==local && o.peer==Some(to) && o.address==Some(here)) {
             return Err(EADDRNOTAVAIL)
         }
         // The other end needs a socket too. Nothing would send a dropped
@@ -866,14 +872,14 @@ impl Vfs {
             None=>s.peer.ok_or(EDESTADDRREQ)?,
         };
         if to.port==0 { return Err(EINVAL) }
-        if !loopback(to.addr) || s.address.is_some_and(|a|four(a)!=four(to.addr)) { return Err(ENETUNREACH) }
+        if !loopback(to.addr) || !self.net_up(s.net) || s.address.is_some_and(|a|four(a)!=four(to.addr)) { return Err(ENETUNREACH) }
         if iovs.total>DATAGRAM { return Err(EMSGSIZE) }
         let out=&mut net::staging()[..iovs.total];
         iovs.gather(token,0,out)?;
         if s.port==0 { net.bind(i,None,0)?; }
         let here=s.address.unwrap_or(if four(to.addr) {IpAddress::v4(127,0,0,1)} else {IpAddress::v6(0,0,0,0,0,0,0,1)});
         let from=IpEndpoint::new(here,net.list[i].port);
-        if net.route(&net::Head{udp:true,syn:false,from,to}).is_none() {
+        if net.route(s.net,&net::Head{udp:true,syn:false,from,to}).is_none() {
             // Linux hears of this from ICMP, and tells connected sockets.
             if s.peer==Some(to) { net.list[i].error=ECONNREFUSED; self.ipc.changed=true; }
             return Ok(iovs.total as i64)

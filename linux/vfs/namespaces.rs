@@ -162,14 +162,18 @@ impl Vfs {
     // Private fcntl for the dispatcher: a thread leaves the mounts, root and
     // working directory it shares with its process's others, as with
     // CLONE_FS (1), also gets a copy of the mounts under a new number (2),
-    // joins a namespace (3), or has exited (4). Whether the process has
-    // other threads only the dispatcher knows.
+    // joins a namespace (3), or has exited (4). It moves to a network
+    // namespace (5), or brings one's loopback up or down (6). Whether the
+    // process has other threads only the dispatcher knows.
     pub(super) fn edit_ns(&mut self,r:&Request)->Reply {
         let [group,_,op,tid,id,alone]=r.args;
         let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
             x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
+        if op==5 { return self.set_net(t,tid,id as u32,alone!=0) }
+        if op==6 { return self.set_net_up(id as u32,alone!=0) }
         let mut c=self.fs_of(t,tid);
         if op==4 {
+            self.forget_nets(group,Some(tid));
             if c!=t { self.thread_fs(group,tid,false); }
             return Ok(0)
         }
@@ -184,6 +188,16 @@ impl Vfs {
         self.set_ns(c,n);
         if op==3 { store(root_path(c),b"/"); store(cwd(c),b"/"); }
         Ok(0)
+    }
+
+    // Group `arg` moves to mount namespace `id`, or a copy of t's under it.
+    pub(super) fn notice_ns(&mut self,arg:usize,t:usize,id:usize) {
+        let (target,id)=(self.table(arg),id as u64);
+        let n=match self.ns_index(id) {
+            Some(n)=>Some(n),
+            None=>self.copy_ns(self.tns[if self.alone {target} else {t}] as usize,id),
+        };
+        if let Some(n)=n { self.set_ns(target,n); }
     }
 
     // What processes in deeper PID namespaces call each other. The table is

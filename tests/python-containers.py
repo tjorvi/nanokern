@@ -1,6 +1,6 @@
 # Containers without the host service: runc by itself, then containerd, which
 # imports an image, unpacks it on an overlay and starts runc through its shim.
-# Containers use the host's network, as there are no network namespaces yet.
+# Each container has a loopback of its own, the only network there is so far.
 # Not part of tests/processes, as it needs the programs (Linux, arm64; runc
 # 1.1.13 and containerd 1.7.18 are known to work) and glibc with libseccomp
 # where runc is linked to them:
@@ -13,7 +13,7 @@
 #   build/nano --no-linux-service --guest-disk containers.img:/ --guest-tmpfs /tmp \
 #       build/kernel.bin python3=/usr/bin/python3.12 -- \
 #       /linux/service/guest.py /usr/bin/python3.12 /test.py
-import ctypes, hashlib, io, json, os, shutil, subprocess, tarfile, time
+import ctypes, hashlib, io, json, os, shutil, socket, subprocess, tarfile, time
 os.environ["PATH"] = "/usr/bin:/bin:/sbin"
 BUNDLE, ROOT, OUTPUT = "/bundle", "/bundle/rootfs", "/tmp/output"
 IMAGE = "docker.io/library/test:1"
@@ -47,7 +47,7 @@ def prepare():
     with open("/etc/resolv.conf", "w") as f: f.write("nameserver 127.0.0.1\n")
     shutil.copy("/lib/ld-musl-aarch64.so.1", f"{ROOT}/lib")
     shutil.copy("/bin/busybox", f"{ROOT}/bin")
-    for name in ("sh", "ps", "id", "cat", "hostname", "sleep", "mount", "touch"): os.symlink("busybox", f"{ROOT}/bin/{name}")
+    for name in ("sh", "ps", "id", "cat", "hostname", "sleep", "mount", "touch", "ip", "nc"): os.symlink("busybox", f"{ROOT}/bin/{name}")
     os.chdir(BUNDLE)
     run("runc", "spec")
 
@@ -55,7 +55,6 @@ def prepare():
 def bundle(script):
     with open("config.json") as f: config = json.load(f)
     config["process"].update(terminal=False, args=["/bin/sh", "-c", script])
-    config["linux"]["namespaces"] = [n for n in config["linux"]["namespaces"] if n["type"] != "network"]
     with open("config.json", "w") as f: json.dump(config, f)
 
 
@@ -97,6 +96,23 @@ def created_container():
     assert os.listdir("/run/runc") == []
 
 
+SERVE = "echo $0 | nc -l -p 8080 & sleep 1; nc 127.0.0.1 8080 </dev/null; wait"
+
+
+def networks():
+    # Both have port 8080, and so does somebody out here.
+    with socket.create_server(("127.0.0.1", 8080)):
+        for name in ("six", "seven"):
+            bundle("until test -e /sys/fs/cgroup/never; do sleep 1; done")
+            run("runc", "run", "--detach", name)
+            text = run("runc", "exec", name, "/bin/ip", "addr")
+            assert "lo: <LOOPBACK,UP,LOWER_UP>" in text and "inet 127.0.0.1/8 scope host lo" in text, text
+        exec = [subprocess.Popen(["runc", "exec", name, "/bin/sh", "-c", SERVE, name], stdout=subprocess.PIPE, text=True)
+                for name in ("six", "seven")]
+        assert [e.communicate(timeout=30)[0] for e in exec] == ["six\n", "seven\n"]
+    for name in ("six", "seven"): run("runc", "delete", "--force", name)
+
+
 def image():
     """A docker archive with the bundle's root as its only layer."""
     layer = io.BytesIO()
@@ -120,8 +136,8 @@ def import_image():
 
 
 def containerd_container():
-    text = run("ctr", "run", "--rm", "--net-host", IMAGE, "four", "/bin/sh", "-c", "echo hello; mount; touch /x && cat /x; ps")
-    assert text.startswith("hello\noverlay on / type overlay (rw)\n") and "    1 0 " in text, text
+    text = run("ctr", "run", "--rm", IMAGE, "four", "/bin/sh", "-c", "echo hello; mount; ip link; touch /x && cat /x; ps")
+    assert text.startswith("hello\noverlay on / type overlay (rw)\n") and "    1 0 " in text and "lo: <LOOPBACK,UP," in text, text
 
 
 def containerd_task():
@@ -135,7 +151,7 @@ def containerd_task():
     assert run("ctr", "containers", "ls", "--quiet") == ""
 
 
-for work in (prepare, container, running_container, created_container): step(work)
+for work in (prepare, container, running_container, created_container, networks): step(work)
 with open("/tmp/containerd.log", "w") as log:
     daemon = subprocess.Popen(["containerd"], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
 try:

@@ -44,6 +44,7 @@ pub(super) const PTM: i64 = 5;
 pub(super) const PTS: i64 = 6;
 pub(super) const INET: i64 = 7; // inet.rs: which socket
 const EVENT: i64 = 8; // Its count is the description's cursor, its generation the parent
+pub(super) const NETLINK: i64 = 11; // networks.rs: the channel of its answers
 pub(super) const TIMER_FD: i64 = 9; // timer.rs: which timer
 pub(super) const PROGRAM: i64 = 10; // timer.rs
 pub(super) const ALIAS: i64 = 1 << 42;
@@ -262,7 +263,7 @@ pub(super) fn inode(ino:i64)->u64 {
 fn label(ino:i64,out:&mut [u8;40])->&[u8] {
     let head:&[u8]=match decode(ino).0 {
         PIPE=>b"pipe:[",
-        SOCKET|INET=>b"socket:[",
+        SOCKET|INET|NETLINK=>b"socket:[",
         EVENT=>return b"anon_inode:[eventfd]",
         TIMER_FD=>return b"anon_inode:[timerfd]",
         PROGRAM=>return b"anon_inode:bpf-prog",
@@ -508,6 +509,8 @@ impl Vfs {
             self.inet_release(rx.unwrap());
         } else if kind==SOCKET {
             self.unix_release(rx.unwrap());
+        } else if kind==NETLINK {
+            self.netlink_release(rx.unwrap());
         } else if kind==PIPE {
             if let Some(c)=rx { self.ipc.channels[c].readers-=1; self.touch(c); }
             if let Some(c)=tx { self.ipc.channels[c].writers-=1; self.touch(c); }
@@ -570,11 +573,15 @@ impl Vfs {
             let info=self.ipc_info(self.files[self.tables[t].index(a)?]);
             return Ok(Some(self.stage_info(r,&info)?))
         }
+        if matches!(n,64|66|206|211) && self.socket_index(t,a,NETLINK).is_some() {
+            return self.netlink_send(t,r,self.ipc_index(t,a).unwrap()).map(Some)
+        }
         let mut result=match n {
             63|65 if self.tables[t].index(a)==Ok(1) && terminal()!=0 && self.tables[t].dispatcher!=0=>self.console_read(&call),
             59=>self.pipe(t,r.token,a,b),
             116=>self.syslog(&call),
             198 if a==1=>self.unix_socket(t,r),
+            198 if a==16 && self.tables[t].dispatcher!=0=>self.netlink_socket(t,r),
             198=>return self.inet_socket(t,r),
             199=>self.socketpair(t,r),
             200 if on_unix.is_some()=>self.unix_bind(t,r,on_unix.unwrap()),
@@ -1020,6 +1027,7 @@ impl Vfs {
         if matches!(kind,PTM|PTS) { return self.pty_ready(kind,rx.unwrap()) }
         if kind==INET { return self.inet_ready(rx.unwrap()) }
         if kind==SOCKET { return self.unix_ready(rx.unwrap()) }
+        if kind==NETLINK { return self.netlink_ready(rx.unwrap()) }
         if kind==EVENT {
             return if f.cursor>0 {IN|RDNORM} else {0} | if f.cursor<usize::MAX-1 {OUT|WRNORM} else {0}
         }
@@ -1066,7 +1074,7 @@ impl Vfs {
         let (kind,rx,tx)=decode(f.ino);
         let token=c.token;
         if c.number==80 { return self.ipc_stat(f,token,b) }
-        if matches!(c.number,200..=212|242|243|269) && !matches!(kind,SOCKET|INET) { return Err(ENOTSOCK) }
+        if matches!(c.number,200..=212|242|243|269) && !matches!(kind,SOCKET|INET|NETLINK) { return Err(ENOTSOCK) }
         if c.number==267 { return Ok(0) }
         if c.number==25 {
             return if kind!=PIPE { Err(EBADF) } else if b==1032 { Ok(CAPACITY as i64) } else { Err(EPERM) }
@@ -1077,6 +1085,7 @@ impl Vfs {
         match kind {
             INET=>return self.inet_fd(c,i,rx.unwrap()),
             SOCKET=>return self.unix_fd(c,i,rx.unwrap()),
+            NETLINK=>return self.netlink_fd(c,i,rx.unwrap()),
             KMSG=>return self.kmsg_fd(c,i),
             PTM|PTS=>return self.pty_fd(c,i,kind,rx.unwrap()),
             EVENT=>return self.event_fd(c,i),
@@ -1160,7 +1169,7 @@ impl Vfs {
 
     // Puts bytes, or one message, into channel c, from `skip` bytes into
     // the pieces on. Up to PIPE_BUF bytes go in whole or wait.
-    fn send(&mut self,token:Token,c:usize,iovs:&Iovs,skip:usize,name:&[u8])->Result<usize,i64> {
+    pub(super) fn send(&mut self,token:Token,c:usize,iovs:&Iovs,skip:usize,name:&[u8])->Result<usize,i64> {
         let ch=self.ipc.channels[c];
         if ch.readers==0 { return Err(EPIPE) }
         let end=ch.start as usize+ch.len as usize;
@@ -1232,7 +1241,7 @@ impl Vfs {
                 return [0,0x10b,ATOMIC as u64,11,(CHR|0o644) as u64,0,0,1,0,now,now,now,0]
             }
             PIPE=>FIFO|pipe.map_or(0o600,|c|c.mode as i64),
-            SOCKET|INET=>SOCK|0o777,
+            SOCKET|INET|NETLINK=>SOCK|0o777,
             _=>0o600,
         };
         [0,0,ATOMIC as u64,inode(f.ino),mode as u64,uid,gid,1,0,0,0,0,0]

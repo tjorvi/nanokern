@@ -118,11 +118,12 @@ struct Socket {
     pass:bool,             // SO_PASSCRED
     error:i64,
     generation:u32,
+    net:u32,               // Where its abstract name is known
     timeouts:[i64;2],      // Receive and send, in microseconds; zero for none
 }
 const UNUSED: Socket = Socket{used:false,kind:0,phase:Phase::Open,rx:None,tx:None,name:UNNAMED,bound:false,node:None,
     peer:None,peer_name:UNNAMED,parent:None,order:0,backlog:0,creds:[0;3],peer_creds:[0;3],shut_rd:false,shut_wr:false,
-    pass:false,error:0,generation:0,timeouts:[0;2]};
+    pass:false,error:0,generation:0,net:0,timeouts:[0;2]};
 
 // What a message carries beside its bytes.
 pub(super) struct Control { creds:Option<Creds>, n:usize, files:[u16;MOST_FILES] }
@@ -148,6 +149,8 @@ struct Table {
 }
 // All zero, which every field can be: no socket is used and no note held.
 static mut TABLE: core::mem::MaybeUninit<Table> = core::mem::MaybeUninit::zeroed();
+
+pub(super) fn net_used(net:u32)->bool { unix().list.iter().any(|s|s.used && s.net==net) }
 
 fn unix()->&'static mut Table { unsafe { (&mut *(&raw mut TABLE)).assume_init_mut() } }
 
@@ -195,8 +198,8 @@ impl Vfs {
 
     // A datagram socket's channel has no end of file, so it counts itself
     // as a writer.
-    fn unix_add(&mut self,t:usize,kind:u8)->Result<usize,i64> {
-        let i=unix().add(Socket{kind,creds:self.creds(t),..UNUSED})?;
+    fn unix_add(&mut self,t:usize,tid:usize,kind:u8)->Result<usize,i64> {
+        let i=unix().add(Socket{kind,creds:self.creds(t),net:self.net_of(t,tid),..UNUSED})?;
         if kind==DATAGRAM {
             match self.channel(true) {
                 Ok(c)=>{
@@ -231,7 +234,7 @@ impl Vfs {
 
     pub(super) fn unix_socket(&mut self,t:usize,r:&Request)->Reply {
         let [_,kind,protocol,..]=r.args;
-        let i=self.unix_kind(kind,protocol).and_then(|k|self.unix_add(t,k))?;
+        let i=self.unix_kind(kind,protocol).and_then(|k|self.unix_add(t,r.tid,k))?;
         self.install(t,encode(SOCKET,Some(i),None),2|kind&O_NONBLOCK,kind&O_CLOEXEC!=0,b"")
             .inspect_err(|_|self.unix_release(i))
     }
@@ -240,8 +243,8 @@ impl Vfs {
         let [domain,kind,protocol,address,..]=r.args;
         if domain!=1 { return Err(EAFNOSUPPORT) }
         let k=self.unix_kind(kind,protocol)?;
-        let a=self.unix_add(t,k)?;
-        let b=self.unix_add(t,k).inspect_err(|_|self.unix_release(a))?;
+        let a=self.unix_add(t,r.tid,k)?;
+        let b=self.unix_add(t,r.tid,k).inspect_err(|_|self.unix_release(a))?;
         let joined=if k==DATAGRAM {
             for (i,other) in [(a,b),(b,a)] {
                 let creds=unix().list[other].creds;
@@ -329,11 +332,12 @@ impl Vfs {
 
     // The sockets /proc/net/unix lists, for the dispatcher, 144 bytes each:
     // inode, type, references, state, flags and the name with its length.
-    pub(super) fn list_unix(&self,token:Token,address:usize,room:usize)->Reply {
+    pub(super) fn list_unix(&self,token:Token,address:usize,room:usize,net:u32)->Reply {
         let mut used=0;
         for f in self.files.iter().filter(|f|f.refs>0 && f.backend==Backend::Ipc && decode(f.ino).0==SOCKET) {
-            if used+144>room { return Err(ERANGE) }
             let s=&unix().list[decode(f.ino).1.unwrap()];
+            if s.net!=net { continue }
+            if used+144>room { return Err(ERANGE) }
             let mut out=[0u8;144];
             out[..8].copy_from_slice(&inode(f.ino).to_le_bytes());
             let state=if s.phase==Phase::Connected {3} else {1};
@@ -355,7 +359,7 @@ impl Vfs {
         if named { return Err(EINVAL) }
         let mut node=None;
         if name.abstract_() {
-            if self.find_abstract(&name,unix().list[i].kind).is_some() { return Err(EADDRINUSE) }
+            if self.find_abstract(&name,i).is_some() { return Err(EADDRINUSE) }
         } else {
             let mut out=[0u8;PATH];
             let mut res=self.resolve(t,AT_FDCWD as usize,&name.get()[..name.len-1],false,&mut out)?;
@@ -380,7 +384,7 @@ impl Vfs {
         for k in 0..=SOCKETS {
             let mut name=Name{len:6,..UNNAMED};
             for d in 0..5 { name.bytes[1+d]=b"0123456789abcdef"[(start+k)>>(4*(4-d))&15]; }
-            if self.find_abstract(&name,unix().list[i].kind).is_some() { continue }
+            if self.find_abstract(&name,i).is_some() { continue }
             let s=&mut unix().list[i];
             (s.name,s.bound)=(name,true);
             return Ok(())
@@ -388,15 +392,18 @@ impl Vfs {
         Err(EADDRINUSE)
     }
 
-    fn find_abstract(&self,name:&Name,kind:u8)->Option<usize> {
-        unix().list.iter().position(|s|s.used && s.bound && s.kind==kind && s.name==*name)
+    // The socket with an abstract name that socket i would find.
+    fn find_abstract(&self,name:&Name,i:usize)->Option<usize> {
+        let (kind,net)=(unix().list[i].kind,unix().list[i].net);
+        unix().list.iter().position(|s|s.used && s.bound && s.kind==kind && s.net==net && s.name==*name)
     }
 
     // The socket a name leads the caller to. A waiting call looks again each
     // time it is tried, from its own working directory and root.
-    fn unix_find(&mut self,c:&Call,name:&Name,kind:u8)->Result<usize,i64> {
+    fn unix_find(&mut self,c:&Call,name:&Name,from:usize)->Result<usize,i64> {
+        let kind=unix().list[from].kind;
         if name.len==0 { return Err(EINVAL) }
-        if name.abstract_() { return self.find_abstract(name,kind).ok_or(ECONNREFUSED) }
+        if name.abstract_() { return self.find_abstract(name,from).ok_or(ECONNREFUSED) }
         let caller=(c.t,self.fs_of(c.t,c.tid));
         let saved=core::mem::replace(&mut self.caller,caller);
         let mut out=[0u8;PATH];
@@ -506,7 +513,7 @@ impl Vfs {
                 None=>None,
                 Some(name)=>{
                     if s.pass && !s.bound { self.autobind(i)?; }
-                    let to=self.unix_find(c,&name,s.kind)?;
+                    let to=self.unix_find(c,&name,i)?;
                     if unix().list[to].peer.is_some_and(|p|p!=i) { return Err(EPERM) }
                     Some(to)
                 }
@@ -521,13 +528,13 @@ impl Vfs {
         }
         let name=name.ok_or(EINVAL)?;
         match s.phase { Phase::Connected=>return Err(EISCONN), Phase::Listening=>return Err(EINVAL), Phase::Open=>() }
-        let l=self.unix_find(c,&name,s.kind)?;
+        let l=self.unix_find(c,&name,i)?;
         let listener=unix().list[l];
         if listener.phase!=Phase::Listening || listener.shut_rd { return Err(ECONNREFUSED) }
         if unix().children(l).count()>listener.backlog { return Err(if wait {BLOCK} else {EAGAIN}) }
         if s.pass && !s.bound { self.autobind(i)?; }
         unix().list[i].creds=self.creds(c.t);
-        let child=unix().add(Socket{parent:Some(l),name:listener.name,creds:listener.creds,kind:s.kind,pass:listener.pass,..UNUSED})?;
+        let child=unix().add(Socket{parent:Some(l),name:listener.name,creds:listener.creds,kind:s.kind,pass:listener.pass,net:listener.net,..UNUSED})?;
         if let Err(e)=self.unix_join(i,child) {
             unix().list[child].used=false;
             return Err(e)
@@ -587,7 +594,7 @@ impl Vfs {
         let (to,channel)=if s.kind==DATAGRAM {
             let to=if name!=0 {
                 let name=Name::read(c.token,name,size)?.ok_or(EINVAL)?;
-                self.unix_find(c,&name,s.kind)?
+                self.unix_find(c,&name,i)?
             } else {
                 let e=core::mem::take(&mut unix().list[i].error);
                 if e!=0 { return Err(e) }

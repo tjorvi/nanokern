@@ -853,16 +853,19 @@ fn start(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize
     if flags & CLONE_SETTLS != 0 { fork_flags |= SET_TLS; }
     let fork = [FORK | fork_flags << 32, stack, tls, 0];
     let context = [CONTEXT, pid, own, 0];
-    // The VFS gives the child its copy of the mounts right after the copy of
-    // its descriptors, before it runs. The dispatcher names it alike.
-    let mounts = [NOTIFY_SECOND | (handoff::MOUNTS_OF + pid) << 32, handoff::NOTE_NS, pid, 0];
-    let separate = flags & process::CLONE_NEWNS != 0;
+    // The VFS gives the child its copy of the mounts, or its own network,
+    // right after the copy of its descriptors, before it runs. The dispatcher
+    // names them alike.
+    let (mounts, net) = (flags & process::CLONE_NEWNS != 0, flags & process::CLONE_NEWNET != 0);
+    let id = if mounts { handoff::MOUNTS_OF + pid } else { 0 };
+    let spaces = [NOTIFY_SECOND | id << 32, if net { handoff::NOTE_NET } else { handoff::NOTE_NS }, pid, 0];
+    let separate = mounts || net;
     if flags & CLONE_CHILD_SETTID != 0 {
         let (set, old) = (ids[0].as_ptr() as usize, ids[1].as_ptr() as usize);
-        let ops = [load::fill(child_tid, 4, set), fork, load::fill(child_tid, 4, old), context, mounts];
+        let ops = [load::fill(child_tid, 4, set), fork, load::fill(child_tid, 4, old), context, spaces];
         token.reply_and_receive(seen, &ops[..if separate { 5 } else { 4 }])
     } else {
-        token.reply_and_receive(seen, &[fork, context, mounts][..if separate { 3 } else { 2 }])
+        token.reply_and_receive(seen, &[fork, context, spaces][..if separate { 3 } else { 2 }])
     }
 }
 

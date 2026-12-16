@@ -2,8 +2,8 @@
 
 The VFS keeps mount namespaces and the Rust supervisor PID namespaces, with
 the numbers of the tasks in them. The records here name both, for /proc and
-setns, and hold the other kinds outright. The VFS has one network stack, so
-there are no network namespaces.
+setns, and hold the other kinds outright. The VFS keeps the sockets of
+network namespaces apart; net/guest_netlink.py has the rest of those.
 """
 import contextlib
 import ctypes
@@ -17,7 +17,9 @@ from process import namespaces
 CONTROL = 0x4e534e53  # edit_ns in linux/vfs/namespaces.rs
 DETACH, COPY, JOIN, GONE = 1, 2, 3, 4
 MOUNTS_OF = 0xC0000000  # linux/handoff.rs
+NETS_OF = 0xD0000000  # linux/vfs/networks.rs
 service = None
+networks = None  # net/guest_netlink.py
 control = None  # guest.py's control(op, pid, ...)
 
 # Every namespace a link in /proc has named, by kind and number: a
@@ -78,15 +80,20 @@ def forked(packet):
     thread, parent = service.threads[creator], service.groups[maker]
     group = service.groups[pid] = service.Group(pid, parent, creator)
     new = {flag: bool(flags & getattr(namespaces, flag)) for flag in (
-        "CLONE_NEWNS", "CLONE_NEWIPC", "CLONE_NEWUTS", "CLONE_NEWUSER", "CLONE_NEWPID", "CLONE_NEWCGROUP")}
+        "CLONE_NEWNS", "CLONE_NEWIPC", "CLONE_NEWUTS", "CLONE_NEWUSER", "CLONE_NEWPID", "CLONE_NEWCGROUP",
+        "CLONE_NEWNET")}
     if any(new.values()) or thread.ns.pid is not thread.ns.pid_for_children:
         group.ns = thread.ns.clone(
             new_mnt=new["CLONE_NEWNS"], new_ipc=new["CLONE_NEWIPC"], new_uts=new["CLONE_NEWUTS"],
             new_user=new["CLONE_NEWUSER"], owner_uid=parent.euid, owner_gid=parent.egid,
-            new_pid=new["CLONE_NEWPID"], for_child=True, new_cgroup=new["CLONE_NEWCGROUP"])
+            new_pid=new["CLONE_NEWPID"], for_child=True, new_cgroup=new["CLONE_NEWCGROUP"],
+            new_net=new["CLONE_NEWNET"])
         if new["CLONE_NEWNS"]:
             # The VFS made its copy before the child ran.
             group.ns.mnt = MountNamespace(MOUNTS_OF + pid)
+        if new["CLONE_NEWNET"]:
+            group.ns.net.id = NETS_OF + pid
+            networks.begin(group.ns.net)
         if new["CLONE_NEWPID"]:
             group.ns.pid.space = space
         if new["CLONE_NEWCGROUP"]:
@@ -110,8 +117,6 @@ def forked(packet):
 def unshare(call, thread, backend):
     flags = call.args[0] & 0xFFFFFFFF
     group = thread.group
-    if flags & namespaces.CLONE_NEWNET:
-        return -errno.EINVAL
     if flags & service.lifecycle.CLONE_FILES and len(service.members(group)) > 1:
         return -errno.EINVAL  # A process has one descriptor table.
     before, bundle = thread.ns, group.ns
@@ -127,6 +132,9 @@ def unshare(call, thread, backend):
         result = edit(group, DETACH, call.tid)
     if result == 0 and after.pid_for_children is not before.pid_for_children:
         result = nest(group, after.pid_for_children, 0)
+    if result == 0 and after.net is not before.net:
+        networks.begin(after.net)
+        result = networks.enter(thread, after.net)
     if result < 0:
         thread.ns, group.ns = before, bundle
         return result
@@ -163,6 +171,8 @@ def setns(call, thread, backend, path):
         files.described = original
     if result == 0 and handle.kind == "mnt":
         result = edit(group, JOIN, call.tid, handle.ns.id)
+    elif result == 0 and handle.kind == "net":
+        result = networks.enter(thread, handle.ns)
     elif result == 0 and handle.kind in ("pid", "pid_for_children"):
         result = nest(group, handle.ns, getattr(handle.ns, "space", 0)) if handle.ns.parent else -errno.EINVAL
     if result < 0:

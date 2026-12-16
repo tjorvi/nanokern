@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import main as service
 import limits
 from fs import guest_cgroups, guest_nodes
+from net import guest_netlink
 from process import guest_namespaces
 
 
@@ -461,15 +462,17 @@ def dispatch(call):
         return guest_namespaces.unshare(call, service.threads[call.tid], guest_backend)
     if call.number == 268:
         try:
-            path = guest_nodes.path(group.tgid, 3, call.args[0] & 0xffffffff)
-        except OSError:
-            return -errno.EBADF
+            path = guest_nodes.path(group.tgid, 18, call.args[0] & 0xffffffff)
+        except OSError as error:
+            return -error.errno
         return guest_namespaces.setns(call, service.threads[call.tid], guest_backend, path)
     return service.dispatch(call, guest_backend)
 
 
 def serve(pid):
     guest_namespaces.service, guest_namespaces.control = service, control
+    guest_namespaces.networks = guest_netlink
+    guest_netlink.serve(service)
     guest_cgroups.service, guest_cgroups.notify = service, guest_nodes.notify
     guest_cgroups.move(pid, guest_cgroups.root)
     service.root_ns = service.linux_ns.Namespaces(mnt=guest_namespaces.MountNamespace(guest_namespaces.MOUNTS_OF + pid))
@@ -519,6 +522,9 @@ def serve(pid):
             service.threads[tid] = service.lifecycle.inherit_thread(
                 service.threads[creator], tid, service.groups[packet[9]])
             guest_namespaces.number(service.groups[packet[9]].ns.pid, tid, guest_namespaces.unpack(packet))
+            thread = service.threads[tid]
+            if thread.ns.net is not thread.group.ns.net:
+                guest_netlink.enter(thread, thread.ns.net)
             continue
         if kind == THREAD_EXIT:
             thread = service.threads.pop(packet[1])
@@ -526,7 +532,7 @@ def serve(pid):
             thread.dead = True
             if thread.tid != thread.group.tgid:
                 thread.group.ns.pid.unregister(thread.tid)
-            if thread.files is not thread.group.files:
+            if thread.files is not thread.group.files or thread.ns.net is not thread.group.ns.net:
                 guest_namespaces.edit(thread.group, guest_namespaces.GONE, thread.tid)
             continue
         if kind == EXEC:
@@ -535,7 +541,16 @@ def serve(pid):
             thread.group.waiters.clear()
             for member in service.members(thread.group):
                 discard_wait(member)
+            if thread.ns.net is not thread.group.ns.net:
+                for other in service.members(thread.group):
+                    other.ns = thread.ns
+                thread.group.ns = thread.ns
+                moved = thread.tid
+            else:
+                moved = None
             service.lifecycle.exec_threads(thread)
+            if moved:
+                guest_namespaces.edit(thread.group, guest_netlink.NETWORK, moved, guest_netlink.number(thread.ns.net))
             # The guest dispatcher is single-threaded. Rust owns the image
             # and mappings, so only reset the Python bookkeeping here.
             intervals = {k: v for k, v in thread.group.timers.items() if k < 0}

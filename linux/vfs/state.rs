@@ -335,6 +335,7 @@ impl Vfs {
                 let child=self.table(arg);
                 self.tables[child]=self.tables[t];
                 self.tables[child].group=arg;
+                self.tables[child].net=self.net_of(t,kind);
                 self.exe[child]=self.exe[t];
                 self.next_exe[child]=(Backend::Disk,0,false);
                 // The thread that forked may have a root of its own.
@@ -364,6 +365,7 @@ impl Vfs {
                     }
                     self.unlock_owner(POSIX,group,None);
                     self.drop_groups(t);
+                    self.forget_nets(group,None);
                     self.tables[t]=UNUSED;
                     self.release_ns(self.tns[t] as usize);
                     self.tns[t]=0;
@@ -418,15 +420,12 @@ impl Vfs {
             NOTE_INIT => self.init_mounts(),
             NOTE_EVENTS => self.host_events(),
             NOTE_MOUNT => if arg<SLOTS { let c=self.fs_of(t,self.slot_tids[arg] as usize); self.mounted(c,arg) },
-            NOTE_NS => {
+            crate::handoff::NOTE_NET => {
                 let target=self.table(arg);
-                let id=kind as u64;
-                let n=match self.ns_index(id) {
-                    Some(n)=>Some(n),
-                    None=>self.copy_ns(self.tns[if self.alone {target} else {t}] as usize,id),
-                };
-                if let Some(n)=n { self.set_ns(target,n); }
+                self.tables[target].net=networks::NETS_OF+arg as u32;
+                if kind!=0 { self.notice_ns(arg,t,kind); }
             }
+            NOTE_NS => self.notice_ns(arg,t,kind),
             _ => (),
         }
     }

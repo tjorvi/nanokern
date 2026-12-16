@@ -259,4 +259,8 @@ pub mod net {
     // The most listen's backlog counts for; Linux has 4096. Connecting past
     // it waits. Each connection in it is one of SOCKETS.
     pub const BACKLOG: usize = 64;
+    // Network namespaces whose loopback is up, besides the first. RAM: 4
+    // bytes each. Time, per bind or connect in one: a look through them.
+    // When full, those nobody uses go; then bringing one up is -ENOBUFS.
+    pub const LOOPBACKS: usize = 256;
 }
