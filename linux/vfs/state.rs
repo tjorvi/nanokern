@@ -326,6 +326,7 @@ impl Vfs {
             return
         }
         if self.alone && op==crate::handoff::NOTE_OBJECTS { self.objects_released(); return }
+        if self.alone && op==crate::handoff::NOTE_SIGNAL_WAKE { self.signal_wake(); return }
         if op==NOTE_RELEASE { self.release_entry(arg,kind as u32); return }
         let t=self.table(group);
         match op {

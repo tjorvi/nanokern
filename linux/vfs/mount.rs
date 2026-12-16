@@ -120,6 +120,9 @@ impl Vfs {
             return self.bind_node(r,&NOWHERE,b"/cgroup2//",tpath,flags&MS_RDONLY)
         }
         if let Some(kind)=kind {
+            if matches!(&ty[..n],b"devtmpfs"|b"sysfs") && self.mount_of(ns,tpath).is_some_and(|m| rec(m).path()==tpath) {
+                return Ok(Step::Reply(0))
+            }
             self.changing(ns);
             self.drop_under(ns,tpath,true);
             let added=self.add_mount(ns,tpath,kind,0,(flags&MS_RDONLY) as u32);

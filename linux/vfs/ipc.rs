@@ -34,6 +34,8 @@ pub(super) const BLOCK: i64 = i64::MIN;
 pub(super) const BACKGROUND_IO: i64 = i64::MIN+1;
 // The dispatcher's rules decide about a connection or datagram first.
 pub(super) const ASK: i64 = i64::MIN+2;
+// A signalfd read that the supervisor answers by dequeuing pending signals.
+const SIGNAL_READ: i64 = i64::MIN+3;
 
 // A description's ino: the kind, then the channel it reads from and the
 // one it writes to, each plus one, or its epoll instance, pty or socket; and
@@ -47,6 +49,7 @@ pub(super) const PTS: i64 = 6;
 pub(super) const INET: i64 = 7; // inet.rs: which socket
 const EVENT: i64 = 8; // Its count is the description's cursor, its generation the parent
 pub(super) const NETLINK: i64 = 11; // networks.rs: the channel of its answers
+const SIGNAL_FD: i64 = 12; // Its mask is cursor, its group is parent
 pub(super) const TIMER_FD: i64 = 9; // timer.rs: which timer
 pub(super) const PROGRAM: i64 = 10; // timer.rs
 pub(super) const ALIAS: i64 = 1 << 42;
@@ -123,6 +126,7 @@ pub(super) struct State {
     pub progress:usize,       // Of the terminal write being tried
     pub posted:bool,          // This call sent a signal
     pub passes:[usize;16],    // Threads the supervisor let past job control
+    signal_gen:u32,           // Bumped when the supervisor posts a signal
 }
 
 impl State {
@@ -261,6 +265,16 @@ pub(super) fn inode(ino:i64)->u64 {
     rx.or(tx).map_or(0,|c|c as u64+1)|(kind as u64)<<32
 }
 
+fn pending_signals(group:usize)->u64 {
+    if group==0 { return 0 }
+    let table=unsafe { core::slice::from_raw_parts((GRANT+crate::handoff::SIGNALS) as *const crate::handoff::SignalMask,crate::handoff::MAX_SIGNALS) };
+    for entry in table {
+        let g=unsafe { core::ptr::read_volatile(&entry[0]) } as usize;
+        if g==group { return unsafe { core::ptr::read_volatile(&entry[1]) } }
+    }
+    0
+}
+
 // What /proc/<pid>/fd shows for a pipe, a socket or an epoll instance.
 fn label(ino:i64,out:&mut [u8;40])->&[u8] {
     let head:&[u8]=match decode(ino).0 {
@@ -268,6 +282,7 @@ fn label(ino:i64,out:&mut [u8;40])->&[u8] {
         SOCKET|INET|NETLINK=>b"socket:[",
         EVENT=>return b"anon_inode:[eventfd]",
         TIMER_FD=>return b"anon_inode:[timerfd]",
+        SIGNAL_FD=>return b"anon_inode:[signalfd]",
         PROGRAM=>return b"anon_inode:bpf-prog",
         _=>return b"anon_inode:[eventpoll]",
     };
@@ -594,6 +609,7 @@ impl Vfs {
             200 if on_unix.is_some()=>self.unix_bind(t,r,on_unix.unwrap()),
             19=>self.eventfd(t,a,b),
             20=>self.epoll_create(t,a),
+            74=>self.signalfd(t,r),
             85=>self.timerfd(t,a,b),
             86|87=>{
                 let k=self.socket_index(t,a,TIMER_FD).ok_or(if self.tables[t].index(a).is_ok() {EINVAL} else {EBADF})?;
@@ -626,6 +642,7 @@ impl Vfs {
                 Ok(Some(Step::Until(call.wake)))
             }
             Err(BACKGROUND_IO)=>Ok(Some(Step::Snapshot(self.background_word(&call)))),
+            Err(SIGNAL_READ)=>Ok(Some(Step::Snapshot(self.signalfd_handoff(t,r.tid,self.ipc_index(t,a).ok_or(EBADF)?)?))),
             Err(ASK)=>self.inet_ask(r,self.ipc_index(t,a).ok_or(EBADF)?).map(Some),
             Ok(v)=>Ok(Some(Step::Reply(v))),
             Err(e)=>Err(e),
@@ -715,6 +732,13 @@ impl Vfs {
                         let result=match result { Ok(v)=>v, Err(e)=>e };
                         if result==BACKGROUND_IO {
                             w.token.forward(crate::handoff::SNAPSHOT | self.background_word(&w));
+                        } else if result==SIGNAL_READ {
+                            let h=self.ipc_index(w.t,w.args[0]).ok_or(EBADF)
+                                .and_then(|i|self.signalfd_handoff(w.t,w.tid,i));
+                            match h {
+                                Ok(v)=>w.token.forward(crate::handoff::SNAPSHOT | v),
+                                Err(e)=>{ w.token.reply(e as usize,&[]); }
+                            }
                         } else if self.tables[w.t].dispatcher!=0 && result>=0 {
                             // A different request is in progress. Forward
                             // the completed wait without receiving over it.
@@ -874,6 +898,58 @@ impl Vfs {
         Ok(8)
     }
 
+    fn signalfd(&mut self,t:usize,r:&Request)->Reply {
+        let [fd,addr,size,flags,..]=r.args;
+        if size!=8 || flags&!(O_NONBLOCK|O_CLOEXEC)!=0 { return Err(EINVAL) }
+        let mut raw=[0u8;8];
+        copy(r.token,addr,&mut raw,false)?;
+        // SIGKILL (9) and SIGSTOP (19) cannot be caught by signalfd.
+        let mask=u64::from_le_bytes(raw) & !((1u64<<8)|(1u64<<18));
+        if fd as i32 == -1 {
+            let new=self.install(t,encode(SIGNAL_FD,None,None),flags&O_NONBLOCK,flags&O_CLOEXEC!=0,b"")?;
+            let i=self.tables[t].index(new as usize)?;
+            self.files[i].cursor=mask as usize;
+            self.files[i].parent=self.tables[t].group as i64;
+            return Ok(new)
+        }
+        let i=self.tables[t].index(fd)?;
+        if self.files[i].backend!=Backend::Ipc || decode(self.files[i].ino).0!=SIGNAL_FD { return Err(EINVAL) }
+        self.files[i].cursor=mask as usize;
+        self.files[i].flags=(self.files[i].flags&!O_NONBLOCK)|(flags&O_NONBLOCK);
+        if flags&O_CLOEXEC!=0 { self.tables[t].slots[fd]|=CLOEXEC; }
+        else { self.tables[t].slots[fd]&=!CLOEXEC; }
+        self.ipc.changed=true;
+        Ok(fd as i64)
+    }
+
+    fn signalfd_fd(&mut self,c:&Call,i:usize)->Reply {
+        let f=self.files[i];
+        match c.number {
+            63=>{
+                if c.args[2]<128 { return Err(EINVAL) }
+                if pending_signals(self.tables[c.t].group) & (f.cursor as u64) != 0 { return Err(SIGNAL_READ) }
+                Err(if f.flags&O_NONBLOCK!=0 {EAGAIN} else {BLOCK})
+            }
+            62|67..=70|223=>Err(ESPIPE),
+            29 if c.args[1]==0x5421=>self.set_nonblock(i,c.token,c.args[2]),
+            29=>Err(ENOTTY),
+            50|61=>Err(ENOTDIR),
+            _=>Err(EINVAL),
+        }
+    }
+
+    fn signalfd_handoff(&mut self,t:usize,tid:usize,i:usize)->Result<usize,i64> {
+        let s=self.slot(tid,self.tables[t].group).ok_or(EAGAIN)?;
+        head(s)[16]=self.files[i].cursor as i64;
+        Ok(crate::handoff::SIGNALFD | (s&4095))
+    }
+
+    pub(super) fn signal_wake(&mut self) {
+        self.ipc.signal_gen=self.ipc.signal_gen.wrapping_add(1);
+        self.ipc.changed=true;
+        self.ipc_wake();
+    }
+
     // ioctl FIONBIO on description i.
     pub(super) fn set_nonblock(&mut self,i:usize,token:Token,address:usize)->Reply {
         let mut v=[0u8;4];
@@ -963,8 +1039,9 @@ impl Vfs {
         let i=self.tables[t].index(fd)?;
         if fd==epfd { return Err(EINVAL) }
         let f=self.files[i];
-        // Regular files are always ready, so Linux refuses them.
-        if i>2 && !matches!(f.backend,Backend::Ipc|Backend::Notify) || f.backend==Backend::Ipc && decode(f.ino).0==PROGRAM { return Err(EPERM) }
+        // Regular files are always ready, so Linux refuses them; procfs/cgroupfs
+        // files such as /proc/self/mountinfo and cgroup.events are pollable.
+        if i>2 && !matches!(f.backend,Backend::Ipc|Backend::Notify|Backend::Proc) || f.backend==Backend::Ipc && decode(f.ino).0==PROGRAM { return Err(EPERM) }
         if op==1 && f.backend==Backend::Ipc && let (EPOLL,Some(inner),_)=decode(f.ino) {
             if inner==e { return Err(EINVAL) }
             // No loops, and as deep as Linux lets them go.
@@ -1013,6 +1090,7 @@ impl Vfs {
             INET=>return self.inet_generation(rx.unwrap()),
             SOCKET=>return self.unix_generation(rx.unwrap()),
             EVENT=>return f.parent as u32,
+            SIGNAL_FD=>return self.ipc.signal_gen,
             _=>(),
         }
         let g=|c:Option<usize>|c.map_or(0,|c|self.ipc.channels[c].generation);
@@ -1038,6 +1116,9 @@ impl Vfs {
         if kind==NETLINK { return self.netlink_ready(rx.unwrap()) }
         if kind==EVENT {
             return if f.cursor>0 {IN|RDNORM} else {0} | if f.cursor<usize::MAX-1 {OUT|WRNORM} else {0}
+        }
+        if kind==SIGNAL_FD {
+            return if pending_signals(f.parent as usize) & (f.cursor as u64) != 0 {IN|RDNORM} else {0}
         }
         if kind==EPOLL {
             let Some(e)=rx else { return 0 };
@@ -1098,6 +1179,7 @@ impl Vfs {
             PTM|PTS=>return self.pty_fd(c,i,kind,rx.unwrap()),
             EVENT=>return self.event_fd(c,i),
             TIMER_FD=>return self.timer_fd(c,i,rx.unwrap()),
+            SIGNAL_FD=>return self.signalfd_fd(c,i),
             EPOLL|PROGRAM=>return Err(EINVAL),
             _=>(),
         }

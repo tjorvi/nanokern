@@ -278,16 +278,47 @@ impl Vfs {
         Ok(Resolved{mount:None,parent:0,len,trusted:len,..res})
     }
 
-    // /proc/self/fd/N and /proc/thread-self/fd/N name the file a guest
+    // /proc/self, /proc/thread-self, /proc/<pid> and /proc/<pid>/task/<tid>.
+    fn proc_target<'a>(&self,t:usize,raw:&'a [u8])->Option<(usize,&'a [u8])> {
+        let rest=raw.strip_prefix(b"/proc/")?;
+        if let Some(after)=rest.strip_prefix(b"self/").or_else(|| rest.strip_prefix(b"thread-self/")) {
+            return Some((t,after))
+        }
+        let slash=rest.iter().position(|&b|b==b'/')?;
+        let pid_bytes=&rest[..slash];
+        if pid_bytes.is_empty() || pid_bytes.len()>10 || !pid_bytes.iter().all(u8::is_ascii_digit) { return None }
+        let mut pid:u64=0;
+        for &b in pid_bytes { pid=pid*10+(b-b'0') as u64; }
+        let pid=u32::try_from(pid).ok()?;
+        let mut after=&rest[slash+1..];
+        if let Some(task)=after.strip_prefix(b"task/") {
+            let s=task.iter().position(|&b|b==b'/')?;
+            if s==0 || s>10 || !task[..s].iter().all(u8::is_ascii_digit) { return None }
+            after=&task[s+1..];
+        }
+        let group=self.pid_from(t,pid) as usize;
+        if group==0 { return None }
+        let owner=self.tables.iter().position(|x|x.group==group)?;
+        Some((owner,after))
+    }
+
+    // /proc/{self,thread-self,<pid>[/task/<tid>]}/fd/N names the file a guest
     // descriptor opened, as the kernel follows that magic link. runc
-    // mounts onto such paths. Python cannot follow them into guest mounts.
+    // mounts onto such paths and reopens handles via thread-self dirfds.
     pub(super) fn magic_fd(&mut self,t:usize,raw:&[u8],follow:bool,out:&mut [u8;PATH])->Option<Result<Resolved,i64>> {
-        let rest=raw.strip_prefix(b"/proc/self/fd/").or_else(|| raw.strip_prefix(b"/proc/thread-self/fd/"))?;
+        let (owner,after)=self.proc_target(t,raw)?;
+        let rest=after.strip_prefix(b"fd/")?;
         let end=rest.iter().position(|&b|b==b'/').unwrap_or(rest.len());
         if end==0 || end>4 || !rest[..end].iter().all(u8::is_ascii_digit) { return None }
         let fd=rest[..end].iter().fold(0usize,|n,&b|n*10+(b-b'0') as usize);
-        if self.tables[t].dispatcher!=0 && follow && end==rest.len() {
-            let Ok(i)=self.tables[t].index(fd) else {return Some(Err(ENOENT))};
+        let tail=&rest[end..];
+        // The link itself, without following, is Python's /proc entry.
+        if tail.is_empty() && !follow { return None }
+        if owner!=t && self.tables[t].creds.fs.0!=0 && self.tables[t].creds.fs.0!=self.tables[owner].creds.fs.0 {
+            return Some(Err(EACCES))
+        }
+        if self.tables[t].dispatcher!=0 && follow && tail.is_empty() {
+            let Ok(i)=self.tables[owner].index(fd) else {return Some(Err(ENOENT))};
             // Terminals and the log have names here, unlike pipes.
             let named=self.files[i].backend==Backend::Ipc && stored(fd_path(i)).first()==Some(&b'/');
             if i==1 || named || self.files[i].backend==Backend::Proc {
@@ -298,15 +329,12 @@ impl Vfs {
                 return Some(Ok(Resolved{fs:Backend::Proc,parent,len,trusted:len,raw:false,..NOWHERE}))
             }
         }
-        let i=self.guest_fd(t,fd)?;
-        if self.files[i].backend==Backend::Ipc && follow && end==rest.len() {
+        let i=self.guest_fd(owner,fd)?;
+        if self.files[i].backend==Backend::Ipc && follow && tail.is_empty() {
             return Some(Ok(Resolved{fs:Backend::Ipc,mount:Some(i),raw:false,..NOWHERE}))
         }
         let name=stored(fd_path(i));
         if name.first()!=Some(&b'/') || name.len()>=PATH { return None }
-        let tail=&rest[end..];
-        // The link itself, without following, is Python's /proc entry.
-        if tail.is_empty() && !follow { return None }
         let base=name.len();
         out[..base].copy_from_slice(name);
         let found=self.resolve_at(t,out,base,true,tail,follow);
@@ -323,11 +351,16 @@ impl Vfs {
             len:base,trusted:base,raw:false,..NOWHERE}))
     }
 
-    // /proc/self/exe names the program itself, even once its path is gone,
-    // as runc's cloned copy of itself relies on.
+    // /proc/self/exe (and /proc/<pid>/exe) names the program itself, even once
+    // its path is gone, as runc's cloned copy of itself relies on.
     pub(super) fn magic_exe(&mut self,t:usize,raw:&[u8],follow:bool,out:&mut [u8;PATH])->Option<Result<Resolved,i64>> {
-        if raw!=b"/proc/self/exe" || !follow { return None }
-        let (fs,ino,ro)=self.exe[t];
+        if !follow { return None }
+        let (owner,after)=self.proc_target(t,raw)?;
+        if after!=b"exe" { return None }
+        if owner!=t && self.tables[t].creds.fs.0!=0 && self.tables[t].creds.fs.0!=self.tables[owner].creds.fs.0 {
+            return Some(Err(EACCES))
+        }
+        let (fs,ino,ro)=self.exe[owner];
         if ino==0 { return None }
         let node=match self.node(fs,ino) { Ok(n)=>n, Err(_)=>return None };
         out[..raw.len()].copy_from_slice(raw);

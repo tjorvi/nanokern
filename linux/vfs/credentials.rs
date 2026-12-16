@@ -6,11 +6,12 @@ use super::*;
 pub(super) struct Credentials {
     pub fs:(u32,u32),
     pub real:(u32,u32),
+    pub caps:u64,
     page:u32,
     count:usize,
 }
 
-pub(super) const ROOT:Credentials=Credentials{fs:(0,0),real:(0,0),page:0,count:0};
+pub(super) const ROOT:Credentials=Credentials{fs:(0,0),real:(0,0),caps:!0,page:0,count:0};
 
 impl Credentials {
     fn groups(self)->&'static mut [u8] {
@@ -50,6 +51,14 @@ impl Vfs {
         }
         self.drop_groups(t);
         self.tables[t].creds=next;
+        Ok(0)
+    }
+
+    pub(super) fn set_caps(&mut self,r:&Request)->Reply {
+        let [group,_,caps,..]=r.args;
+        let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
+            x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
+        self.tables[t].creds.caps=caps as u64;
         Ok(0)
     }
 

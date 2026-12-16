@@ -13,6 +13,7 @@ pub const MOUNTS_OF: usize = 0xc000_0000;
 // A clone made a network namespace, and unless `kind` is zero one of mounts
 // too, as with NOTE_NS.
 pub const NOTE_NET: usize = 19;
+pub const NOTE_SIGNAL_WAKE: usize = 20;
 pub const NOTE_SIGNAL_GROUP: usize = 0x101;
 pub const NOTE_SIGNAL: usize = 0x102;
 pub const NOTE_RETRY: usize = 0x103;
@@ -58,6 +59,13 @@ pub const COPY_WRITE: usize = 1 << 47;
 pub const PAGE_IN: usize = 0x5047 << 48;
 // The VFS has no such page: the file ends before it, or memory is full.
 pub const NO_PAGE: usize = 0x4e50 << 48;
+// A signalfd read under SNAPSHOT; its mask sits in word 16 of the staging page.
+pub const SIGNALFD: usize = 1 << 43;
+// Pending signal masks per process group, published by the supervisor for
+// signalfd readiness in the VFS: [group_id, pending_bits] per group slot.
+pub const SIGNALS: usize = 0x157c_1000;
+pub const MAX_SIGNALS: usize = crate::limits::processes::PROCESSES;
+pub type SignalMask = [u64; 2];
 // What tasks are called in PID namespaces other than the first, kept by the
 // supervisor: how many records have been used, then at 16 bytes the records:
 // the kernel's number, the namespace, the number there, and whether that is
@@ -69,5 +77,6 @@ pub type Pid = [u32; 4];
 pub const MAP_WRITABLE: i64 = 1;
 
 // Each table ends before the next begins (SPEC.md lists the window).
-const _: () = assert!(RELEASED + 4 <= PAGE_INS && PAGE_INS + MAX_PAGE_INS * size_of::<PageIn>() <= PIDS
+const _: () = assert!(RELEASED + 4 <= SIGNALS && SIGNALS + MAX_SIGNALS * size_of::<SignalMask>() <= PAGE_INS
+    && PAGE_INS + MAX_PAGE_INS * size_of::<PageIn>() <= PIDS
     && PIDS + 16 + MAX_PIDS * size_of::<Pid>() <= 0x1580_0000);

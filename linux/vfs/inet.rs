@@ -828,7 +828,8 @@ impl Vfs {
                 let (address,port)=read_address(token,b,cc,&s)?.unwrap_or((None,0));
                 if s.port!=0 { return Err(EINVAL) }
                 if address.is_some_and(|a|!topology::local(s.net,a)) { return Err(EADDRNOTAVAIL) }
-                if (1..1024).contains(&port) && self.tables[c.t].creds.fs.0!=0 { return Err(EACCES) }
+                const CAP_NET_BIND_SERVICE: u64 = 1 << 10;
+                if (1..1024).contains(&port) && self.tables[c.t].creds.fs.0!=0 && self.tables[c.t].creds.caps&CAP_NET_BIND_SERVICE==0 { return Err(EACCES) }
                 inet().bind(i,address,port)?;
                 inet().list[i].bound=Some((address,inet().list[i].port));
                 Ok(0)

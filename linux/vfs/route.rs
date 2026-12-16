@@ -220,6 +220,7 @@ impl Vfs {
         if self.alone {
             if n==25 && b==0x4e505243 { return Ok(Step::Reply(self.synthetic_control(r)?)) }
             if n==25 && b==0x4e475250 { return Ok(Step::Reply(self.set_groups(r)?)) }
+            if n==25 && b==0x4e434150 { return Ok(Step::Reply(self.set_caps(r)?)) }
             if n==25 && b==0x4e545459 { return Ok(Step::Reply(self.console_control(r)?)) }
             if n==25 && b==0x4e534e53 { return Ok(Step::Reply(self.edit_ns(r)?)) }
             if n==25 && b==0x4e464453 { return Ok(Step::Reply(self.edit_fd(r)?)) }

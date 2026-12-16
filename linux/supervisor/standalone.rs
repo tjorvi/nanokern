@@ -162,6 +162,11 @@ pub fn handle(req: Request) -> Message {
     if req.handoff & !handoff::VALUE == handoff::INTERRUPTED { return delegate::io(req, false) }
     if req.handoff & !handoff::VALUE == handoff::READY { return delegate::io(req, true) }
     if req.handoff & !handoff::VALUE == handoff::SNAPSHOT {
+        if req.handoff & handoff::SIGNALFD != 0 {
+            let slot = WINDOW + SLOT_OFFSET + (req.handoff & 4095) * SLOT_SIZE;
+            let mask = word(slot + 16 * 8) as u64;
+            return req.token.reply_and_receive(signal::read_signalfd(&req, mask), &[])
+        }
         if matches!(req.number, 65 | 69) && req.handoff & handoff::ENTROPY != 0 {
             return req.token.reply_and_receive(vector_io(&req, req.args[0], req.args[1], req.args[2], true), &[])
         }

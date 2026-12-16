@@ -128,7 +128,7 @@ def terminal(group):
 
 def terminal_directory(parts):
     def children():
-        found = {"ptmx": lambda p: TerminalNode(p, stat.S_IFCHR, 2, 0x502)}
+        found = {"ptmx": lambda p: TerminalNode(p, stat.S_IFCHR | 0o666, 2, 0x502)}
         for number, uid, gid, mode, _, _ in terminals():
             found[str(number)] = lambda p, n=number, owner=(uid, gid), mode=mode: TerminalNode(
                 p, stat.S_IFCHR | mode, n + 3, 136 << 8 | n, owner)
@@ -140,6 +140,8 @@ def device(parts):
     children = {name: Device for name in (*DEVICES, *TERMINALS)}
     children.update({name: proc.link(target) for name, target in ALIASES.items()})
     children["pts"] = terminal_directory
+    children["shm"] = lambda p: DeviceDirectory(p, proc.DIR, children=lambda: {})
+    children["mqueue"] = lambda p: DeviceDirectory(p, proc.DIR, children=lambda: {})
     if parts[1:2] == ["fd"] and len(parts) > 2:
         return lookup(["proc", "self", *parts[1:]], False)
     node = DeviceDirectory(["dev"], proc.DIR, children=lambda: children)
@@ -180,8 +182,12 @@ def mounts(group, detailed):
         dev = dev or NUMBERS.get(fs)
         number = "{}:{}".format(*files.linux_major_minor(dev)) if dev else f"0:{mid}"
         found.append((mid, parent, number, target, "/dev/root" if fs == "ext4" else fs, fs, opts))
+    ids = {tuple(p for p in target.split("/") if p): mid for mid, _, _, target, _, _, _ in found}
     lines = []
     for mid, parent, number, target, source, fs, opts in found:
+        if not parent:
+            mp = tuple(p for p in target.split("/") if p)
+            parent = next((ids[mp[:i]] for i in range(len(mp) - 1, -1, -1) if mp[:i] in ids), mid)
         target = target.replace("\\", r"\134").replace(" ", r"\040").replace("\t", r"\011").replace("\n", r"\012")
         if detailed:
             lines.append(f"{mid} {parent} {number} / {target} {opts} - {fs} {source} {opts}\n")
@@ -436,9 +442,10 @@ def dispatch(call, group):
     if number in (53, 54, 452):
         return change(call, group, node, info)
     if number in (43, 44):
+        ro = control(group.tgid, 24, key, ctypes.c_int()) if number == 43 else (key & 256)
         magic = DEVPTS_MAGIC if dev == DEVPTS_DEV else guest_cgroups.MAGIC.get(dev, 0x1021994)
         values = proc.PROC_STATFS if dev == proc.PROC_DEV else (
-            magic, 4096, 0, 0, 0, 0, 0, 0, 0, 255, 4096, 0x22)
+            magic, 4096, 0, 0, 0, 0, 0, 0, 0, 255, 4096, 0x22 | (1 if ro else 0))
         return 0 if files.memory.write(call.root, address, files.STATFS.pack(*values)) else -errno.EFAULT
     if number == 79:
         return 0 if files.memory.write(call.root, arg, files.pack_stat(info)) else -errno.EFAULT
@@ -447,6 +454,8 @@ def dispatch(call, group):
     if number in (48, 439):
         if arg & ~7 or number == 439 and size & ~0x1300:
             return -errno.EINVAL
+        if arg & os.W_OK and control(group.tgid, 24, key, ctypes.c_int()):
+            return -errno.EROFS
         effective = number == 439 and size & 0x200  # AT_EACCESS
         return 0 if allowed(group, info, arg, real=not effective) else -errno.EACCES
     if number != 56:

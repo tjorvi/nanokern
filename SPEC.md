@@ -138,6 +138,7 @@ SERVICE_BASE plus the same offset:
 | 0x15200000–0x156FFFFF | Per description: the path /proc/<pid>/fd links show for guest descriptors |
 | 0x15700000–0x1570FFFF | Per page-cache entry, 1 KiB: u64 generation with bit 32 set while used, u64 extent count, then extents of u32 file page, cache page and count |
 | 0x157C0000–0x157C0803 | Without the host service, shared memory objects: 256 pairs of u32s (areas mapping the object, whether one may write), then a u32 set when an object lost its last area |
+| 0x157C1000–0x157C4FFF | Without the host service, pending signal masks for signalfd readiness: 1024 pairs of u64s (group ID, pending bitmask) |
 | 0x157D0000–0x157DFFFF | Without the host service, 1024 page requests of 64 bytes from the supervisor: thread, address, object, page, pages of the area before and after it, access |
 | 0x157E0000–0x157EFFFF | Without the host service, PID namespace numbers: a u32 count of records used, then from offset 16 4095 records of four u32s (kernel number, namespace, number there, whether that is the task's own namespace) |
 | 0x15800000–0x177FFFFF | SQLite's 32 MiB heap; EL1 RAM is too small to hold it |

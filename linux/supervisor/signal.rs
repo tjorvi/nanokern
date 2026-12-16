@@ -211,6 +211,21 @@ impl Signals {
         if let Some(p) = self.infos.iter_mut().find(|p| p.target == 0) { *p = Pending { target, sig, info }; }
     }
 
+    fn publish_slot(&self, idx: usize) {
+        let g = self.groups[idx];
+        let bits = if g.id == 0 { 0 } else {
+            g.pending | self.threads.iter().filter(|t| t.tid != 0 && t.group == g.id).fold(0u64, |a, t| a | t.pending)
+        };
+        let entry = [g.id as u64, bits];
+        unsafe { core::ptr::write_volatile((crate::standalone::WINDOW + crate::handoff::SIGNALS + idx * 16) as *mut [u64; 2], entry); }
+    }
+
+    fn publish(&self, group: usize) {
+        if let Some(idx) = self.groups.iter().position(|g| g.id == group && group != 0) {
+            self.publish_slot(idx);
+        }
+    }
+
     // Drops a pending signal everywhere in the group.
     fn discard(&mut self, group: usize, sig: usize) {
         if let Some(g) = self.group(group) { g.pending &= !bit(sig); }
@@ -222,6 +237,7 @@ impl Signals {
                 self.infos[i] = NO_PENDING;
             }
         }
+        self.publish(group);
     }
 
     // Takes the signal the thread acts on next, thread-directed first,
@@ -243,6 +259,7 @@ impl Signals {
                 self.group(t.group).unwrap().pending &= !bit(sig);
                 self.info(t.group | GROUP, sig)
             };
+            self.publish(t.group);
             let action = self.action(t.group, sig);
             if sig != SIGKILL && (action.handler == SIG_IGN || action.handler == SIG_DFL && default_action_ignores(sig)) {
                 continue
@@ -299,6 +316,8 @@ impl Signals {
         if t.mask & bit(sig) == 0 && (self.ignores(t.group, sig) || self.shielded(t.group, sig)) { return true }
         self.thread(tid).unwrap().pending |= bit(sig);
         self.record(tid, sig, info);
+        self.publish(t.group);
+        abi::post([0, crate::handoff::NOTE_SIGNAL_WAKE, t.group, 0]);
         if Self::open(&t) & bit(sig) != 0 { abi::nudge(tid); }
         true
     }
@@ -319,6 +338,8 @@ impl Signals {
         if open.is_some() && !awaited && (self.ignores(group, sig) || self.shielded(group, sig)) { return true }
         self.group(group).unwrap().pending |= bit(sig);
         self.record(group | GROUP, sig, info);
+        self.publish(group);
+        abi::post([0, crate::handoff::NOTE_SIGNAL_WAKE, group, 0]);
         if let Some(tid) = open { abi::nudge(tid); }
         true
     }
@@ -394,7 +415,8 @@ pub fn forked(parent_tid: usize, parent: usize, child: usize) -> bool {
 pub fn thread_exited(tid: usize) {
     let s = state();
     for p in s.infos.iter_mut().filter(|p| p.target == tid) { *p = NO_PENDING; }
-    if let Some(t) = s.thread(tid) { *t = NO_THREAD; }
+    let group = s.thread(tid).map(|t| { let g = t.group; *t = NO_THREAD; g });
+    if let Some(g) = group { s.publish(g); }
 }
 
 pub fn exited(group: usize) {
@@ -407,7 +429,10 @@ pub fn exited(group: usize) {
     }
     for p in s.infos.iter_mut().filter(|p| p.target == group | GROUP) { *p = NO_PENDING; }
     for a in s.actions.iter_mut().filter(|a| a.group == group) { *a = NO_ACTION; }
-    if let Some(g) = s.group(group) { *g = NO_GROUP; }
+    if let Some(idx) = s.groups.iter().position(|g| g.id == group && group != 0) {
+        s.groups[idx] = NO_GROUP;
+        s.publish_slot(idx);
+    }
 }
 
 // A new program: the caller becomes the group's only thread, under the
@@ -427,6 +452,45 @@ pub fn executed(tid: usize, group: usize) {
     for a in s.actions.iter_mut().filter(|a| a.group == group) {
         *a = if a.handler == SIG_IGN { Action { flags: 0, restorer: 0, mask: 0, ..*a } } else { NO_ACTION };
     }
+    s.publish(group);
+}
+
+// Dequeues pending signals matching `mask` into 128-byte signalfd_siginfo records.
+pub fn read_signalfd(req: &Request, mask: u64) -> usize {
+    let [_, addr, count, ..] = req.args;
+    if count < 128 { return (-22isize) as usize }
+    let limit = count / 128;
+    let s = state();
+    let mut done = 0usize;
+    for _ in 0..limit {
+        let t_pending = s.thread(req.tid).map_or(0, |t| t.pending);
+        let g_pending = s.group(req.group).map_or(0, |g| g.pending);
+        let avail = (t_pending | g_pending) & mask;
+        if avail == 0 { break }
+        let sig = avail.trailing_zeros() as usize + 1;
+        let info = if t_pending & bit(sig) != 0 {
+            s.thread(req.tid).unwrap().pending &= !bit(sig);
+            s.info(req.tid, sig)
+        } else {
+            s.group(req.group).unwrap().pending &= !bit(sig);
+            s.info(req.group | GROUP, sig)
+        };
+        let mut out = [0u8; 128];
+        out[0..4].copy_from_slice(&(sig as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(info.code as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(info.words[0] as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&((info.words[0] >> 32) as u32).to_le_bytes());
+        out[40..44].copy_from_slice(&(info.words[1] as u32).to_le_bytes());
+        out[44..48].copy_from_slice(&(info.words[1] as u32).to_le_bytes());
+        out[48..56].copy_from_slice(&info.words[1].to_le_bytes());
+        if !req.token.write(addr + done, &out) {
+            s.publish(req.group);
+            return if done > 0 { done } else { (-14isize) as usize }
+        }
+        done += 128;
+    }
+    s.publish(req.group);
+    if done == 0 { (-11isize) as usize } else { done }
 }
 
 // Whether a parent's children leave no status to collect: SIGCHLD ignored

@@ -144,6 +144,9 @@ class GuestCall(service.Call):
                 ids = (ctypes.c_uint * 6)(group.ruid, group.euid, group.suid, group.fsuid,
                                            group.rgid, group.fsgid)
                 extra = ctypes.addressof(ids)
+                _syscall(25, group.tgid, 0x4e434150, ctypes.c_uint64(thread.caps[0]))
+            if self.number in (91, 167) and result >= 0 and thread is not None:
+                _syscall(25, thread.group.tgid, 0x4e434150, ctypes.c_uint64(thread.caps[0]))
             if self.number in (134, 135) and result == 0 and self.args[1]:
                 signals = thread.signals
                 if self.number == 134:
@@ -568,6 +571,7 @@ def serve(pid):
             # and mappings, so only reset the Python bookkeeping here.
             intervals = {k: v for k, v in thread.group.timers.items() if k < 0}
             service.lifecycle.exec_state(thread, bytes(packet)[24:40].rstrip(b"\0"))
+            _syscall(25, thread.group.tgid, 0x4e434150, ctypes.c_uint64(thread.caps[0]))
             path, *items = image.raw[:packet[5]].split(b"\0")
             thread.group.exe = os.fsdecode(path)
             thread.group.argv = items[:packet[6]]

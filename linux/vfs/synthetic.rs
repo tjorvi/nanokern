@@ -290,6 +290,7 @@ impl Vfs {
             copy_out(r.token,addr,name)?;
             return Ok(name.len() as i64)
         }
+        if op==24 { return Ok(h[10]) }
         if op==9 {
             // The dispatcher's name for the node: /proc/self is the caller's
             // only now, not when a descriptor has gone to another process.
@@ -405,7 +406,7 @@ impl Vfs {
         let p=&mut pool[k];
         set_text(&mut p.name,name)?;
         p.fresh=false;
-        let i=match self.describe(Description{backend:Backend::Proc,ino:k as i64,handle:-1,flags,refs:1,..EMPTY}) {
+        let i=match self.describe(Description{backend:Backend::Proc,ino:k as i64,handle:-1,flags:flags|if h[10]!=0 {VIA_RO} else {0},refs:1,..EMPTY}) {
             Ok(i)=>i,
             Err(e)=>{ self.drop_contents(k); return Err(e) }
         };
@@ -441,7 +442,7 @@ impl Vfs {
                 head(s)[16..29].copy_from_slice(&p.info.map(|x|x as i64));
                 return Ok(Step::Proxy(Backend::Host,Some(s)))
             }
-            44=>return Ok(Step::Snapshot(handoff::SYNTHETIC|p.info[0] as usize&255)),
+            44=>return Ok(Step::Snapshot(handoff::SYNTHETIC|(p.info[0] as usize&255)|if f.flags&VIA_RO!=0 {256} else {0})),
             78 if p.info[4] as i64&TYPE==0o120000=>{
                 let res=Resolved{parent:i as i64,..NOWHERE};
                 return self.synthetic_path(r,&res,stored(fd_path(i)),false,false)
