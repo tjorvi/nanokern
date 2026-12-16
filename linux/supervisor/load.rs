@@ -13,6 +13,13 @@ pub const PAGE: usize = 16384;
 pub const STACK_TOP: usize = 1 << 47;
 // 8 MiB, Linux's default RLIMIT_STACK, mapped up front: nothing grows it.
 pub const STACK_PAGES: usize = 512;
+// The vDSO's page, right below the stack's, and what linux/vdso/vdso.ld fixes
+// in it: the signal return trampoline, then two words the loader fills in.
+pub const VDSO: usize = STACK_TOP - (STACK_PAGES + 1) * PAGE;
+pub const TRAMPOLINE: usize = VDSO + 0x1000;
+const VDSO_CLOCK: usize = 0x1010;
+static VDSO_IMAGE: &[u8] = include_bytes!(env!("VDSO"));
+const _: () = assert!(include_bytes!(env!("VDSO")).len() <= PAGE);
 // Where a position-independent executable's lowest page goes, and its
 // PT_INTERP loader's, as the service's loader puts them: below the program
 // break, far enough apart for either to grow to 16 GiB.
@@ -141,7 +148,7 @@ pub fn load(file: &File, ops: &mut Ops, base: usize, name: u16) -> Result<Loaded
         let va = va.wrapping_add(bias); // At or above `base`: va is at least low.
         let top = va.checked_add(memsz).map(page_up).ok_or(b"bad segment".as_slice())?;
         if filesz > memsz || offset.checked_add(filesz).is_none_or(|e| e > file.size) || memsz == 0
-            || va < PAGE || top > STACK_TOP - STACK_PAGES * PAGE
+            || va < PAGE || top > VDSO
             || RESERVED.iter().any(|&(l, r)| va < r && l < top) {
             return Err(b"bad segment")
         }
@@ -279,7 +286,7 @@ pub fn stack(ops: &mut Ops, strings: &Strings, argc: usize, envc: usize, program
     unsafe { (at(random) as *mut [usize; 2]).write(random_bytes); }
     let execfn = pointers.get(execfn).copied().unwrap_or(0);
     let auxv = [3, program.phdr, 4, 56, 5, program.phnum, 6, PAGE, 7, loader, 9, program.entry,
-                11, 0, 12, 0, 13, 0, 14, 0, 17, 100, 23, 0, 25, random, 31, execfn, 0, 0];
+                11, 0, 12, 0, 13, 0, 14, 0, 17, 100, 23, 0, 25, random, 31, execfn, 33, VDSO, 0, 0];
     let words = 1 + argc + 1 + envc + 1 + auxv.len();
     let sp = (random - words * 8) & !15;
     let low = (sp - below * 8) & !15;
@@ -297,7 +304,21 @@ pub fn stack(ops: &mut Ops, strings: &Strings, argc: usize, envc: usize, program
     ops.push(map(bottom, STACK_PAGES, 6)).ok()?;
     areas::insert(areas::staged(), Area::new(bottom, STACK_TOP, 3 | areas::BACKED, areas::STACK, 0));
     ops.push(fill(low, STACK_TOP - low, at(low))).ok()?;
+    vdso(ops).ok()?;
     Some((Stack { sp, low }, pointers))
+}
+
+// Maps the vDSO: the clocks, which then take no call, and the way back from
+// signal handlers that name none. This server's clocks add nothing to the
+// counter, so only the wall clock has an offset.
+fn vdso(ops: &mut Ops) -> Result<(), &'static [u8]> {
+    static mut CLOCK: [u64; 2] = [0; 2];
+    unsafe { CLOCK[1] = crate::standalone::wall_offset(); }
+    ops.push(map(VDSO, 1, 5))?;
+    ops.push(fill(VDSO, VDSO_IMAGE.len(), VDSO_IMAGE.as_ptr() as usize))?;
+    ops.push(fill(VDSO + VDSO_CLOCK, 16, (&raw const CLOCK) as usize))?;
+    areas::insert(areas::staged(), Area::new(VDSO, VDSO + PAGE, 5 | areas::BACKED, areas::VDSO, 0));
+    Ok(())
 }
 
 // Writes a word below the stack's argc, at `low` plus 8 * index.

@@ -4,8 +4,6 @@ cd "$(dirname "$0")"
 build=${BUILD_DIR:-build}
 mkdir -p "$build"
 . ./build-rust.sh
-# The Linux server is an ELF: its code grows past the first page.
-build_elf linux/supervisor/server.ld linux/supervisor/main.rs -o "$build/linux.bin"
 build_image kernel/kernel.ld kernel/kernel.rs -C codegen-units=1 -o "$build/kernel.bin"
 sysroot=$(mise exec rust@1.98.1 -- rustc --print sysroot)
 xcrun clang --target=aarch64-linux-gnu -Os -ffreestanding -fPIC -fno-stack-protector -mgeneral-regs-only \
@@ -13,6 +11,9 @@ xcrun clang --target=aarch64-linux-gnu -Os -ffreestanding -fPIC -fno-stack-prote
 DYLD_LIBRARY_PATH="$sysroot/lib" "$sysroot/lib/rustlib/aarch64-apple-darwin/bin/rust-lld" -flavor gnu \
     -shared -soname linux-vdso.so.1 -s --no-undefined --hash-style=sysv -z max-page-size=16384 \
     -T linux/vdso/vdso.ld "$build/vdso.o" -o "$build/vdso.so"
+# The Linux server is an ELF: its code grows past the first page. It holds
+# the vDSO, for programs that run without the service.
+VDSO="$(cd "$build" && pwd)/vdso.so" build_elf linux/supervisor/server.ld linux/supervisor/main.rs -o "$build/linux.bin"
 for image in app child; do
     build_image guest/app.ld "examples/$image.rs" -o "$build/$image.bin"
 done

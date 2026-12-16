@@ -484,21 +484,26 @@ impl Vfs {
             }
         }
         if res.fs.proxy() || res.trusted<res.len { return Ok(None) }
-        let ino=if bind {
-            if res.node.is_some() { return Err(EADDRINUSE) }
-            if res.ro { return Err(EROFS) }
-            let name=&out[..res.len];
-            let mode=SOCK|(0o777&!(self.tables[t].mask as i64));
-            let ino=self.create(&res,name,mode,0,&[])?;
-            self.notify(res.fs,ino,0,res.parent,last_name(name),IN_CREATE,0,false,false);
-            ino
-        } else {
-            let node=res.node.ok_or(ENOENT)?;
-            if node.mode&TYPE!=SOCK { return Err(ECONNREFUSED) }
-            node.ino
-        };
+        let ino=self.socket_node(t,&res,&out[..res.len],bind)?;
         let identity=self.identity(res.fs,ino);
         Ok(Some(self.stage_name(r,b"/.nano-socket",&identity,SOCKET_ARG)?))
+    }
+
+    // The inode of a socket's path: a new one for bind.
+    pub(super) fn socket_node(&mut self,t:usize,res:&Resolved,name:&[u8],bind:bool)->Reply {
+        if !bind {
+            let node=res.node.ok_or(ENOENT)?;
+            if node.mode&TYPE!=SOCK { return Err(ECONNREFUSED) }
+            self.check_mode(t,res.fs,node.ino,2)?;
+            return Ok(node.ino)
+        }
+        if res.node.is_some() { return Err(EADDRINUSE) }
+        if res.ro { return Err(EROFS) }
+        self.change_dirent(t,res,false)?;
+        let mode=SOCK|(0o777&!(self.tables[t].mask as i64));
+        let ino=self.create(res,name,mode,0,&[])?;
+        self.notify(res.fs,ino,0,res.parent,last_name(name),IN_CREATE,0,false,false);
+        Ok(ino)
     }
 
     // "<dev>-<ino>" in hex: a node's identity for Python, which holds

@@ -1,31 +1,36 @@
 // Local IPC without the host service. One object, the channel, carries
-// every kind: a ring of bytes, or of length-prefixed messages, with counts
-// of the descriptions that read from it and write to it. A pipe is one
-// channel (O_DIRECT pipes keep messages), and a socketpair two channels
-// crossed over, keeping messages for SOCK_DGRAM and SOCK_SEQPACKET. Readiness
-// comes from the same counts, so poll, select and epoll see every kind
-// alike, and blocked calls of all kinds wait in one list: after any call
-// that changes a channel or an interest list, each waiting call is tried
-// again and answered once it can finish.
+// bytes between descriptions: a ring of bytes, or of messages with a small
+// head, with counts of the descriptions that read from it and write to it.
+// A pipe is one channel (O_DIRECT pipes keep messages), and a connected pair
+// of Unix sockets (unix.rs) two channels crossed over. Readiness comes from
+// the same counts, so poll, select and epoll see every kind alike, and
+// blocked calls of all kinds wait in one list: after any call that changes a
+// channel or an interest list, each waiting call is tried again and answered
+// once it can finish.
 //
 // With the service, Python keeps its own pipes and sockets and none of this
-// runs. The log and pseudoterminals (kmsg.rs, pty.rs) and internet sockets
-// (inet.rs) are kinds of description here too, for the same waits. Named
-// FIFOs, Unix socket names and eventfd can use the same channels and waits
-// later.
+// runs. The log and pseudoterminals (kmsg.rs, pty.rs), internet sockets
+// (inet.rs) and eventfds are kinds of description here too, for the same
+// waits. Named FIFOs can use the same channels later.
 
 use super::*;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use crate::handoff::{INTERRUPTED, READY};
 use crate::abi::events::TIMER;
 
-pub(super) const CHANNELS: usize = 128;
+const CHANNELS: usize = 1024;
 pub(super) const CAPACITY: usize = 65536;
-// The channels' rings take the last 8 MiB of the grant, after the cache.
+// The channels' bytes take the last 8 MiB of the grant, after the cache. A
+// channel holds parts of it only where it has bytes, so idle ones are free.
 pub(super) const BUFFERS: usize = 0x1f80_0000;
+const PART: usize = 16384;
+const PARTS: usize = CAPACITY/PART;
+const POOL: usize = 0x80_0000/PART;
+// A message's head: its length and its sender's name's, then the name.
+const HEAD: usize = 8;
 const EPOLLS: usize = 32;
 const INTERESTS: usize = 256;
-const PENDING: usize = 128;
+const PENDING: usize = 512;
 const IOVS: usize = 64;
 // A call that cannot finish yet.
 pub(super) const BLOCK: i64 = i64::MIN;
@@ -33,27 +38,23 @@ pub(super) const BLOCK: i64 = i64::MIN;
 pub(super) const BACKGROUND_IO: i64 = i64::MIN+1;
 
 // A description's ino: the kind, then the channel it reads from and the
-// one it writes to, each plus one, or its epoll instance or pty; its
-// shutdowns, or whether it was opened as /dev/tty; and a socket's type.
+// one it writes to, each plus one, or its epoll instance, pty or socket; and
+// whether it was opened as /dev/tty, or is an eventfd that counts down.
 const PIPE: i64 = 1;
-const SOCKET: i64 = 2;
+pub(super) const SOCKET: i64 = 2; // unix.rs: which socket
 const EPOLL: i64 = 3;
 pub(super) const KMSG: i64 = 4;
 pub(super) const PTM: i64 = 5;
 pub(super) const PTS: i64 = 6;
 pub(super) const INET: i64 = 7; // inet.rs: which socket
+const EVENT: i64 = 8; // Its count is the description's cursor, its generation the parent
 pub(super) const ALIAS: i64 = 1 << 42;
-const SHUT_RD: i64 = 1 << 40;
-const SHUT_WR: i64 = 1 << 41;
-const TYPE_SHIFT: i64 = 44;
+const SEMAPHORE: i64 = 1 << 43;
 
-const ATOMIC: usize = 4096; // PIPE_BUF
+pub(super) const ATOMIC: usize = 4096; // PIPE_BUF
 const O_NONBLOCK: usize = 0o4000;
 const O_CLOEXEC: usize = 0o2000000;
 const O_DIRECT: usize = 0o40000;
-const MSG_PEEK: usize = 2;
-const MSG_TRUNC: usize = 0x20;
-const MSG_DONTWAIT: usize = 0x40;
 const ESPIPE: i64 = -29;
 const ENODEV: i64 = -19;
 const EPIPE: i64 = -32;
@@ -61,11 +62,6 @@ const EINVAL: i64 = -22;
 const ENOSPC: i64 = -28;
 const ENOTSOCK: i64 = -88;
 const EMSGSIZE: i64 = -90;
-const ENOPROTOOPT: i64 = -92;
-const EPROTONOSUPPORT: i64 = -93;
-const ESOCKTNOSUPPORT: i64 = -94;
-const EAFNOSUPPORT: i64 = -97;
-const EISCONN: i64 = -106;
 
 pub(super) const IN: u32 = 0x1;
 pub(super) const OUT: u32 = 0x4;
@@ -79,7 +75,14 @@ const EPOLLET: u32 = 1 << 31;
 const EPOLLONESHOT: u32 = 1 << 30;
 
 #[derive(Clone,Copy)]
-pub(super) struct Channel { used:bool, message:bool, readers:u16, writers:u16, start:u32, len:u32, generation:u32 }
+pub(super) struct Channel {
+    pub used:bool, pub message:bool, pub readers:u16, pub writers:u16,
+    pub ends:u8,        // Sockets that name it, also ones that shut their end down
+    start:u32, pub len:u32, pub generation:u32,
+    pub taken:u64,      // Bytes read since it was made
+    pub notes:u16,      // What unix.rs keeps beside the bytes
+    parts:[u16;PARTS],  // Which part of the pool holds each quarter of the ring, plus one
+}
 
 #[derive(Clone,Copy)]
 struct Interest { fd:u32, file:u16, events:u32, data:u64, seen:u32, off:bool }
@@ -94,7 +97,10 @@ pub(super) struct Epoll { used:bool, n:usize, list:[Interest;INTERESTS] }
 pub(super) struct Call { pub token:Token, pub t:usize, pub tid:usize, pub number:usize, pub args:[usize;6], pub deadline:usize, done:usize }
 
 pub(super) struct State {
-    channels:[Channel;CHANNELS],
+    pub channels:[Channel;CHANNELS],
+    free:[u16;POOL],
+    nfree:usize,
+    touched:usize,            // Parts of the pool ever used
     epolls:[Epoll;EPOLLS],
     pending:[Call;PENDING],
     npending:usize,
@@ -113,7 +119,126 @@ pub(super) struct State {
     pub passes:[usize;16],    // Threads the supervisor let past job control
 }
 
-fn ring(c:usize)->&'static mut [u8] { area(GRANT+BUFFERS+c*CAPACITY,CAPACITY) }
+impl State {
+    fn spare(&self)->usize { self.nfree+POOL-self.touched }
+
+    // How many more bytes channel c can take now.
+    pub(super) fn room(&self,c:usize)->usize {
+        let ch=&self.channels[c];
+        let most=CAPACITY-ch.len as usize;
+        let (mut n,mut spare)=(0,self.spare());
+        while n<most {
+            let pos=((ch.start+ch.len) as usize+n)%CAPACITY;
+            if ch.parts[pos/PART]==0 {
+                if spare==0 { break }
+                spare-=1;
+            }
+            n+=PART-pos%PART;
+        }
+        n.min(most)
+    }
+
+    // Finds memory for n bytes that room said would fit.
+    fn back(&mut self,c:usize,n:usize) {
+        let mut at=(self.channels[c].start+self.channels[c].len) as usize;
+        let end=at+n;
+        while at<end {
+            let part=&mut self.channels[c].parts[at%CAPACITY/PART];
+            if *part==0 {
+                *part=if self.nfree>0 { self.nfree-=1; self.free[self.nfree] } else { self.touched+=1; self.touched as u16 };
+            }
+            at=(at/PART+1)*PART;
+        }
+    }
+
+    // Gives up the parts with none of channel c's bytes.
+    fn trim(&mut self,c:usize) {
+        let ch=&mut self.channels[c];
+        if ch.len==0 { ch.start=0; }
+        let (mut at,end)=(ch.start as usize,(ch.start+ch.len) as usize);
+        let mut held=[false;PARTS];
+        while at<end { held[at%CAPACITY/PART]=true; at=(at/PART+1)*PART; }
+        let dry=self.spare()==0;
+        // Last to first, so that the next channel gets them in order.
+        for k in (0..PARTS).rev() {
+            let part=&mut self.channels[c].parts[k];
+            if held[k] || *part==0 { continue }
+            self.free[self.nfree]=core::mem::take(part);
+            self.nfree+=1;
+        }
+        // Writers everywhere may have been waiting for memory.
+        if dry && self.spare()>0 {
+            for ch in &mut self.channels { ch.generation=ch.generation.wrapping_add(1); }
+        }
+    }
+
+    // The bytes at a position of channel c's ring, as far as its parts lie
+    // next to each other.
+    fn ring(&self,c:usize,pos:usize)->&'static mut [u8] {
+        let pos=pos%CAPACITY;
+        let parts=&self.channels[c].parts;
+        let mut k=pos/PART;
+        let part=parts[k] as usize-1;
+        while k+1<PARTS && parts[k+1]==parts[k]+1 { k+=1; }
+        area(GRANT+BUFFERS+part*PART+pos%PART,(k+1)*PART-pos)
+    }
+
+    fn ring_put(&self,c:usize,pos:usize,bytes:&[u8]) {
+        let mut done=0;
+        while done<bytes.len() {
+            let ring=self.ring(c,pos+done);
+            let n=ring.len().min(bytes.len()-done);
+            ring[..n].copy_from_slice(&bytes[done..done+n]);
+            done+=n;
+        }
+    }
+
+    fn ring_get(&self,c:usize,pos:usize,out:&mut [u8]) {
+        let mut done=0;
+        while done<out.len() {
+            let ring=self.ring(c,pos+done);
+            let n=ring.len().min(out.len()-done);
+            out[done..done+n].copy_from_slice(&ring[..n]);
+            done+=n;
+        }
+    }
+
+    // The first message's length and its sender's name's.
+    fn head(&self,c:usize)->(usize,usize) {
+        let mut raw=[0u8;HEAD];
+        self.ring_get(c,self.channels[c].start as usize,&mut raw);
+        let get=|at:usize|u32::from_le_bytes(raw[at..at+4].try_into().unwrap()) as usize;
+        (get(0),get(4))
+    }
+
+    // Who sent the first message: the length of the name.
+    pub(super) fn sender(&self,c:usize,out:&mut [u8])->usize {
+        let n=self.head(c).1;
+        self.ring_get(c,self.channels[c].start as usize+HEAD,&mut out[..n]);
+        n
+    }
+
+    // What FIONREAD reports.
+    pub(super) fn queued(&self,c:usize)->u32 {
+        let ch=&self.channels[c];
+        if ch.message && ch.len>0 { self.head(c).0 as u32 } else { ch.len }
+    }
+
+    // Copies n bytes between the pieces, from `skip` bytes into them, and
+    // channel c's ring.
+    fn transfer(&self,token:Token,c:usize,iovs:&Iovs,skip:usize,pos:usize,n:usize,to_user:bool)->Result<(),i64> {
+        iovs.walk(skip,n,|address,k,len|{
+            let mut done=0;
+            while done<len {
+                let ring=self.ring(c,pos+k+done);
+                let n=ring.len().min(len-done);
+                if !if to_user { token.write(address+done,&ring[..n]) } else { token.read(address+done,&mut ring[..n]) } { return false }
+                done+=n;
+            }
+            true
+        }).map(|_|())
+    }
+}
 
 pub(super) fn encode(kind:i64,rx:Option<usize>,tx:Option<usize>)->i64 {
     kind<<32 | rx.map_or(0,|c|c as i64+1) | tx.map_or(0,|c|c as i64+1)<<16
@@ -135,6 +260,7 @@ fn label(ino:i64,out:&mut [u8;40])->&[u8] {
     let head:&[u8]=match decode(ino).0 {
         PIPE=>b"pipe:[",
         SOCKET|INET=>b"socket:[",
+        EVENT=>return b"anon_inode:[eventfd]",
         _=>return b"anon_inode:[eventpoll]",
     };
     out[..head.len()].copy_from_slice(head);
@@ -228,37 +354,6 @@ impl Iovs {
         }
         Ok(v)
     }
-
-    // Copies `n` bytes between these pieces and channel c's ring, starting
-    // `at` bytes into the ring's contents.
-    fn transfer(&self,token:Token,c:usize,start:usize,at:usize,n:usize,to_user:bool)->Result<(),i64> {
-        let ring=ring(c);
-        let mut done=0;
-        for &(address,len) in &self.list[..self.n] {
-            let mut used=0;
-            while used<len && done<n {
-                let pos=(start+at+done)%CAPACITY;
-                let k=(len-used).min(n-done).min(CAPACITY-pos);
-                let ok=if to_user { token.write(address+used,&ring[pos..pos+k]) }
-                       else { token.read(address+used,&mut ring[pos..pos+k]) };
-                if !ok { return Err(EFAULT) }
-                used+=k;
-                done+=k;
-            }
-            if done==n { break }
-        }
-        Ok(())
-    }
-}
-
-fn ring_put(c:usize,pos:usize,bytes:&[u8]) {
-    let ring=ring(c);
-    for (k,&b) in bytes.iter().enumerate() { ring[(pos+k)%CAPACITY]=b; }
-}
-
-fn ring_get(c:usize,pos:usize)->u32 {
-    let ring=ring(c);
-    u32::from_le_bytes(core::array::from_fn(|k|ring[(pos+k)%CAPACITY]))
 }
 
 // Runner's second window page: rows/columns, available bytes (-1
@@ -352,18 +447,29 @@ impl Vfs {
         Ok(n as i64)
     }
 
-    fn channel(&mut self,message:bool)->Result<usize,i64> {
+    pub(super) fn channel(&mut self,message:bool)->Result<usize,i64> {
         let c=self.ipc.channels.iter().position(|ch|!ch.used).ok_or(ENFILE)?;
         let generation=self.ipc.channels[c].generation.wrapping_add(1);
-        self.ipc.channels[c]=Channel{used:true,message,readers:0,writers:0,start:0,len:0,generation};
+        self.ipc.channels[c]=Channel{used:true,message,readers:0,writers:0,ends:0,start:0,len:0,generation,taken:0,notes:0,parts:[0;PARTS]};
         Ok(c)
     }
 
-    fn touch(&mut self,c:usize) {
+    pub(super) fn touch(&mut self,c:usize) {
         let ch=&mut self.ipc.channels[c];
         ch.generation=ch.generation.wrapping_add(1);
-        if ch.readers==0 && ch.writers==0 { ch.used=false; }
         self.ipc.changed=true;
+        let ch=&self.ipc.channels[c];
+        if ch.readers==0 && ch.writers==0 && ch.ends==0 {
+            self.discard(c);
+            self.ipc.channels[c].used=false;
+        }
+    }
+
+    // Throws away what channel c holds.
+    pub(super) fn discard(&mut self,c:usize) {
+        self.ipc.channels[c].len=0;
+        self.ipc.trim(c);
+        self.drop_notes(c);
     }
 
     // A new descriptor for an end or an instance; it counts as a reader
@@ -375,7 +481,7 @@ impl Vfs {
         let mut own=[0;40];
         store(fd_path(i),if name.is_empty() {label(ino,&mut own)} else {name});
         let (kind,rx,tx)=decode(ino);
-        if matches!(kind,PIPE|SOCKET) {
+        if kind==PIPE {
             if let Some(c)=rx { self.ipc.channels[c].readers+=1; }
             if let Some(c)=tx { self.ipc.channels[c].writers+=1; }
         }
@@ -393,9 +499,11 @@ impl Vfs {
             self.release_pty(kind,rx.unwrap());
         } else if kind==INET {
             self.inet_release(rx.unwrap());
-        } else if kind!=KMSG {
-            if let Some(c)=rx { if f.ino&SHUT_RD==0 { self.ipc.channels[c].readers-=1; } self.touch(c); }
-            if let Some(c)=tx { if f.ino&SHUT_WR==0 { self.ipc.channels[c].writers-=1; } self.touch(c); }
+        } else if kind==SOCKET {
+            self.unix_release(rx.unwrap());
+        } else if kind==PIPE {
+            if let Some(c)=rx { self.ipc.channels[c].readers-=1; self.touch(c); }
+            if let Some(c)=tx { self.ipc.channels[c].writers-=1; self.touch(c); }
         }
         for e in 0..EPOLLS {
             let ep=&mut self.ipc.epolls[e];
@@ -411,9 +519,10 @@ impl Vfs {
         (self.files[i].backend==Backend::Ipc).then_some(i)
     }
 
-    fn inet_index(&self,t:usize,fd:usize)->Option<usize> {
+    // The socket a descriptor is, by its family's kind.
+    fn socket_index(&self,t:usize,fd:usize,family:i64)->Option<usize> {
         let (kind,s,_)=decode(self.files[self.ipc_index(t,fd)?].ino);
-        s.filter(|_|kind==INET)
+        s.filter(|_|kind==family)
     }
 
     // Calls this module answers when the VFS runs alone; None passes the
@@ -422,11 +531,11 @@ impl Vfs {
         let [a,b,..]=r.args;
         let n=r.number;
         let on_ipc=self.ipc_index(t,a).is_some();
-        let on_inet=self.inet_index(t,a);
+        let on_inet=self.socket_index(t,a,INET);
+        let on_unix=self.socket_index(t,a,SOCKET);
         let fd_call=match n {
             25=>matches!(b,1031|1032),
-            7|10|13|16|29|32|44|46|47|50|52|55|61..=70|80|82|83|204..=212|223|267=>true,
-            200..=203|242=>on_inet.is_some(),
+            7|10|13|16|29|32|44|46|47|50|52|55|61..=70|80|82|83|200..=212|223|242|267=>true,
             _=>false,
         };
         let timeout=match n {
@@ -438,6 +547,7 @@ impl Vfs {
         };
         let timeout=match (on_inet,self.ipc_index(t,a)) {
             (Some(s),_) if fd_call=>self.inet_timeout(s,n),
+            _ if fd_call && on_unix.is_some()=>self.unix_timeout(on_unix.unwrap(),n),
             (None,Some(i)) if matches!(n,63|65)=>self.pty_timeout(i),
             _=>timeout,
         };
@@ -452,8 +562,11 @@ impl Vfs {
             63|65 if self.tables[t].index(a)==Ok(1) && terminal()!=0 && self.tables[t].dispatcher!=0=>self.console_read(&call),
             59=>self.pipe(t,r.token,a,b),
             116=>self.syslog(&call),
+            198 if a==1=>self.unix_socket(t,r),
             198=>return self.inet_socket(t,r),
             199=>self.socketpair(t,r),
+            200 if on_unix.is_some()=>self.unix_bind(t,r,on_unix.unwrap()),
+            19=>self.eventfd(t,a,b),
             20=>self.epoll_create(t,a),
             21 if on_ipc=>self.epoll_ctl(t,r),
             22|441|72|73=>self.attempt(&call),
@@ -504,8 +617,10 @@ impl Vfs {
         let result=match self.attempt(&Call{deadline:0,..w}) {
             Ok(v)=>v,
             // What a write or MSG_WAITALL managed, or that time ran out.
-            Err(BLOCK) if !matches!(w.number,22|441|72|73) && self.inet_index(w.t,w.args[0]).is_some()=>
+            Err(BLOCK) if !matches!(w.number,22|441|72|73) && self.socket_index(w.t,w.args[0],INET).is_some()=>
                 if self.ipc.progress>0 { self.ipc.progress as i64 } else { Vfs::inet_timed_out(w.number) },
+            Err(BLOCK) if !matches!(w.number,22|441|72|73) && self.socket_index(w.t,w.args[0],SOCKET).is_some()=>
+                if self.ipc.progress>0 { self.ipc.progress as i64 } else { EAGAIN },
             Err(BLOCK)=>0,
             Err(e)=>e,
         };
@@ -576,39 +691,66 @@ impl Vfs {
         Ok(fd)
     }
 
-    // The sockets /proc/net/unix lists, for the dispatcher: inode, type
-    // and references as words.
-    pub(super) fn list_sockets(&self,token:Token,address:usize,room:usize)->Reply {
-        let mut used=0;
-        for f in self.files.iter().filter(|f|f.refs>0 && f.backend==Backend::Ipc && decode(f.ino).0==SOCKET) {
-            if used+24>room { return Err(ERANGE) }
-            let words=[inode(f.ino),(f.ino>>TYPE_SHIFT&0xf) as u64,f.refs as u64];
-            put(token,address+used,words.map(u64::to_le_bytes).as_flattened())?;
-            used+=24;
-        }
-        Ok(used as i64)
-    }
-
     fn pipe(&mut self,t:usize,token:Token,address:usize,flags:usize)->Reply {
         if flags&!(O_NONBLOCK|O_CLOEXEC|O_DIRECT)!=0 { return Err(EINVAL) }
         let c=self.channel(flags&O_DIRECT!=0)?;
         let nonblock=flags&O_NONBLOCK;
         let ends=[(encode(PIPE,Some(c),None),nonblock),(encode(PIPE,None,Some(c)),1|nonblock)];
-        self.pair(t,token,address,ends,flags&O_CLOEXEC!=0,&[c])
+        let made=self.pair(t,token,address,ends,flags&O_CLOEXEC!=0);
+        if made.is_err() { self.ipc.channels[c].used=false; }
+        made
     }
 
-    fn socketpair(&mut self,t:usize,r:&Request)->Reply {
-        let [domain,kind,protocol,address,..]=r.args;
-        if domain!=1 { return Err(EAFNOSUPPORT) }
-        if kind&!(0xf|O_NONBLOCK|O_CLOEXEC)!=0 { return Err(EINVAL) }
-        let message=match kind&0xf { 1=>false, 2|5=>true, _=>return Err(ESOCKTNOSUPPORT) };
-        if protocol!=0 { return Err(EPROTONOSUPPORT) }
-        let a=self.channel(message)?;
-        let b=match self.channel(message) { Ok(b)=>b, Err(e)=>{ self.ipc.channels[a].used=false; return Err(e) } };
-        let flags=2|kind&O_NONBLOCK;
-        let type_=((kind&0xf) as i64)<<TYPE_SHIFT;
-        let ends=[(encode(SOCKET,Some(a),Some(b))|type_,flags),(encode(SOCKET,Some(b),Some(a))|type_,flags)];
-        self.pair(t,r.token,address,ends,kind&O_CLOEXEC!=0,&[a,b])
+    fn eventfd(&mut self,t:usize,count:usize,flags:usize)->Reply {
+        if flags&!(1|O_NONBLOCK|O_CLOEXEC)!=0 { return Err(EINVAL) }
+        let ino=encode(EVENT,None,None)|if flags&1!=0 {SEMAPHORE} else {0};
+        let fd=self.install(t,ino,2|flags&O_NONBLOCK,flags&O_CLOEXEC!=0,b"")?;
+        let i=self.tables[t].index(fd as usize)?;
+        self.files[i].cursor=count as u32 as usize;
+        Ok(fd)
+    }
+
+    fn event_fd(&mut self,c:&Call,i:usize)->Reply {
+        let f=self.files[i];
+        let wait=if f.flags&O_NONBLOCK!=0 {EAGAIN} else {BLOCK};
+        let count=match c.number {
+            63|65=>{
+                let iovs=Iovs::of(c)?;
+                if iovs.total<8 { return Err(EINVAL) }
+                if f.cursor==0 { return Err(wait) }
+                let n=if f.ino&SEMAPHORE!=0 {1} else {f.cursor};
+                iovs.scatter(c.token,0,&n.to_le_bytes())?;
+                f.cursor-n
+            }
+            64|66=>{
+                let iovs=Iovs::of(c)?;
+                if iovs.total<8 { return Err(EINVAL) }
+                let mut raw=[0u8;8];
+                iovs.gather(c.token,0,&mut raw)?;
+                let n=usize::from_le_bytes(raw);
+                if n==usize::MAX { return Err(EINVAL) }
+                // The count stops one short of the largest word.
+                f.cursor.checked_add(n).filter(|&v|v!=usize::MAX).ok_or(wait)?
+            }
+            62|67..=70|223=>return Err(ESPIPE),
+            29 if c.args[1]==0x5421=>return self.set_nonblock(i,c.token,c.args[2]),
+            29=>return Err(ENOTTY),
+            50|61=>return Err(ENOTDIR),
+            _=>return Err(EINVAL),
+        };
+        self.files[i].cursor=count;
+        self.files[i].parent=f.parent.wrapping_add(1);
+        self.ipc.changed=true;
+        Ok(8)
+    }
+
+    // ioctl FIONBIO on description i.
+    pub(super) fn set_nonblock(&mut self,i:usize,token:Token,address:usize)->Reply {
+        let mut v=[0u8;4];
+        if !token.read(address,&mut v) { return Err(EFAULT) }
+        let flags=&mut self.files[i].flags;
+        *flags=*flags&!O_NONBLOCK|if u32::from_le_bytes(v)!=0 {O_NONBLOCK} else {0};
+        Ok(0)
     }
 
     // A path call on a descriptor's /proc/self/fd link. Opening a pipe's
@@ -636,15 +778,10 @@ impl Vfs {
         }
     }
 
-    fn pair(&mut self,t:usize,token:Token,address:usize,ends:[(i64,usize);2],cloexec:bool,channels:&[usize])->Reply {
-        let first=match self.install(t,ends[0].0,ends[0].1,cloexec,b"") {
-            Ok(fd)=>fd,
-            Err(e)=>{ for &c in channels { self.ipc.channels[c].used=false; } return Err(e) }
-        };
-        let second=match self.install(t,ends[1].0,ends[1].1,cloexec,b"") {
-            Ok(fd)=>fd,
-            Err(e)=>{ let _=self.close(t,first as usize); return Err(e) }
-        };
+    pub(super) fn pair(&mut self,t:usize,token:Token,address:usize,ends:[(i64,usize);2],cloexec:bool)->Reply {
+        // The caller undoes what stands behind an end that got no descriptor.
+        let first=self.install(t,ends[0].0,ends[0].1,cloexec,b"")?;
+        let second=self.install(t,ends[1].0,ends[1].1,cloexec,b"").inspect_err(|_|{ let _=self.close(t,first as usize); })?;
         let mut out=[0u8;8];
         out[..4].copy_from_slice(&(first as i32).to_le_bytes());
         out[4..].copy_from_slice(&(second as i32).to_le_bytes());
@@ -711,6 +848,8 @@ impl Vfs {
             KMSG=>return self.ipc.log.next as u32,
             PTM|PTS=>return self.ipc.ptys[rx.unwrap()].generation,
             INET=>return self.inet_generation(rx.unwrap()),
+            SOCKET=>return self.unix_generation(rx.unwrap()),
+            EVENT=>return f.parent as u32,
             _=>(),
         }
         let g=|c:Option<usize>|c.map_or(0,|c|self.ipc.channels[c].generation);
@@ -729,6 +868,10 @@ impl Vfs {
         if kind==KMSG { return self.kmsg_ready(i) }
         if matches!(kind,PTM|PTS) { return self.pty_ready(kind,rx.unwrap()) }
         if kind==INET { return self.inet_ready(rx.unwrap()) }
+        if kind==SOCKET { return self.unix_ready(rx.unwrap()) }
+        if kind==EVENT {
+            return if f.cursor>0 {IN|RDNORM} else {0} | if f.cursor<usize::MAX-1 {OUT|WRNORM} else {0}
+        }
         if kind==EPOLL {
             let Some(e)=rx else { return 0 };
             let ep=&self.ipc.epolls[e];
@@ -736,18 +879,14 @@ impl Vfs {
             return if any { IN|RDNORM } else { 0 }
         }
         let mut r=0;
-        let mut eof=false;
         if let Some(c)=rx {
             let ch=&self.ipc.channels[c];
-            eof=ch.writers==0;
-            if ch.len>0 || eof || f.ino&SHUT_RD!=0 { r|=IN|RDNORM; }
-            if eof { r|=if kind==PIPE {HUP} else {RDHUP}; }
+            if ch.len>0 || ch.writers==0 { r|=IN|RDNORM; }
+            if ch.writers==0 { r|=HUP; }
         }
         if let Some(c)=tx {
-            let ch=&self.ipc.channels[c];
-            if ch.readers==0 || f.ino&SHUT_WR!=0 { r|=if kind==PIPE {ERR} else {OUT|WRNORM}; }
-            else if CAPACITY-ch.len as usize>=ATOMIC { r|=OUT|WRNORM; }
-            if kind==SOCKET && eof && (ch.readers==0 || f.ino&SHUT_WR!=0) { r|=HUP; }
+            if self.ipc.channels[c].readers==0 { r|=ERR; }
+            else if self.ipc.room(c)>=ATOMIC { r|=OUT|WRNORM; }
         }
         r
     }
@@ -768,183 +907,131 @@ impl Vfs {
     }
 
     fn ipc_fd(&mut self,c:&Call,i:usize)->Reply {
-        let [_,b,cc,d,e,_]=c.args;
+        let [_,b,cc,..]=c.args;
         let f=self.files[i];
         let (kind,rx,tx)=decode(f.ino);
         let token=c.token;
-        let socket=kind==SOCKET;
         if c.number==80 { return self.ipc_stat(f,token,b) }
-        if matches!(kind,KMSG|PTM|PTS) && matches!(c.number,204..=212) { return Err(ENOTSOCK) }
-        if kind==INET && c.number!=25 && c.number!=267 { return self.inet_fd(c,i,rx.unwrap()) }
-        if kind==KMSG { return self.kmsg_fd(c,i) }
-        if matches!(kind,PTM|PTS) { return self.pty_fd(c,i,kind,rx.unwrap()) }
-        if kind==EPOLL { return Err(match c.number { 204..=212=>ENOTSOCK, _=>EINVAL }) }
-        let nonblock=f.flags&O_NONBLOCK!=0;
+        if matches!(c.number,200..=212|242) && !matches!(kind,SOCKET|INET) { return Err(ENOTSOCK) }
+        if c.number==267 { return Ok(0) }
+        if c.number==25 {
+            return if kind!=PIPE { Err(EBADF) } else if b==1032 { Ok(CAPACITY as i64) } else { Err(EPERM) }
+        }
+        match kind {
+            INET=>return self.inet_fd(c,i,rx.unwrap()),
+            SOCKET=>return self.unix_fd(c,i,rx.unwrap()),
+            KMSG=>return self.kmsg_fd(c,i),
+            PTM|PTS=>return self.pty_fd(c,i,kind,rx.unwrap()),
+            EVENT=>return self.event_fd(c,i),
+            EPOLL=>return Err(EINVAL),
+            _=>(),
+        }
+        let wait=f.flags&O_NONBLOCK==0;
         match c.number {
-            63|65|207|212=>{
-                let (iovs,flags,msg)=match c.number {
-                    63=>(Iovs::one(b,cc),0,0),
-                    65=>(Iovs::read(token,b,cc)?,0,0),
-                    207=>(Iovs::one(b,cc),d,0),
-                    _=>{
-                        let mut h=[0u8;56];
-                        if !token.read(b,&mut h) { return Err(EFAULT) }
-                        (Iovs::read(token,word(&h,2) as usize,word(&h,3) as usize)?,cc,b)
-                    }
-                };
-                if c.number>=207 && !socket { return Err(ENOTSOCK) }
+            63|65=>{
+                let iovs=Iovs::of(c)?;
                 let Some(ch)=rx else { return Err(EBADF) };
-                if f.ino&SHUT_RD!=0 { return Ok(0) }
-                let (n,size)=match self.receive(token,ch,&iovs,flags&MSG_PEEK!=0) {
-                    Err(BLOCK) if nonblock || flags&MSG_DONTWAIT!=0=>return Err(EAGAIN),
-                    other=>other?,
-                };
-                if c.number==207 && e!=0 {
-                    // No peer address: an unnamed socket.
-                    if c.args[5]!=0 { put(token,c.args[5],&0u32.to_le_bytes())?; }
+                if iovs.total==0 { return Ok(0) }
+                if self.ipc.channels[ch].len==0 {
+                    return if self.ipc.channels[ch].writers==0 { Ok(0) } else if wait { Err(BLOCK) } else { Err(EAGAIN) }
                 }
-                if c.number==212 {
-                    put(token,msg+8,&0u32.to_le_bytes())?;  // msg_namelen
-                    put(token,msg+40,&0u64.to_le_bytes())?; // msg_controllen
-                    let out=if size>n {MSG_TRUNC as u32} else {0};
-                    put(token,msg+48,&out.to_le_bytes())?;
-                }
-                Ok(if flags&MSG_TRUNC!=0 {size} else {n} as i64)
+                self.receive(token,ch,&iovs,0,usize::MAX,false).map(|(n,_)|n as i64)
             }
-            64|66|206|211=>{
-                let (iovs,flags)=match c.number {
-                    64=>(Iovs::one(b,cc),0),
-                    66=>(Iovs::read(token,b,cc)?,0),
-                    206=>{ if c.args[4]!=0 && !self.ipc.channels[rx.unwrap_or(0)].message { return Err(EISCONN) } (Iovs::one(b,cc),d) }
-                    _=>{
-                        let mut h=[0u8;56];
-                        if !token.read(b,&mut h) { return Err(EFAULT) }
-                        // Descriptors and credentials do not pass yet.
-                        if word(&h,5)!=0 { return Err(EOPNOTSUPP) }
-                        (Iovs::read(token,word(&h,2) as usize,word(&h,3) as usize)?,cc)
-                    }
-                };
-                if c.number>=206 && !socket { return Err(ENOTSOCK) }
+            64|66=>{
+                let iovs=Iovs::of(c)?;
                 let Some(ch)=tx else { return Err(EBADF) };
-                if f.ino&SHUT_WR!=0 { return Err(EPIPE) }
-                match self.send(token,ch,&iovs) {
-                    Err(BLOCK) if nonblock || flags&MSG_DONTWAIT!=0=>Err(EAGAIN),
-                    other=>other,
-                }
+                self.send_all(token,ch,&iovs,wait,&[],&mut unix::Control::none())
             }
             62|67..=70|223=>Err(ESPIPE),
             29=>match b {
-                0x541b=>{
-                    let ready=rx.map_or(0,|c|{
-                        let ch=&self.ipc.channels[c];
-                        if ch.message && ch.len>0 { ring_get(c,ch.start as usize) } else { ch.len }
-                    });
-                    put(token,cc,&ready.to_le_bytes())
-                }
-                0x5421=>{
-                    let mut v=[0u8;4];
-                    if !token.read(cc,&mut v) { return Err(EFAULT) }
-                    let on=u32::from_le_bytes(v)!=0;
-                    self.files[i].flags=f.flags&!O_NONBLOCK|if on {O_NONBLOCK} else {0};
-                    Ok(0)
-                }
+                0x541b=>put(token,cc,&rx.map_or(0,|c|self.ipc.queued(c)).to_le_bytes()),
+                0x5421=>self.set_nonblock(i,token,cc),
                 _=>Err(ENOTTY),
             },
-            25=>if b==1032 { Ok(CAPACITY as i64) } else { Err(EPERM) },
-            82|83=>Err(EINVAL),
-            267=>Ok(0),
-            204|205|208|209|210 if !socket=>Err(ENOTSOCK),
-            204|205=>{
-                // An unnamed AF_UNIX address: only the family.
-                let mut len=[0u8;4];
-                if !token.read(cc,&mut len) { return Err(EFAULT) }
-                if u32::from_le_bytes(len)>=2 { put(token,b,&1u16.to_le_bytes())?; }
-                put(token,cc,&2u32.to_le_bytes())
-            }
-            208=>Ok(0),
-            209=>{
-                let [_,level,name,value,size,_]=c.args;
-                let v:i32=match (level,name) {
-                    (1,3)=>(f.ino>>TYPE_SHIFT&0xf) as i32, // SO_TYPE
-                    (1,4)|(1,30)=>0,                  // SO_ERROR, SO_ACCEPTCONN
-                    (1,39)=>1,                        // SO_DOMAIN: AF_UNIX
-                    (1,7)|(1,8)=>CAPACITY as i32,     // SO_SNDBUF, SO_RCVBUF
-                    _=>return Err(ENOPROTOOPT),
-                };
-                put(token,value,&v.to_le_bytes())?;
-                put(token,size,&4u32.to_le_bytes())
-            }
-            210=>{
-                let how=b;
-                if how>2 { return Err(EINVAL) }
-                if how!=1 && f.ino&SHUT_RD==0 {
-                    if let Some(c)=rx { self.ipc.channels[c].readers-=1; self.touch(c); }
-                    self.files[i].ino|=SHUT_RD;
-                }
-                if how!=0 && f.ino&SHUT_WR==0 {
-                    if let Some(c)=tx { self.ipc.channels[c].writers-=1; self.touch(c); }
-                    self.files[i].ino|=SHUT_WR;
-                }
-                Ok(0)
-            }
             50|61=>Err(ENOTDIR),
             _=>Err(EINVAL),
         }
     }
 
-    // Takes bytes, or one message, from channel c into the pieces:
-    // (bytes copied, the message's length).
-    fn receive(&mut self,token:Token,c:usize,iovs:&Iovs,peek:bool)->Result<(i64,i64),i64> {
+    // Takes up to `most` bytes, or one message, from channel c, which has
+    // some, into the pieces from `skip` bytes on: how many bytes it copied,
+    // and the message's length.
+    pub(super) fn receive(&mut self,token:Token,c:usize,iovs:&Iovs,skip:usize,most:usize,peek:bool)->Result<(usize,usize),i64> {
         let ch=self.ipc.channels[c];
-        if ch.len==0 {
-            return if ch.writers==0 { Ok((0,0)) } else { Err(BLOCK) }
-        }
         let start=ch.start as usize;
+        let room=iovs.total-skip;
         let (n,size,taken)=if ch.message {
-            let size=ring_get(c,start) as usize;
-            let n=size.min(iovs.total);
-            iovs.transfer(token,c,start,4,n,true)?;
-            (n,size,4+size)
+            let (size,name)=self.ipc.head(c);
+            let n=size.min(room);
+            self.ipc.transfer(token,c,iovs,skip,start+HEAD+name,n,true)?;
+            (n,size,HEAD+name+size)
         } else {
-            if iovs.total==0 { return Ok((0,0)) }
-            let n=(ch.len as usize).min(iovs.total);
-            iovs.transfer(token,c,start,0,n,true)?;
+            let n=(ch.len as usize).min(room).min(most);
+            self.ipc.transfer(token,c,iovs,skip,start,n,true)?;
             (n,n,n)
         };
-        if !peek {
+        if !peek && taken>0 {
             let ch=&mut self.ipc.channels[c];
             ch.start=((start+taken)%CAPACITY) as u32;
             ch.len-=taken as u32;
-            if ch.len==0 { ch.start=0; }
+            ch.taken+=taken as u64;
+            self.ipc.trim(c);
             self.touch(c);
         }
-        Ok((n as i64,size as i64))
+        Ok((n,size))
     }
 
-    // Puts bytes, or one message, into channel c. A blocking pipe write
-    // of up to PIPE_BUF bytes goes in whole; a longer one may go in part.
-    fn send(&mut self,token:Token,c:usize,iovs:&Iovs)->Reply {
+    // Puts bytes, or one message, into channel c, from `skip` bytes into
+    // the pieces on. Up to PIPE_BUF bytes go in whole or wait.
+    fn send(&mut self,token:Token,c:usize,iovs:&Iovs,skip:usize,name:&[u8])->Result<usize,i64> {
         let ch=self.ipc.channels[c];
         if ch.readers==0 { return Err(EPIPE) }
-        let space=CAPACITY-ch.len as usize;
         let end=ch.start as usize+ch.len as usize;
-        let n=if ch.message {
-            if iovs.total+4>CAPACITY { return Err(EMSGSIZE) }
-            if space<iovs.total+4 { return Err(BLOCK) }
-            iovs.transfer(token,c,end,4,iovs.total,false)?;
-            ring_put(c,end,&(iovs.total as u32).to_le_bytes());
-            self.ipc.channels[c].len+=4+iovs.total as u32;
-            iovs.total
+        let room=self.ipc.room(c);
+        let (head,n)=if ch.message {
+            let head=HEAD+name.len();
+            if iovs.total>CAPACITY-head { return Err(EMSGSIZE) }
+            if room<head+iovs.total { return Err(BLOCK) }
+            (head,iovs.total)
         } else {
-            if iovs.total==0 { return Ok(0) }
-            if space==0 || iovs.total<=ATOMIC && space<iovs.total { return Err(BLOCK) }
-            let n=iovs.total.min(space);
-            iovs.transfer(token,c,end,0,n,false)?;
-            self.ipc.channels[c].len+=n as u32;
-            n
+            if iovs.total==skip { return Ok(0) }
+            if room==0 || iovs.total<=ATOMIC && room<iovs.total { return Err(BLOCK) }
+            (0,(iovs.total-skip).min(room))
         };
+        self.ipc.back(c,head+n);
+        if let Err(e)=self.ipc.transfer(token,c,iovs,skip,end+head,n,false) {
+            self.ipc.trim(c);
+            return Err(e)
+        }
+        if head>0 {
+            self.ipc.ring_put(c,end,&(n as u32).to_le_bytes());
+            self.ipc.ring_put(c,end+4,&(name.len() as u32).to_le_bytes());
+            self.ipc.ring_put(c,end+HEAD,name);
+        }
+        self.ipc.channels[c].len+=(head+n) as u32;
         self.touch(c);
-        Ok(n as i64)
+        Ok(n)
+    }
+
+    // A write or send to channel c. One that may wait goes in whole, and
+    // counts what went so far in `progress`; one that may not sends what
+    // fits. Control data goes with the first bytes.
+    pub(super) fn send_all(&mut self,token:Token,c:usize,iovs:&Iovs,wait:bool,name:&[u8],control:&mut unix::Control)->Reply {
+        let mut done=self.ipc.progress;
+        loop {
+            let at=self.ipc.channels[c].taken+self.ipc.channels[c].len as u64;
+            match self.send(token,c,iovs,done,name) {
+                Ok(n)=>{
+                    self.attach(c,at,control);
+                    done+=n;
+                    if !wait || n==0 || done==iovs.total { return Ok(done as i64) }
+                }
+                Err(BLOCK) if wait=>{ self.ipc.progress=done; return Err(BLOCK) }
+                Err(_) if done>0=>return Ok(done as i64),
+                Err(BLOCK)=>return Err(EAGAIN),
+                Err(e)=>return Err(e),
+            }
+        }
     }
 
     pub(super) fn ipc_stat(&self,f:Description,token:Token,address:usize)->Reply {

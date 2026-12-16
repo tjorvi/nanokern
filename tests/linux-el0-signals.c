@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -36,6 +37,13 @@ static void catch(int sig, int flags) {
     sa.sa_flags = SA_SIGINFO | flags;
     sigemptyset(&sa.sa_mask);
     sigaction(sig, &sa, 0);
+}
+
+// An action without SA_RESTORER, as Go's runtime sets them: the handler
+// returns through the vDSO.
+static void catch_bare(int sig) {
+    struct { void *handler; unsigned long flags; void *restorer; unsigned long mask; } sa = { handler, SA_SIGINFO, 0, 0 };
+    syscall(SYS_rt_sigaction, sig, &sa, 0, 8);
 }
 
 static void reset(int sig) { signal(sig, SIG_DFL); }
@@ -105,6 +113,16 @@ int main(void) {
     CHECK(hits == 1 && last_sig == SIGUSR1 && last_code == SI_TKILL && last_pid == getpid());
     CHECK(kill(getpid(), SIGUSR1) == 0);
     CHECK(hits == 2 && last_code == SI_USER);
+
+    catch_bare(SIGUSR1);
+    CHECK(raise(SIGUSR1) == 0);
+    CHECK(hits == 3 && last_code == SI_TKILL);
+    catch_bare(SIGCHLD);
+    if (fork() == 0) _exit(0);
+    while (wait(0) == -1 && errno == EINTR) {}
+    CHECK(hits == 4 && last_sig == SIGCHLD);
+    reset(SIGCHLD);
+    catch(SIGUSR1, 0);
 
     // A blocked signal waits, shows as pending, and runs when unblocked.
     hits = 0;

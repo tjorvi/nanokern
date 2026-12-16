@@ -267,7 +267,7 @@ class Memory:
 
     def recorded(self, areas):
         """The same from the guest supervisor's records, which hold the
-        program, heap and stack too. Nothing maps a vDSO there."""
+        program, heap, stack and vDSO too."""
         self.size = self.rss = self.text = self.data = self.anon = self.stack = 0
         self.rows = []
         live = {}
@@ -276,7 +276,7 @@ class Memory:
             perms = "".join(c if flags & bit else "-" for c, bit in (("r", 1), ("w", 2), ("x", 4)))
             perms += "s" if flags & 8 else "p"
             size, rss = end - start, end - start if flags & 16 else 0
-            is_anon = not name.startswith("/")
+            is_anon = not name.startswith("/") and name != "[vdso]"
             if ino and name not in live:
                 try:
                     info = os.stat(name)
@@ -1091,8 +1091,13 @@ def guest_net_dir():
                             + "".join(rows()))
 
     def unix():
-        rows = (f"{0:016x}: {refs + 1:08X} 00000000 00000000 {kind:04X} 03 {ino:5d}\n"
-                for ino, kind, refs in service.memory.sockets())
+        def path(name):
+            # A path ends with a NUL. An abstract name's become at signs.
+            shown = name.replace(b"\0", b"@") if name.startswith(b"\0") else name.rstrip(b"\0")
+            return " " + os.fsdecode(shown) if shown else ""
+
+        rows = (f"{0:016x}: {refs + 1:08X} 00000000 {flags:08X} {kind:04X} {state:02X} {ino:5d}{path(name)}\n"
+                for ino, kind, refs, state, flags, name in service.memory.sockets())
         return "Num       RefCount Protocol Flags    Type St Inode Path\n" + "".join(rows)
 
     return directory({

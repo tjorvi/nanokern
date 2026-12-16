@@ -104,7 +104,7 @@ impl Vfs {
             return Ok(used as i64)
         }
         match op {
-            10=>return self.list_sockets(r.token,addr,len),
+            10=>return self.list_unix(r.token,addr,len),
             11=>return self.list_ptys(r.token,addr,len),
             13=>return self.list_inet(r.token,addr,len),
             12=>{

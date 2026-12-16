@@ -1,4 +1,5 @@
-// Filled once by the Linux loader before mapping the page read-execute.
+// Filled in by the Linux loaders (linux/service/process/loader.py,
+// linux/supervisor/load.rs) before mapping the page read-execute.
 typedef unsigned long u64;
 __attribute__((visibility("hidden"))) extern const u64 timer_offset, realtime_offset_ns;
 struct time_pair { long seconds, fraction; };
@@ -21,8 +22,13 @@ int __kernel_clock_gettime(int clock, struct time_pair *ts) {
     case 1: case 4: case 6: case 7: // MONOTONIC, RAW, COARSE, BOOTTIME
         offset = 0;
         break;
-    default:
-        return -22; // EINVAL, as for the service's unsupported clocks
+    default: { // CPU time and the rest, or EINVAL: as on Linux, ask.
+        register long x0 __asm__("x0") = clock;
+        register struct time_pair *x1 __asm__("x1") = ts;
+        register long x8 __asm__("x8") = 113;
+        __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory", "cc");
+        return x0;
+    }
     }
     u64 ns = now_ns() + offset;
     ts->seconds = ns / 1000000000;

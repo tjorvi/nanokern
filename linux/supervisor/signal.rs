@@ -587,9 +587,8 @@ fn deliver(req: Request, sig: usize, info: Info, restart: Option<(bool, usize)>)
     set_reg(context, 1, base);
     set_reg(context, 2, base + UC);
     set_reg(context, 29, base + SIGFRAME);
-    // Without SA_RESTORER Linux returns through the vDSO, which this mode
-    // does not map: the handler's return faults.
-    set_reg(context, 30, if action.flags & SA_RESTORER != 0 { action.restorer } else { 0 });
+    // Without SA_RESTORER, as Go leaves it, the handler returns through the vDSO.
+    set_reg(context, 30, if action.flags & SA_RESTORER != 0 { action.restorer } else { crate::load::TRAMPOLINE });
     set_reg(context, SP, base);
     set_reg(context, PC, action.handler);
     if !token.set_context(context) { return kill(token, SIGSEGV) }

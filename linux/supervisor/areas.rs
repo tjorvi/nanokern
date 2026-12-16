@@ -21,7 +21,8 @@ pub const TENTATIVE: u16 = 32;
 pub const ANONYMOUS: u16 = 0;
 pub const HEAP: u16 = 1;
 pub const STACK: u16 = 2;
-const NAMED: u16 = 3; // The first real one.
+pub const VDSO: u16 = 3;
+const NAMED: u16 = 4; // The first real one.
 
 #[derive(Clone, Copy)]
 pub struct Area { pub start: usize, pub end: usize, pub offset: usize, pub file: u16, pub flags: u16, next: u16 }
@@ -56,6 +57,7 @@ impl Area {
             ANONYMOUS => b"",
             HEAP => b"[heap]",
             STACK => b"[stack]",
+            VDSO => b"[vdso]",
             n => { let f = &table()[n as usize]; &f.path[..f.len as usize] }
         }
     }

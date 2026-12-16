@@ -238,6 +238,7 @@ pub fn handle(req: Request) -> Message {
         220 => return clone(req, a, b, c, d, e),
         113 => clock_gettime(&req, a, b),
         114 => clock_getres(&req, a, b),
+        169 => gettimeofday(&req, a, b),
         160 => uname(&req, a),
         221 => return execve(req, a, b, c),
         281 => return execve(req, b, c, d), // execveat: the VFS resolved dirfd and flags.
@@ -376,13 +377,24 @@ pub fn nanoseconds(ticks: usize) -> usize {
     (ticks as u128 * 1_000_000_000 / hz as u128) as usize
 }
 
-fn clock_gettime(req: &Request, clock: usize, address: usize) -> usize {
-    if !CLOCKS.contains(&clock) { return EINVAL }
+// Nanoseconds on the counter.
+fn now() -> usize {
     let ticks: usize;
     unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) ticks, options(nostack)); }
-    let mut ns = nanoseconds(ticks);
+    nanoseconds(ticks)
+}
+
+fn clock_gettime(req: &Request, clock: usize, address: usize) -> usize {
+    if !CLOCKS.contains(&clock) { return EINVAL }
+    let mut ns = now();
     if REALTIME_CLOCKS.contains(&clock) { ns = ns.wrapping_add(wall_offset() as usize) }
     timespec(req, address, ns)
+}
+
+fn gettimeofday(req: &Request, time: usize, zone: usize) -> usize {
+    let us = (now().wrapping_add(wall_offset() as usize)) / 1000;
+    let pair = |address: usize, words: [usize; 2]| address == 0 || req.token.write(address, words.map(usize::to_le_bytes).as_flattened());
+    if pair(time, [us / 1_000_000, us % 1_000_000]) && (zone == 0 || req.token.write(zone, &[0; 8])) { 0 } else { EFAULT }
 }
 
 fn clock_getres(req: &Request, clock: usize, address: usize) -> usize {

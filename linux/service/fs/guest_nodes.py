@@ -67,14 +67,25 @@ class TerminalNode(proc.Node):
 
 def records(op, layout):
     """Fixed-size records the VFS keeps, of the caller's dispatcher."""
-    buffer = ctypes.create_string_buffer(32768)
-    length = control(proc.caller.call.tgid, op, 0, buffer, len(buffer))
-    return list(layout.iter_unpack(buffer.raw[:length]))
+    size = 32768
+    while True:
+        buffer = ctypes.create_string_buffer(size)
+        try:
+            length = control(proc.caller.call.tgid, op, 0, buffer, size)
+        except OSError as error:
+            if error.errno != errno.ERANGE:
+                raise
+            size *= 2
+            continue
+        return list(layout.iter_unpack(buffer.raw[:length]))
 
 
 def sockets():
-    """(inode, type, references) of each end of a socketpair."""
-    return records(10, struct.Struct("<3Q"))
+    """(inode, type, references, state, flags, name) of each Unix socket with
+    a descriptor. The state and flags are /proc/net/unix's, and the name is
+    as in a socket address."""
+    return [(ino, kind, refs, state, flags, name[:length])
+            for ino, kind, refs, state, flags, length, name in records(10, struct.Struct("<Q5I109s7x"))]
 
 
 def internet_sockets():

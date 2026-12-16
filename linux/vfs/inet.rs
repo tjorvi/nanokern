@@ -701,13 +701,7 @@ impl Vfs {
                     put(token,cc,&(n as u32).to_le_bytes())
                 }
                 0x5411=>put(token,cc,&if !s.made || s.udp {0} else {inet().stack.tcp(i).send_queue() as u32}.to_le_bytes()),
-                0x5421=>{
-                    let mut v=[0u8;4];
-                    if !token.read(cc,&mut v) { return Err(EFAULT) }
-                    let on=u32::from_le_bytes(v)!=0;
-                    self.files[file].flags=flags&!O_NONBLOCK|if on {O_NONBLOCK} else {0};
-                    Ok(0)
-                }
+                0x5421=>self.set_nonblock(file,token,cc),
                 _=>Err(ENOTTY),
             },
             50|61=>Err(ENOTDIR),

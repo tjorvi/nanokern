@@ -14,7 +14,8 @@ SECTIONS {
     .dynamic : { *(.dynamic) } :load :dynamic
     .rodata : { *(.rodata*) } :load
     .text : { *(.text*) }
-    /* Fixed offsets used by linux/service/process/loader.py. */
+    /* Fixed offsets used by linux/service/process/loader.py
+       and linux/supervisor/load.rs. */
     .sigreturn 0x1000 : { *(.sigreturn) }
     .clock 0x1010 : {
         timer_offset = .;

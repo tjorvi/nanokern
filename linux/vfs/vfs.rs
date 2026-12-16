@@ -191,6 +191,7 @@ const EMPTY_ROOT:Location=Location{fs:Backend::Disk,ino:0};
 #[path = "kmsg.rs"] mod kmsg;            // /dev/kmsg and syslog(2)
 #[path = "pty.rs"] mod pty;              // Pseudoterminals
 #[path = "ipc.rs"] mod ipc;              // Pipes, socketpairs, poll and epoll without the service
+#[path = "unix.rs"] mod unix;            // Unix sockets without the service
 #[path = "net.rs"] mod net;              // The TCP/IP stack, smoltcp over loopback
 #[path = "inet.rs"] mod inet;            // Internet sockets without the service
 use {mount::*, inotify::*};

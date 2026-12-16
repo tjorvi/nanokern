@@ -193,12 +193,20 @@ impl Vfs {
             let group=self.tables[t].group;
             self.unlock_owner(POSIX,group,Some((f.backend,f.ino)));
         }
+        self.drop_file(i)
+    }
+
+    // One reference fewer to description i, from a descriptor or from a
+    // message on its way through a Unix socket.
+    pub(super) fn drop_file(&mut self,i:usize)->Reply {
+        if i<=2 { return Ok(0) }
+        let f=self.files[i];
         self.files[i].refs-=1;
         if f.refs==1 {
             self.check_detached(f.backend);
             if f.dir!=0 && f.view.is_some() {self.reap=true}
         }
-        if f.refs>1 { return Ok(0) }
+        if f.refs>1 { self.collect_sockets(i); return Ok(0) }
         if self.alone && f.backend==Backend::Proc { self.release_synthetic(f); }
         if f.backend==Backend::Notify { self.free_notifier(f.ino as usize); return Ok(0) }
         if f.backend==Backend::Ipc { self.ipc_release(i); return Ok(0) }

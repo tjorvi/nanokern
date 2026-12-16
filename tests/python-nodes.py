@@ -75,7 +75,7 @@ def memory_maps():
     rows = maps()
     assert all(a[1] <= b[0] for a, b in zip(rows, rows[1:]))
     names = {row[6] for row in rows}
-    assert {"[heap]", "[stack]", "/usr/bin/python3.12"} <= names and "[vdso]" not in names, names
+    assert {"[heap]", "[stack]", "[vdso]", "/usr/bin/python3.12"} <= names, names
     assert any("libc.so" in name or "ld-musl" in name for name in names), names
     local = ctypes.create_string_buffer(8)
     code = ctypes.cast(libc.getpid, ctypes.c_void_p).value

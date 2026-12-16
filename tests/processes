@@ -181,7 +181,7 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     ./diskfs/pack "$tmp/python-volume" --size 256M "$build_dir/python-root:/" tests/python-el0.py:/test.py \
         linux/service:/linux/service diskfs/image.py:/diskfs/image.py tests/python-service.py:/service-test.py \
         tests/python-delegate.py:/delegate-test.py tests/python-nodes.py:/nodes-test.py "$tmp/linux-pty:/linux-pty" \
-        tests/python-inet.py:/inet-test.py "$tmp/hosts:/etc/hosts"
+        tests/python-inet.py:/inet-test.py tests/python-unix.py:/unix-test.py "$tmp/hosts:/etc/hosts"
     perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
     tail -n 1 "$tmp/el0-python" > "$tmp/el0-python-last"
@@ -191,12 +191,15 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /delegate-test.py > "$tmp/delegate"
     printf '%s\n' 'delegate checks passed' | diff -u - "$tmp/delegate"
 
-    # TCP and UDP over loopback, by itself and under the dispatcher.
-    for dispatcher in "" "/linux/service/guest.py /usr/bin/python3.12"; do
-        perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
-            --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
-            $dispatcher /inet-test.py > "$tmp/inet"
-        printf '%s\n' 'inet checks passed' | diff -u - "$tmp/inet"
+    # TCP and UDP over loopback, then Unix sockets, eventfd and descriptor
+    # passing, each by itself and under the dispatcher.
+    for name in inet unix; do
+        for dispatcher in "" "/linux/service/guest.py /usr/bin/python3.12"; do
+            perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+                --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
+                $dispatcher /$name-test.py > "$tmp/$name"
+            printf '%s\n' "$name checks passed" | diff -u - "$tmp/$name"
+        done
     done
 
     # Exercise the same asyncio, subprocess and signal workload through
@@ -260,14 +263,19 @@ for flag in "" --no-linux-service; do
     diff -u "$tmp/expected" "$tmp/signals-out"
 done
 
-# Only the two reference syscalls should reach the service.
+# Only the two reference syscalls, and two for clocks the vDSO leaves to the
+# kernel, should reach the service.
 BUILD_DIR="$tmp" ./examples/build-linux linux-vdso
 NANO_TRACE=1 perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-vdso" \
     > "$tmp/vdso-out" 2> "$tmp/vdso-trace"
 printf '%s\n' 'vdso checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/vdso-out"
-test "$(grep -c ' clock_gettime\[113\]' "$tmp/vdso-trace")" = 1
+test "$(grep -c ' clock_gettime\[113\]' "$tmp/vdso-trace")" = 3
 test "$(grep -c ' gettimeofday\[169\]' "$tmp/vdso-trace")" = 1
+# The guest's server maps the same vDSO.
+perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service "$build_dir/kernel.bin" "$tmp/linux-vdso" \
+    > "$tmp/vdso-out"
+diff -u "$tmp/expected" "$tmp/vdso-out"
 
 # Exercise a private server with its own image, without changing the build.
 BUILD_DIR="$tmp" ./examples/build-linux linux-server

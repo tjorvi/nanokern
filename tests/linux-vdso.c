@@ -22,7 +22,8 @@ int main(void) {
     struct timespec wall, mono, t;
     struct timeval tv;
     int tz[2] = {1, 1};
-    // Only these two explicit syscalls should appear in the trace.
+    // Only these two explicit syscalls and the two clocks the vDSO passes on
+    // should appear in the trace.
     assert(syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &mono) == 0);
     assert(syscall(SYS_gettimeofday, &tv, NULL) == 0);
     wall = (struct timespec){tv.tv_sec, tv.tv_usec * 1000};
