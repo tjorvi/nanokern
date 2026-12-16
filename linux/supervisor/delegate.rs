@@ -31,6 +31,7 @@ const MOURN: usize = 17; // PR_SET_PDEATHSIG
 // instructions, with bit 32 set for the thread's whole group.
 const SECCOMP: usize = 18;
 const CGROUP: usize = 19;
+const SET_IDS: usize = 20;
 // RECEIVE results. INTERRUPT completes an already delivered CALL.
 const CALL: usize = 1;
 const FORK: usize = 2;
@@ -640,6 +641,18 @@ pub fn control(req: Request) -> Message {
             }
             ADOPT => { processes().adopt(address, req.args[4] != 0); 0 }
             MOURN => { processes().mourn(address, req.args[4]); 0 }
+            SET_IDS if !link.service || root(address) != child => ESRCH,
+            SET_IDS => {
+                let mut raw = [0u8; 24];
+                if !token.read(req.args[4], &mut raw) { EFAULT } else {
+                    let [ruid, euid, suid, fsuid, rgid, fsgid] = core::array::from_fn(|i|
+                        u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
+                    processes().set_ids(address, [ruid, euid, suid]);
+                    abi::post([address, handoff::NOTE_UID, ruid as usize | (fsuid as usize) << 32, 0]);
+                    abi::post([address, handoff::NOTE_GID, rgid as usize | (fsgid as usize) << 32, 0]);
+                    0
+                }
+            }
             _ => EINVAL,
         }
     } else { ESRCH };

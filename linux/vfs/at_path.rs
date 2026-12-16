@@ -218,14 +218,31 @@ impl Vfs {
         Ok(word(&self.buf.0,1))
     }
 
-    pub(super) fn create(&mut self,res:&Resolved,name:&[u8],mode:i64,source:i64,target:&[u8])->Reply {
+    pub(super) fn create(&mut self,res:&Resolved,name:&[u8],mut mode:i64,source:i64,target:&[u8])->Reply {
         if res.node.is_some() { return Err(EEXIST) }
         if res.parent==0 { return Err(EEXIST) }
         let base=last_name(name);
         if base.len()>255 { return Err(ENAMETOOLONG) }
+        let inherit_gid=if source==0 {
+            match self.ownership(res.fs,res.parent) {
+                Ok((pmode,_,pgid)) if pmode&0o2000!=0 => {
+                    if mode&TYPE==DIR { mode|=0o2000; }
+                    else if mode&0o2000!=0 {
+                        let creds=self.tables[self.caller.0].creds;
+                        if creds.fs.0!=0 && creds.fs.1!=pgid && !creds.member(creds.fs.1,pgid) { mode&=!0o2000; }
+                    }
+                    Some(pgid)
+                }
+                _=>None,
+            }
+        } else { None };
         self.buf.0[..base.len()].copy_from_slice(base);
         self.buf.0[base.len()..base.len()+target.len()].copy_from_slice(target);
-        self.call(res.fs,ADD,res.parent,base.len() as i64,mode,if source!=0 {source} else {target.len() as i64})
+        let ino=self.call(res.fs,ADD,res.parent,base.len() as i64,mode,if source!=0 {source} else {target.len() as i64})?;
+        if let Some(pgid)=inherit_gid {
+            let _=self.call(res.fs,ATTR,ino,1,u32::MAX as i64,pgid as i64);
+        }
+        Ok(ino)
     }
 
     pub(super) fn two_paths(&mut self,r:&Request,old:Resolved,from:&[u8],dest:Resolved,to:&[u8])->Reply {
@@ -392,6 +409,17 @@ impl Vfs {
         tmp[..10].copy_from_slice(b".nano-tmp-");
         let mut ino=0;
         let mut tlen=0;
+        let mut mode=mode;
+        let inherit_gid=match self.ownership(fs,dir.ino) {
+            Ok((pmode,_,pgid)) if pmode&0o2000!=0 => {
+                if mode&0o2000!=0 {
+                    let creds=self.tables[t].creds;
+                    if creds.fs.0!=0 && creds.fs.1!=pgid && !creds.member(creds.fs.1,pgid) { mode&=!0o2000; }
+                }
+                Some(pgid)
+            }
+            _=>None,
+        };
         for _ in 0..16 {
             self.generation=self.generation.wrapping_add(1);
             let mut g=self.generation;
@@ -410,7 +438,8 @@ impl Vfs {
         }
         if tlen==0 { return Err(EEXIST) }
         let (uid,gid)=self.tables[t].creds.fs;
-        if uid!=0 || gid!=0 { let _=self.call(fs,ATTR,ino,1,uid as i64,gid as i64); }
+        let target_gid=inherit_gid.unwrap_or(gid);
+        if uid!=0 || target_gid!=0 { let _=self.call(fs,ATTR,ino,1,uid as i64,target_gid as i64); }
         let handle=self.call(fs,OPEN,ino,0,0,0);
         self.buf.0[..tlen].copy_from_slice(&tmp[..tlen]);
         let _=self.call(fs,REMOVE,dir.ino,tlen as i64,0,0);

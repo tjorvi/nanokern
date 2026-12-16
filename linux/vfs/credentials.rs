@@ -83,7 +83,23 @@ impl Vfs {
         }
     }
 
-    fn ownership(&mut self,fs:Backend,ino:i64)->Result<(i64,u32,u32),i64> {
+    // Reads [mode, uid, gid] of the process's current executable inode for set-ID exec.
+    pub(super) fn exe_meta(&mut self,r:&Request)->Reply {
+        let [group,_,addr,cap,..]=r.args;
+        let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
+            x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
+        let (fs,ino,_)=self.exe[t];
+        if ino==0 || fs.proxy() || cap<12 { return Ok(0) }
+        let (mode,uid,gid)=self.ownership(fs,ino)?;
+        let mut out=[0u8;12];
+        out[0..4].copy_from_slice(&(mode as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&uid.to_le_bytes());
+        out[8..12].copy_from_slice(&gid.to_le_bytes());
+        copy_out(r.token,addr,&out)?;
+        Ok(12)
+    }
+
+    pub(super) fn ownership(&mut self,fs:Backend,ino:i64)->Result<(i64,u32,u32),i64> {
         self.call(fs,INFO,ino,0,0,0)?;
         let get=|i|word(&self.buf.0,i);
         Ok((get(1),get(2) as u32,get(3) as u32))

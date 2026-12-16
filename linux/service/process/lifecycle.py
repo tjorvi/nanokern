@@ -336,7 +336,7 @@ def exec_threads(thread, call=None):
             thread.call = thread.cancel = None
 
 
-def exec_state(thread, path_bytes, file_caps=b""):
+def exec_state(thread, path_bytes, file_caps=b"", exe_meta=None):
     """Reset image-specific state with the group, shared memory and records locked."""
     group = thread.group
     group.space.release()
@@ -351,6 +351,12 @@ def exec_state(thread, path_bytes, file_caps=b""):
     thread.signals.saved_mask = None
     thread.clear_child_tid = 0
     thread.name = path_bytes.rsplit(b"/", 1)[-1][:15]
+    if exe_meta is not None and not thread.no_new_privs:
+        exe_mode, exe_uid, exe_gid = exe_meta
+        if exe_mode & 0o4000:
+            group.euid = group.suid = group.fsuid = exe_uid
+        if (exe_mode & 0o2000) and (exe_mode & 0o0010):
+            group.egid = group.sgid = group.fsgid = exe_gid
     applied_file_caps = False
     if len(file_caps) >= 20:
         magic_etc, perm_lo, inh_lo, perm_hi, inh_hi = struct.unpack_from("<5I", file_caps, 0)
@@ -373,7 +379,7 @@ def exec_state(thread, path_bytes, file_caps=b""):
             perm = thread.cap_ambient & thread.caps[2]
             thread.caps = (perm, perm, thread.caps[2])
     thread.keepcaps = False
-    group.dumpable = 1
+    group.dumpable = 0 if (group.euid != group.ruid or group.egid != group.rgid) else 1
     group.ns = thread.ns
 
 

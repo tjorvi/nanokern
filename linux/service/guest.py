@@ -24,7 +24,7 @@ from process import guest_namespaces
 _syscall = ctypes.CDLL(None, use_errno=True).syscall
 _syscall.restype = ctypes.c_long
 TIMER_SIGNAL, SIGNAL_STATE, METADATA, RECEIVE_IMAGE, AREAS = 10, 11, 12, 13, 14
-ADOPT, MOURN, SECCOMP, CGROUP = 16, 17, 18, 19
+ADOPT, MOURN, SECCOMP, CGROUP, SET_IDS = 16, 17, 18, 19, 20
 PR_NANO = 0x4e414e4f
 BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC, BIND_LIFECYCLE, BIND_SERVICE = range(1, 10)
 CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC, INTERRUPT, IO_READY, IO_INTERRUPTED, JOB_CHANGE = range(1, 13)
@@ -577,10 +577,18 @@ def serve(pid):
             # The guest dispatcher is single-threaded. Rust owns the image
             # and mappings, so only reset the Python bookkeeping here.
             intervals = {k: v for k, v in thread.group.timers.items() if k < 0}
+            meta_buf = ctypes.create_string_buffer(12)
+            meta_len = _syscall(25, thread.group.tgid, 0x4e434152, meta_buf, 12)
+            exe_meta = struct.unpack("<3I", meta_buf.raw) if meta_len == 12 else None
             fcap_buf = ctypes.create_string_buffer(24)
             fcap_len = _syscall(25, thread.group.tgid, 0x4e434151, fcap_buf, 24)
             file_caps = fcap_buf.raw[:fcap_len] if fcap_len > 0 else b""
-            service.lifecycle.exec_state(thread, bytes(packet)[24:40].rstrip(b"\0"), file_caps=file_caps)
+            old_ids = (thread.group.euid, thread.group.egid)
+            service.lifecycle.exec_state(thread, bytes(packet)[24:40].rstrip(b"\0"), file_caps=file_caps, exe_meta=exe_meta)
+            if (thread.group.euid, thread.group.egid) != old_ids:
+                g = thread.group
+                ids = (ctypes.c_uint * 6)(g.ruid, g.euid, g.suid, g.fsuid, g.rgid, g.fsgid)
+                control(SET_IDS, pid, g.tgid, ctypes.addressof(ids))
             _syscall(25, thread.group.tgid, 0x4e434150, ctypes.c_uint64(thread.caps[0]))
             path, *items = image.raw[:packet[5]].split(b"\0")
             thread.group.exe = os.fsdecode(path)
