@@ -114,3 +114,56 @@ pub(super) fn travel(from:u32,to:IpAddress)->Result<u32,i64> {
     }
     Err(EHOSTUNREACH)
 }
+
+#[derive(Clone,Copy)]
+pub(super) struct Iface {
+    pub name:[u8;16],
+    pub link:u32,
+    pub ipv4:Option<([u8;4],u8)>,
+    pub mtu:u32,
+    pub flags:u32,
+}
+
+fn default_lo()->Iface {
+    let mut name=[0u8;16];
+    name[..2].copy_from_slice(b"lo");
+    Iface{name,link:1,ipv4:Some(([127,0,0,1],8)),mtu:65536,flags:0x49}
+}
+
+fn record_iface(r:&Record)->Iface {
+    let mut name=r.source;
+    name[15]=0;
+    if name[0]==0 && r.link==1 { name[..2].copy_from_slice(b"lo"); }
+    let mtu=u32::from_le_bytes(r.gateway[0..4].try_into().unwrap());
+    let flags=u32::from_le_bytes(r.gateway[4..8].try_into().unwrap());
+    let ipv4=if four(&r.to) { Some(([r.to[12],r.to[13],r.to[14],r.to[15]],r.prefix)) } else { None };
+    Iface{name,link:r.link,ipv4,mtu:if mtu==0 {65536} else {mtu},flags:if flags==0 {0x49} else {flags}}
+}
+
+// Visits every ADDRESS record in `net` (with a built-in `lo` for net 0 before
+// the dispatcher publishes its topology).
+pub(super) fn each_iface(net:u32,mut f:impl FnMut(Iface)) {
+    let mut any=false;
+    for r in records(ADDRESS).filter(|r|r.net==net) {
+        any=true;
+        f(record_iface(r));
+    }
+    if !any && net==0 { f(default_lo()); }
+}
+
+pub(super) fn find_iface_by_name(net:u32,want:&[u8])->Option<Iface> {
+    let mut found:Option<Iface>=None;
+    each_iface(net,|iface|{
+        let n=iface.name.iter().position(|&b|b==0).unwrap_or(16);
+        if &iface.name[..n]==want {
+            if found.is_none() || (found.unwrap().ipv4.is_none() && iface.ipv4.is_some()) { found=Some(iface); }
+        }
+    });
+    found
+}
+
+pub(super) fn find_iface_by_index(net:u32,link:u32)->Option<Iface> {
+    let mut found=None;
+    each_iface(net,|iface| if iface.link==link && found.is_none() { found=Some(iface); });
+    found
+}

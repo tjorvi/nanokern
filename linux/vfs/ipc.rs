@@ -235,6 +235,46 @@ impl State {
         if ch.message && ch.len>0 { self.head(c).0 as u32 } else { ch.len }
     }
 
+    // Queues a [16-byte peer IP][payload] packet in channel c (used by ICMP sockets).
+    pub(super) fn push_packet(&mut self,c:usize,from:&[u8;16],data:&[u8])->bool {
+        let need=20+data.len();
+        if self.room(c)<need { return false }
+        self.back(c,need);
+        let pos=(self.channels[c].start+self.channels[c].len) as usize;
+        self.ring_put(c,pos,&(data.len() as u32).to_le_bytes());
+        self.ring_put(c,pos+4,from);
+        self.ring_put(c,pos+20,data);
+        self.channels[c].len+=need as u32;
+        self.channels[c].generation=self.channels[c].generation.wrapping_add(1);
+        self.changed=true;
+        true
+    }
+
+    pub(super) fn pop_packet(&mut self,c:usize,out:&mut [u8],peek:bool)->Option<([u8;16],usize)> {
+        if self.channels[c].len<20 { return None }
+        let pos=self.channels[c].start as usize;
+        let mut head=[0u8;20];
+        self.ring_get(c,pos,&mut head);
+        let len=u32::from_le_bytes(head[0..4].try_into().unwrap()) as usize;
+        let from:[u8;16]=head[4..20].try_into().unwrap();
+        let n=len.min(out.len());
+        self.ring_get(c,pos+20,&mut out[..n]);
+        if !peek {
+            let take=(20+len) as u32;
+            self.channels[c].start=(self.channels[c].start+take)%CAPACITY as u32;
+            self.channels[c].len-=take;
+            self.trim(c);
+            self.channels[c].generation=self.channels[c].generation.wrapping_add(1);
+        }
+        Some((from,len))
+    }
+
+    pub(super) fn free_channel(&mut self,c:usize) {
+        self.channels[c].len=0;
+        self.trim(c);
+        self.channels[c].used=false;
+    }
+
     // Copies n bytes between the pieces, from `skip` bytes into them, and
     // channel c's ring.
     fn transfer(&self,token:Token,c:usize,iovs:&Iovs,skip:usize,pos:usize,n:usize,to_user:bool)->Result<(),i64> {
@@ -606,6 +646,9 @@ impl Vfs {
         }
         // Interfaces are the dispatcher's, whatever the socket is.
         let net=on_inet.map(inet::net_at).or(on_unix.map(unix::net_at));
+        if let Some(net)=net && n==29 && b==0x8912 {
+            return self.inet_ioctl(net,b,r.token,r.args[2]).map(|v|Some(Step::Reply(v)))
+        }
         if let Some(net)=net && n==29 && b>>8==0x89 && self.tables[t].dispatcher!=0 {
             return self.interface_ioctl(r,self.ipc_index(t,a).unwrap(),net).map(Some)
         }
@@ -956,6 +999,13 @@ impl Vfs {
         let s=self.slot(tid,self.tables[t].group).ok_or(EAGAIN)?;
         head(s)[16]=self.files[i].cursor as i64;
         Ok(crate::handoff::SIGNALFD | (s&4095))
+    }
+
+    pub(super) fn pidfd_for(&mut self,t:usize,gid:usize)->Reply {
+        let fd=self.install(t,encode(PID_FD,None,None),0,true,b"")?;
+        let i=self.tables[t].index(fd as usize)?;
+        self.files[i].cursor=gid;
+        Ok(fd)
     }
 
     fn pidfd_open(&mut self,t:usize,pid:usize,flags:usize)->Reply {

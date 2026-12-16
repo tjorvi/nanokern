@@ -29,6 +29,7 @@ use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
 
 const EPIPE: i64 = -32;
 const EINVAL: i64 = -22;
+const ENODEV: i64 = -19;
 const ESPIPE: i64 = -29;
 const EDESTADDRREQ: i64 = -89;
 const EMSGSIZE: i64 = -90;
@@ -97,13 +98,15 @@ struct Socket {
     linger:Option<u32>,
     timeouts:[i64;2],          // Receive and send, in microseconds; zero for none
     uid:u32, net:u32,
+    icmp:bool, icmp_rx:Option<u16>,
     answer:Option<Flow>,       // What the rules say of what the socket does next
 }
 
 const UNUSED: Socket = Socket{used:false,udp:false,six:false,only6:false,phase:Phase::Open,made:false,
     address:None,port:0,bound:None,peer:None,parent:None,order:0,backlog:0,told:false,fin:false,reset:false,
     orphan:false,ending:false,shut_rd:false,shut_wr:false,error:0,generation:0,seen:0,reuse:false,share:false,
-    nodelay:false,keep:false,broadcast:false,tells:[false;2],linger:None,timeouts:[0;2],uid:0,net:0,answer:None};
+    nodelay:false,keep:false,broadcast:false,tells:[false;2],linger:None,timeouts:[0;2],uid:0,net:0,
+    icmp:false,icmp_rx:None,answer:None};
 
 // Packets from one address to another in a namespace, and where they arrive
 // with which addresses. Those back go the other way. `error` is for an
@@ -703,16 +706,28 @@ impl Vfs {
         let [domain,kind,protocol,..]=r.args;
         if !matches!(domain,2|10) { return Ok(None) }
         if kind&!(0xf|O_NONBLOCK|O_CLOEXEC)!=0 { return Err(EINVAL) }
-        let udp=match (kind&0xf,protocol) {
-            (1,0|6)=>false,
-            (2,0|17)=>true,
+        let (udp,icmp)=match (kind&0xf,protocol) {
+            (1,0|6)=>(false,false),
+            (2,0|17)=>(true,false),
+            (2,1) if domain==2=>(true,true),
+            (2,58) if domain==10=>(true,true),
             (1|2,_)=>return Err(EPROTONOSUPPORT),
             (3,_)=>return Err(EPERM),
             _=>return Err(ESOCKTNOSUPPORT),
         };
-        let s=Socket{udp,six:domain==10,uid:self.tables[t].creds.fs.0,net:self.net_of(t,r.tid),..UNUSED};
-        let i=inet().add(s).ok_or(ENOBUFS)?;
-        self.inet_install(t,i,kind).map(|fd|Some(Step::Reply(fd)))
+        let icmp_rx=if icmp { Some(self.channel(true)? as u16) } else { None };
+        let s=Socket{udp,six:domain==10,uid:self.tables[t].creds.fs.0,net:self.net_of(t,r.tid),icmp,icmp_rx,..UNUSED};
+        let Some(i)=inet().add(s) else {
+            if let Some(ch)=icmp_rx { self.ipc.free_channel(ch as usize); }
+            return Err(ENOBUFS)
+        };
+        match self.inet_install(t,i,kind) {
+            Ok(fd)=>Ok(Some(Step::Reply(fd))),
+            Err(e)=>{
+                if let Some(ch)=icmp_rx { self.ipc.free_channel(ch as usize); }
+                Err(e)
+            }
+        }
     }
 
     fn inet_install(&mut self,t:usize,i:usize,flags:usize)->Reply {
@@ -721,7 +736,65 @@ impl Vfs {
         fd
     }
 
+    pub(super) fn inet_ioctl(&mut self,net:u32,cmd:usize,token:Token,addr:usize)->Reply {
+        if cmd==0x8912 {
+            // SIOCGIFCONF: struct ifconf { i32 ifc_len; pad; u64 ifc_buf; }
+            let mut raw=[0u8;16];
+            copy(token,addr,&mut raw,false)?;
+            let cap=i32::from_le_bytes(raw[0..4].try_into().unwrap());
+            let buf=u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
+            let mut used=0usize;
+            let mut err=Ok(());
+            topology::each_iface(net,|iface|{
+                let Some((ip,_))=iface.ipv4 else { return };
+                if err.is_err() { return }
+                if buf==0 { used+=40; return }
+                if cap<0 || used+40>cap as usize { return }
+                let mut req=[0u8;40];
+                req[0..16].copy_from_slice(&iface.name);
+                req[16..18].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
+                req[20..24].copy_from_slice(&ip);
+                if let Err(e)=copy_out(token,buf+used,&req) { err=Err(e); return }
+                used+=40;
+            });
+            err?;
+            raw[0..4].copy_from_slice(&(used as i32).to_le_bytes());
+            return put(token,addr,&raw)
+        }
+        let mut req=[0u8;40];
+        copy(token,addr,&mut req,false)?;
+        if cmd==0x8910 {
+            let link=i32::from_le_bytes(req[16..20].try_into().unwrap()) as u32;
+            let iface=topology::find_iface_by_index(net,link).ok_or(ENODEV)?;
+            req[0..16].copy_from_slice(&iface.name);
+            return put(token,addr,&req)
+        }
+        let n=req[0..16].iter().position(|&b|b==0).unwrap_or(16);
+        let iface=topology::find_iface_by_name(net,&req[..n]).ok_or(ENODEV)?;
+        match cmd {
+            0x8913=>req[16..18].copy_from_slice(&(iface.flags as u16).to_le_bytes()),
+            0x8915=>{
+                let (ip,_)=iface.ipv4.ok_or(EADDRNOTAVAIL)?;
+                req[16..32].fill(0);
+                req[16..18].copy_from_slice(&2u16.to_le_bytes());
+                req[20..24].copy_from_slice(&ip);
+            }
+            0x891b=>{
+                let (_,prefix)=iface.ipv4.ok_or(EADDRNOTAVAIL)?;
+                let mask=if prefix==0 {0u32} else {!0u32<<(32-prefix.min(32) as u32)};
+                req[16..32].fill(0);
+                req[16..18].copy_from_slice(&2u16.to_le_bytes());
+                req[20..24].copy_from_slice(&mask.to_be_bytes());
+            }
+            0x8921=>req[16..20].copy_from_slice(&(iface.mtu as i32).to_le_bytes()),
+            0x8933=>req[16..20].copy_from_slice(&(iface.link as i32).to_le_bytes()),
+            _=>return Err(ENOTTY),
+        }
+        put(token,addr,&req)
+    }
+
     pub(super) fn inet_release(&mut self,i:usize) {
+        if let Some(ch)=inet().list[i].icmp_rx.take() { self.ipc.free_channel(ch as usize); }
         inet().close(i);
         self.pump();
     }
@@ -765,7 +838,14 @@ impl Vfs {
 
     fn pump(&mut self) { if inet().pump() { self.ipc.changed=true; } }
 
-    pub(super) fn inet_ready(&self,i:usize)->u32 { inet().readiness(i) }
+    pub(super) fn inet_ready(&self,i:usize)->u32 {
+        let s=inet().list[i];
+        if s.icmp {
+            let readable=s.icmp_rx.is_some_and(|ch|self.ipc.channels[ch as usize].len>0);
+            return OUT|WRNORM|if readable { IN|RDNORM } else { 0 }
+        }
+        inet().readiness(i)
+    }
     pub(super) fn inet_generation(&self,i:usize)->u32 { inet().list[i].generation }
 
     // How long a call may wait, from SO_RCVTIMEO and SO_SNDTIMEO.
@@ -951,6 +1031,7 @@ impl Vfs {
                 }
                 0x5411=>put(token,cc,&if !s.made || s.udp {0} else {inet().stack.tcp(i).send_queue() as u32}.to_le_bytes()),
                 0x5421=>self.set_nonblock(file,token,cc),
+                0x8910|0x8912|0x8913|0x8915|0x891b|0x8921|0x8933=>self.inet_ioctl(s.net,b,token,cc),
                 _=>Err(ENOTTY),
             },
             50|61=>Err(ENOTDIR),
@@ -978,10 +1059,16 @@ impl Vfs {
         let address=address.unwrap_or(any);
         if s.address.is_some_and(|a|four(a)!=four(address)) { return Err(ENETUNREACH) }
         let source=topology::source(s.net,address)?;
-        if port==0 { return Err(if s.udp {EINVAL} else {ECONNREFUSED}) }
-        let to=IpEndpoint::new(address,port);
+        if port==0 && !s.icmp { return Err(if s.udp {EINVAL} else {ECONNREFUSED}) }
+        let to=IpEndpoint::new(address,if s.icmp {0} else {port});
         let here=s.address.unwrap_or(source);
         if loopback(here) && !topology::local(s.net,address) { return Err(EINVAL) }
+        if s.icmp {
+            if s.port==0 { net.list[i].port=(i as u16).wrapping_add(1024); }
+            net.list[i].peer=Some(to);
+            net.list[i].address=Some(here);
+            return Ok(0)
+        }
         if s.port==0 { net.bind(i,None,0)?; }
         if s.udp {
             net.list[i].peer=Some(to);
@@ -1099,6 +1186,14 @@ impl Vfs {
         let s=net.list[i];
         if s.error!=0 { net.list[i].error=0; return Err(s.error) }
         let none=if s.shut_rd {Ok((0,0,None))} else {Err(BLOCK)};
+        if s.icmp {
+            let Some(ch)=s.icmp_rx else { return none };
+            let out=net::staging();
+            let Some((from,size))=self.ipc.pop_packet(ch as usize,out,message&MSG_PEEK!=0) else { return none };
+            let n=size.min(iovs.total);
+            iovs.scatter(token,0,&out[..n])?;
+            return Ok((n,size,Some(IpEndpoint::new(topology::address(from),0))))
+        }
         if !s.made { return none }
         let u=net.stack.udp_mut(i);
         let Ok((bytes,meta))=u.peek() else { return none };
@@ -1119,9 +1214,42 @@ impl Vfs {
         if s.shut_wr { return Err(EPIPE) }
         let any=if s.six && s.address.is_none_or(|a|!four(a)) {IpAddress::v6(0,0,0,0,0,0,0,1)} else {IpAddress::v4(127,0,0,1)};
         let to=match to {
-            Some((address,port))=>IpEndpoint::new(address.unwrap_or(any),port),
+            Some((address,port))=>IpEndpoint::new(address.unwrap_or(any),if s.icmp {0} else {port}),
             None=>s.peer.ok_or(EDESTADDRREQ)?,
         };
+        if s.icmp {
+            if s.address.is_some_and(|a|four(a)!=four(to.addr)) { return Err(ENETUNREACH) }
+            let _source=topology::source(s.net,to.addr)?;
+            if iovs.total<8 || iovs.total>DATAGRAM { return Err(if iovs.total<8 {EINVAL} else {EMSGSIZE}) }
+            if s.port==0 { net.list[i].port=(i as u16).wrapping_add(1024); }
+            let id=net.list[i].port;
+            let out=&mut net::staging()[..iovs.total];
+            iovs.gather(c.token,0,out)?;
+            if out[0]==if s.six {128} else {8} && out[1]==0 {
+                match topology::travel(s.net,to.addr) {
+                    Err(e) if e==ENETUNREACH=>return Err(ENETUNREACH),
+                    Err(_)=>(),
+                    Ok(_)=>{
+                        out[0]=if s.six {129} else {0};
+                        out[1]=0; out[2]=0; out[3]=0;
+                        out[4..6].copy_from_slice(&id.to_be_bytes());
+                        if !s.six {
+                            let mut sum=0u32;
+                            let mut k=0;
+                            while k+1<out.len() { sum+=u16::from_be_bytes([out[k],out[k+1]]) as u32; k+=2; }
+                            if k<out.len() { sum+=(out[k] as u32)<<8; }
+                            while sum>>16!=0 { sum=(sum&0xffff)+(sum>>16); }
+                            out[2..4].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+                        }
+                        if let Some(ch)=s.icmp_rx {
+                            self.ipc.push_packet(ch as usize,&topology::octets(to.addr),out);
+                            net.list[i].generation=net.list[i].generation.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            return Ok(iovs.total as i64)
+        }
         if to.port==0 { return Err(EINVAL) }
         if s.address.is_some_and(|a|four(a)!=four(to.addr)) { return Err(ENETUNREACH) }
         let source=topology::source(s.net,to.addr)?;

@@ -110,9 +110,11 @@ def records():
     layout = struct.Struct("<2B2x3I16s16s16s")
     found, routes = [], []
     for link in up:
+        meta = struct.pack("<2I", link.mtu, link.flags)
+        name = link.name.encode()[:15]
         for a in link.addrs:
-            found.append(layout.pack(0, 0, number(link.netns), 0 if link.kind == "loopback" else wire.get(link, 0), link.index,
-                                     wide(a.family, a.address), b"", b""))
+            found.append(layout.pack(0, a.prefix, number(link.netns), 0 if link.kind == "loopback" else wire.get(link, 0), link.index,
+                                     wide(a.family, a.address), meta, name))
     for state in states:
         net = number(state.netns)
         for r in state.routes:

@@ -22,6 +22,7 @@ const EINVAL: i64 = -22;
 const ESPIPE: i64 = -29;
 const EPROTOTYPE: i64 = -91;
 const ENOPROTOOPT: i64 = -92;
+const ENODATA: i64 = -61;
 const EPROTONOSUPPORT: i64 = -93;
 const ESOCKTNOSUPPORT: i64 = -94;
 const EAFNOSUPPORT: i64 = -97;
@@ -905,6 +906,12 @@ impl Vfs {
             }
             30=>(s.phase==Phase::Listening) as i32,
             39=>1,
+            77=>{
+                if room<4 { return Err(EINVAL) }
+                if s.phase!=Phase::Connected || s.peer_creds[0]==0 { return Err(ENODATA) }
+                let gid=s.peer_creds[0] as usize;
+                self.pidfd_for(c.t,gid)? as i32
+            }
             1|2|5|6|9|10|12|15|29|35|36|38|46=>0,
             _=>return Err(ENOPROTOOPT),
         };
