@@ -181,6 +181,98 @@ impl Vfs {
         match result { Err(x) if done==0=>Err(x), _=>Ok(done as i64) }
     }
 
+    // sendfile (71) and copy_file_range (285) between guest regular files.
+    pub(super) fn copy_file(&mut self,r:&Request,si:usize,di:usize)->Reply {
+        let range=r.number==285;
+        let (off_in_ptr,off_out_ptr,len,flags)=if range {
+            (r.args[1],r.args[3],r.args[4],r.args[5])
+        } else {
+            (r.args[2],0,r.args[3],0)
+        };
+        if range && flags!=0 { return Err(-22) }
+        let (src,dst)=(self.files[si],self.files[di]);
+        if src.flags&O_PATH!=0 || dst.flags&O_PATH!=0 { return Err(EBADF) }
+        if src.flags&3==1 || dst.flags&3==0 { return Err(EBADF) }
+        if range && dst.flags&0o2000!=0 { return Err(EBADF) }
+        if !matches!(src.backend,Backend::Disk|Backend::Tmp(_)) || !matches!(dst.backend,Backend::Disk|Backend::Tmp(_)) {
+            return Err(if range {EXDEV} else {-22})
+        }
+        if src.handle<0 || dst.handle<0 { return Err(-22) }
+        if dst.flags&VIA_RO!=0 || !self.writable(dst.backend) { return Err(EROFS) }
+        let read_off=|ptr:usize|->Result<Option<i64>,i64> {
+            if ptr==0 { return Ok(None) }
+            let mut raw=[0u8;8];
+            if !r.token.read(ptr,&mut raw) { return Err(EFAULT) }
+            let v=i64::from_le_bytes(raw);
+            if v<0 { return Err(-22) }
+            Ok(Some(v))
+        };
+        let in_given=read_off(off_in_ptr)?;
+        let out_given=read_off(off_out_ptr)?;
+        let in_start=match in_given { Some(v)=>v, None=>self.call(src.backend,SEEK,src.handle,0,1,0)? };
+        let append=!range && dst.flags&0o2000!=0;
+        let out_start=match out_given {
+            Some(v)=>v,
+            None if append=>self.size(dst.backend,dst.ino)?,
+            None=>self.call(dst.backend,SEEK,dst.handle,0,1,0)?,
+        };
+        let len=len.min(0x7ffff000);
+        if len==0 { return Ok(0) }
+        if range && src.backend==dst.backend && src.ino==dst.ino {
+            let (a,b)=(in_start as u64,out_start as u64);
+            let n=len as u64;
+            if a<b.saturating_add(n) && b<a.saturating_add(n) { return Err(-22) }
+        }
+        if let Some(e)=self.entry_for(src.backend,src.ino) { self.write_back(e); }
+        let dst_entry=self.entry_for(dst.backend,dst.ino);
+        let mut done=0usize;
+        while done<len {
+            let chunk=(len-done).min(block::MAX);
+            let in_pos=in_start.checked_add(done as i64).ok_or(-22)?;
+            let out_pos=out_start.checked_add(done as i64).ok_or(-22)?;
+            let n=match self.call(src.backend,READ,src.handle,in_pos,chunk as i64,0) {
+                Ok(0)=>break,
+                Ok(n)=>n as usize,
+                Err(_) if done>0=>break,
+                Err(e)=>return Err(e),
+            };
+            let w=match self.call(dst.backend,WRITE,dst.handle,out_pos,n as i64,0) {
+                Ok(w)=>w as usize,
+                Err(_) if done>0=>break,
+                Err(e)=>return Err(e),
+            };
+            if let Some(e)=dst_entry {
+                let mut at=0;
+                while at<w {
+                    let off=out_pos as u64+at as u64;
+                    let within=(off%PAGE) as usize;
+                    let piece=(w-at).min(PAGE_SIZE-within);
+                    if let Some(page)=self.page_of(e,(off/PAGE) as u32) {
+                        page_bytes(page)[within..within+piece].copy_from_slice(&self.buf.0[at..at+piece]);
+                    }
+                    at+=piece;
+                }
+            }
+            done+=w;
+            if w<chunk { break }
+        }
+        if done>0 {
+            if let Some(e)=dst_entry { self.extend_cache(e,out_start as u64,out_start as u64+done as u64); }
+            if off_in_ptr!=0 {
+                if !r.token.write(off_in_ptr,&(in_start+done as i64).to_le_bytes()) { return Err(EFAULT) }
+            } else {
+                let _=self.call(src.backend,SEEK,src.handle,in_start+done as i64,0,0);
+            }
+            if off_out_ptr!=0 {
+                if !r.token.write(off_out_ptr,&(out_start+done as i64).to_le_bytes()) { return Err(EFAULT) }
+            } else {
+                let _=self.call(dst.backend,SEEK,dst.handle,out_start+done as i64,0,0);
+            }
+            self.fd_event(di,IN_MODIFY);
+        }
+        Ok(done as i64)
+    }
+
     pub(super) fn list(&mut self,t:usize,r:&Request,i:usize)->Reply {
         let f=self.files[i];
         let limit=r.args[2];

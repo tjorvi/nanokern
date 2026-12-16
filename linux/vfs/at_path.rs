@@ -323,7 +323,7 @@ impl Vfs {
 
     pub(super) fn open(&mut self,t:usize,res:&Resolved,name:&[u8],flags:usize,mode:i64)->Reply {
         let fs=res.fs;
-        if flags&O_TMPFILE==O_TMPFILE { return Err(EOPNOTSUPP) }
+        if flags&O_TMPFILE==O_TMPFILE { return self.open_tmpfile(t,res,name,flags,mode) }
         let fd=self.tables[t].free(0)?;
         let path=flags&O_PATH!=0;
         let create=flags&0o100!=0 && !path;
@@ -375,6 +375,58 @@ impl Vfs {
         store(fd_path(idx),name);
         self.named(idx,res.parent,last_name(name));
         if !path { self.fd_event(idx,IN_OPEN); }
+        Ok(fd as i64)
+    }
+
+    // O_TMPFILE: creates an unnamed, unlinked regular file in an existing
+    // directory on DiskFS, EL0 tmpfs, or an overlay's upper layer.
+    fn open_tmpfile(&mut self,t:usize,res:&Resolved,name:&[u8],flags:usize,mode:i64)->Reply {
+        if flags&3==0 { return Err(-22) }
+        let dir=res.node.ok_or(ENOENT)?;
+        if !dir.dir() { return Err(ENOTDIR) }
+        let fs=res.fs;
+        if res.ro || !self.writable(fs) { return Err(EROFS) }
+        self.check_mode(t,fs,dir.ino,3)?;
+        let fd=self.tables[t].free(0)?;
+        let mut tmp=[0u8;32];
+        tmp[..10].copy_from_slice(b".nano-tmp-");
+        let mut ino=0;
+        let mut tlen=0;
+        for _ in 0..16 {
+            self.generation=self.generation.wrapping_add(1);
+            let mut g=self.generation;
+            let mut p=10;
+            for _ in 0..8 {
+                let d=(g&15) as u8;
+                tmp[p]=if d<10 {b'0'+d} else {b'a'+d-10};
+                g>>=4; p+=1;
+            }
+            self.buf.0[..p].copy_from_slice(&tmp[..p]);
+            match self.call(fs,ADD,dir.ino,p as i64,REG|mode,0) {
+                Ok(n)=>{ ino=n; tlen=p; break }
+                Err(EEXIST)=>continue,
+                Err(e)=>return Err(e),
+            }
+        }
+        if tlen==0 { return Err(EEXIST) }
+        let (uid,gid)=self.tables[t].creds.fs;
+        if uid!=0 || gid!=0 { let _=self.call(fs,ATTR,ino,1,uid as i64,gid as i64); }
+        let handle=self.call(fs,OPEN,ino,0,0,0);
+        self.buf.0[..tlen].copy_from_slice(&tmp[..tlen]);
+        let _=self.call(fs,REMOVE,dir.ino,tlen as i64,0,0);
+        let handle=handle?;
+        let view=res.mount.and_then(|m|self.view(m)).map(|v|v.upper_file(ino));
+        let idx=match self.describe(Description{view,backend:fs,ino,handle,flags,refs:1,cursor:0,dir:0,serial:0,parent:dir.ino}) {
+            Ok(i)=>i,
+            Err(e)=>{ let _=self.call(fs,CLOSE,handle,0,0,0); return Err(e) }
+        };
+        self.tables[t].slots[fd]=idx as u16|if flags&0o2000000!=0 {CLOEXEC} else {0};
+        let mut shown=[0u8;PATH];
+        let base=name.len().min(PATH-16);
+        shown[..base].copy_from_slice(&name[..base]);
+        let tail=b"/#tmp (deleted)";
+        shown[base..base+tail.len()].copy_from_slice(tail);
+        store(fd_path(idx),&shown[..base+tail.len()]);
         Ok(fd as i64)
     }
 

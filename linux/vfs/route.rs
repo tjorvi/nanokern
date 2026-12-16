@@ -363,6 +363,10 @@ impl Vfs {
             },
             71|76|285=>{
                 let (src,dst)=match n { 71=>(b,a), 76|285=>(a,c), _=>unreachable!() };
+                if let (Some(si),Some(di))=(self.guest_fd(t,src),self.guest_fd(t,dst)) {
+                    if n==71 || n==285 { return Ok(Step::Reply(self.copy_file(r,si,di)?)) }
+                    return Err(-22)
+                }
                 if self.guest_fd(t,src).is_some() || self.guest_fd(t,dst).is_some() {
                     // Callers fall back to read and write.
                     return Err(if n==285 {EXDEV} else {-22})

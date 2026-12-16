@@ -359,6 +359,16 @@ impl Vfs {
     }
 
     pub(super) fn overlay_change(&mut self,m:usize,res:&mut Resolved,name:&[u8],r:&Request)->Result<Option<i64>,i64>{
+        if r.number==56 && r.args[2]&O_TMPFILE==O_TMPFILE {
+            if !res.node.is_some_and(|n|n.dir()) { return Err(if res.node.is_some() {ENOTDIR} else {ENOENT}) }
+            let (_,dir)=self.overlay_walk(m,name,true)?;
+            let upper=dir.upper();
+            if upper.ino==0 { return Err(EROFS) }
+            res.fs=upper.fs;
+            res.node=Some(Node{ino:upper.ino,mode:DIR});
+            res.view=Some(dir);
+            return Ok(None)
+        }
         if res.node.is_some() && (matches!(r.number,33|34|36) || r.number==56 && (r.args[2]&0o300==0o300)) {return Err(EEXIST)}
         if name.len()==rec(m).len as usize {return Err(EBUSY)}
         let base=last_name(name);
