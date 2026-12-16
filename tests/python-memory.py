@@ -54,6 +54,33 @@ for start in large:
         byte(start + at).value = 7
 assert 4 * 4 * PAGE <= resident() - before < 2 << 20
 
+# A mapping that grows in place keeps its pages to itself: what is mapped
+# next goes past its new end.
+libc.mremap.restype = ctypes.c_void_p
+libc.mremap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int]
+start = reserve(4 * PAGE)
+assert check(libc.mremap(start, 4 * PAGE, 16 * PAGE, 0)) == start
+ctypes.memset(start, 0x5A, 16 * PAGE)
+after = reserve(4 * PAGE)
+assert after >= start + 16 * PAGE
+ctypes.memset(after, 0xA5, 4 * PAGE)
+assert ctypes.string_at(start, 16 * PAGE) == b"\x5a" * (16 * PAGE)
+# So does one at a fixed address, ahead of all others.
+fixed = check(libc.mmap(after + 5 * PAGE, 4 * PAGE, READ | WRITE, 0x32, -1, 0))
+ctypes.memset(fixed, 0x3C, 4 * PAGE)
+last = reserve(4 * PAGE)
+assert last >= fixed + 4 * PAGE
+# And a mapping that has to move does not land on one either.
+ahead = check(libc.mmap(last + 5 * PAGE, 4 * PAGE, READ | WRITE, 0x32, -1, 0))
+ctypes.memset(ahead, 0x3C, 4 * PAGE)
+moved = check(libc.mremap(start, 16 * PAGE, 32 * PAGE, 1))
+assert moved >= ahead + 4 * PAGE
+assert ctypes.string_at(moved, 16 * PAGE) == b"\x5a" * (16 * PAGE)
+for address in (fixed, ahead):
+    assert ctypes.string_at(address, 4 * PAGE) == b"\x3c" * (4 * PAGE)
+for address, size in ((moved, 32 * PAGE), (after, 4 * PAGE), (fixed, 4 * PAGE), (last, 4 * PAGE), (ahead, 4 * PAGE)):
+    check(libc.munmap(address, size))
+
 # One writable piece larger than all there is gets refused.
 try:
     reserve(64 * GIB)

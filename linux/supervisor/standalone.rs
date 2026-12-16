@@ -485,8 +485,8 @@ fn mmap(req: Request, address: usize, len: usize, prot: usize, flags: usize, off
         if RESERVED.iter().any(|&(low, high)| address < high && low < top) { return fail(ENOMEM) }
         address
     } else {
-        let va = g.mmap_next;
-        g.mmap_next += (pages + 1) * PAGE; // Leave a guard page.
+        let va = areas::room_for(g.areas, g.mmap_next, pages * PAGE);
+        g.mmap_next = va + (pages + 1) * PAGE; // Leave a guard page.
         va
     };
     // A large PROT_NONE reservation stays unbacked until mprotect opens
@@ -607,7 +607,7 @@ fn mremap(req: Request, old_addr: usize, old_size: usize, new_size: usize, flags
         }
         new_addr
     } else {
-        let va = g.mmap_next;
+        let va = areas::room_for(g.areas, g.mmap_next, new_len);
         let Some(next) = va.checked_add(new_len + PAGE).filter(|&e| e <= limit) else {
             return token.reply_and_receive(ENOMEM, &[])
         };

@@ -115,6 +115,18 @@ pub fn find(head: u16, address: usize) -> Option<&'static Area> {
     each(head).find(|a| a.start <= address && address < a.end)
 }
 
+// The first address from `from` on with `len` free bytes and a guard page
+// before them. Mappings that grew in place or were put at a fixed address
+// can lie ahead of where the last one left off.
+pub fn room_for(head: u16, from: usize, len: usize) -> usize {
+    let mut at = from;
+    for area in each(head) {
+        if area.start >= at.saturating_add(len) { break }
+        at = at.max(area.end + PAGE);
+    }
+    at
+}
+
 fn allocate(area: Area) -> u16 {
     let i = unsafe {
         USED += 1;
