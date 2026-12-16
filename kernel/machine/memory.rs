@@ -224,6 +224,7 @@ pub fn share(root: usize, va: usize, pages: usize, flags: u32, physical: usize) 
     for i in 0..pages {
         let page = physical.checked_add(i * PAGE)?;
         if !(SHARED_MEMORY..HOST_MEMORY_END).contains(&page) { return None }
+        if flags & EXECUTE != 0 { clean_for_execution(page); }
         replace(root, va.checked_add(i * PAGE)?, leaf(page, flags))?;
     }
     Some(())

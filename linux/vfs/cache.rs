@@ -226,6 +226,97 @@ impl Vfs {
         Ok(n)
     }
 
+    // Same as `runs`, but each run's second word carries the file page index
+    // in its low 32 bits and the page count in its high 32 bits, so an ELF
+    // executable can stage only its headers, partial pages and writable data.
+    fn runs_sparse(&self,s:usize,e:usize,first:u32,count:u32,mut n:usize)->Result<usize,i64> {
+        let en=&self.entries[e];
+        let runs=area(slot_base(s)+HEAD,RUNS*16);
+        let mut i=first;
+        while i<first+count {
+            let x=en.ext[..en.n].iter().find(|x| (x.index..x.index+x.count).contains(&i)).unwrap();
+            let k=(x.index+x.count-i).min(first+count-i);
+            if n==RUNS { return Err(ENOMEM) }
+            let offset=self.cache_offset(x.page+i-x.index) as u64;
+            let span=(i as u64)|((k as u64)<<32);
+            runs[n*16..n*16+8].copy_from_slice(&offset.to_le_bytes());
+            runs[n*16+8..n*16+16].copy_from_slice(&span.to_le_bytes());
+            n+=1;
+            i+=k;
+        }
+        Ok(n)
+    }
+
+    // Caches and stages only the pages an ELF loader needs up front: headers,
+    // writable or unaligned PT_LOAD segments, and any partial head/tail pages
+    // of aligned read-only segments. The aligned read-only interiors are
+    // shared directly from the page cache and faulted in on demand.
+    fn stage_elf(&mut self,s:usize,fs:Backend,ino:i64,size:u64,mut n:usize)->Result<(usize,usize),i64> {
+        let head_pages=(size>0) as u32;
+        let e=self.cache(fs,ino,0,head_pages)?;
+        self.entries[e].maps+=1;
+        let result=(||->Result<usize,i64> {
+            if head_pages>0 { n=self.runs_sparse(s,e,0,1,n)?; }
+            let mut eh=[0u8;64];
+            if size<64 || !self.cached(e,0,&mut eh) || eh[..7]!=[0x7f,b'E',b'L',b'F',2,1,1] {
+                return Ok(n)
+            }
+            let at=|b:&[u8],i:usize,len:usize| b[i..i+len].iter().rev().fold(0u64,|v,&x| v<<8|x as u64);
+            let (phoff,phentsize,phnum)=(at(&eh,32,8),at(&eh,54,2),at(&eh,56,2));
+            if phentsize!=56 || phnum==0 || phnum>64 { return Ok(n) }
+            let ph_end=phoff.saturating_add(56*phnum);
+            if ph_end>size { return Ok(n) }
+            let ph_first=(phoff/PAGE) as u32;
+            let ph_last=ph_end.div_ceil(PAGE) as u32;
+            if ph_last>1 {
+                let from=ph_first.max(1);
+                self.cache(fs,ino,from,ph_last-from)?;
+                n=self.runs_sparse(s,e,from,ph_last-from,n)?;
+            }
+            for i in 0..phnum {
+                let mut ph=[0u8;56];
+                if !self.cached(e,phoff+56*i,&mut ph) { return Ok(n) }
+                let kind=at(&ph,0,4);
+                if kind==3 {
+                    // PT_INTERP path, read by stage_interpreter in the VFS.
+                    let (off,len)=(at(&ph,8,8),at(&ph,32,8));
+                    if len>0 && off.checked_add(len).is_some_and(|end| end<=size) {
+                        let first=(off/PAGE) as u32;
+                        let end=(off+len).div_ceil(PAGE) as u32;
+                        self.cache(fs,ino,first,end-first)?;
+                    }
+                    continue
+                }
+                if kind!=1 { continue }
+                let flags=at(&ph,4,4)&7;
+                let (off,va,filesz,memsz)=(at(&ph,8,8),at(&ph,16,8),at(&ph,32,8),at(&ph,40,8));
+                if filesz==0 || memsz==0 || off.checked_add(filesz).is_none_or(|end| end>size) { continue }
+                if flags&2==0 && va%PAGE==off%PAGE {
+                    let head_page=(off/PAGE) as u32;
+                    let tail_page=((off+filesz-1)/PAGE) as u32;
+                    if va%PAGE!=0 {
+                        self.cache(fs,ino,head_page,1)?;
+                        n=self.runs_sparse(s,e,head_page,1,n)?;
+                    }
+                    if (va+filesz)%PAGE!=0 && (va%PAGE==0 || tail_page!=head_page) {
+                        self.cache(fs,ino,tail_page,1)?;
+                        n=self.runs_sparse(s,e,tail_page,1,n)?;
+                    }
+                } else {
+                    let first=(off/PAGE) as u32;
+                    let end=(off+filesz).div_ceil(PAGE) as u32;
+                    self.cache(fs,ino,first,end-first)?;
+                    n=self.runs_sparse(s,e,first,end-first,n)?;
+                }
+            }
+            Ok(n)
+        })();
+        match result {
+            Ok(n)=>Ok((e,n)),
+            Err(x)=>{ self.entries[e].maps-=1; self.settle(e); Err(x) }
+        }
+    }
+
     // Names a staged file for the supervisor's records (its mapped_file):
     // the first is an mmap's or an exec's program, the second its loader.
     pub(super) fn stage_identity(&mut self,s:usize,which:usize,fs:Backend,ino:i64,path:&[u8])->Result<(),i64> {
@@ -275,6 +366,16 @@ impl Vfs {
             let Some(node)=res.node else { return };
             if res.fs.proxy() || node.mode&TYPE!=REG { return }
             let Ok(bytes)=self.size(res.fs,node.ino) else { return };
+            if self.alone {
+                let start=head(s)[8] as usize;
+                let Ok((i,n))=self.stage_elf(s,res.fs,node.ino,bytes as u64,start) else { return };
+                if self.stage_identity(s,1,res.fs,node.ino,&out[..res.len]).is_err() {
+                    self.entries[i].maps-=1; self.settle(i); return
+                }
+                let h=head(s);
+                (h[26],h[27],h[28])=(self.key(i),bytes,n as i64-start as i64);
+                return
+            }
             let count=(bytes as u64).div_ceil(PAGE) as u32;
             let Ok(i)=self.cache(res.fs,node.ino,0,count) else { return };
             self.entries[i].maps+=1;
@@ -301,7 +402,7 @@ impl Vfs {
         let access=f.flags&3;
         if access==1 || shared && prot&2!=0 && access!=2 { return Err(EACCES) }
         if len==0 || offset%PAGE_SIZE!=0 { return Err(-22) }
-        if shared && self.alone { return self.map_shared(r,i) }
+        if self.alone && (shared || prot&2==0) { return self.map_shared(r,i,shared) }
         let size=self.size(f.backend,f.ino)? as u64;
         let first=(offset/PAGE_SIZE) as u32;
         let pages=len.div_ceil(PAGE_SIZE) as u64;
@@ -410,6 +511,21 @@ impl Vfs {
         self.check_mode(t,res.fs,node.ino,1)?;
         if self.node_mode(res.fs,node.ino)?&0o111==0 { return Err(EACCES) }
         let size=self.size(res.fs,node.ino)? as u64;
+        if self.alone {
+            let s=self.stage(r)?;
+            let (e,n)=self.stage_elf(s,res.fs,node.ino,size,0)?;
+            self.stage_path(s,0,arg,dirfd,name,res);
+            let h=head(s);
+            h[0]|=STAGE_EXEC;
+            (h[6],h[7],h[8])=(self.key(e),size as i64,n as i64);
+            if let Err(x)=self.stage_identity(s,0,res.fs,node.ino,name) {
+                self.entries[e].maps-=1;
+                self.settle(e);
+                return Err(x)
+            }
+            self.stage_interpreter(t,s,e,size);
+            return Ok(Step::Proxy(Backend::Host,Some(s)))
+        }
         let count=size.div_ceil(PAGE) as u32;
         let e=self.cache(res.fs,node.ino,0,count)?;
         let s=match self.stage(r) {

@@ -487,12 +487,12 @@ fn mmap(req: Request, address: usize, len: usize, prot: usize, flags: usize, off
     // A large PROT_NONE reservation stays unbacked until mprotect opens
     // some of it. A small one, as for a thread stack's guard page and the
     // stack mprotect makes of the rest, gets pages without access.
-    let object = slot.filter(|_| shared);
+    let object = slot.filter(|_| shared || prot & 2 == 0);
     let backed = slot.is_some() || prot & 7 != 0 || pages * PAGE < RESERVATION;
     let large = backed && object.is_none() && pages * PAGE >= CONFIRMED;
     let mut record = (prot & 7) as u16;
     if shared { record |= areas::SHARED; } // MAP_SHARED, MAP_SHARED_VALIDATE
-    if object.is_some_and(|slot| word(slot + 14 * 8) as i64 & handoff::MAP_WRITABLE == 0) { record |= areas::READ_ONLY; }
+    if shared && object.is_some_and(|slot| word(slot + 14 * 8) as i64 & handoff::MAP_WRITABLE == 0) { record |= areas::READ_ONLY; }
     if backed { record |= areas::BACKED; }
     if large { record |= areas::TENTATIVE; }
     let offset = if flags & 0x20 == 0 { offset } else { 0 };
@@ -565,6 +565,23 @@ fn mprotect(req: Request, address: usize, len: usize, prot: usize) -> Message {
     };
     let denied = |area: &Area| area.flags & areas::READ_ONLY != 0 && area.end > address && area.start < end;
     if prot & 2 != 0 && areas::each(g.areas).any(denied) { return token.reply_and_receive(EACCES, &[]) }
+    if prot & 2 != 0 {
+        let private_obj = |area: &Area| area.object != 0 && area.flags & areas::SHARED == 0 && area.end > address && area.start < end;
+        if let Some(area) = areas::each(g.areas).find(|a| private_obj(a)) {
+            let from = area.start.max(address);
+            let to = area.end.min(end).min(from + crate::limits::memory::FAULT_PAGES as usize * PAGE);
+            let count = (to - from) / PAGE;
+            if !cgroup::check_map(req.group, count * PAGE) {
+                return signal::kill(token, signal::SIGKILL)
+            }
+            let e = area.object as usize - 1;
+            let index = (area.offset + (from - area.start)) / PAGE;
+            let old_access = protection(area.flags as usize & 7);
+            areas::detach_object(g.areas, from, to);
+            let word = handoff::PAGE_IN | areas::copy_private(req.tid, from, e, index, count, old_access);
+            return token.forward_with(word)
+        }
+    }
     let pages = (end - address) / PAGE;
     let unbacked = |area: &Area| area.flags & areas::BACKED == 0 && area.end > address && area.start < end;
     if prot == 0 || !areas::each(g.areas).any(unbacked) {
@@ -621,13 +638,15 @@ fn madvise(req: Request, address: usize, len: usize, advice: usize) -> Message {
 
 // Has the VFS map the page of a shared mapping that a fault or a copy
 // missed, if the mapping allows the access. A call starts over after that.
-fn page_in(req: &Request, address: usize, write: bool, execute: bool) -> Option<usize> {
+// Returns the handoff word and whether the fault should charge memory.max.
+fn page_in(req: &Request, address: usize, write: bool, execute: bool) -> Option<(usize, bool)> {
     let groups = unsafe { &*(&raw const GROUPS) };
     let g = groups.iter().find(|g| g.id == req.group)?;
     let area = areas::find(g.areas, address).filter(|a| a.object != 0)?;
     let access = area.flags as usize & 7;
     if access == 0 || write && access & 2 == 0 || execute && access & 4 == 0 { return None }
-    Some(handoff::PAGE_IN | areas::page_in(req.tid, area, address, protection(access)))
+    let charge = area.file <= areas::STACK || area.flags & areas::WRITE != 0;
+    Some((handoff::PAGE_IN | areas::page_in(req.tid, area, address, protection(access)), charge))
 }
 
 fn reserved_fault(group_id: usize, address: usize, write: bool, execute: bool) -> bool {
@@ -658,8 +677,8 @@ fn shared_fault(req: Request) -> Message {
     if matches!(esr >> 26, 0x20 | 0x24) && esr & 0x3c == 4 {
         let write = esr >> 26 == 0x24 && esr & 0x40 != 0;
         let execute = esr >> 26 == 0x20;
-        if let Some(word) = page_in(&req, address, write, execute) {
-            if !cgroup::check_map(req.group, PAGE) {
+        if let Some((word, charge)) = page_in(&req, address, write, execute) {
+            if charge && !cgroup::check_map(req.group, PAGE) {
                 return signal::kill(req.token, signal::SIGKILL)
             }
             return req.token.forward_with(word)
@@ -679,7 +698,7 @@ fn shared_fault(req: Request) -> Message {
 // Answers a call, unless it failed for want of a shared mapping's page.
 pub fn faulted(req: Request, result: usize) -> Message {
     if result == EFAULT && let Some((address, write)) = req.token.missing()
-        && let Some(word) = page_in(&req, address, write, false) {
+        && let Some((word, _)) = page_in(&req, address, write, false) {
         return req.token.forward_with(word)
     }
     req.token.reply_and_receive(result, &[])
@@ -689,7 +708,7 @@ pub fn faulted(req: Request, result: usize) -> Message {
 pub fn copy_fault(req: Request) -> Message {
     let address = req.handoff & (handoff::COPY_WRITE - 1);
     match page_in(&req, address, req.handoff & handoff::COPY_WRITE != 0, false) {
-        Some(word) => req.token.forward_with(word),
+        Some((word, _)) => req.token.forward_with(word),
         None => req.token.reply_and_receive(EFAULT, &[]),
     }
 }
@@ -709,7 +728,8 @@ pub fn release_objects() {
 // thread group has an ID this high.
 pub fn futex_key(id: usize, address: usize) -> (usize, usize) {
     let groups = unsafe { &*(&raw const GROUPS) };
-    let area = groups.iter().find(|g| g.id == id).and_then(|g| areas::find(g.areas, address)).filter(|a| a.object != 0);
+    let area = groups.iter().find(|g| g.id == id).and_then(|g| areas::find(g.areas, address))
+        .filter(|a| a.object != 0 && a.flags & areas::SHARED != 0);
     area.map_or((id, address), |a| (1 << 63 | a.object as usize, a.offset + (address - a.start)))
 }
 
@@ -778,6 +798,20 @@ fn staged_file(file: &mut File, slot: usize, first: usize, size: usize, count: u
     (first..first + count).all(|i| {
         let run = slot + HEAD + 16 * i;
         first + count <= RUNS && file.add(WINDOW + word(run), word(run + 8) * PAGE)
+    })
+}
+
+// A sparse ELF file staged with file-page indices in each run's low 32 bits
+// and page counts in the high 32 bits, backed by VFS cache object `key`.
+fn staged_sparse_file(file: &mut File, slot: usize, first: usize, size: usize, count: usize, key: usize) -> bool {
+    file.reset(size);
+    file.object = key as u32 as u16 + 1;
+    (first..first + count).all(|i| {
+        let run = slot + HEAD + 16 * i;
+        let span = word(run + 8);
+        let page_index = span & 0xffff_ffff;
+        let pages = span >> 32;
+        first + count <= RUNS && file.add_at(page_index * PAGE, WINDOW + word(run), pages * PAGE)
     })
 }
 
@@ -1064,9 +1098,9 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
     let releases = [[NOTIFY_SECOND | 1 << 32, NOTE_RELEASE, key, 0],
                     [NOTIFY_SECOND | 1 << 32, NOTE_RELEASE, loader_key, 0]];
     let releases = &releases[..if loader_count > 0 { 2 } else { 1 }];
-    let fail = |error: usize| token.reply_and_receive(error, releases);
+    let fail = |error: usize| { areas::clear(areas::staged()); token.reply_and_receive(error, releases) };
     let (image, loader) = (file(), interp());
-    if !staged_file(image, slot, 0, size, count) { return fail(ENOEXEC) }
+    if !staged_sparse_file(image, slot, 0, size, count, key) { return fail(ENOEXEC) }
     // Everything the new stack needs comes from the old address space.
     let (ops, strings) = (ops(), strings());
     ops.n = 1;
@@ -1095,7 +1129,7 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
     // program through AT_PHDR and AT_ENTRY and itself through AT_BASE.
     let (entry, base) = if program.interp {
         if loader_count == 0 { return fail(ENOENT) }
-        if !staged_file(loader, slot, count, loader_size, loader_count) { return fail(ELIBBAD) }
+        if !staged_sparse_file(loader, slot, count, loader_size, loader_count, loader_key) { return fail(ELIBBAD) }
         let Some(name) = mapped_file(slot, 1) else { return fail(ENOMEM) };
         match load::load(loader, ops, load::INTERP_BASE, name) {
             Ok(l) if !l.interp && l.bias != 0 && l.end <= BRK_BASE => (l.entry, l.bias),

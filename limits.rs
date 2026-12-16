@@ -123,15 +123,15 @@ pub mod memory {
     // Different files mapped, for /proc/<pid>/maps. RAM: 1 KB each. Time:
     // 1 ns each per mmap of a file (1 µs now). -ENOMEM.
     pub const MAPPED_FILES: usize = 1024;
-    // Files with pages in the cache: mapped, shared or being run. RAM: 3 KB
-    // each, nearly all FILE_EXTENTS. Window: 1 KiB each, at most 768.
-    // -ENOMEM from mmap and exec.
-    pub const CACHED_FILES: usize = 256;
+    // Files with pages in the cache: mapped, shared or being run. RAM: 6 KB
+    // each, nearly all FILE_EXTENTS. Window: 1 KiB each, at most 511 (limited
+    // by handoff::OBJECTS before SIGNALS). -ENOMEM from mmap and exec.
+    pub const CACHED_FILES: usize = 384;
     // Pieces a cached file may lie in. RAM: 12 bytes for each of
     // CACHED_FILES. Time: reads look through the entries, and four times the
     // extents, which spreads them out, adds 0.8 µs. -ENOMEM when the cache
     // is too broken up.
-    pub const FILE_EXTENTS: usize = 256;
+    pub const FILE_EXTENTS: usize = 512;
     // Pages (16 KiB) that a shared mapping of a file, or of no file, gets at
     // once, and that a later fault brings in. Higher takes fewer faults and
     // more reading and zeroing of pages that may never be used. A fault's

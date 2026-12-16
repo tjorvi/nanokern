@@ -10,6 +10,8 @@ use crate::handoff::{self, PageIn};
 
 // Pages mapped at mmap, and the most a fault brings in: an aligned group.
 use crate::limits::memory::{FAULT_PAGES as GROUP, FIRST_ANONYMOUS_PAGES as FIRST_ANONYMOUS, FIRST_FILE_PAGES as FIRST};
+const MAP: usize = 2; // kernel/chain/supervisor.rs
+const FILL: usize = 7; // kernel/chain/supervisor.rs
 const SHARE: usize = 9; // kernel/chain/supervisor.rs
 const SHARED_BASE: usize = 0x2_8000_0000; // sharedMemoryBase in the runner
 const PC: usize = 32; // In a caller's saved registers (guest/server.rs)
@@ -44,16 +46,16 @@ impl Vfs {
         for e in 0..ENTRIES { if self.entries[e].used { self.settle(e); } }
     }
 
-    // MAP_SHARED of a file.
-    pub(super) fn map_shared(&mut self,r:&Request,i:usize)->Result<Step,i64> {
+    // MAP_SHARED of a file, or read-only MAP_PRIVATE (shared from the page cache).
+    pub(super) fn map_shared(&mut self,r:&Request,i:usize,shared:bool)->Result<Step,i64> {
         let [_,len,prot,_,_,offset]=r.args;
         let f=self.files[i];
-        let writable=f.flags&3==2 && seals(&f)&(SEAL_WRITE|SEAL_FUTURE)==0;
-        if prot&2!=0 && !writable { return Err(if f.flags&3==2 {EPERM} else {EACCES}) }
+        let writable=shared && f.flags&3==2 && seals(&f)&(SEAL_WRITE|SEAL_FUTURE)==0;
+        if shared && prot&2!=0 && !writable { return Err(if f.flags&3==2 {EPERM} else {EACCES}) }
         let (first,pages)=((offset/PAGE_SIZE) as u64,len.div_ceil(PAGE_SIZE) as u64);
         if first+pages>u32::MAX as u64 { return Err(-75) }
         let held=(self.size(f.backend,f.ino)? as u64).div_ceil(PAGE).saturating_sub(first);
-        let count=pages.min(held).min(FIRST) as u32;
+        let count=if !shared && prot&7==0 { 0 } else { pages.min(held).min(FIRST) as u32 };
         let s=self.stage(r)?;
         let e=self.cache(f.backend,f.ino,first as u32,count)?;
         let staged=self.stage_object(s,e,first as u32,count,writable)
@@ -95,26 +97,55 @@ impl Vfs {
 
     // Maps the page that a fault or a call in shared memory needs, and the
     // ones around it, then has the thread try again: a fault resumes at its
-    // instruction, a call at the one before.
+    // instruction, a call at the one before. Mode 1 materializes private
+    // copies of a read-only MAP_PRIVATE range before mprotect adds PROT_WRITE.
     pub(super) fn page_in(&mut self,r:Request)->Message {
         let record=unsafe { &mut *((GRANT+handoff::PAGE_INS+(r.handoff&handoff::VALUE)*size_of::<PageIn>()) as *mut PageIn) };
-        let [tid,address,e,index,before,after,access,_]=*record;
-        let mut ops=[[0usize;4];GROUP as usize];
+        let [tid,address,e,index,before,after,access,mode]=*record;
+        let mut ops=[[0usize;4];GROUP as usize+1];
         let mut n=0;
         // Void when the areas changed meanwhile: it just tries again.
         if tid==r.tid && e<ENTRIES && self.entries[e].used {
             record[0]=0;
-            let Some((first,count))=self.page_group(e,index as u32,before.min(GROUP as usize) as u32,after.min(GROUP as usize) as u32) else {
-                return r.token.forward_with(handoff::NO_PAGE)
-            };
-            let mut i=first;
-            while i<first+count {
-                let page=self.page_of(e,i).unwrap();
-                let mut run=1;
-                while i+run<first+count && self.page_of(e,i+run)==Some(page+run) { run+=1 }
-                ops[n]=[SHARE|access<<32,address+i as usize*PAGE_SIZE-index*PAGE_SIZE,run as usize,SHARED_BASE+self.cache_offset(page)];
-                n+=1;
-                i+=run;
+            if mode==1 {
+                let count=before.min(GROUP as usize);
+                ops[0]=[MAP|access<<32,address,count,0];
+                n=1;
+                let (fs,ino)=(self.entries[e].fs,self.entries[e].ino);
+                let pages=if fs==Backend::Memory {u32::MAX as u64} else {(self.size(fs,ino).unwrap_or(0) as u64).div_ceil(PAGE)};
+                let held=pages.saturating_sub(index as u64).min(count as u64) as u32;
+                if held>0 {
+                    if self.cache(fs,ino,index as u32,held).is_err() {
+                        object(e)[0]=object(e)[0].saturating_sub(1);
+                        self.settle(e);
+                        return r.token.reply_and_receive(ENOMEM as usize,&[])
+                    }
+                    let mut i=index as u32;
+                    let end=i+held;
+                    while i<end {
+                        let page=self.page_of(e,i).unwrap();
+                        let mut run=1;
+                        while i+run<end && self.page_of(e,i+run)==Some(page+run) { run+=1 }
+                        ops[n]=[FILL,address+(i as usize-index)*PAGE_SIZE,run as usize*PAGE_SIZE,GRANT+self.cache_offset(page)];
+                        n+=1;
+                        i+=run;
+                    }
+                }
+                object(e)[0]=object(e)[0].saturating_sub(1);
+                self.settle(e);
+            } else {
+                let Some((first,count))=self.page_group(e,index as u32,before.min(GROUP as usize) as u32,after.min(GROUP as usize) as u32) else {
+                    return r.token.forward_with(handoff::NO_PAGE)
+                };
+                let mut i=first;
+                while i<first+count {
+                    let page=self.page_of(e,i).unwrap();
+                    let mut run=1;
+                    while i+run<first+count && self.page_of(e,i+run)==Some(page+run) { run+=1 }
+                    ops[n]=[SHARE|access<<32,address.wrapping_add(i as usize*PAGE_SIZE).wrapping_sub(index*PAGE_SIZE),run as usize,SHARED_BASE+self.cache_offset(page)];
+                    n+=1;
+                    i+=run;
+                }
             }
         }
         let mut state=[0u8;abi::CONTEXT_BYTES];

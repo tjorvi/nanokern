@@ -67,26 +67,31 @@ pub static mut OPS: Ops = Ops { list: [[0; 4]; 500], n: 0 };
 
 const RUNS: usize = 240;
 
-pub struct File { runs: [(usize, usize); RUNS], n: usize, pub size: usize }
+pub struct File { runs: [(usize, usize, usize); RUNS], n: usize, end: usize, pub size: usize, pub object: u16 }
 
 impl File {
-    pub const fn new(size: usize) -> File { File { runs: [(0, 0); RUNS], n: 0, size } }
+    pub const fn new(size: usize) -> File { File { runs: [(0, 0, 0); RUNS], n: 0, end: 0, size, object: 0 } }
 
-    pub fn reset(&mut self, size: usize) { self.n = 0; self.size = size; }
+    pub fn reset(&mut self, size: usize) { self.n = 0; self.end = 0; self.size = size; self.object = 0; }
 
     pub fn add(&mut self, address: usize, len: usize) -> bool {
+        let offset = self.end;
+        if !self.add_at(offset, address, len) { return false }
+        self.end = offset + len;
+        true
+    }
+
+    pub fn add_at(&mut self, offset: usize, address: usize, len: usize) -> bool {
         if self.n == RUNS { return false }
-        self.runs[self.n] = (address, len);
+        self.runs[self.n] = (offset, address, len);
         self.n += 1;
         true
     }
 
     // The address of byte `offset` and how many bytes follow it in its run.
     fn piece(&self, offset: usize) -> Option<(usize, usize)> {
-        let mut base = 0;
-        for &(address, len) in &self.runs[..self.n] {
-            if offset < base + len { return Some((address + offset - base, base + len - offset)) }
-            base += len;
+        for &(base, address, len) in &self.runs[..self.n] {
+            if offset >= base && offset < base + len { return Some((address + offset - base, base + len - offset)) }
         }
         None
     }
@@ -149,7 +154,7 @@ pub fn load(file: &File, ops: &mut Ops, base: usize, name: u16) -> Result<Loaded
     let bias = if kind == 3 { base.wrapping_sub(low & !(PAGE - 1)) } else { 0 };
 
     let (mut phdr, mut end) = (0, 0);
-    let mut last: Option<(usize, usize)> = None; // The last mapped page and its flags.
+    let mut last: Option<(usize, usize, bool)> = None; // The last mapped page, its flags, and whether it is shared.
     for h in loads() {
         let flags = u32_at(h, 4) & 7;
         let [offset, va, filesz, memsz] = [8, 16, 32, 40].map(|o| u64_at(h, o));
@@ -164,19 +169,46 @@ pub fn load(file: &File, ops: &mut Ops, base: usize, name: u16) -> Result<Loaded
         let mut from = first;
         let mut first_flags = flags;
         // Segments sharing a page share its contents and permissions.
-        if let Some((page, f)) = last && page == first {
+        if let Some((page, f, shared)) = last && page == first {
+            if shared { return Err(b"overlapping segment") }
             first_flags |= f;
             ops.push([PROTECT | first_flags << 32, first, 1, 0])?;
             let access = (first_flags & 1) << 2 | first_flags & 2 | (first_flags & 4) >> 2;
             areas::protect(*areas::staged(), first, first + PAGE, access as u16, |_| ());
             from += PAGE;
         }
-        if top > from {
-            ops.push(map(from, (top - from) / PAGE, flags))?;
-            areas::segment(name, flags, from, top, va, offset, filesz);
+        let access = ((flags & 1) << 2 | flags & 2 | (flags & 4) >> 2) as u16;
+        let share_start = if va > from { page_up(va) } else { from };
+        let share_end = (va + filesz) & !(PAGE - 1);
+        if file.object != 0 && flags & 2 == 0 && va % PAGE == offset % PAGE && share_end > share_start {
+            if share_start > from {
+                ops.push(map(from, (share_start - from) / PAGE, flags))?;
+                let start = (offset + from).wrapping_sub(va) & !(PAGE - 1);
+                areas::insert(areas::staged(), Area::new(from, share_start, access | areas::BACKED, name, start));
+            }
+            if va < share_start { file.fill(ops, va, offset, share_start - va)?; }
+            let mut shared_area = Area::new(share_start, share_end, access | areas::BACKED, name, offset + (share_start - va));
+            shared_area.object = file.object;
+            areas::insert(areas::staged(), shared_area);
+            let data_end = if va + filesz > share_end { page_up(va + filesz) } else { share_end };
+            if data_end > share_end {
+                ops.push(map(share_end, (data_end - share_end) / PAGE, flags))?;
+                areas::insert(areas::staged(), Area::new(share_end, data_end, access | areas::BACKED, name, offset + (share_end - va)));
+                file.fill(ops, share_end, offset + (share_end - va), va + filesz - share_end)?;
+            }
+            if top > data_end {
+                ops.push(reserve(data_end, (top - data_end) / PAGE, flags))?;
+                areas::insert(areas::staged(), Area::new(data_end, top, access | areas::BACKED, areas::ANONYMOUS, 0));
+            }
+            last = Some((top - PAGE, if top - PAGE == first { first_flags } else { flags }, top == share_end));
+        } else {
+            if top > from {
+                ops.push(map(from, (top - from) / PAGE, flags))?;
+                areas::segment(name, flags, from, top, va, offset, filesz);
+            }
+            file.fill(ops, va, offset, filesz)?;
+            last = Some((top - PAGE, if top - PAGE == first { first_flags } else { flags }, false));
         }
-        file.fill(ops, va, offset, filesz)?;
-        last = Some((top - PAGE, if top - PAGE == first { first_flags } else { flags }));
         if (offset..offset + filesz).contains(&phoff) { phdr = va + phoff - offset; }
         end = end.max(va + memsz);
     }

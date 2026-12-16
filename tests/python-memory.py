@@ -129,6 +129,43 @@ at = reserve(size)
 assert ctypes.string_at(at, size) == bytes(size)
 
 
+# Read-only MAP_PRIVATE file mappings share the VFS page cache and copy on
+# mprotect(PROT_WRITE) without altering the file or other mappings.
+path = "/tmp/private-file-cow.bin"
+pages = 40
+with open(path, "wb") as f:
+    for p in range(pages):
+        f.write(bytes([0x41 + (p % 26)]) * PAGE)
+fd = os.open(path, os.O_RDWR)
+ro1 = check(libc.mmap(None, pages * PAGE, READ, 2, fd, 0))
+ro2 = check(libc.mmap(None, pages * PAGE, READ, 2, fd, 0))
+sh1 = check(libc.mmap(None, pages * PAGE, READ, 1, fd, 0))
+for p in range(pages):
+    assert byte(ro1 + p * PAGE).value == 0x41 + (p % 26)
+    assert byte(ro2 + p * PAGE).value == 0x41 + (p % 26)
+check(libc.mprotect(ro1 + PAGE, (pages - 3) * PAGE, READ | WRITE))
+for p in range(1, pages - 2):
+    byte(ro1 + p * PAGE).value = 0x7A
+for p in range(1, pages - 2):
+    assert byte(ro1 + p * PAGE).value == 0x7A
+    assert byte(ro2 + p * PAGE).value == 0x41 + (p % 26)
+    assert byte(sh1 + p * PAGE).value == 0x41 + (p % 26)
+check(libc.mprotect(ro1 + PAGE, (pages - 3) * PAGE, READ))
+assert byte(ro1 + 5 * PAGE).value == 0x7A
+check(libc.mprotect(ro1 + PAGE, (pages - 3) * PAGE, READ | WRITE))
+assert byte(ro1 + 5 * PAGE).value == 0x7A
+pn = check(libc.mmap(None, 20 * PAGE, 0, 2, fd, 0))
+check(libc.mprotect(pn, 20 * PAGE, READ | WRITE))
+assert byte(pn + 19 * PAGE).value == 0x41 + 19
+byte(pn + 19 * PAGE).value = 0x55
+assert byte(ro2 + 19 * PAGE).value == 0x41 + 19
+check(libc.munmap(ro1, pages * PAGE))
+check(libc.munmap(ro2, pages * PAGE))
+check(libc.munmap(sh1, pages * PAGE))
+check(libc.munmap(pn, 20 * PAGE))
+os.close(fd)
+os.unlink(path)
+
 # Touching more than there is ends the process, and gives it all back.
 def hog():
     for _ in range(2):

@@ -95,6 +95,14 @@ pub fn page_in(tid: usize, area: &Area, address: usize, access: usize) -> usize 
     n
 }
 
+// Asks the VFS to copy `count` pages of `object` starting at file page `index`
+// into fresh private pages at `address`, then drop one object reference.
+pub fn copy_private(tid: usize, address: usize, object: usize, index: usize, count: usize, access: usize) -> usize {
+    let n = unsafe { NEXT_PAGE_IN = (NEXT_PAGE_IN + 1) % MAX_PAGE_INS; NEXT_PAGE_IN };
+    page_ins()[n] = [tid, address, object, index, count, 0, access, 1];
+    n
+}
+
 // A shared area changed, so what was asked for its sake no longer holds.
 // Those who asked try again.
 fn void_page_ins() { page_ins().iter_mut().for_each(|r| r[0] = 0); }
@@ -123,7 +131,7 @@ fn allocate(area: Area) -> u16 {
     if area.object != 0 {
         let object = &mut objects()[area.object as usize - 1];
         object[0] += 1;
-        if area.flags & (WRITE | READ_ONLY) == WRITE { object[1] = 1; }
+        if area.flags & (SHARED | WRITE | READ_ONLY) == (SHARED | WRITE) { object[1] = 1; }
     }
     pool()[i as usize] = area;
     i
@@ -246,6 +254,22 @@ pub fn covered(head: u16, start: usize, end: usize) -> bool {
     at >= end
 }
 
+// Detaches a single subrange [start, end) from its VFS object without
+// decrementing the object's refcount (the VFS decrements it after copying).
+pub fn detach_object(head: u16, start: usize, end: usize) {
+    split(head, start);
+    split(head, end);
+    let mut i = head;
+    while i != 0 {
+        let area = &mut pool()[i as usize];
+        if start <= area.start && area.end <= end && area.object != 0 {
+            area.object = 0;
+            void_page_ins();
+        }
+        i = area.next;
+    }
+}
+
 // Gives [start, end) new access, all of it backed if it has any, and calls
 // `change` with each piece as it was. Takes two areas at most.
 pub fn protect(head: u16, start: usize, end: usize, access: u16, mut change: impl FnMut(&Area)) {
@@ -259,7 +283,7 @@ pub fn protect(head: u16, start: usize, end: usize, access: u16, mut change: imp
             area.flags = area.flags & !ACCESS | access;
             if area.object != 0 {
                 void_page_ins();
-                if access & WRITE != 0 { objects()[area.object as usize - 1][1] = 1; }
+                if access & WRITE != 0 && area.flags & SHARED != 0 { objects()[area.object as usize - 1][1] = 1; }
             }
             if access != 0 { area.flags |= BACKED; }
         }
