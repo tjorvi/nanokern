@@ -570,7 +570,10 @@ def serve(pid):
             # The guest dispatcher is single-threaded. Rust owns the image
             # and mappings, so only reset the Python bookkeeping here.
             intervals = {k: v for k, v in thread.group.timers.items() if k < 0}
-            service.lifecycle.exec_state(thread, bytes(packet)[24:40].rstrip(b"\0"))
+            fcap_buf = ctypes.create_string_buffer(24)
+            fcap_len = _syscall(25, thread.group.tgid, 0x4e434151, fcap_buf, 24)
+            file_caps = fcap_buf.raw[:fcap_len] if fcap_len > 0 else b""
+            service.lifecycle.exec_state(thread, bytes(packet)[24:40].rstrip(b"\0"), file_caps=file_caps)
             _syscall(25, thread.group.tgid, 0x4e434150, ctypes.c_uint64(thread.caps[0]))
             path, *items = image.raw[:packet[5]].split(b"\0")
             thread.group.exe = os.fsdecode(path)

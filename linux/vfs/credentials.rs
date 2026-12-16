@@ -62,6 +62,27 @@ impl Vfs {
         Ok(0)
     }
 
+    // Reads security.capability from the process's current executable inode.
+    pub(super) fn exe_caps(&mut self,r:&Request)->Reply {
+        let [group,_,addr,cap,..]=r.args;
+        let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
+            x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
+        let (fs,ino,_)=self.exe[t];
+        if ino==0 || fs.proxy() { return Ok(0) }
+        let name=b"security.capability";
+        self.buf.0[..name.len()].copy_from_slice(name);
+        let limit=cap.min(24);
+        match self.call(fs,XATTR_GET,ino,name.len() as i64,limit as i64,0) {
+            Ok(n)=>{
+                let n=n as usize;
+                if limit>0 && n>0 { copy_out(r.token,addr,&self.buf.0[..n])?; }
+                Ok(n as i64)
+            }
+            Err(-61)=>Ok(0),
+            Err(e)=>Err(e),
+        }
+    }
+
     fn ownership(&mut self,fs:Backend,ino:i64)->Result<(i64,u32,u32),i64> {
         self.call(fs,INFO,ino,0,0,0)?;
         let get=|i|word(&self.buf.0,i);

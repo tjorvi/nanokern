@@ -79,7 +79,7 @@ impl Vfs {
         let writable=!res.ro;
         // A read-only mount refuses changes; a read-only volume refuses them too.
         let changes=match n {
-            33|34|35|36|45|53|54|88|452 => true,
+            5|6|14|15|33|34|35|36|45|53|54|88|452 => true,
             56 => c&O_PATH==0 && (c&3!=0 || c&0o1000!=0 || c&0o100!=0 && res.node.is_none()),
             _ => false,
         };
@@ -204,8 +204,10 @@ impl Vfs {
             79=>self.stat(fs,exists(&res)?.ino,r.token,c),
             291=>self.statx(fs,exists(&res)?.ino,r.token,e),
             221|281=>return self.exec(t,r,&res,name,arg,dirfd),
-            // Extended attributes are not supported on guest mounts.
-            5|6|8|9|11|12|14|15=>{ exists(&res)?; Err(EOPNOTSUPP) }
+            5|6|8|9|11|12|14|15=>{
+                let node=exists(&res)?;
+                self.xattr(t,r,fs,node.ino,res.ro)
+            }
             _=>Err(EOPNOTSUPP),
         };
         Ok(Step::Reply(result?))
@@ -264,6 +266,59 @@ impl Vfs {
             self.notify(fs,node.ino,0,dest.parent,y,IN_MOVED_TO,cookie,node.dir(),false);
         }
         Ok(done)
+    }
+
+    pub(super) fn xattr(&mut self,t:usize,r:&Request,fs:Backend,ino:i64,ro:bool)->Reply {
+        let [_,b,c,d,e,_]=r.args;
+        let xname=|addr:usize,out:&mut [u8;crate::limits::files::XATTR_NAME+1]|->Result<usize,i64> {
+            let n=path(r.token,addr,out).map_err(|err| if err==ENAMETOOLONG {ERANGE} else {err})?;
+            if n==0 { return Err(ERANGE) }
+            if !out[..n].contains(&b'.') { return Err(EOPNOTSUPP) }
+            Ok(n)
+        };
+        match r.number {
+            5|6|7=>{
+                if ro || !self.writable(fs) { return Err(EROFS) }
+                let mut raw=[0u8;crate::limits::files::XATTR_NAME+1];
+                let n=xname(b,&mut raw)?;
+                let name=&raw[..n];
+                if (name.starts_with(b"security.") || name.starts_with(b"trusted.")) && self.tables[t].creds.fs.0!=0 {
+                    return Err(EPERM)
+                }
+                if d>crate::limits::files::XATTR_VALUE { return Err(-7) } // E2BIG
+                if e&!3!=0 { return Err(-22) }
+                self.buf.0[..n].copy_from_slice(name);
+                if d>0 { copy(r.token,c,&mut self.buf.0[n..n+d],false)?; }
+                self.call(fs,XATTR_SET,ino,n as i64,d as i64,e as i64)
+            }
+            8|9|10=>{
+                let mut raw=[0u8;crate::limits::files::XATTR_NAME+1];
+                let n=xname(b,&mut raw)?;
+                self.buf.0[..n].copy_from_slice(&raw[..n]);
+                let cap=d.min(crate::limits::files::XATTR_VALUE);
+                let got=self.call(fs,XATTR_GET,ino,n as i64,cap as i64,0)? as usize;
+                if d>0 { copy_out(r.token,c,&self.buf.0[..got])?; }
+                Ok(got as i64)
+            }
+            11|12|13=>{
+                let cap=c.min(crate::limits::files::XATTR_VALUE);
+                let got=self.call(fs,XATTR_LIST,ino,cap as i64,0,0)? as usize;
+                if c>0 { copy_out(r.token,b,&self.buf.0[..got])?; }
+                Ok(got as i64)
+            }
+            14|15|16=>{
+                if ro || !self.writable(fs) { return Err(EROFS) }
+                let mut raw=[0u8;crate::limits::files::XATTR_NAME+1];
+                let n=xname(b,&mut raw)?;
+                let name=&raw[..n];
+                if (name.starts_with(b"security.") || name.starts_with(b"trusted.")) && self.tables[t].creds.fs.0!=0 {
+                    return Err(EPERM)
+                }
+                self.buf.0[..n].copy_from_slice(name);
+                self.call(fs,XATTR_REMOVE,ino,n as i64,0,0)
+            }
+            _=>Err(EOPNOTSUPP),
+        }
     }
 
     pub(super) fn open(&mut self,t:usize,res:&Resolved,name:&[u8],flags:usize,mode:i64)->Reply {

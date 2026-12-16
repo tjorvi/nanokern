@@ -164,6 +164,12 @@ pub mod files {
     // calls relative to it fail with -ENOTDIR; one in /proc or /sys does not
     // open (-ENFILE).
     pub const DIRECTORIES: usize = 1024;
+    // Extended attribute name and value/list bounds (Linux XATTR_NAME_MAX and
+    // XATTR_SIZE_MAX). Stored in SQLite and transferred through the VFS's
+    // 128 KiB scratch buffer (no extra static RAM). Time: one SQLite lookup
+    // per call. -ERANGE for oversized names, -E2BIG for oversized values.
+    pub const XATTR_NAME: usize = 255;
+    pub const XATTR_VALUE: usize = 65536;
     // A page for each thread with a call that Python or the supervisor
     // finishes. RAM: 41 bytes each. Window: 16 KiB each, at most 4096. Time,
     // per VFS call of a thread without one, which is any outside the

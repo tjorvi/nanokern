@@ -44,12 +44,13 @@ impl Vfs {
                 store(cwd(self.fx(t)),stored(dir_path(f.dir)));
                 Ok(0)
             }
-            7|10|13|16=>Err(EOPNOTSUPP),
             32=>return self.flock(t,r,i),
             // An O_PATH descriptor still answers fstat, as on Linux.
             80 if self.tables[t].dispatcher!=0=>return self.stage_stat(r,fs,f.ino),
             80=>self.stat(fs,f.ino,r.token,b),
             _ if f.flags&O_PATH!=0=>Err(EBADF),
+            7|16 if f.view.is_some_and(|v|v.lower())=>Err(EOPNOTSUPP),
+            7|10|13|16=>self.xattr(t,r,fs,f.ino,f.flags&VIA_RO!=0),
             46 if f.flags&3==0=>Err(-22),
             46=>{
                 let held=shared::seals(&f);

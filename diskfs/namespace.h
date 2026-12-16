@@ -122,6 +122,8 @@ int collect_orphans(I64 ino) {
                   " (SELECT ino FROM inodes WHERE nlink=0 AND (?1=0 OR ino=?1))",ino,0,0,0)
         && update("DELETE FROM extents WHERE ino IN"
                   " (SELECT ino FROM inodes WHERE nlink=0 AND (?1=0 OR ino=?1))",ino,0,0,0)
+        && update("DELETE FROM xattrs WHERE ino IN"
+                  " (SELECT ino FROM inodes WHERE nlink=0 AND (?1=0 OR ino=?1))",ino,0,0,0)
         && update("DELETE FROM inodes WHERE nlink=0 AND (?1=0 OR ino=?1)",ino,0,0,0);
 }
 
@@ -158,6 +160,7 @@ int drop_tmp(I64 root) {
         && update("INSERT INTO freeing SELECT dev_page FROM extents WHERE ino IN"
                   " (SELECT ino FROM inodes WHERE volume=?1)",root,0,0,0)
         && update("DELETE FROM extents WHERE ino IN (SELECT ino FROM inodes WHERE volume=?1)",root,0,0,0)
+        && update("DELETE FROM xattrs WHERE ino IN (SELECT ino FROM inodes WHERE volume=?1)",root,0,0,0)
         && update("DELETE FROM dirents WHERE parent IN (SELECT ino FROM inodes WHERE volume=?1)",root,0,0,0)
         && update("DELETE FROM inodes WHERE volume=?1",root,0,0,0);
 }
@@ -198,4 +201,86 @@ int move_entry(I64 from, I64 to, I64 ino, int dir, const unsigned char *names,
         && change("INSERT INTO dirents(parent,ino,name) VALUES(?1,?2,?5)",
                   to,ino,0,0,names+oldlen,newlen)
         && update("UPDATE inodes SET ctime_ns=?2 WHERE ino=?1",ino,now,0,0);
+}
+
+// Extended attributes per inode. Older read-only images may lack the table, in
+// which case get returns -ENODATA (-61) and list returns 0.
+int xattr_set(I64 ino, const void *name, int nlen, const void *val, int vlen, int flags, I64 now) {
+    if (flags) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT 1 FROM xattrs WHERE ino=?1 AND name=?2", -1, &q, NULL)) return -5;
+        int rc = SQLITE_ERROR;
+        if (!sqlite3_bind_int64(q, 1, ino) && !sqlite3_bind_blob(q, 2, name, nlen, SQLITE_STATIC))
+            rc = sqlite3_step(q);
+        sqlite3_finalize(q);
+        if (rc != SQLITE_ROW && rc != SQLITE_DONE) return -5;
+        if ((flags & 1) && rc == SQLITE_ROW) return -17;  // XATTR_CREATE -> EEXIST
+        if ((flags & 2) && rc == SQLITE_DONE) return -61; // XATTR_REPLACE -> ENODATA
+    }
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO xattrs(ino,name,value) VALUES(?1,?2,?3)", -1, &s, NULL)) return -5;
+    int ok = !sqlite3_bind_int64(s, 1, ino)
+        && !sqlite3_bind_blob(s, 2, name, nlen, SQLITE_STATIC)
+        && !sqlite3_bind_blob(s, 3, val, vlen, SQLITE_STATIC)
+        && sqlite3_step(s) == SQLITE_DONE;
+    sqlite3_finalize(s);
+    if (!ok) return -5;
+    return update("UPDATE inodes SET ctime_ns=?2 WHERE ino=?1", ino, now, 0, 0) ? 0 : -5;
+}
+
+int xattr_get(I64 ino, const void *name, int nlen, void *out, int cap) {
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM xattrs WHERE ino=?1 AND name=?2", -1, &s, NULL)) return -61;
+    int result = -5;
+    if (!sqlite3_bind_int64(s, 1, ino) && !sqlite3_bind_blob(s, 2, name, nlen, SQLITE_STATIC)) {
+        int rc = sqlite3_step(s);
+        if (rc == SQLITE_DONE) result = -61; // ENODATA
+        else if (rc == SQLITE_ROW) {
+            const void *val = sqlite3_column_blob(s, 0);
+            int n = sqlite3_column_bytes(s, 0);
+            if (cap == 0) result = n;
+            else if (n > cap) result = -34; // ERANGE
+            else {
+                if (n && val) memcpy(out, val, n);
+                result = n;
+            }
+        }
+    }
+    sqlite3_finalize(s);
+    return result;
+}
+
+int xattr_list(I64 ino, unsigned char *out, int cap) {
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT name FROM xattrs WHERE ino=?1 ORDER BY name", -1, &s, NULL)) return 0;
+    int total = 0;
+    if (sqlite3_bind_int64(s, 1, ino)) total = -5;
+    while (total >= 0) {
+        int rc = sqlite3_step(s);
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) { total = -5; break; }
+        const void *name = sqlite3_column_blob(s, 0);
+        int n = sqlite3_column_bytes(s, 0);
+        if (n <= 0 || !name) continue;
+        if (cap > 0) {
+            if (total + n + 1 > cap) { total = -34; break; }
+            memcpy(out + total, name, n);
+            out[total + n] = 0;
+        }
+        total += n + 1;
+    }
+    sqlite3_finalize(s);
+    return total;
+}
+
+int xattr_remove(I64 ino, const void *name, int nlen, I64 now) {
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, "DELETE FROM xattrs WHERE ino=?1 AND name=?2", -1, &s, NULL)) return -5;
+    int ok = !sqlite3_bind_int64(s, 1, ino)
+        && !sqlite3_bind_blob(s, 2, name, nlen, SQLITE_STATIC)
+        && sqlite3_step(s) == SQLITE_DONE;
+    sqlite3_finalize(s);
+    if (!ok) return -5;
+    if (!sqlite3_changes(db)) return -61; // ENODATA
+    return update("UPDATE inodes SET ctime_ns=?2 WHERE ino=?1", ino, now, 0, 0) ? 0 : -5;
 }

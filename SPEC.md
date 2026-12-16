@@ -281,7 +281,7 @@ from the grant; once Python waits on an instance the VFS sends a host
 message (0x4E57 << 48 | serial) when events arrive and (0x4E43 << 48 |
 serial) when it closes.
 
-Extended attributes, special nodes, O_TMPFILE, sendfile, splice and
+Special nodes, O_TMPFILE, sendfile, splice and
 copy_file_range are not supported on guest files, and passing a guest
 descriptor over a Unix socket is not supported.
 

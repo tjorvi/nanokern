@@ -18,6 +18,10 @@ unsafe extern "C" {
                   old_len: i32, new_len: i32, now: i64) -> i32;
     pub(crate) fn used_pages() -> i64;
     pub(crate) fn tmp_used(root:i64) -> i64;
+    pub(crate) fn xattr_set(ino: i64, name: *const u8, nlen: i32, val: *const u8, vlen: i32, flags: i32, now: i64) -> i32;
+    pub(crate) fn xattr_get(ino: i64, name: *const u8, nlen: i32, out: *mut u8, cap: i32) -> i32;
+    pub(crate) fn xattr_list(ino: i64, out: *mut u8, cap: i32) -> i32;
+    pub(crate) fn xattr_remove(ino: i64, name: *const u8, nlen: i32, now: i64) -> i32;
 }
 
 // Wire operation numbers shared with linux/service/fs/worker.py.
@@ -40,6 +44,10 @@ pub(crate) const USED: i64 = 12;
 pub(crate) const RESIZE: i64 = 13;
 pub(crate) const ATTR: i64 = 14;
 pub(crate) const RENAME: i64 = 15;
+pub(crate) const XATTR_SET: i64 = 16;
+pub(crate) const XATTR_GET: i64 = 17;
+pub(crate) const XATTR_LIST: i64 = 18;
+pub(crate) const XATTR_REMOVE: i64 = 19;
 
 pub(crate) const WINDOW: usize = 0x3002_8000;
 pub(crate) const EIO: i64 = -5;
@@ -345,7 +353,42 @@ impl Volume {
                 _ => Err(EINVAL),
             },
             USED => Ok(unsafe { used_pages() }),
+            XATTR_GET => {
+                if !(1..=crate::limits::files::XATTR_NAME as i64).contains(&a) || b < 0 { return Err(EINVAL) }
+                let cap = if b == 0 { 0 } else { (b as usize).min(buf.len().saturating_sub(a as usize)) };
+                let mut name = [0u8; crate::limits::files::XATTR_NAME];
+                name[..a as usize].copy_from_slice(&buf[..a as usize]);
+                let n = unsafe { xattr_get(id, name.as_ptr(), a as i32, buf.as_mut_ptr(), cap as i32) } as i64;
+                if n < 0 { Err(n) } else { Ok(n) }
+            }
+            XATTR_LIST => {
+                if a < 0 { return Err(EINVAL) }
+                let cap = if a == 0 { 0 } else { (a as usize).min(buf.len()) };
+                let n = unsafe { xattr_list(id, buf.as_mut_ptr(), cap as i32) } as i64;
+                if n < 0 { Err(n) } else { Ok(n) }
+            }
             _ if !writable => Err(-30),
+            XATTR_SET => {
+                if !(1..=crate::limits::files::XATTR_NAME as i64).contains(&a)
+                    || !(0..=crate::limits::files::XATTR_VALUE as i64).contains(&b)
+                    || (a + b) as usize > buf.len() || c & !3 != 0 { return Err(EINVAL) }
+                let (nlen, vlen, flags) = (a as i32, b as i32, c as i32);
+                let name = buf.as_ptr();
+                let val = unsafe { buf.as_ptr().add(a as usize) };
+                transaction(|| {
+                    let r = unsafe { xattr_set(id, name, nlen, val, vlen, flags, now) } as i64;
+                    if r < 0 { Err(r) } else { Ok(0) }
+                })
+            }
+            XATTR_REMOVE => {
+                if !(1..=crate::limits::files::XATTR_NAME as i64).contains(&a) { return Err(EINVAL) }
+                let nlen = a as i32;
+                let name = buf.as_ptr();
+                transaction(|| {
+                    let r = unsafe { xattr_remove(id, name, nlen, now) } as i64;
+                    if r < 0 { Err(r) } else { Ok(0) }
+                })
+            }
             RESIZE => transaction(|| resize(id, a, now)),
             ATTR => transaction(|| {
                 check(unsafe { attributes(id, a as i32, b, c, now) })?;

@@ -571,6 +571,14 @@ class DiskFS:
                     ) WITHOUT ROWID
                 """)
                 self._cur.execute("""
+                    CREATE TABLE xattrs (
+                        ino   INTEGER NOT NULL,
+                        name  BLOB    NOT NULL,
+                        value BLOB    NOT NULL,
+                        PRIMARY KEY (ino, name)
+                    ) WITHOUT ROWID
+                """)
+                self._cur.execute("""
                     CREATE TABLE free_pages (
                         dev_page INTEGER PRIMARY KEY
                     )

@@ -335,7 +335,7 @@ def exec_threads(thread, call=None):
             thread.call = thread.cancel = None
 
 
-def exec_state(thread, path_bytes):
+def exec_state(thread, path_bytes, file_caps=b""):
     """Reset image-specific state with the group, shared memory and records locked."""
     group = thread.group
     group.space.release()
@@ -350,12 +350,27 @@ def exec_state(thread, path_bytes):
     thread.signals.saved_mask = None
     thread.clear_child_tid = 0
     thread.name = path_bytes.rsplit(b"/", 1)[-1][:15]
-    if group.ns.user.view_uid(group.euid) == 0:
-        eff = thread.cap_bset & ALL_CAPS
-        thread.caps = (eff, eff, thread.caps[2])
-    else:
-        perm = thread.cap_ambient & thread.caps[2]
-        thread.caps = (perm, perm, thread.caps[2])
+    applied_file_caps = False
+    if len(file_caps) >= 20:
+        magic_etc, perm_lo, inh_lo, perm_hi, inh_hi = struct.unpack_from("<5I", file_caps, 0)
+        if (magic_etc & 0xFF000000) in (0x02000000, 0x03000000):
+            f_eff = bool(magic_etc & 1)
+            f_perm = (perm_lo | (perm_hi << 32)) & ALL_CAPS
+            f_inh = (inh_lo | (inh_hi << 32)) & ALL_CAPS
+            p_perm = ((thread.cap_bset & f_perm) | (thread.caps[2] & f_inh)) & ALL_CAPS
+            if thread.no_new_privs:
+                p_perm &= thread.caps[1]
+            p_eff = p_perm if f_eff else 0
+            thread.caps = (p_eff, p_perm, thread.caps[2])
+            thread.cap_ambient = 0
+            applied_file_caps = True
+    if not applied_file_caps:
+        if group.ns.user.view_uid(group.euid) == 0:
+            eff = thread.cap_bset & ALL_CAPS
+            thread.caps = (eff, eff, thread.caps[2])
+        else:
+            perm = thread.cap_ambient & thread.caps[2]
+            thread.caps = (perm, perm, thread.caps[2])
     thread.keepcaps = False
     group.dumpable = 1
     group.ns = thread.ns

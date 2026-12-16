@@ -104,6 +104,7 @@ int mount_tmp(void) {
         " UPDATE inodes SET volume=(SELECT volume FROM inodes WHERE ino=new.parent)"
         " WHERE ino=new.ino AND volume IS NULL; END;"
         "CREATE TABLE extents(ino,file_page,dev_page,PRIMARY KEY(ino,file_page)) WITHOUT ROWID;"
+        "CREATE TABLE xattrs(ino,name,value,PRIMARY KEY(ino,name)) WITHOUT ROWID;"
         "CREATE TABLE free_pages(dev_page INTEGER PRIMARY KEY);"
         "CREATE TABLE freeing(dev_page INTEGER PRIMARY KEY);";
     if (!sqlite3_exec(db, schema, NULL, NULL, NULL) && prepare_mount(1)) return 1;
@@ -128,7 +129,8 @@ int mount_db(int rw) {
                                 "PRAGMA synchronous=FULL;"
                                 // Pages freed by the running transaction wait here
                                 // until it commits. See commit_changes.
-                                "CREATE TEMP TABLE freeing(dev_page INTEGER PRIMARY KEY)",
+                                "CREATE TEMP TABLE freeing(dev_page INTEGER PRIMARY KEY);"
+                                "CREATE TABLE IF NOT EXISTS xattrs(ino,name,value,PRIMARY KEY(ino,name)) WITHOUT ROWID",
                                 NULL, NULL, NULL)) return 0;
     // Half the heap at memsys5's rounding, or SQLite's default for the small one.
     if (heap_size > (int)sizeof static_heap) {
