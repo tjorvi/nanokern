@@ -1,7 +1,7 @@
 import Foundation
 
 // With --no-linux-service the private EL0 server runs Linux apps by itself.
-// It sees the start of the supervisor's part of the host window, at
+// It sees the supervisor's whole part of the host window, at
 // sharedMemoryBase in guest physical memory, at el0WindowAddress in its own
 // address space. The kernel maps low guest addresses itself, so the two
 // differ. The runner writes the apps' table into the first page and the files
@@ -15,7 +15,7 @@ import Foundation
 // server's random generator; it wipes them once read. The two words before
 // them are the wall clock in nanoseconds since 1970 and the guest's virtual
 // counter at the same moment.
-let el0WindowPages = 32768
+let el0WindowPages = 131072
 let el0WindowAddress: UInt64 = 0x10_0000_0000
 // What the service's loader starts apps with (linux/service/process/loader.py).
 let el0Environment = ["HOME=/", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]

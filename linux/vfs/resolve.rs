@@ -35,9 +35,8 @@ impl Vfs {
         let (mut pos,mut end)=(0,raw.len());
         let mut trusted=len;
         let mut m=self.mount_of(ns,&out[..len]);
-        let synthetic=|path:&[u8],mount:Option<usize>| synthetic::inside(path) &&
-            mount.is_none_or(|i|rec(i).path()==b"/");
-        let bound=self.tables[t].dispatcher!=0 && stored(root_path(self.fx(t)))==b"/";
+        let bound=self.tables[t].dispatcher!=0;
+        let synthetic=|m:Option<usize>| bound && synthetic::mounted(m);
         if self.guest(m) { touched=true; }
         let mut view=None;
         let mut node:Option<Node>=None; // Of out[..len], inside a guest mount
@@ -57,8 +56,7 @@ impl Vfs {
             let last=work[pos..end].iter().all(|&b| b==b'/');
             exact=false;
             // Search precedes even "." and ".." and crossing a mount.
-            if self.alone && self.guest(m) && self.tables[t].creds!=credentials::ROOT
-                && !(bound && synthetic(&out[..len],m)) {
+            if self.alone && self.guest(m) && self.tables[t].creds!=credentials::ROOT {
                 let dir=match node {
                     Some(dir)=>dir,
                     None=>self.walk_mount(m.unwrap(),&out[..len])?.0,
@@ -102,14 +100,14 @@ impl Vfs {
                 view=None;
                 continue
             }
-            if bound && synthetic(&out[..len],m) {
+            if synthetic(m) {
                 trusted=len;
                 node=None;
                 view=None;
                 continue
             }
             // Synthetic devices have no directory entry in a layered root.
-            if last && &out[..before]==b"/dev" && self.guest(m)
+            if last && !bound && &out[..before]==b"/dev" && self.guest(m)
                 && (name==b"ptmx" || DEVICES.iter().any(|d|d.2==name)) {
                 return Ok(Resolved{len,trusted:len,raw:false,slash,..NOWHERE})
             }
@@ -183,8 +181,8 @@ impl Vfs {
                 }
             }
         }
-        if bound && synthetic(&out[..len],m) {
-            return Ok(Resolved{fs:Backend::Proc,len,trusted:len,raw:false,slash,..NOWHERE})
+        if synthetic(m) {
+            return Ok(Resolved{fs:Backend::Proc,mount:m,len,trusted:len,raw:false,slash,..NOWHERE})
         }
         if handoff || !self.guest(m) {
             let fs=self.backend_of(self.mount_of(ns,&out[..trusted.min(len)]));
@@ -249,7 +247,9 @@ impl Vfs {
         let res=self.resolve(t,dirfd,&raw[..len],follow,out)?;
         if self.tables[t].dispatcher==0 || res.fs!=Backend::Proc { return Ok(res) }
         // The same magic links can be reached via a dirfd or a disk symlink.
-        let name=&out[..res.len];
+        let mut name=[0u8;PATH];
+        let (n,..)=self.node_name(&res,&out[..res.len],&mut name)?;
+        let name=&name[..n];
         let alias:&[u8]=match name {
             b"/dev/stdin" if follow=>b"/proc/self/fd/0",
             b"/dev/stdout" if follow=>b"/proc/self/fd/1",
@@ -257,7 +257,9 @@ impl Vfs {
             b"/dev/fd" if follow=>b"/proc/self/fd",
             _=>name,
         };
+        let mut renamed=alias!=name;
         let len=if let Some(rest)=alias.strip_prefix(b"/dev/fd/") {
+            renamed=true;
             let prefix=b"/proc/self/fd/";
             let len=prefix.len()+rest.len();
             if len>=PATH {return Err(ENAMETOOLONG)}
@@ -271,8 +273,9 @@ impl Vfs {
         let path=&raw[..len];
         if let Some(result)=self.magic_fd(t,path,follow,out) { return result }
         if let Some(result)=self.magic_exe(t,path,follow,out) { return result }
+        if !renamed { return Ok(res) }
         out[..len].copy_from_slice(path);
-        Ok(Resolved{len,trusted:len,..res})
+        Ok(Resolved{mount:None,parent:0,len,trusted:len,..res})
     }
 
     // /proc/self/fd/N and /proc/thread-self/fd/N name the file a guest
@@ -291,7 +294,8 @@ impl Vfs {
                 let name=if i==1 {b"/dev/console" as &[u8]} else {stored(fd_path(i))};
                 let len=name.len();
                 out[..len].copy_from_slice(name);
-                return Some(Ok(Resolved{fs:Backend::Proc,len,trusted:len,raw:false,..NOWHERE}))
+                let parent=if self.files[i].backend==Backend::Proc && i>2 {i as i64} else {0};
+                return Some(Ok(Resolved{fs:Backend::Proc,parent,len,trusted:len,raw:false,..NOWHERE}))
             }
         }
         let i=self.guest_fd(t,fd)?;
@@ -300,11 +304,11 @@ impl Vfs {
         }
         let name=stored(fd_path(i));
         if name.first()!=Some(&b'/') || name.len()>=PATH { return None }
-        let base=name.len();
-        out[..base].copy_from_slice(name);
         let tail=&rest[end..];
         // The link itself, without following, is Python's /proc entry.
         if tail.is_empty() && !follow { return None }
+        let base=name.len();
+        out[..base].copy_from_slice(name);
         let found=self.resolve_at(t,out,base,true,tail,follow);
         if !tail.is_empty() { return Some(found) }
         // The link leads to the descriptor's file even where its path no

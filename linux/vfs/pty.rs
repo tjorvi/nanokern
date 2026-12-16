@@ -647,10 +647,12 @@ impl Vfs {
                 self.changed_pty(n);
                 Ok(0)
             }
-            0x540f if master || mine=>int(self.ipc.ptys[n].job as u32), // TIOCGPGRP
+            0x540f if master || mine=>int(self.pid_for(c.t,self.ipc.ptys[n].job as u32)), // TIOCGPGRP
             0x5410 if mine=>{                                          // TIOCSPGRP
                 let group=word()?;
                 if group as i32<=0 { return Err(EINVAL) }
+                let group=self.pid_from(c.t,group);
+                if group==0 { return Err(-3) }
                 let next=job>>32<<32|group as usize;
                 if !self.tables.iter().any(|t|t.group!=0 && t.job as u32==group) { return Err(-3) }
                 if !self.tables.iter().any(|t|t.group!=0 && t.job==next) { return Err(EPERM) }
@@ -682,7 +684,7 @@ impl Vfs {
             }
             0x5423=>if word()?==0 {Ok(0)} else {Err(EINVAL)},          // TIOCSETD: only N_TTY
             0x5424=>int(0),                                            // TIOCGETD
-            0x5429 if (master || mine) && self.ipc.ptys[n].job!=0=>int((self.ipc.ptys[n].job>>32) as u32), // TIOCGSID
+            0x5429 if (master || mine) && self.ipc.ptys[n].job!=0=>int(self.pid_for(c.t,(self.ipc.ptys[n].job>>32) as u32)), // TIOCGSID
             0x80045430 if master=>int(n as u32),                       // TIOCGPTN
             0x40045431 if master=>{ let on=word()?!=0; self.pty(n).locked=on; Ok(0) } // TIOCSPTLCK
             0x80045439 if master=>int(self.ipc.ptys[n].locked as u32), // TIOCGPTLCK

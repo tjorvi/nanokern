@@ -6,7 +6,7 @@
 // (Message::Exited).
 use crate::abi::{Message, Request, Token};
 use crate::abi::events::CHECK;
-use crate::signal;
+use crate::{pids, signal};
 
 const EPERM: usize = (-1isize) as usize;
 const ESRCH: usize = (-3isize) as usize;
@@ -36,8 +36,16 @@ const RUSAGE: usize = 144;
 // A process that is alive, or has exited and waits for its parent to
 // collect it. The first process has no parent; an orphan's goes to PID 1.
 #[derive(Clone, Copy)]
-struct Process { pid: usize, parent: usize, pgid: usize, sid: usize, status: usize, transition: usize, exited: bool, ids: [u32; 3] }
-const NO_PROCESS: Process = Process { pid: 0, parent: 0, pgid: 0, sid: 0, status: 0, transition: 0, exited: false, ids: [0; 3] };
+struct Process {
+    pid: usize, parent: usize, pgid: usize, sid: usize, status: usize, transition: usize, exited: bool, ids: [u32; 3],
+    nested: u32, // The PID namespace its children start in
+    adopts: bool, // PR_SET_CHILD_SUBREAPER
+    mourns: usize, // PR_SET_PDEATHSIG: the signal for its parent's exit
+}
+const NO_PROCESS: Process = Process {
+    pid: 0, parent: 0, pgid: 0, sid: 0, status: 0, transition: 0, exited: false, ids: [0; 3],
+    nested: 0, adopts: false, mourns: 0,
+};
 
 // Which children a wait takes.
 #[derive(Clone, Copy, PartialEq)]
@@ -101,25 +109,55 @@ impl Processes {
     pub fn launched(&mut self, pid: usize) -> bool {
         if self.find(pid).is_some() { return true }
         let Some(p) = self.table.iter_mut().find(|p| p.pid == 0) else { return false };
-        *p = Process { pid, parent: 0, pgid: pid, sid: pid, status: 0, transition: 0, exited: false, ids: [0; 3] };
+        *p = Process { pid, pgid: pid, sid: pid, ..NO_PROCESS };
         true
     }
 
-    // Records a child about to be forked, in its parent's group and
-    // session. False if the table is full.
-    pub fn add(&mut self, pid: usize, parent: usize) -> bool {
-        let ids = self.ids(parent);
-        let (pgid, sid) = self.find(parent).map_or((parent, parent), |i| (self.table[i].pgid, self.table[i].sid));
+    // Records a child about to be forked, in its maker's group and session.
+    // Its parent is another with CLONE_PARENT. False if the table is full.
+    pub fn add(&mut self, pid: usize, maker: usize, parent: usize, nested: u32) -> bool {
+        let ids = self.ids(maker);
+        let (pgid, sid) = self.find(maker).map_or((maker, maker), |i| (self.table[i].pgid, self.table[i].sid));
         let Some(p) = self.table.iter_mut().find(|p| p.pid == 0) else { return false };
-        *p = Process { pid, parent, pgid, sid, status: 0, transition: 0, exited: false, ids };
+        *p = Process { pid, parent, pgid, sid, ids, nested, ..NO_PROCESS };
         true
+    }
+
+    // Takes a process out of the table. Its PID is free once no process
+    // group or session goes by it either.
+    fn drop(&mut self, i: usize) {
+        let gone = core::mem::replace(&mut self.table[i], NO_PROCESS);
+        for id in [gone.pid, gone.pgid, gone.sid] {
+            if !self.table.iter().any(|p| p.pid != 0 && [p.pid, p.pgid, p.sid].contains(&id)) { pids::forget(id); }
+        }
+    }
+
+    // The PID namespace a process's children start in.
+    pub fn nested(&self, pid: usize) -> u32 { self.find(pid).map_or(0, |i| self.table[i].nested) }
+    pub fn nest(&mut self, pid: usize, id: u32) { if let Some(i) = self.find(pid) { self.table[i].nested = id; } }
+    pub fn nests(&self, id: u32) -> bool { self.table.iter().any(|p| p.pid != 0 && p.nested == id) }
+
+    pub fn adopt(&mut self, pid: usize, on: bool) { if let Some(i) = self.find(pid) { self.table[i].adopts = on; } }
+    pub fn mourn(&mut self, pid: usize, sig: usize) { if let Some(i) = self.find(pid) { self.table[i].mourns = sig; } }
+
+    // Who gets the children of a process that exits: the nearest ancestor
+    // in its PID namespace that asked to, or the namespace's first process.
+    pub fn heir(&self, pid: usize) -> usize {
+        let alive = |at: usize| self.find(at).is_some_and(|i| !self.table[i].exited);
+        let id = pids::of(pid);
+        let mut at = self.parent(pid);
+        while let Some(i) = self.find(at).filter(|_| pids::of(at) == id) {
+            if self.table[i].adopts && !self.table[i].exited { return at }
+            at = self.table[i].parent;
+        }
+        [pids::init(id), 1].into_iter().find(|&at| at != 0 && at != pid && alive(at)).unwrap_or(0)
     }
 
     // Makes the thread wait at its next check until the child execs or
     // exits, as vfork does. False if the table is full.
-    pub fn add_vfork(&mut self, child: usize, tid: usize, group: usize) -> bool {
+    pub fn add_vfork(&mut self, child: usize, tid: usize, group: usize, result: usize) -> bool {
         let Some(v) = self.vforks.iter_mut().find(|v| v.child == 0) else { return false };
-        *v = Vfork { child, tid, group, token: Token::NONE, result: child, done: false };
+        *v = Vfork { child, tid, group, token: Token::NONE, result, done: false };
         true
     }
 
@@ -153,7 +191,7 @@ impl Processes {
     pub fn reap(&mut self, parent: usize, pid: usize) -> bool {
         let Some(i) = self.find(pid) else { return false };
         if self.table[i].parent != parent || !self.table[i].exited { return false }
-        self.table[i] = NO_PROCESS;
+        self.drop(i);
         self.settle(parent);
         true
     }
@@ -214,37 +252,50 @@ impl Processes {
     // Its callers were revoked.
     pub fn exited(&mut self, pid: usize, status: usize) {
         self.released(pid);
-        let init = pid != 1 && self.find(1).is_some_and(|i| !self.table[i].exited);
-        // Children that had already exited go to PID 1 too, which hears of
-        // each as of a child's exit.
+        let heir = self.heir(pid);
+        // Without its first process a PID namespace ends, and all in it.
+        if let Some(id) = pids::ended(pid) {
+            for i in 0..PROCESSES {
+                let p = self.table[i];
+                if p.pid != 0 && p.pid != pid && !p.exited && pids::within(pids::of(p.pid), id) {
+                    signal::end(p.pid);
+                }
+            }
+        }
+        // Children that had already exited go along, and their new parent
+        // hears of each as of a child's exit.
         for i in 0..PROCESSES {
             let c = self.table[i];
             if c.pid == 0 || c.parent != pid { continue }
-            if !init {
-                self.table[i] = if c.exited { NO_PROCESS } else { Process { parent: 0, ..c } };
+            if c.mourns != 0 && !c.exited { signal::bereaved(c.pid, pid, c.mourns); }
+            if heir == 0 {
+                if c.exited { self.drop(i) } else { self.table[i].parent = 0 }
                 continue
             }
-            self.table[i].parent = 1;
+            self.table[i].parent = heir;
             if !c.exited { continue }
-            if signal::reaps_children(1) {
-                self.table[i] = NO_PROCESS;
-                self.settle(1);
+            let number = pids::local(pids::of(heir), c.pid);
+            if signal::reaps_children(heir) {
+                self.drop(i);
+                self.settle(heir);
             } else {
-                self.wake(1, c.pid);
+                self.wake(heir, c.pid);
             }
             let (code, value) = child_status(c.status);
-            signal::child_exited(1, c.pid, code, value);
+            signal::child_exited(heir, number, code, value);
         }
         for w in self.waiters.iter_mut().filter(|w| w.group == pid) { *w = NO_WAITER; }
         for v in self.vforks.iter_mut().filter(|v| v.child != 0 && v.group == pid) { *v = NO_VFORK; }
         let Some(i) = self.find(pid) else { return };
         let parent = self.table[i].parent;
         if parent == 0 || status == NOT_STARTED {
-            self.table[i] = NO_PROCESS;
+            self.drop(i);
             return
         }
+        // Collecting the child frees its number.
+        let number = pids::local(pids::of(parent), pid);
         if signal::reaps_children(parent) {
-            self.table[i] = NO_PROCESS;
+            self.drop(i);
             self.settle(parent);
         } else {
             self.table[i].exited = true;
@@ -252,7 +303,7 @@ impl Processes {
             self.wake(parent, pid);
         }
         let (code, value) = child_status(status);
-        signal::child_exited(parent, pid, code, value);
+        signal::child_exited(parent, number, code, value);
     }
 
     // The oldest waiter that this child satisfies collects it. Waiters
@@ -385,7 +436,7 @@ impl Processes {
         }
         if w.rusage != 0 && !w.token.write(w.rusage, &[0; RUSAGE]) { return Some(EFAULT) }
         if !w.keep {
-            if c.exited { self.table[i] = NO_PROCESS; } else { self.table[i].transition = 0; }
+            if c.exited { self.drop(i); } else { self.table[i].transition = 0; }
         }
         Some(if w.waitid { 0 } else { c.pid })
     }
@@ -439,9 +490,21 @@ pub const CLONE_CHILD_CLEARTID: usize = 0x200000;
 pub const CLONE_CHILD_SETTID: usize = 0x1000000;
 pub const FORK_FLAGS: usize = 0xff | CLONE_VM | CLONE_VFORK | CLONE_SETTLS | CLONE_PARENT_SETTID
     | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+// And with the dispatcher, which keeps all namespaces but those of mounts
+// and PIDs. The VFS has one network stack, so there is no CLONE_NEWNET.
+pub const CLONE_PARENT: usize = 0x8000;
+pub const CLONE_NEWNS: usize = 0x20000;
+pub const CLONE_NEWUSER: usize = 0x1000_0000;
+pub const CLONE_NEWPID: usize = 0x2000_0000;
+pub const NAMESPACES: usize = CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID | 0x0200_0000 | 0x0400_0000 | 0x0800_0000;
+const CLONE_NEWNET: usize = 0x4000_0000;
 
-pub fn unsupported(flags: usize) -> Option<usize> {
-    if flags & !FORK_FLAGS != 0 { return Some(ENOSYS) }
+pub fn unsupported(flags: usize, bound: bool, euid: u32) -> Option<usize> {
+    if bound && flags & CLONE_NEWNET != 0 { return Some(EINVAL) }
+    let known = if bound { FORK_FLAGS | CLONE_PARENT | NAMESPACES } else { FORK_FLAGS };
+    if flags & !known != 0 { return Some(ENOSYS) }
+    // A new user namespace gives its creator the right to the others.
+    if flags & NAMESPACES != 0 && flags & CLONE_NEWUSER == 0 && euid != 0 { return Some(EPERM) }
     if flags & CLONE_VM != 0 && flags & CLONE_VFORK == 0 { return Some(EINVAL) }
     None
 }

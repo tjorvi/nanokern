@@ -172,6 +172,14 @@ perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk
     "$build_dir/kernel.bin" /bin/signals > "$tmp/el0-signals"
 printf '%s\n' 'signal checks passed' | diff -u - "$tmp/el0-signals"
 
+# Shared memory: anonymous, of files on a tmpfs and on a disk volume, and
+# memfd files.
+BUILD_DIR="$tmp" ./examples/build-linux linux-el0-shared
+./diskfs/pack "$tmp/shared-volume" --size 256M "$tmp/linux-el0-shared:/bin/shared" tests/linux-el0-shared.c:/data/source
+perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/shared-volume:/" \
+    --guest-tmpfs /tmp "$build_dir/kernel.bin" shared=/bin/shared -- /tmp /data > "$tmp/shared"
+printf '%s\n' 'shared memory checks passed' | diff -u - "$tmp/shared"
+
 # Alpine's CPython, when examples/build-python has collected it: its
 # libraries, standard library and extension modules all come from the
 # guest volume.
@@ -181,7 +189,9 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     ./diskfs/pack "$tmp/python-volume" --size 256M "$build_dir/python-root:/" tests/python-el0.py:/test.py \
         linux/service:/linux/service diskfs/image.py:/diskfs/image.py tests/python-service.py:/service-test.py \
         tests/python-delegate.py:/delegate-test.py tests/python-nodes.py:/nodes-test.py "$tmp/linux-pty:/linux-pty" \
-        tests/python-inet.py:/inet-test.py tests/python-unix.py:/unix-test.py tests/python-busy.py:/busy-test.py "$tmp/hosts:/etc/hosts"
+        tests/python-inet.py:/inet-test.py tests/python-unix.py:/unix-test.py tests/python-busy.py:/busy-test.py \
+        tests/python-namespaces.py:/namespaces-test.py tests/python-cgroups.py:/cgroups-test.py \
+        tests/python-scripts.py:/scripts-test.py tests/python-events.py:/events-test.py "$tmp/hosts:/etc/hosts"
     perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
     tail -n 1 "$tmp/el0-python" > "$tmp/el0-python-last"
@@ -192,15 +202,23 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     printf '%s\n' 'delegate checks passed' | diff -u - "$tmp/delegate"
 
     # TCP and UDP over loopback, then Unix sockets, eventfd and descriptor
-    # passing, then busy processes beside waiting ones, each by itself and
-    # under the dispatcher.
-    for name in inet unix busy; do
+    # passing, timerfd and nested epoll, then busy processes beside waiting
+    # ones, each by itself and under the dispatcher.
+    for name in inet unix events busy; do
         for dispatcher in "" "/linux/service/guest.py /usr/bin/python3.12"; do
             perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
                 --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
                 $dispatcher /$name-test.py > "$tmp/$name"
             printf '%s\n' "$name checks passed" | diff -u - "$tmp/$name"
         done
+    done
+
+    # Namespaces, cgroups and scripts' names, which only the dispatcher has.
+    for name in namespaces cgroups scripts; do
+        perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+            --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
+            /linux/service/guest.py /usr/bin/python3.12 -W ignore /$name-test.py > "$tmp/$name"
+        printf '%s\n' "${name%s} checks passed" | diff -u - "$tmp/$name"
     done
 
     # Exercise the same asyncio, subprocess and signal workload through

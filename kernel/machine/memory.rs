@@ -8,7 +8,7 @@ use super::frames;
 pub const PAGE: usize = 16 * 1024;
 pub const CATALOG: usize = 0x4020_0000;
 pub const RAM_BASE: usize = 0x4000_0000;
-pub const RAM_END: usize = 0x4200_0000;
+pub const RAM_END: usize = 0x5000_0000;
 // Native apps live in an unmapped hole below RAM, so the kernel image can
 // grow without reaching user addresses.
 pub const NATIVE_ENTRY: usize = 0x2000_0000;
@@ -79,7 +79,11 @@ pub fn enable(first_free: usize) {
     for block in (HOST_MEMORY..HOST_MEMORY_END).step_by(1 << 25) {
         entry(LOW, block >> 25, block | ACCESS | SHARED | UXN | PXN | VALID);
     }
-    for page in (RAM_BASE..RAM_END).step_by(PAGE) {
+    // The first 32 MiB hold the image, whose pages alone EL1 may execute.
+    for block in (RAM_BASE..RAM_END).step_by(1 << 25).skip(1) {
+        entry(LOW, block >> 25, block | ACCESS | SHARED | UXN | PXN | VALID);
+    }
+    for page in (RAM_BASE..RAM_BASE + (1 << 25)).step_by(PAGE) {
         let image_end = (&raw const __image_end) as usize;
         let execute_never = if page < image_end { 0 } else { PXN };
         entry(RAM, (page - RAM_BASE) / PAGE, page | ACCESS | SHARED | UXN | execute_never | TABLE);

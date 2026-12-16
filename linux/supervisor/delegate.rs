@@ -2,7 +2,7 @@
 // Keep the kernel tokens here. A parent can only answer a selected call
 // from its bound tree, and access only that call's declared input and output buffers.
 use crate::abi::{self, Message, Request, Token, events::{CHECK, TIMER}};
-use crate::{handoff, process::processes, signal, standalone::{self, ENOSYS}};
+use crate::{handoff, pids, process::processes, signal, standalone::{self, ENOSYS}};
 
 const PR_SET_NAME: u32 = 15;
 const PR_GET_NAME: u32 = 16;
@@ -21,6 +21,11 @@ const SIGNAL_STATE: usize = 11;
 const METADATA: usize = 12;
 const RECEIVE_IMAGE: usize = 13;
 const AREAS: usize = 14;
+// Where a member's children start: a PID namespace by its number, or a new
+// one inside the present one for zero. The result is its number.
+const NEST: usize = 15;
+const ADOPT: usize = 16; // PR_SET_CHILD_SUBREAPER
+const MOURN: usize = 17; // PR_SET_PDEATHSIG
 // RECEIVE results. INTERRUPT completes an already delivered CALL.
 const CALL: usize = 1;
 const FORK: usize = 2;
@@ -42,6 +47,7 @@ const EBUSY: usize = (-16isize) as usize;
 const EINVAL: usize = (-22isize) as usize;
 const ESRCH: usize = (-3isize) as usize;
 const EAGAIN: usize = (-11isize) as usize;
+const ENOSPC: usize = (-28isize) as usize;
 
 struct Link {
     parent: usize,
@@ -84,6 +90,11 @@ struct Member {
     status: usize,
     retired: bool,
     name: [u8; 16],
+    // What the fork asked for, and the task's PID namespace and numbers.
+    flags: usize,
+    space: u32,
+    numbers: [u32; pids::LEVELS],
+    heir: usize, // Who gets an exited process's children.
 }
 impl Member {
     fn next(&self) -> usize {
@@ -94,13 +105,19 @@ impl Member {
         let mut packet = [0; 10];
         packet[0] = self.next();
         packet[1] = self.tid;
+        if self.start != 0 && self.kind != EXEC {
+            let n = self.numbers;
+            packet[5] = self.space as usize;
+            packet[6] = n[0] as usize | (n[1] as usize) << 32;
+            packet[7] = n[2] as usize;
+        }
         if self.kind == FORK {
             if self.start == 0 && self.change != 0 {
                 packet[3] = self.transition;
                 return (JOB_CHANGE, packet)
             }
             packet[2] = self.parent;
-            if self.start == 0 { packet[3] = self.status; }
+            if self.start == 0 { packet[3] = self.status; packet[4] = self.heir; } else { packet[4] = self.flags; }
             if lifecycle && self.start != 0 { packet[3] = self.creator; }
             (if self.start != 0 { FORK } else { EXIT }, packet)
         } else {
@@ -119,11 +136,13 @@ impl Member {
 const UNUSED: Member = Member {
     image: 0, size: 0, argc: 0,
     root: 0, group: 0, tid: 0, parent: 0, creator: 0, kind: 0, start: 0, change: 0, transition: 0, exit: 0, status: 0, retired: false, name: [0; 16],
+    flags: 0, space: 0, numbers: [0; pids::LEVELS], heir: 0,
 };
 static mut MEMBERS: [Member; 1024] = [const { UNUSED }; 1024];
 fn members() -> &'static mut [Member] { unsafe { &mut *(&raw mut MEMBERS) } }
 
-fn join(root: usize, group: usize, parent: usize, creator: usize, lifecycle: bool) -> bool {
+fn join(root: usize, group: usize, parent: usize, creator: usize, lifecycle: bool,
+        flags: usize, space: u32, numbers: [u32; pids::LEVELS]) -> bool {
     let mut free = members().iter_mut().filter(|m| m.root == 0);
     let Some(process) = free.next() else { return false };
     if lifecycle {
@@ -132,7 +151,7 @@ fn join(root: usize, group: usize, parent: usize, creator: usize, lifecycle: boo
     }
     *process = Member {
         root, group, tid: group, parent, creator, kind: FORK,
-        start: if parent == 0 { 0 } else { sequence() }, ..UNUSED
+        start: if parent == 0 { 0 } else { sequence() }, flags, space, numbers, ..UNUSED
     };
     true
 }
@@ -307,6 +326,7 @@ impl Link {
             (WRITE, 165) => (1, 144),
             (READ, 167) if a as u32 == PR_SET_NAME => (1, 15),
             (WRITE, 167) if a as u32 == PR_GET_NAME => (1, 16),
+            (WRITE, 167) if matches!(a as u32, 2 | 37) => (1, 4), // PR_GET_PDEATHSIG, PR_GET_CHILD_SUBREAPER
             (WRITE, 169) if selector == 1 => (0, 16),
             (WRITE, 169) if selector == 2 => (1, 8),
             (WRITE, 179) => (0, 112),
@@ -388,19 +408,19 @@ pub fn asynchronous(group: usize) -> bool {
     links().iter().any(|l| l.child == child && l.asynchronous)
 }
 
-pub fn forked(parent: usize, creator: usize, pid: usize) -> bool {
+pub fn forked(parent: usize, creator: usize, pid: usize, flags: usize, space: u32, numbers: [u32; pids::LEVELS]) -> bool {
     let child = root(parent);
     let Some(link) = links().iter_mut().find(|l| l.child == child && l.tree) else { return true };
-    if !join(child, pid, parent, creator, link.lifecycle) { return false }
+    if !join(child, pid, parent, creator, link.lifecycle, flags, space, numbers) { return false }
     link.deliver();
     true
 }
 
-pub fn cloned(group: usize, creator: usize, tid: usize) -> bool {
+pub fn cloned(group: usize, creator: usize, tid: usize, numbers: [u32; pids::LEVELS]) -> bool {
     let child = root(group);
     let Some(link) = links().iter_mut().find(|l| l.child == child && l.lifecycle) else { return true };
     let Some(m) = members().iter_mut().find(|m| m.root == 0) else { return false };
-    *m = Member { root: child, group, tid, creator, kind: THREAD, start: sequence(), ..UNUSED };
+    *m = Member { root: child, group, tid, creator, kind: THREAD, start: sequence(), numbers, ..UNUSED };
     link.deliver();
     true
 }
@@ -414,7 +434,9 @@ pub fn thread_exited(tid: usize) {
     if let Some(link) = links().iter_mut().find(|l| l.child == child) { link.deliver(); }
 }
 
-pub fn executed(group: usize, creator: usize, strings: &crate::load::Strings, argc: usize) -> bool {
+// `exe` is the path of the file that runs, which for a script is not the
+// one it was started by.
+pub fn executed(group: usize, creator: usize, strings: &crate::load::Strings, argc: usize, exe: &[u8]) -> bool {
     let path = strings.last_string();
     let child = root(group);
     let Some(link) = links().iter_mut().find(|l| l.child == child && l.lifecycle) else { return true };
@@ -429,13 +451,15 @@ pub fn executed(group: usize, creator: usize, strings: &crate::load::Strings, ar
     m.name[..n].copy_from_slice(&name[..n]);
     if link.service {
         let data = strings.packed();
-        m.size = data.len().min(EXEC_BYTES);
+        let data = &data[..data.len() - path.len() - 1];
+        m.size = (data.len() + exe.len() + 1).min(EXEC_BYTES);
         m.image = slot;
         m.argc = argc;
         // Keep the executable path even when the argument block is long.
-        let prefix = (path.len() + 1).min(m.size);
+        let prefix = exe.len() + 1;
         let image = unsafe { &mut IMAGES[slot] };
-        image[..prefix].copy_from_slice(&data[data.len()-prefix..]);
+        image[..exe.len()].copy_from_slice(exe);
+        image[exe.len()] = 0;
         image[prefix..m.size].copy_from_slice(&data[..m.size-prefix]);
     }
     // EXEC supersedes any outstanding work for the old address space.
@@ -466,7 +490,7 @@ pub fn control(req: Request) -> Message {
         else if let Some(link) = links().iter_mut().find(|l| l.child == 0) {
             let tree = op != BIND;
             let lifecycle = op >= BIND_LIFECYCLE;
-            if tree && !join(child, child, 0, 0, lifecycle) {
+            if tree && !join(child, child, 0, 0, lifecycle, 0, 0, [0; pids::LEVELS]) {
                 return token.reply_and_receive(EAGAIN, &[])
             }
             *link = Link { parent: req.group, child, tree, asynchronous: op == BIND_ASYNC || lifecycle,
@@ -551,22 +575,37 @@ pub fn control(req: Request) -> Message {
                         value = signal::commit(token, req.args[5], &call.packet);
                     }
                     // Signals and non-delegated relatives use this table too.
+                    let space = pids::of(group);
+                    let [a, b] = [a, b].map(|n| pids::global(space, n as u32 as usize));
                     if number == 154 { value = processes().setpgid(group, a, b); }
                     if number == 157 { value = processes().setsid(group); }
                     if matches!(number, 154 | 157) && (value as isize) >= 0 {
-                        let pid = if number == 154 && a as u32 != 0 { a as u32 as usize } else { group };
+                        let pid = if number == 154 && a != 0 { a } else { group };
+                        let value = if number == 157 { pids::local(space, value) } else { value };
                         call.caller.reply(value, &[job_notice(pid)]);
                         return token.reply_and_receive(0, &[])
                     }
                 }
                 call.caller.reply(value, &[]);
-                if matches!(number, 154 | 157) && value != req.args[4] { value } else { 0 }
+                if matches!(number, 154 | 157) && (value as isize) < 0 && value != req.args[4] { value } else { 0 }
             }
             READ | WRITE | SIGNAL_STATE | METADATA => link.copy(&req),
             // A member's memory map, for /proc/<pid>/maps.
             AREAS if link.service && root(address) == child =>
                 standalone::export(address, token, req.args[4], req.args[5]),
             AREAS => ESRCH,
+            NEST | ADOPT | MOURN if !link.service || root(address) != child => ESRCH,
+            NEST => {
+                let table = processes();
+                let mut id = req.args[4] as u32;
+                if id == 0 { id = pids::create(table.nested(address), |id| table.nests(id)); }
+                if id == 0 { ENOSPC } else if !pids::exists(id) { EINVAL } else {
+                    table.nest(address, id);
+                    id as usize
+                }
+            }
+            ADOPT => { processes().adopt(address, req.args[4] != 0); 0 }
+            MOURN => { processes().mourn(address, req.args[4]); 0 }
             _ => EINVAL,
         }
     } else { ESRCH };
@@ -643,11 +682,11 @@ pub fn forward(req: Request) -> Message {
     // Never expose unrelated register contents to the parent.
     let count = match req.number {
         23 | 97 | 109 | 111 | 144 | 146 | 151 | 152 | 155 | 156 | 160 | 166 | 179 => 1,
-        43 | 44 | 80 | 90 | 91 | 101 | 102 | 108 | 141 | 143 | 145 | 154 | 158..=159 |
+        43 | 44 | 80 | 268 | 90 | 91 | 101 | 102 | 108 | 141 | 143 | 145 | 154 | 158..=159 |
         161..=165 | 169 | 186 => 2,
         167 if link.service && matches!(req.args[0] as u32, 38 | 39 | 47) => 5,
         167 => 2,
-        24 | 25 | 29 | 48 | 53 | 62 | 103 | 107 | 140 | 147..=150 | 187 | 190 | 193 | 283 => 3,
+        24 | 25 | 27 | 29 | 34 | 35 | 48 | 53 | 62 | 103 | 107 | 140 | 147..=150 | 187 | 190 | 193 | 283 => 3,
         56 | 78 | 79 | 110 | 115 | 134 | 135 | 189 | 191 | 192 | 260 | 261 | 439 | 452 => 4,
         54 | 95 | 188 | 291 => 5,
         _ => 0,
@@ -675,13 +714,14 @@ pub fn job_change(pid: usize, status: usize) {
     }
 }
 
-pub fn exited(pid: usize, status: usize) {
+pub fn exited(pid: usize, status: usize, heir: usize) {
     if let Some(m) = members().iter_mut().find(|m| m.kind == FORK && m.group == pid && m.exit == 0) {
         m.exit = sequence();
         let child = m.root;
         if let Some(link) = links().iter_mut().find(|l| l.child == child) {
             if link.service {
                 m.status = if processes().known(pid) { status } else { usize::MAX };
+                m.heir = heir;
             }
             retire_threads(pid);
             for call in calls().iter_mut().filter(|c| c.packet[9] == pid) {

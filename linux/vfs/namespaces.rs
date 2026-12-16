@@ -82,6 +82,7 @@ impl Vfs {
         r.path[..path.len()].copy_from_slice(path);
         r.ns=ns as u32+1;
         if let Backend::Tmp(id)=kind_backend(kind) { self.tmp[id as usize].mounts+=1; }
+        synthetic::count_root(kind,backend,true);
         if let Some(i)=overlay::index(kind) { self.stack_refs[i]+=1; }
         // Append, so a listing keeps mount order.
         self.mnext[m]=0;
@@ -104,6 +105,7 @@ impl Vfs {
             self.tmp[id as usize].mounts-=1;
             self.reap |= self.tmp[id as usize].mounts==0;
         }
+        synthetic::count_root(rec(m).kind,rec(m).backend,false);
         if let Some(i)=overlay::index(rec(m).kind) {
             self.stack_refs[i]-=1;
             self.reap |= self.stack_refs[i]==0;
@@ -155,6 +157,60 @@ impl Vfs {
         self.tns[t]=n as u16;
         grec(t)[1]=n as u64;
         self.release_ns(old);
+    }
+
+    // Private fcntl for the dispatcher: a thread leaves the mounts, root and
+    // working directory it shares with its process's others, as with
+    // CLONE_FS (1), also gets a copy of the mounts under a new number (2),
+    // joins a namespace (3), or has exited (4). Whether the process has
+    // other threads only the dispatcher knows.
+    pub(super) fn edit_ns(&mut self,r:&Request)->Reply {
+        let [group,_,op,tid,id,alone]=r.args;
+        let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
+            x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
+        let mut c=self.fs_of(t,tid);
+        if op==4 {
+            if c!=t { self.thread_fs(group,tid,false); }
+            return Ok(0)
+        }
+        let found=if op==3 {Some(self.ns_index(id as u64).ok_or(-22)?)} else {None};
+        if c==t && alone==0 {
+            if self.tables.iter().all(|x|x.group!=0) { return Err(EAGAIN) }
+            self.thread_fs(group,tid,true);
+            c=self.fs_of(t,tid);
+        }
+        if op==1 { return Ok(0) }
+        let n=match found { Some(n)=>n, None=>self.copy_ns(self.tns[c] as usize,id as u64).ok_or(-28)? };
+        self.set_ns(c,n);
+        if op==3 { store(root_path(c),b"/"); store(cwd(c),b"/"); }
+        Ok(0)
+    }
+
+    // What processes in deeper PID namespaces call each other. The table is
+    // the supervisor's (handoff.rs).
+    fn pids(&self)->&'static [crate::handoff::Pid] {
+        use crate::handoff::{PIDS,Pid};
+        let used=unsafe { core::ptr::read_volatile((GRANT+PIDS) as *const u32) } as usize;
+        unsafe { core::slice::from_raw_parts((GRANT+PIDS+16) as *const Pid,used) }
+    }
+
+    fn pid_space(&self,t:usize)->u32 {
+        let group=self.tables[t].group as u32;
+        self.pids().iter().find(|p|p[0]==group && p[3]!=0).map_or(0,|p|p[1])
+    }
+
+    // Process `pid` as table t's process knows it, zero if it does not.
+    pub(super) fn pid_for(&self,t:usize,pid:u32)->u32 {
+        let space=self.pid_space(t);
+        if space==0 { return pid }
+        self.pids().iter().find(|p|p[0]==pid && p[1]==space && pid!=0).map_or(0,|p|p[2])
+    }
+
+    // The process that table t's process calls `number`, zero if none.
+    pub(super) fn pid_from(&self,t:usize,number:u32)->u32 {
+        let space=self.pid_space(t);
+        if space==0 { return number }
+        self.pids().iter().find(|p|p[0]!=0 && p[1]==space && p[2]==number).map_or(0,|p|p[0])
     }
 
     pub(super) fn release_ns(&mut self,n:usize) {

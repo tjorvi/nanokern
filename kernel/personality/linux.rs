@@ -16,11 +16,14 @@ pub static LINUX: Personality = Personality {
 
 // Linux with no host service: the guest VFS, when the runner started one,
 // takes its descriptors and mounts. The EL0 server ends the chain and
-// answers every other call, including the check that starts an app and its faults.
+// answers every other call, including the check that starts an app and its
+// faults. It knows what a faulting address maps and the VFS holds the pages
+// of shared mappings, so it can pass a call on to the VFS once more, and the
+// VFS back to it when there is no such page.
 pub static LINUX_EL0: Personality = Personality {
     decode,
     handlers: &[&profile::Profile, &Yield, &calls::CopyOnWrite, &server::Forward(1, Listed(routes::FILES)),
-                &server::Forward(0, All)],
+                &server::Forward(0, All), &server::Forward(1, All), &server::Forward(0, All)],
     supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94, server_exits: true }),
 };
 

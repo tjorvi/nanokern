@@ -6,7 +6,8 @@ import stat
 import struct
 import types
 
-from fs import files, proc
+from fs import files, guest_cgroups, proc
+from process import guest_namespaces
 
 SYNTHETIC = 1 << 46
 SLASH = 1 << 45
@@ -17,7 +18,7 @@ TERMINALS = {"tty": 0x500, "console": 0x501, "ptmx": 0x502}
 DEVPTS_DEV, DEVPTS_MAGIC = 14, 0x1CD1
 # Calls the VFS passes on by a node's name: those on a path, then reads
 # and writes of an open node.
-CALLS = (43, 44, 48, 49, 53, 54, 56, 78, 79, 291, 439, 452, *range(61, 71))
+CALLS = (27, 34, 35, 40, 43, 44, 48, 49, 53, 54, 56, 78, 79, 291, 439, 452, *range(61, 71))
 console = None  # The dispatcher's Console, set when it starts serving.
 
 ALIASES = {"fd": "/proc/self/fd", "stdin": "/proc/self/fd/0",
@@ -45,6 +46,19 @@ class Device(proc.Node):
             return files.device_stat(name)
         info = super().stat()
         info.st_dev, info.linux_rdev, info.st_rdev = 0, True, TERMINALS[name]
+        return info
+
+
+class NamespaceNode(proc.Node):
+    """What a /proc/<pid>/ns link leads to, under a name of its own."""
+
+    def __init__(self, handle):
+        super().__init__(guest_namespaces.name(handle), stat.S_IFREG | 0o444)
+        self.handle = handle
+
+    def stat(self):
+        info = super().stat()
+        info.st_dev, info.st_ino, info.st_mode = guest_cgroups.NSFS_DEV, self.handle.ns.id, self.mode
         return info
 
 
@@ -134,6 +148,13 @@ def device(parts):
     return node
 
 
+# The file systems that are nodes here, as the VFS numbers them, and the
+# options they show.
+MOUNTED = (("proc", ",nosuid,nodev,noexec"), ("devtmpfs", ",nosuid"),
+           ("devpts", ",nosuid,noexec,mode=620,ptmxmode=000"), ("sysfs", ",nosuid,nodev,noexec"),
+           ("cgroup2", ",nosuid,nodev,noexec"), ("mqueue", ",nosuid,nodev,noexec"), ("nsfs", ""))
+
+
 def mounts(group, detailed):
     buffer = ctypes.create_string_buffer(32768)
     length = control(group, 6, 0, buffer, len(buffer))
@@ -145,12 +166,13 @@ def mounts(group, detailed):
         at += 20
         target = os.fsdecode(data[at:at + size])
         at += size
-        fs = {0: "diskfs", 1: "tmpfs", 4: "overlay"}.get(kind, "none")
-        found.append((mid, parent, target, fs, "ro" if flags else "rw"))
-    root = next((mid for mid, _, target, _, _ in found if target == "/"), 0)
-    found.extend([(65536, root, "/proc", "proc", "rw,nosuid,nodev,noexec"),
-                  (65537, root, "/dev", "devtmpfs", "rw,nosuid"),
-                  (65538, 65537, "/dev/pts", "devpts", "rw,nosuid,noexec,mode=620,ptmxmode=000")])
+        opts = "ro" if flags else "rw"
+        if kind & 255 == 3:
+            fs, more = MOUNTED[kind >> 8]
+            opts += more
+        else:
+            fs = {0: "diskfs", 1: "tmpfs", 4: "overlay"}.get(kind, "none")
+        found.append((mid, parent, target, fs, opts))
     lines = []
     for mid, parent, target, fs, opts in found:
         target = target.replace("\\", r"\134").replace(" ", r"\040").replace("\t", r"\011").replace("\n", r"\012")
@@ -184,6 +206,12 @@ def path(group, op, key):
     return os.fsdecode(data.raw[:length])
 
 
+def shown(name):
+    """What the link to a descriptor says, given the VFS's name for it."""
+    handle = guest_namespaces.named(name.split("/")[1:]) if name.startswith("/proc/.ns/") else None
+    return handle.label if handle else name
+
+
 def guest_fds(group):
     # One lookup may enumerate the same fd directory several times.
     cache = proc.caller.call.fd_cache
@@ -191,16 +219,30 @@ def guest_fds(group):
         bits = ctypes.create_string_buffer(128)
         control(group, 2, 0, bits)
         bits = bits.raw
-        cache[group] = {fd: path(group, 3, fd) for fd in range(1024)
+        cache[group] = {fd: shown(path(group, 3, fd)) for fd in range(1024)
                         if bits[fd // 8] & (1 << (fd % 8))}
     return cache[group]
+
+
+FILE_SYSTEMS = {"sys": guest_cgroups.sysfs, "cgroup2": guest_cgroups.lookup, "mqueue": guest_cgroups.queues}
+
+
+def notify(ino, parent, own, up, name, gone, directory):
+    data = struct.pack("<2Q4I", ino, parent, own, up, gone, directory) + name.encode()
+    # Any process the dispatcher serves will do for a message about none.
+    control(next(iter(proc.service.groups)), 16, 0, ctypes.create_string_buffer(data, len(data)), len(data))
 
 
 def lookup(parts, follow):
     if parts[0] == "dev":
         return device(parts)
+    if parts[0] in FILE_SYSTEMS:
+        return FILE_SYSTEMS[parts[0]](parts)
     if parts[0] != "proc":
         return None
+    if parts[1:2] == [".ns"]:
+        handle = guest_namespaces.named(parts)
+        return NamespaceNode(handle) if handle else None
     if len(parts) > 2 or follow:
         pid, tid = proc.caller_ids()
         if parts[1:2] in (["mounts"], ["net"]):
@@ -221,12 +263,21 @@ def lookup(parts, follow):
                 raise PermissionError(errno.EACCES, "private process information")
         if parts[-1] == "cwd":
             target.files.cwd = path(target.tgid, 4, 0)
+        if len(parts) >= 3 and parts[-1] == "cgroup":
+            node = proc.lookup(parts)
+            if node:
+                home = guest_cgroups.shown(guest_cgroups.of(target.tgid), caller.ns.cgroup)
+                node.content = lambda: f"0::{home}\n".encode()
+            return node
         if parts[-1] in ("mounts", "mountinfo"):
             node = proc.lookup(parts)
             if node:
                 node.content = lambda: mounts(target.tgid, parts[-1] == "mountinfo")
             return node
-    return proc.lookup(parts)
+    node = proc.lookup(parts)
+    if follow and node is not None and node.ns_handle is not None:
+        return NamespaceNode(node.ns_handle)
+    return node
 
 
 def handle(call, group):
@@ -323,8 +374,25 @@ def dispatch(call, group):
     else:
         name = path(group.tgid, 0, key)
         node = lookup(name.split("/")[1:], key & (FOLLOW | SLASH))
+        if number == 34:
+            if node is not None:
+                return -errno.EEXIST
+            if not name.startswith("/cgroup2/"):
+                return -errno.EPERM
+            return guest_cgroups.make(name.split("/")[1:]) if group.fsuid == 0 else -errno.EACCES
         if node is None:
             return -errno.ENOENT
+        if number == 35:
+            if bool(arg & 0x200) != (node.mode == proc.DIR):
+                return -errno.ENOTDIR if arg & 0x200 else -errno.EISDIR
+            if not isinstance(node, guest_cgroups.CgroupNode):
+                return -errno.EPERM
+            return guest_cgroups.remove(node) if group.fsuid == 0 else -errno.EACCES
+        if number == 27:
+            if key & SLASH and node.mode != proc.DIR:
+                return -errno.ENOTDIR
+            return control(group.tgid, 15, key, ctypes.create_string_buffer(
+                struct.pack("<2Q", node_stat(node).st_ino, node.mode == proc.DIR)))
         if key & SLASH and node.mode != proc.DIR:
             return -errno.ENOTDIR
         if number == 78:
@@ -337,6 +405,9 @@ def dispatch(call, group):
             # name that does not depend on who asks.
             canonical = os.fsencode("/" + "/".join(node.parts))
             control(group.tgid, 9, key, ctypes.create_string_buffer(canonical), len(canonical))
+        if number == 40:
+            canonical = os.fsencode("/" + "/".join(node.parts))
+            return control(group.tgid, 14, key, ctypes.create_string_buffer(canonical), len(canonical))
         info = node_stat(node)
         if number == 49:
             if node.mode != proc.DIR:
@@ -348,8 +419,9 @@ def dispatch(call, group):
     if number in (53, 54, 452):
         return change(call, group, node, info)
     if number in (43, 44):
+        magic = DEVPTS_MAGIC if dev == DEVPTS_DEV else guest_cgroups.MAGIC.get(dev, 0x1021994)
         values = proc.PROC_STATFS if dev == proc.PROC_DEV else (
-            DEVPTS_MAGIC if dev == DEVPTS_DEV else 0x1021994, 4096, 0, 0, 0, 0, 0, 0, 0, 255, 4096, 0x22)
+            magic, 4096, 0, 0, 0, 0, 0, 0, 0, 255, 4096, 0x22)
         return 0 if files.memory.write(call.root, address, files.STATFS.pack(*values)) else -errno.EFAULT
     if number == 79:
         return 0 if files.memory.write(call.root, arg, files.pack_stat(info)) else -errno.EFAULT

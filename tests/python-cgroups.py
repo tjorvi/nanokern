@@ -1,0 +1,168 @@
+# The cgroup v2 hierarchy, sysfs and mounts of both, under the guest dispatcher.
+import ctypes
+import errno
+import os
+import select
+import signal
+import struct
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+TOP = "/sys/fs/cgroup"
+NS, CGROUP, PID = 0x20000, 0x2000000, 0x20000000
+
+
+def call(number, *args):
+    result = libc.syscall(number, *(ctypes.c_long(a) if isinstance(a, int) else a for a in args))
+    if result < 0:
+        raise OSError(ctypes.get_errno(), f"syscall {number}")
+    return result
+
+
+def fails(code, work, *args):
+    try:
+        work(*args)
+    except OSError as error:
+        assert error.errno == code, error
+    else:
+        raise AssertionError(f"{args} did not fail")
+
+
+def put(path, text):
+    with open(path, "w") as stream:
+        stream.write(str(text))
+
+
+def get(path):
+    with open(path) as stream:
+        return stream.read()
+
+
+def clone(flags, work):
+    pid = call(220, flags | 17, 0, 0, 0, 0)
+    if pid == 0:
+        status = 1
+        try:
+            work()
+            status = 0
+        except BaseException:
+            import traceback
+            traceback.print_exc()
+        finally:
+            os._exit(status)
+    return pid
+
+
+def magic(path):
+    buffer = ctypes.create_string_buffer(120)
+    call(43, path.encode(), buffer)
+    return struct.unpack_from("<Q", buffer)[0]
+
+
+assert magic(TOP) == 0x63677270 and magic("/sys") == 0x62656572
+assert get("/sys/devices/system/cpu/online") == ("0\n" if os.cpu_count() == 1 else f"0-{os.cpu_count() - 1}\n")
+assert get("/proc/self/cgroup") == "0::/\n"
+assert get(f"{TOP}/cgroup.controllers") == "cpuset cpu io memory pids\n"
+assert str(os.getpid()) in get(f"{TOP}/cgroup.procs").split()
+assert "memory.max" not in os.listdir(TOP) and "sys" in os.listdir("/")
+kinds = {line.split()[1]: line.split()[2] for line in open("/proc/mounts")}
+assert kinds["/sys"] == "sysfs" and kinds[TOP] == "cgroup2", kinds
+
+# Controllers reach a cgroup through its parent's cgroup.subtree_control.
+os.mkdir(f"{TOP}/pods")
+fails(errno.EEXIST, os.mkdir, f"{TOP}/pods")
+assert "memory.max" not in os.listdir(f"{TOP}/pods")
+put(f"{TOP}/cgroup.subtree_control", "+cpu +memory +pids")
+assert "memory.max" in os.listdir(f"{TOP}/pods") and "cpuset.cpus" not in os.listdir(f"{TOP}/pods")
+assert get(f"{TOP}/pods/cgroup.controllers") == "cpu memory pids\n"
+fails(errno.ENOENT, put, f"{TOP}/pods/cgroup.subtree_control", "+io")
+fails(errno.EINVAL, put, f"{TOP}/pods/cgroup.subtree_control", "+nothing")
+put(f"{TOP}/pods/cgroup.subtree_control", "+memory +pids")
+fails(errno.EBUSY, put, f"{TOP}/cgroup.subtree_control", "-memory")
+fails(errno.EBUSY, put, f"{TOP}/pods/cgroup.procs", os.getpid())
+
+for name, text, shown in (("memory.max", "64M", "67108864"), ("memory.max", "5000", "4096"), ("memory.max", "max", "max"),
+                          ("pids.max", "100", "100"), ("cpu.max", "50000", "50000 100000"),
+                          ("cpu.max", "max 200000", "max 200000"), ("cpu.weight", "79", "79")):
+    put(f"{TOP}/pods/{name}", text)
+    assert get(f"{TOP}/pods/{name}") == shown + "\n", (name, get(f"{TOP}/pods/{name}"))
+for name, text in (("memory.max", "lots"), ("cpu.weight", "0"), ("cpu.max", "max 5"), ("pids.max", "-1")):
+    fails(errno.EINVAL, put, f"{TOP}/pods/{name}", text)
+fails(errno.EACCES, put, f"{TOP}/pods/memory.current", "1")
+
+# Membership goes to children, and cgroup.events says when it ends.
+one = f"{TOP}/pods/one"
+os.mkdir(one)
+watch = call(26, 0o4000)
+call(27, watch, f"{one}/cgroup.events".encode(), 2)
+down, up = os.pipe(), os.pipe()
+
+
+def member():
+    put(f"{one}/cgroup.procs", 0)
+    child = os.fork()
+    if child == 0:
+        os.write(up[1], b"r")
+        os.read(down[0], 1)
+        os._exit(0)
+    assert get("/proc/self/cgroup") == "0::/pods/one\n"
+    assert get(f"{one}/cgroup.procs").split() == [str(os.getpid()), str(child)]
+    os.write(up[1], b"r")
+    os.waitpid(child, 0)
+
+
+pid = clone(0, member)
+assert os.read(up[0], 1) + os.read(up[0], 1) == b"rr"
+assert "populated 1\n" in get(f"{one}/cgroup.events") and "populated 1\n" in get(f"{TOP}/pods/cgroup.events")
+assert get(f"{one}/pids.current") == "2\n" and int(get(f"{one}/memory.current")) > 0
+assert len(get(f"{TOP}/pods/one/cgroup.threads").split()) == 2
+assert get(f"/proc/{pid}/cgroup") == "0::/pods/one\n"
+fails(errno.EBUSY, os.rmdir, one)
+assert select.select([watch], [], [], 5)[0] and os.read(watch, 64)
+os.write(down[1], b"x")
+assert os.waitpid(pid, 0) == (pid, 0)
+assert select.select([watch], [], [], 5)[0] and os.read(watch, 64)
+assert "populated 0\n" in get(f"{one}/cgroup.events")
+
+# cgroup.kill ends them all.
+pid = clone(0, lambda: (put(f"{one}/cgroup.procs", 0), os.fork(), os.write(up[1], b"r"), signal.pause()))
+os.read(up[0], 1), os.read(up[0], 1)
+put(f"{one}/cgroup.kill", 1)
+assert os.waitpid(pid, 0) == (pid, 9)
+
+# A namespace shows its own cgroup as the root, also in a new mount.
+os.makedirs("/tmp/cg", exist_ok=True)
+
+
+def inside():
+    put(f"{one}/cgroup.procs", 0)
+    call(97, NS | CGROUP)
+    assert get("/proc/self/cgroup") == "0::/\n"
+    call(40, b"cgroup", b"/tmp/cg", b"cgroup2", 0, None)
+    assert "cgroup.type" in os.listdir("/tmp/cg") and "one" not in os.listdir("/tmp/cg")
+    assert get("/tmp/cg/cgroup.procs") == f"{os.getpid()}\n"
+    os.mkdir("/tmp/cg/nested")
+    put("/tmp/cg/nested/cgroup.procs", os.getpid())
+    put("/tmp/cg/cgroup.subtree_control", "+memory")
+    assert get("/proc/self/cgroup") == "0::/nested\n" and get(f"/proc/{os.getppid()}/cgroup") == "0::/../..\n"
+    assert get(f"{one}/nested/cgroup.procs") == f"{os.getpid()}\n"
+    call(40, b"cgroup", b"/tmp/cg", b"cgroup2", 1, None)
+    fails(errno.EROFS, os.mkdir, "/tmp/cg/more")
+    fails(errno.EROFS, put, "/tmp/cg/memory.max", "max")
+
+
+pid = clone(0, inside)
+assert os.waitpid(pid, 0) == (pid, 0)
+assert os.listdir("/tmp/cg") == []
+
+fails(errno.EPERM, os.unlink, f"{one}/cgroup.procs")
+fails(errno.EBUSY, os.rmdir, one)
+os.rmdir(f"{one}/nested")
+os.read(watch, 4096)  # From the two that came and went since.
+call(27, watch, one.encode(), 0x400)
+os.rmdir(one)
+events = [event[1] for event in struct.iter_unpack("<iIII", os.read(watch, 4096))]
+assert sorted(events) == [0x8000, 0x8000, 0x40000400], events
+os.rmdir(f"{TOP}/pods")
+fails(errno.ENOENT, os.listdir, f"{TOP}/pods")
+print("cgroup checks passed")

@@ -6,8 +6,13 @@ pub const NOTE_JOB: usize = 16;
 // The VFS's pseudoterminals: a thread may go on with a call that
 // job control questioned, and signals for a process group or a process.
 pub const NOTE_PASS: usize = 17;
+// A process moves to a mount namespace, a copy of its own if it is new. The
+// one a clone makes is numbered after the child, MOUNTS_OF plus its PID.
+pub const NOTE_NS: usize = 8;
+pub const MOUNTS_OF: usize = 0xc000_0000;
 pub const NOTE_SIGNAL_GROUP: usize = 0x101;
 pub const NOTE_SIGNAL: usize = 0x102;
+pub const NOTE_RETRY: usize = 0x103;
 // With BACKGROUND: the call is on a pseudoterminal, so it restarts.
 pub const PTY: usize = 1 << 44;
 pub const BACKGROUND: usize = 1 << 47; // Console snapshot awaiting a job-control check.
@@ -23,3 +28,36 @@ pub const STAGE_STAT: i64 = 1 << 20;
 // page. Device, special device, page size, then the INFO fields used by
 // stat. Skip INFO's internal word 9. Python needs no storage handles.
 pub type Metadata = [u64; 13];
+
+// Shared mappings without the host service. The VFS's page cache holds the
+// pages, the supervisor knows which areas map them, and both see the tables
+// below in the window, at these offsets. An object is a cache entry.
+//
+// Per object two u32s: how many areas map it, and whether any of them could
+// ever write. Then one u32: an object lost its last area since the VFS looked.
+pub const OBJECTS: usize = 0x157c_0000;
+pub const MAX_OBJECTS: usize = 256;
+pub const RELEASED: usize = OBJECTS + MAX_OBJECTS * 8;
+pub const NOTE_OBJECTS: usize = 18;
+// Requests for a page: thread, address, object, page in the object, pages of
+// the area before and after it, and access in the kernel's bits. The record
+// is void once its thread is zero, as after any shared area changed.
+pub const PAGE_INS: usize = 0x157d_0000;
+pub const MAX_PAGE_INS: usize = 1024;
+pub type PageIn = [usize; 8];
+// A call the VFS could not copy for: the address, and bit 47 for a write.
+pub const COPY_FAULT: usize = 0x4346 << 48;
+pub const COPY_WRITE: usize = 1 << 47;
+// A fault or call that needs a page: the record's index.
+pub const PAGE_IN: usize = 0x5047 << 48;
+// The VFS has no such page: the file ends before it, or memory is full.
+pub const NO_PAGE: usize = 0x4e50 << 48;
+// What tasks are called in PID namespaces other than the first, kept by the
+// supervisor: how many records have been used, then at 16 bytes the records:
+// the kernel's number, the namespace, the number there, and whether that is
+// the task's own namespace rather than one around it.
+pub const PIDS: usize = 0x157e_0000;
+pub const MAX_PIDS: usize = 4095;
+pub type Pid = [u32; 4];
+// In word 14 of a staged shared mapping: its descriptor may write.
+pub const MAP_WRITABLE: i64 = 1;

@@ -14,7 +14,7 @@
 use super::*;
 use super::ipc::*;
 
-const SOCKETS: usize = 1024;
+const SOCKETS: usize = 2048;
 const NOTES: usize = 512;
 const MOST_FILES: usize = 253; // SCM_MAX_FD
 const SOMAXCONN: usize = 4096;
@@ -473,7 +473,7 @@ impl Vfs {
                 self.unix_send(c,i,&iovs,flags,name,control,wait(flags))
             }
             208=>self.unix_set(token,i,c.args),
-            209=>self.unix_get(token,i,c.args),
+            209=>self.unix_get(c,i,c.args),
             210=>{
                 if b>2 { return Err(EINVAL) }
                 let s=&mut unix().list[i];
@@ -560,7 +560,8 @@ impl Vfs {
                 },
                 (1,2)=>{
                     if size!=28 { return Err(EINVAL) }
-                    let creds=[0,1,2].map(|k|int(data+4*k));
+                    let mut creds=[0,1,2].map(|k|int(data+4*k));
+                    creds[0]=self.pid_from(c.t,creds[0]);
                     let mine=self.tables[c.t].creds;
                     let own=|id:u32,a:u32,b:u32|id==a || id==b;
                     if mine.fs.0!=0 && !(creds[0] as usize==self.tables[c.t].group
@@ -676,15 +677,17 @@ impl Vfs {
     // what is still reachable and drops the messages of the rest.
     pub(super) fn collect_sockets(&mut self,i:usize) {
         if unix().inflight==0 || unix().busy || self.files[i].backend!=Backend::Ipc || decode(self.files[i].ino).0!=SOCKET { return }
-        let mut sent=[0usize;FDS+3];
+        // Too large for the stack, and the server does one thing at a time.
+        static mut MARKS:([u16;DESCRIPTIONS],[bool;DESCRIPTIONS],[u16;DESCRIPTIONS])=([0;DESCRIPTIONS],[false;DESCRIPTIONS],[0;DESCRIPTIONS]);
+        let (sent,live,list)=unsafe { &mut *(&raw mut MARKS) };
+        sent.fill(0);
+        live.fill(false);
         for n in unix().notes.iter() { for &f in &n.control.files[..n.control.n] { sent[f as usize]+=1; } }
-        if sent[i]<self.files[i].refs { return }
+        if (sent[i] as usize)<self.files[i].refs { return }
         let socket=|f:&Description|decode(f.ino).1.filter(|_|f.refs>0 && f.backend==Backend::Ipc && decode(f.ino).0==SOCKET);
-        let mut live=[false;FDS+3];
-        let mut list=[0u16;FDS+3];
         let mut n=0;
-        for k in 3..FDS+3 {
-            if self.files[k].refs>sent[k] { live[k]=true; list[n]=k as u16; n+=1; }
+        for k in 3..DESCRIPTIONS {
+            if self.files[k].refs>sent[k] as usize { live[k]=true; list[n]=k as u16; n+=1; }
         }
         while n>0 {
             n-=1;
@@ -698,7 +701,7 @@ impl Vfs {
                 }
             }
         }
-        for k in 3..FDS+3 {
+        for k in 3..DESCRIPTIONS {
             if live[k] { continue }
             let Some(s)=socket(&self.files[k]) else { continue };
             for o in (0..SOCKETS).filter(|&o|o==s || unix().list[o].used && unix().list[o].parent==Some(s)) {
@@ -805,7 +808,9 @@ impl Vfs {
                 let size=room.min(28);
                 if size<28 { out|=MSG_CTRUNC; }
                 let mut raw=start(size,2);
-                raw[16..28].copy_from_slice(control.creds.unwrap_or(NOBODY).map(u32::to_le_bytes).as_flattened());
+                let mut creds=control.creds.unwrap_or(NOBODY);
+                creds[0]=self.pid_for(c.t,creds[0]);
+                raw[16..28].copy_from_slice(creds.map(u32::to_le_bytes).as_flattened());
                 put(token,address,&raw[..size])?;
                 used=room.min(32);
             }
@@ -860,7 +865,8 @@ impl Vfs {
         Ok(0)
     }
 
-    fn unix_get(&mut self,token:Token,i:usize,args:[usize;6])->Reply {
+    fn unix_get(&mut self,c:&Call,i:usize,args:[usize;6])->Reply {
+        let token=c.token;
         let [_,level,name,value,size,_]=args;
         if level!=1 { return Err(EOPNOTSUPP) }
         let mut raw=[0u8;4];
@@ -879,7 +885,8 @@ impl Vfs {
             17=>{
                 n=12;
                 // Nobody in particular, before there is a peer.
-                let creds=if s.phase==Phase::Connected {s.peer_creds} else {[0,!0,!0]};
+                let mut creds=if s.phase==Phase::Connected {s.peer_creds} else {[0,!0,!0]};
+                creds[0]=self.pid_for(c.t,creds[0]);
                 out[..12].copy_from_slice(creds.map(u32::to_le_bytes).as_flattened());
                 creds[0] as i32
             }

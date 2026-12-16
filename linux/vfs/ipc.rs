@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use crate::handoff::{INTERRUPTED, READY};
 use crate::abi::events::TIMER;
 
-const CHANNELS: usize = 1024;
+const CHANNELS: usize = 4096;
 pub(super) const CAPACITY: usize = 65536;
 // The channels' bytes take the last 8 MiB of the grant, after the cache. A
 // channel holds parts of it only where it has bytes, so idle ones are free.
@@ -28,9 +28,9 @@ const PARTS: usize = CAPACITY/PART;
 const POOL: usize = 0x80_0000/PART;
 // A message's head: its length and its sender's name's, then the name.
 const HEAD: usize = 8;
-const EPOLLS: usize = 32;
-const INTERESTS: usize = 256;
-const PENDING: usize = 512;
+const EPOLLS: usize = 64;
+const INTERESTS: usize = 1024;
+const PENDING: usize = 1024; // One for every thread there can be
 const IOVS: usize = 64;
 // A call that cannot finish yet.
 pub(super) const BLOCK: i64 = i64::MIN;
@@ -48,6 +48,8 @@ pub(super) const PTM: i64 = 5;
 pub(super) const PTS: i64 = 6;
 pub(super) const INET: i64 = 7; // inet.rs: which socket
 const EVENT: i64 = 8; // Its count is the description's cursor, its generation the parent
+pub(super) const TIMER_FD: i64 = 9; // timer.rs: which timer
+pub(super) const PROGRAM: i64 = 10; // timer.rs
 pub(super) const ALIAS: i64 = 1 << 42;
 const SEMAPHORE: i64 = 1 << 43;
 
@@ -71,6 +73,8 @@ const NVAL: u32 = 0x20;
 pub(super) const RDNORM: u32 = 0x40;
 pub(super) const WRNORM: u32 = 0x100;
 const RDHUP: u32 = 0x2000;
+const ELOOP: i64 = -40;
+const NESTED: usize = 5;
 const EPOLLET: u32 = 1 << 31;
 const EPOLLONESHOT: u32 = 1 << 30;
 
@@ -94,7 +98,7 @@ pub(super) struct Epoll { used:bool, n:usize, list:[Interest;INTERESTS] }
 // zero to answer at once, usize::MAX for none. `done` bytes of a terminal
 // write went out before it had to wait.
 #[derive(Clone,Copy)]
-pub(super) struct Call { pub token:Token, pub t:usize, pub tid:usize, pub number:usize, pub args:[usize;6], pub deadline:usize, done:usize }
+pub(super) struct Call { pub token:Token, pub t:usize, pub tid:usize, pub number:usize, pub args:[usize;6], pub deadline:usize, pub wake:usize, done:usize }
 
 pub(super) struct State {
     pub channels:[Channel;CHANNELS],
@@ -112,6 +116,7 @@ pub(super) struct State {
     hangup:bool,
     foreground:usize,
     tostop:bool,
+    pub timers:[timer::Timer;timer::TIMERS],
     pub log:kmsg::Log,
     pub ptys:[pty::Pty;pty::PTYS],
     pub progress:usize,       // Of the terminal write being tried
@@ -261,6 +266,8 @@ fn label(ino:i64,out:&mut [u8;40])->&[u8] {
         PIPE=>b"pipe:[",
         SOCKET|INET=>b"socket:[",
         EVENT=>return b"anon_inode:[eventfd]",
+        TIMER_FD=>return b"anon_inode:[timerfd]",
+        PROGRAM=>return b"anon_inode:bpf-prog",
         _=>return b"anon_inode:[eventpoll]",
     };
     out[..head.len()].copy_from_slice(head);
@@ -497,6 +504,8 @@ impl Vfs {
             if let Some(e)=rx { self.ipc.epolls[e].used=false; }
         } else if matches!(kind,PTM|PTS) {
             self.release_pty(kind,rx.unwrap());
+        } else if kind==TIMER_FD {
+            self.ipc.timers[rx.unwrap()]=timer::NO_TIMER;
         } else if kind==INET {
             self.inet_release(rx.unwrap());
         } else if kind==SOCKET {
@@ -535,7 +544,7 @@ impl Vfs {
         let on_unix=self.socket_index(t,a,SOCKET);
         let fd_call=match n {
             25=>matches!(b,1031|1032),
-            7|10|13|16|29|32|44|46|47|50|52|55|61..=70|80|82|83|200..=212|223|242|267=>true,
+            7|10|13|16|29|32|44|46|47|50|52|55|61..=70|80|82|83|200..=212|223|242|243|267|269=>true,
             _=>false,
         };
         let timeout=match n {
@@ -551,7 +560,7 @@ impl Vfs {
             (None,Some(i)) if matches!(n,63|65)=>self.pty_timeout(i),
             _=>timeout,
         };
-        let mut call=Call{token:r.token,t,tid:r.tid,number:n,args:r.args,deadline:deadline(timeout),done:0};
+        let mut call=Call{token:r.token,t,tid:r.tid,number:n,args:r.args,deadline:deadline(timeout),wake:0,done:0};
         self.ipc.progress=0;
         // Python packs these from what the descriptor's inode is.
         if n==80 && on_ipc && self.tables[t].dispatcher!=0 {
@@ -568,6 +577,12 @@ impl Vfs {
             200 if on_unix.is_some()=>self.unix_bind(t,r,on_unix.unwrap()),
             19=>self.eventfd(t,a,b),
             20=>self.epoll_create(t,a),
+            85=>self.timerfd(t,a,b),
+            86|87=>{
+                let k=self.socket_index(t,a,TIMER_FD).ok_or(if self.tables[t].index(a).is_ok() {EINVAL} else {EBADF})?;
+                if n==86 {self.timer_settime(k,r)} else {self.timer_gettime(k,r)}
+            }
+            280=>self.bpf(t,r),
             21 if on_ipc=>self.epoll_ctl(t,r),
             22|441|72|73=>self.attempt(&call),
             222 if r.args[3]&0x20==0 && self.ipc_index(t,r.args[4]).is_some()=>Err(ENODEV),
@@ -588,9 +603,10 @@ impl Vfs {
         match result {
             Err(BLOCK)=>{
                 if self.ipc.npending==PENDING { return Err(ENOMEM) }
+                call.wake=self.wake_at(call.deadline);
                 self.ipc.pending[self.ipc.npending]=call;
                 self.ipc.npending+=1;
-                Ok(Some(Step::Until(call.deadline)))
+                Ok(Some(Step::Until(call.wake)))
             }
             Err(BACKGROUND_IO)=>Ok(Some(Step::Snapshot(self.background_word(&call)))),
             Ok(v)=>Ok(Some(Step::Reply(v))),
@@ -614,7 +630,16 @@ impl Vfs {
             return Some(r.token.forward_with(kind))
         }
         self.ipc.progress=w.done;
-        let result=match self.attempt(&Call{deadline:0,..w}) {
+        // It may be a timer that went off and not the call's time that is up.
+        let early=w.deadline!=0 && (counter() as usize)<w.deadline;
+        let tried=self.attempt(&Call{deadline:if early {w.deadline} else {0},..w});
+        if early && tried==Err(BLOCK) {
+            let wake=self.wake_at(w.deadline);
+            self.ipc.pending[self.ipc.npending]=Call{wake,done:self.ipc.progress,..w};
+            self.ipc.npending+=1;
+            return Some(r.token.wait_and_receive(mask(wake),wake))
+        }
+        let result=match tried {
             Ok(v)=>v,
             // What a write or MSG_WAITALL managed, or that time ran out.
             Err(BLOCK) if !matches!(w.number,22|441|72|73) && self.socket_index(w.t,w.args[0],INET).is_some()=>
@@ -628,6 +653,14 @@ impl Vfs {
             return Some(r.token.forward_with(READY | result as usize))
         }
         Some(r.token.reply_and_receive(result as usize,sigpipe(w.number,&w.args,w.tid,result)))
+    }
+
+    // Has the supervisor send calls that wait past the next timer back.
+    pub(super) fn recheck(&mut self) {
+        let next=self.wake_at(usize::MAX);
+        for w in &self.ipc.pending[..self.ipc.npending] {
+            if w.wake>next { crate::abi::post([0,crate::handoff::NOTE_RETRY,w.tid,0]); }
+        }
     }
 
     pub(super) fn ipc_revoke(&mut self) {
@@ -676,7 +709,7 @@ impl Vfs {
     // positional ones have their buffers where the plain ones do.
     pub(super) fn plain_call(&self,t:usize,r:&Request)->Call {
         let number=if matches!(r.number,67|68) {r.number-4} else {r.number};
-        Call{token:r.token,t,tid:r.tid,number,args:r.args,deadline:0,done:0}
+        Call{token:r.token,t,tid:r.tid,number,args:r.args,deadline:0,wake:0,done:0}
     }
 
     // The handoff word that asks the supervisor about job control.
@@ -807,15 +840,40 @@ impl Vfs {
         match decode(f.ino) { (EPOLL,Some(e),_) if f.backend==Backend::Ipc=>Ok(e), _=>Err(EINVAL) }
     }
 
+    // How many instances deep others hold epoll e (`up`), or it holds them.
+    // None past `most`, or where `end` is among them.
+    fn epoll_height(&self,e:usize,end:usize,most:usize,up:bool)->Option<usize> {
+        let holds=|outer:usize,inner:usize| {
+            let ep=&self.ipc.epolls[outer];
+            ep.used && ep.list[..ep.n].iter().any(|x|{
+                let f=self.files[x.file as usize];
+                f.backend==Backend::Ipc && matches!(decode(f.ino),(EPOLL,Some(k),_) if k==inner)
+            })
+        };
+        let mut height=0;
+        for other in 0..EPOLLS {
+            if !(if up {holds(other,e)} else {holds(e,other)}) { continue }
+            if other==end || most==0 { return None }
+            height=height.max(1+self.epoll_height(other,end,most-1,up)?);
+        }
+        Some(height)
+    }
+
     fn epoll_ctl(&mut self,t:usize,r:&Request)->Reply {
         let [epfd,op,fd,event,..]=r.args;
         let e=self.epoll_of(t,epfd)?;
         let i=self.tables[t].index(fd)?;
         if fd==epfd { return Err(EINVAL) }
         let f=self.files[i];
-        // Regular files are always ready, so Linux refuses them; an epoll
-        // inside another one is not supported here.
-        if i>2 && f.backend!=Backend::Ipc || decode(f.ino).0==EPOLL && f.backend==Backend::Ipc { return Err(EPERM) }
+        // Regular files are always ready, so Linux refuses them.
+        if i>2 && f.backend!=Backend::Ipc || f.backend==Backend::Ipc && decode(f.ino).0==PROGRAM { return Err(EPERM) }
+        if op==1 && f.backend==Backend::Ipc && let (EPOLL,Some(inner),_)=decode(f.ino) {
+            if inner==e { return Err(EINVAL) }
+            // No loops, and as deep as Linux lets them go.
+            let above=self.epoll_height(e,inner,NESTED,true).ok_or(ELOOP)?;
+            let below=self.epoll_height(inner,e,NESTED,false).ok_or(ELOOP)?;
+            if above+below+1>NESTED { return Err(ELOOP) }
+        }
         let mut raw=[0u8;16];
         if op!=2 && !r.token.read(event,&mut raw) { return Err(EFAULT) }
         let events=u32::from_le_bytes(raw[..4].try_into().unwrap());
@@ -844,7 +902,13 @@ impl Vfs {
         if f.backend!=Backend::Ipc { return 0 }
         let (kind,rx,tx)=decode(f.ino);
         match kind {
-            EPOLL=>return 0,
+            // It is news for an outer instance when it is for one inside.
+            EPOLL=>{
+                let ep=&self.ipc.epolls[rx.unwrap()];
+                return ep.list[..ep.n].iter().fold(0,|g,x|g.rotate_left(1).wrapping_add(self.generation(x.file as usize)))
+            }
+            TIMER_FD=>return self.ipc.timers[rx.unwrap()].generation(),
+            PROGRAM=>return 0,
             KMSG=>return self.ipc.log.next as u32,
             PTM|PTS=>return self.ipc.ptys[rx.unwrap()].generation,
             INET=>return self.inet_generation(rx.unwrap()),
@@ -866,6 +930,8 @@ impl Vfs {
         if f.backend!=Backend::Ipc { return IN|OUT|RDNORM|WRNORM }
         let (kind,rx,tx)=decode(f.ino);
         if kind==KMSG { return self.kmsg_ready(i) }
+        if kind==TIMER_FD { return if self.ipc.timers[rx.unwrap()].due()>0 {IN|RDNORM} else {0} }
+        if kind==PROGRAM { return 0 }
         if matches!(kind,PTM|PTS) { return self.pty_ready(kind,rx.unwrap()) }
         if kind==INET { return self.inet_ready(rx.unwrap()) }
         if kind==SOCKET { return self.unix_ready(rx.unwrap()) }
@@ -875,7 +941,8 @@ impl Vfs {
         if kind==EPOLL {
             let Some(e)=rx else { return 0 };
             let ep=&self.ipc.epolls[e];
-            let any=ep.list[..ep.n].iter().any(|x|!x.off && self.readiness(x.fd as usize,x.file as usize)&(x.events|ERR|HUP)!=0);
+            let any=ep.list[..ep.n].iter().any(|x|!x.off && self.readiness(x.fd as usize,x.file as usize)&(x.events|ERR|HUP)!=0
+                && (x.events&EPOLLET==0 || self.generation(x.file as usize)!=x.seen));
             return if any { IN|RDNORM } else { 0 }
         }
         let mut r=0;
@@ -912,18 +979,20 @@ impl Vfs {
         let (kind,rx,tx)=decode(f.ino);
         let token=c.token;
         if c.number==80 { return self.ipc_stat(f,token,b) }
-        if matches!(c.number,200..=212|242) && !matches!(kind,SOCKET|INET) { return Err(ENOTSOCK) }
+        if matches!(c.number,200..=212|242|243|269) && !matches!(kind,SOCKET|INET) { return Err(ENOTSOCK) }
         if c.number==267 { return Ok(0) }
         if c.number==25 {
             return if kind!=PIPE { Err(EBADF) } else if b==1032 { Ok(CAPACITY as i64) } else { Err(EPERM) }
         }
+        if matches!(c.number,243|269) { return self.messages(c,i) }
         match kind {
             INET=>return self.inet_fd(c,i,rx.unwrap()),
             SOCKET=>return self.unix_fd(c,i,rx.unwrap()),
             KMSG=>return self.kmsg_fd(c,i),
             PTM|PTS=>return self.pty_fd(c,i,kind,rx.unwrap()),
             EVENT=>return self.event_fd(c,i),
-            EPOLL=>return Err(EINVAL),
+            TIMER_FD=>return self.timer_fd(c,i,rx.unwrap()),
+            EPOLL|PROGRAM=>return Err(EINVAL),
             _=>(),
         }
         let wait=f.flags&O_NONBLOCK==0;
@@ -951,6 +1020,25 @@ impl Vfs {
             50|61=>Err(ENOTDIR),
             _=>Err(EINVAL),
         }
+    }
+
+    // recvmmsg and sendmmsg. Once there is one message, neither waits for
+    // another, which Linux's recvmmsg only does not when asked to.
+    fn messages(&mut self,c:&Call,i:usize)->Reply {
+        let [fd,list,count,flags,..]=c.args;
+        let count=(count as u32 as usize).min(1024);
+        for k in 0..count {
+            let at=list.checked_add(64*k).ok_or(EFAULT)?;
+            let flags=flags&!0x10000|if k>0 {0x40} else {0}; // MSG_WAITFORONE, MSG_DONTWAIT
+            if k>0 { self.ipc.progress=0; }
+            let one=Call{number:if c.number==269 {211} else {212},args:[fd,at,flags,0,0,0],..*c};
+            match self.ipc_fd(&one,i) {
+                Ok(n)=>put(c.token,at+56,&(n as u32).to_le_bytes())?,
+                Err(_) if k>0=>return Ok(k as i64),
+                Err(e)=>return Err(e),
+            };
+        }
+        Ok(count as i64)
     }
 
     // Takes up to `most` bytes, or one message, from channel c, which has

@@ -1,6 +1,8 @@
 // Private SVC numbers shared by the EL0 mailbox and its kernel endpoint.
 pub const REPLY_RECEIVE: usize = 0; // Token zero means receive only.
 pub const FORWARD_RECEIVE: usize = 1;
+// Copies from and to a delivered caller's memory. A failure leaves the
+// caller's address that could not be reached in x1, or zero.
 pub const READ: usize = 2;
 pub const WRITE: usize = 3;
 pub const REPLY: usize = 4;

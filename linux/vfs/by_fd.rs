@@ -30,7 +30,8 @@ impl Vfs {
             25=>match b {
                 1=>Ok((self.tables[t].slots[fd]&CLOEXEC!=0) as i64),
                 2=>{self.tables[t].slots[fd]=i as u16 | ((c&1) as u16)*CLOEXEC;Ok(0)}
-                3=>Ok((f.flags&!0o2001700&!VIA_RO) as i64),
+                3=>Ok((f.flags&!0o2001700&!VIA_RO&!shared::SEAL_BITS) as i64),
+                1033|1034=>self.seal(i,b,c),
                 4=>{self.files[i].flags=(f.flags&!0o6000)|(c&0o6000);Ok(0)}
                 5|6|7|36|37|38=>return self.fcntl_lock(t,r,i),
                 _=>Err(-22)
@@ -51,6 +52,11 @@ impl Vfs {
             _ if f.flags&O_PATH!=0=>Err(EBADF),
             46 if f.flags&3==0=>Err(-22),
             46=>{
+                let held=shared::seals(&f);
+                if held!=0 {
+                    let size=self.size(fs,f.ino)? as usize;
+                    if b<size && held&shared::SEAL_SHRINK!=0 || b>size && held&shared::SEAL_GROW!=0 { return Err(EPERM) }
+                }
                 let n=self.call(fs,RESIZE,f.ino,b as i64,0,0)?;
                 self.truncated(fs,f.ino,b as u64);
                 self.fd_event(i,IN_MODIFY);
@@ -70,6 +76,7 @@ impl Vfs {
                 let write=r.number%2==0;
                 if f.handle<0{return Err(EISDIR)}
                 if f.flags&3==if write{0}else{1} {return Err(EBADF)}
+                if write && shared::seals(&f)&shared::SEAL_WRITE!=0 { return Err(EPERM) }
                 let pos=if r.number>=67 {
                     if (d as i64) < 0 {return Err(-22)}
                     d as i64
@@ -180,7 +187,12 @@ impl Vfs {
         let mut index=0;
         // Read-only roots need no on-disk placeholders for the guest trees.
         let root=self.tables[t].dispatcher!=0 && f.dir!=0 && stored(dir_path(f.dir))==b"/";
-        let mut extra=[root;2];
+        let mut extra=[false;3];
+        if root {
+            for m in self.mounts(self.tns[self.fx(t)] as usize) {
+                match rec(m).path() { b"/proc"=>extra[0]=true, b"/dev"=>extra[1]=true, b"/sys"=>extra[2]=true, _=>() }
+            }
+        }
         let mut key=0;
         loop {
             let size=match f.view {
@@ -190,7 +202,7 @@ impl Vfs {
             let mut size=size;
             let tail=size==0;
             if tail {
-                for (add,name) in extra.into_iter().zip([b"proc".as_slice(),b"dev"]) {
+                for (add,name) in extra.into_iter().zip([b"proc".as_slice(),b"dev",b"sys"]) {
                     if !add {continue}
                     self.buf.0[size..size+8].copy_from_slice(&1u64.to_le_bytes());
                     self.buf.0[size+8]=4;
@@ -206,6 +218,7 @@ impl Vfs {
                     match &self.buf.0[p+10..p+10+n] {
                         b"proc"=>extra[0]=false,
                         b"dev"=>extra[1]=false,
+                        b"sys"=>extra[2]=false,
                         _=>(),
                     }
                 }

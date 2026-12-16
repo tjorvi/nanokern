@@ -13,7 +13,8 @@ import time
 from types import SimpleNamespace
 
 import main as service
-from fs import guest_nodes
+from fs import guest_cgroups, guest_nodes
+from process import guest_namespaces
 
 
 # linux/supervisor/delegate.rs. syscall takes machine words, including
@@ -21,6 +22,7 @@ from fs import guest_nodes
 _syscall = ctypes.CDLL(None, use_errno=True).syscall
 _syscall.restype = ctypes.c_long
 TIMER_SIGNAL, SIGNAL_STATE, METADATA, RECEIVE_IMAGE, AREAS = 10, 11, 12, 13, 14
+ADOPT, MOURN = 16, 17
 PR_NANO = 0x4e414e4f
 BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC, BIND_LIFECYCLE, BIND_SERVICE = range(1, 10)
 CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC, INTERRUPT, IO_READY, IO_INTERRUPTED, JOB_CHANGE = range(1, 13)
@@ -204,16 +206,26 @@ class GuestTimers:
                 del self.pending[sequence]
 
 
-def process_exit(group, status):
-    # The supervisor already posted SIGCHLD and adopted orphans. An
-    # auto-reaped child carries the same sentinel as a failed fork.
-    for child in group.children.values():
-        child.parent = 1
+def process_exit(group, status, heir):
+    # The supervisor already posted SIGCHLD and chose who adopts orphans.
+    # An auto-reaped child carries the same sentinel as a failed fork.
+    guest_cgroups.move(group.tgid, None)
+    if group.ns.pid.init_tgid == group.tgid:
+        group.ns.pid.dead = True
+    adopter = service.groups.get(heir)
+    for tgid, child in group.children.items():
+        child.parent = heir
+        if adopter:
+            adopter.children[tgid] = child
+    if adopter:
+        wake_waiters(adopter)
     parent = service.groups.get(group.parent)
     if parent is None or group.tgid not in parent.children:
+        group.ns.pid.unregister(group.tgid)
         return
     if status == (1 << 64) - 1:
         del parent.children[group.tgid]
+        group.ns.pid.unregister(group.tgid)
     else:
         group.status = service.lifecycle.wait_status(status)
     wake_waiters(parent)
@@ -421,10 +433,11 @@ def dispatch(call):
         else:
             signals.mask = int.from_bytes(state.raw, "little")
     if call.number == 173:
-        return group.parent
+        return group.ns.pid.to_local(group.parent)
     if call.number in (154, 155, 156, 157):
-        target = call.args[0] & 0xffffffff or group.tgid
-        if call.number in (155, 156) and target not in service.groups:
+        pns = group.ns.pid
+        target = pns.to_global(call.args[0] & 0xffffffff) or group.tgid
+        if call.number in (155, 156) and target not in service.groups and pns.parent is None:
             # An external relative or a zombie still in the process table.
             try:
                 return (os.getpgid if call.number == 155 else os.getsid)(ctypes.c_int(target).value)
@@ -435,25 +448,30 @@ def dispatch(call):
     if call.number == 167:
         # These options need hooks in Rust before their effects can be enforced.
         ctl = service.control
-        if call.args[0] in (ctl.PR_SET_SECCOMP, ctl.PR_SET_PDEATHSIG, ctl.PR_GET_PDEATHSIG,
-                            ctl.PR_SET_CHILD_SUBREAPER, ctl.PR_GET_CHILD_SUBREAPER):
+        if call.args[0] == ctl.PR_SET_SECCOMP:
             return -errno.ENOSYS
+        if call.args[0] in (ctl.PR_SET_PDEATHSIG, ctl.PR_SET_CHILD_SUBREAPER):
+            result = service.dispatch(call, guest_backend)
+            if result == 0:
+                control(MOURN if call.args[0] == ctl.PR_SET_PDEATHSIG else ADOPT,
+                        call.pid, group.tgid, call.args[1])
+            return result
     if call.number == 97:
-        # Mount, PID and descriptor namespaces also involve the Rust servers.
-        if call.args[0] & ~(service.CLONE_NEWUTS | service.CLONE_NEWIPC):
-            return -errno.ENOSYS
-        if len(service.members(group)) > 1:
-            return -errno.ENOSYS
-        old_ipc = group.ns.ipc
-        result = service.dispatch(call, guest_backend)
-        if result == 0 and old_ipc is not group.ns.ipc:
-            service.linux_sysv.forget(old_ipc, group.tgid)
-        return result
+        return guest_namespaces.unshare(call, service.threads[call.tid], guest_backend)
+    if call.number == 268:
+        try:
+            path = guest_nodes.path(group.tgid, 3, call.args[0] & 0xffffffff)
+        except OSError:
+            return -errno.EBADF
+        return guest_namespaces.setns(call, service.threads[call.tid], guest_backend, path)
     return service.dispatch(call, guest_backend)
 
 
 def serve(pid):
-    service.root_ns = service.linux_ns.Namespaces()
+    guest_namespaces.service, guest_namespaces.control = service, control
+    guest_cgroups.service, guest_cgroups.notify = service, guest_nodes.notify
+    guest_cgroups.move(pid, guest_cgroups.root)
+    service.root_ns = service.linux_ns.Namespaces(mnt=guest_namespaces.MountNamespace(guest_namespaces.MOUNTS_OF + pid))
     root = service.groups[pid] = service.Group(pid)
     root.parent = os.getpid()
     root.pgid, root.sid = os.getpgid(pid), os.getsid(pid)
@@ -493,20 +511,22 @@ def serve(pid):
                 wake_waiters(parent)
             continue
         if kind == FORK:
-            child, parent, creator = packet[1:4]
-            group = service.groups[child] = service.Group(child, service.groups[parent], creator)
-            service.groups[parent].children[child] = group
-            service.threads[child] = service.lifecycle.inherit_thread(service.threads[creator], child, group)
+            guest_namespaces.forked(packet[:])
             continue
         if kind == THREAD:
             tid, creator = packet[1:3]
             service.threads[tid] = service.lifecycle.inherit_thread(
                 service.threads[creator], tid, service.groups[packet[9]])
+            guest_namespaces.number(service.groups[packet[9]].ns.pid, tid, guest_namespaces.unpack(packet))
             continue
         if kind == THREAD_EXIT:
             thread = service.threads.pop(packet[1])
             discard_wait(thread)
             thread.dead = True
+            if thread.tid != thread.group.tgid:
+                thread.group.ns.pid.unregister(thread.tid)
+            if thread.files is not thread.group.files:
+                guest_namespaces.edit(thread.group, guest_namespaces.GONE, thread.tid)
             continue
         if kind == EXEC:
             thread = service.threads[packet[2]]
@@ -535,7 +555,7 @@ def serve(pid):
             group.files.close_all()
             group.waiters.clear()
             group.timers.clear()
-            process_exit(group, packet[3])
+            process_exit(group, packet[3], packet[4])
             group.children.clear()
             # PID 1 can adopt children that were already zombies at
             # their parent's exit. Drain all waitable statuses each time.

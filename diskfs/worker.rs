@@ -76,7 +76,7 @@ extern "C" fn user_main(host_client: usize) -> usize {
 
 // The --disk-el0 host protocol: 48-byte requests on the bulk window.
 pub fn serve(mounted: bool, writable: bool) -> usize {
-    let mut volume = Volume { files: [File::default(); 1024], writable, quota:None };
+    let mut volume = Volume { files: [File::default(); FILES], writable, quota:None };
     let ready = mounted && (!writable || transaction(|| {
         check(unsafe { collect_orphans(0) })?;
         Ok(0)

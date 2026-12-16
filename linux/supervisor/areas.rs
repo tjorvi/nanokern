@@ -4,6 +4,8 @@
 // per process out of one pool, and one record per mapped file. Every change
 // asks for room first, so none stops halfway.
 use crate::load::PAGE;
+use crate::handoff::{MAX_OBJECTS, MAX_PAGE_INS, OBJECTS, PAGE_INS, PageIn, RELEASED};
+use crate::standalone::WINDOW;
 
 const AREAS: usize = 16384;
 const FILES: usize = 1024;
@@ -13,9 +15,11 @@ const PATH: usize = 992;
 // kernel backs it with pages, and whether it awaits the kernel's word that
 // it fit in memory.
 pub const ACCESS: u16 = 7;
+pub const WRITE: u16 = 2;
 pub const SHARED: u16 = 8;
 pub const BACKED: u16 = 16;
 pub const TENTATIVE: u16 = 32;
+pub const READ_ONLY: u16 = 64; // Shared, from a descriptor that cannot write.
 
 // Files that stand for no file.
 pub const ANONYMOUS: u16 = 0;
@@ -25,12 +29,12 @@ pub const VDSO: u16 = 3;
 const NAMED: u16 = 4; // The first real one.
 
 #[derive(Clone, Copy)]
-pub struct Area { pub start: usize, pub end: usize, pub offset: usize, pub file: u16, pub flags: u16, next: u16 }
+pub struct Area { pub start: usize, pub end: usize, pub offset: usize, pub file: u16, pub flags: u16, pub object: u16, next: u16 }
 pub struct File { refs: u32, len: u32, pub dev: usize, pub ino: usize, path: [u8; PATH] }
 
 // Area 0 ends every list. `TOP` areas have been used, and the released ones
 // among them are linked from `FREED`.
-static mut POOL: [Area; AREAS] = [Area { start: 0, end: 0, offset: 0, file: 0, flags: 0, next: 0 }; AREAS];
+static mut POOL: [Area; AREAS] = [Area { start: 0, end: 0, offset: 0, file: 0, flags: 0, object: 0, next: 0 }; AREAS];
 static mut TOP: usize = 0;
 static mut FREED: u16 = 0;
 static mut USED: usize = 0;
@@ -44,12 +48,15 @@ pub fn staged() -> &'static mut u16 { unsafe { &mut *(&raw mut STAGED) } }
 
 impl Area {
     pub fn new(start: usize, end: usize, flags: u16, file: u16, offset: usize) -> Area {
-        Area { start, end, offset, file, flags, next: 0 }
+        Area { start, end, offset, file, flags, object: 0, next: 0 }
     }
 
+    // Whether the offset means anything.
+    fn placed(&self) -> bool { self.file >= NAMED || self.object != 0 }
+
     fn joins(&self, next: &Area) -> bool {
-        self.end == next.start && self.flags == next.flags && self.file == next.file && self.flags & TENTATIVE == 0
-            && (self.file < NAMED || self.offset + (self.end - self.start) == next.offset)
+        self.end == next.start && self.flags == next.flags && self.file == next.file && self.object == next.object
+            && self.flags & TENTATIVE == 0 && (!self.placed() || self.offset + (self.end - self.start) == next.offset)
     }
 
     pub fn name(&self) -> &'static [u8] {
@@ -74,6 +81,33 @@ pub fn room(n: usize) -> bool { unsafe { USED + n < AREAS } }
 
 fn hold(file: u16) { if file >= NAMED { table()[file as usize].refs += 1; } }
 
+// What the VFS knows of shared areas (handoff.rs). Area objects count from
+// one, as zero means none.
+fn objects() -> &'static mut [[u32; 2]; MAX_OBJECTS] { unsafe { &mut *((WINDOW + OBJECTS) as *mut _) } }
+fn page_ins() -> &'static mut [PageIn; MAX_PAGE_INS] { unsafe { &mut *((WINDOW + PAGE_INS) as *mut _) } }
+static mut NEXT_PAGE_IN: usize = 0;
+
+// Asks the VFS for the page of `area` at `address`, and returns the record.
+pub fn page_in(tid: usize, area: &Area, address: usize, access: usize) -> usize {
+    let at = (address - area.start) / PAGE;
+    let n = unsafe { NEXT_PAGE_IN = (NEXT_PAGE_IN + 1) % MAX_PAGE_INS; NEXT_PAGE_IN };
+    page_ins()[n] = [tid, address & !(PAGE - 1), area.object as usize - 1, area.offset / PAGE + at, at,
+                     (area.end - area.start) / PAGE - at - 1, access, 0];
+    n
+}
+
+// A shared area changed, so what was asked for its sake no longer holds.
+// Those who asked try again.
+fn void_page_ins() { page_ins().iter_mut().for_each(|r| r[0] = 0); }
+
+// Whether an object lost its last area since the last call.
+static mut UNUSED: bool = false;
+pub fn unused() -> bool { unsafe { core::mem::take(&mut *(&raw mut UNUSED)) } }
+
+pub fn find(head: u16, address: usize) -> Option<&'static Area> {
+    each(head).find(|a| a.start <= address && address < a.end)
+}
+
 fn allocate(area: Area) -> u16 {
     let i = unsafe {
         USED += 1;
@@ -87,6 +121,11 @@ fn allocate(area: Area) -> u16 {
         }
     };
     hold(area.file);
+    if area.object != 0 {
+        let object = &mut objects()[area.object as usize - 1];
+        object[0] += 1;
+        if area.flags & (WRITE | READ_ONLY) == WRITE { object[1] = 1; }
+    }
     pool()[i as usize] = area;
     i
 }
@@ -94,6 +133,13 @@ fn allocate(area: Area) -> u16 {
 fn release(i: u16) {
     let area = &mut pool()[i as usize];
     if area.file >= NAMED { table()[area.file as usize].refs -= 1; }
+    if area.object != 0 {
+        let object = &mut objects()[area.object as usize - 1];
+        object[0] -= 1;
+        if object[0] == 0 { unsafe { UNUSED = true; *((WINDOW + RELEASED) as *mut u32) = 1; } }
+        area.object = 0;
+        void_page_ins();
+    }
     unsafe {
         area.next = FREED;
         FREED = i;
@@ -132,7 +178,7 @@ fn split(head: u16, at: usize) {
     while i != 0 {
         let area = pool()[i as usize];
         if area.start < at && at < area.end {
-            let offset = if area.file < NAMED { 0 } else { area.offset + (at - area.start) };
+            let offset = if !area.placed() { 0 } else { area.offset + (at - area.start) };
             let rest = allocate(Area { start: at, offset, ..area });
             let first = &mut pool()[i as usize];
             first.end = at;
@@ -212,6 +258,10 @@ pub fn protect(head: u16, start: usize, end: usize, access: u16, mut change: imp
         if start <= area.start && area.end <= end {
             change(area);
             area.flags = area.flags & !ACCESS | access;
+            if area.object != 0 {
+                void_page_ins();
+                if access & WRITE != 0 { objects()[area.object as usize - 1][1] = 1; }
+            }
             if access != 0 { area.flags |= BACKED; }
         }
         i = area.next;

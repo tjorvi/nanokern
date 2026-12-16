@@ -1,5 +1,8 @@
 use super::*;
 
+const SCRIPT:usize=256; // How much of a script Linux looks at
+struct Line([u8;SCRIPT]);
+
 // The page cache of mapped and executed guest files. Python maps these
 // pages for MAP_SHARED and copies them for private mappings and exec.
 // Each forwarded mapping or exec holds the entry until Python releases it.
@@ -13,6 +16,9 @@ impl Vfs {
         en.ext[..en.n].iter().find(|x| (x.index..x.index+x.count).contains(&index)).map(|x| x.page+index-x.index)
     }
 
+    pub(super) fn cache_limit(&self)->usize { if self.alone {LARGE_PAGES} else {CACHE_PAGES} }
+    pub(super) fn cache_offset(&self,page:u32)->usize { (if self.alone {LARGE_OFFSET} else {CACHE_OFFSET})+page as usize*PAGE_SIZE }
+
     pub(super) fn taken(&self,p:usize)->bool { self.pages[p/64]>>(p%64)&1!=0 }
     pub(super) fn mark(&mut self,p:usize,on:bool) { if on {self.pages[p/64]|=1<<(p%64)} else {self.pages[p/64]&=!(1<<(p%64))} }
 
@@ -20,13 +26,15 @@ impl Vfs {
     pub(super) fn take(&mut self,want:u32)->Option<(u32,u32)> {
         let mut best=(0,0);
         let mut p=0;
-        while p<CACHE_PAGES {
+        let limit=self.cache_limit();
+        while p<limit {
+            if p%64==0 && self.pages[p/64]==u64::MAX { p+=64; continue }
             if self.taken(p) { p+=1; continue }
             let start=p;
-            while p<CACHE_PAGES && !self.taken(p) && p-start<want as usize { p+=1 }
+            while p<limit && !self.taken(p) && p-start<want as usize { p+=1 }
             if p-start>best.1 { best=(start,p-start); }
             if best.1==want as usize { break }
-            while p<CACHE_PAGES && !self.taken(p) { p+=1 }
+            while p<limit && !self.taken(p) { p+=1 }
         }
         if best.1==0 { return None }
         for q in best.0..best.0+best.1 { self.mark(q,true); }
@@ -57,17 +65,18 @@ impl Vfs {
     // A write within a lazy shared mapping's reach caches the pages up to
     // the one written, so the mapping sees what the file gained.
     pub(super) fn extend_cache(&mut self,e:usize,from:u64,to:u64) {
-        let en=self.entries[e];
+        let en=&self.entries[e];
         if en.reach==0 || to<=from { return }
         let last=((to-1)/PAGE).min(en.reach as u64-1) as u32;
         let end=en.ext[..en.n].iter().map(|x| x.index+x.count).max().unwrap_or(0);
         let start=((from/PAGE) as u32).min(end);
         if start>last { return }
-        let _=self.cache(en.fs,en.ino,start,last+1-start);
+        let (fs,ino)=(en.fs,en.ino);
+        let _=self.cache(fs,ino,start,last+1-start);
     }
 
     pub(super) fn cache_pages(&mut self,fs:Backend,ino:i64,first:u32,count:u32)->Result<usize,i64> {
-        if count as usize>CACHE_PAGES { return Err(ENOMEM) }
+        if count as usize>self.cache_limit() { return Err(ENOMEM) }
         let e=match self.entry_for(fs,ino) {
             Some(e)=>e,
             None=>{
@@ -75,6 +84,7 @@ impl Vfs {
                 let handle=self.call(fs,OPEN,ino,0,0,0)?;
                 self.generation=self.generation.wrapping_add(1);
                 self.entries[e]=Entry{used:true,fs,ino,handle,generation:self.generation,..NO_ENTRY};
+                self.forget_object(e);
                 e
             }
         };
@@ -84,10 +94,12 @@ impl Vfs {
             let mut run=1;
             while i+run<first+count && self.page_of(e,i+run).is_none() { run+=1 }
             let Some((page,k))=self.take(run) else { self.settle(e); return Err(ENOMEM) };
+            // Python's copy of the list (MAP_TABLE) has room for fewer.
+            let most=if self.alone {EXTENTS} else {32};
             let en=&mut self.entries[e];
-            if en.n>0 && { let x=en.ext[en.n-1]; x.index+x.count==i && x.page+x.count==page } {
-                en.ext[en.n-1].count+=k;
-            } else if en.n<EXTENTS {
+            if let Some(x)=en.ext[..en.n].iter_mut().find(|x| x.index+x.count==i && x.page+x.count==page) {
+                x.count+=k;
+            } else if en.n<most {
                 en.ext[en.n]=Extent{index:i,page,count:k};
                 en.n+=1;
             } else {
@@ -103,6 +115,10 @@ impl Vfs {
 
     pub(super) fn fill(&mut self,e:usize,index:u32,page:u32,count:u32)->Result<(),i64> {
         let (fs,handle)=(self.entries[e].fs,self.entries[e].handle);
+        if fs==Backend::Memory {
+            for q in page..page+count { page_bytes(q).fill(0); }
+            return Ok(())
+        }
         let step=(block::MAX/PAGE_SIZE) as u32;
         let mut j=0;
         while j<count {
@@ -124,7 +140,7 @@ impl Vfs {
     // Pages past the end of the file read as zero after truncation.
     pub(super) fn truncated(&mut self,fs:Backend,ino:i64,size:u64) {
         let Some(e)=self.entry_for(fs,ino) else { return };
-        let en=self.entries[e];
+        let en=&self.entries[e];
         for x in &en.ext[..en.n] {
             for q in 0..x.count {
                 let off=(x.index+q) as u64*PAGE;
@@ -135,18 +151,19 @@ impl Vfs {
     }
 
     pub(super) fn write_back(&mut self,e:usize) {
-        let en=self.entries[e];
-        if !en.writable { return }
-        let Ok(size)=self.size(en.fs,en.ino) else { return };
-        for x in &en.ext[..en.n] {
+        let Entry{fs,ino,handle,n:extents,..}=self.entries[e];
+        if fs==Backend::Memory || !self.stored_to(e) { return }
+        let Ok(size)=self.size(fs,ino) else { return };
+        for k in 0..extents {
+            let x=self.entries[e].ext[k];
             for q in 0..x.count {
                 let off=(x.index+q) as i64*PAGE as i64;
                 if off>=size { continue }
                 let n=((size-off) as usize).min(PAGE_SIZE);
                 let page=&page_bytes(x.page+q)[..n];
-                if self.call(en.fs,READ,en.handle,off,n as i64,0).is_ok_and(|got| got as usize==n && &self.buf.0[..n]==page) { continue }
+                if self.call(fs,READ,handle,off,n as i64,0).is_ok_and(|got| got as usize==n && &self.buf.0[..n]==page) { continue }
                 self.buf.0[..n].copy_from_slice(page);
-                let _=self.call(en.fs,WRITE,en.handle,off,n as i64,0);
+                let _=self.call(fs,WRITE,handle,off,n as i64,0);
             }
         }
     }
@@ -157,14 +174,18 @@ impl Vfs {
 
     // An entry nothing holds goes away, its pages written back first.
     pub(super) fn settle(&mut self,e:usize) {
-        let en=self.entries[e];
-        if !en.used || en.maps>0 { return }
+        let Entry{used,maps,fs,handle,n,..}=self.entries[e];
+        if !used || maps>0 || self.mapped(e) { return }
         self.write_back(e);
-        for x in &en.ext[..en.n] { for q in x.page..x.page+x.count { self.mark(q as usize,false); } }
-        let _=self.call(en.fs,CLOSE,en.handle,0,0,0);
+        for k in 0..n {
+            let x=self.entries[e].ext[k];
+            for q in x.page..x.page+x.count { self.mark(q as usize,false); }
+        }
+        if fs!=Backend::Memory { let _=self.call(fs,CLOSE,handle,0,0,0); }
         self.entries[e]=NO_ENTRY;
+        self.forget_object(e);
         self.publish(e);
-        self.check_detached(en.fs);
+        self.check_detached(fs);
     }
 
     pub(super) fn release_entry(&mut self,key:usize,count:u32) {
@@ -196,7 +217,7 @@ impl Vfs {
             let x=en.ext[..en.n].iter().find(|x| (x.index..x.index+x.count).contains(&i)).unwrap();
             let k=(x.index+x.count-i).min(first+count-i);
             if n==RUNS { return Err(ENOMEM) }
-            let offset=(CACHE_OFFSET+(x.page+i-x.index) as usize*PAGE_SIZE) as u64;
+            let offset=self.cache_offset(x.page+i-x.index) as u64;
             runs[n*16..n*16+8].copy_from_slice(&offset.to_le_bytes());
             runs[n*16+8..n*16+16].copy_from_slice(&(k as u64).to_le_bytes());
             n+=1;
@@ -207,7 +228,7 @@ impl Vfs {
 
     // Names a staged file for the supervisor's records (its mapped_file):
     // the first is an mmap's or an exec's program, the second its loader.
-    fn stage_identity(&mut self,s:usize,which:usize,fs:Backend,ino:i64,path:&[u8])->Result<(),i64> {
+    pub(super) fn stage_identity(&mut self,s:usize,which:usize,fs:Backend,ino:i64,path:&[u8])->Result<(),i64> {
         if !self.alone { return Ok(()) }
         let ino=self.inode_number(fs,ino)?;
         let h=head(s);
@@ -269,6 +290,7 @@ impl Vfs {
 
     pub(super) fn mmap(&mut self,t:usize,r:&Request)->Result<Step,i64> {
         let [_,len,prot,flags,fd,offset]=r.args;
+        if flags&0x20!=0 && self.alone && matches!(flags&3,1|3) { return self.map_anonymous(r) }
         if flags&0x20!=0 { return Ok(Step::Proxy(Backend::Host,None)) }
         let Ok(i)=self.tables[t].index(fd) else { return Ok(Step::Proxy(Backend::Host,None)) };
         let f=self.files[i];
@@ -279,6 +301,7 @@ impl Vfs {
         let access=f.flags&3;
         if access==1 || shared && prot&2!=0 && access!=2 { return Err(EACCES) }
         if len==0 || offset%PAGE_SIZE!=0 { return Err(-22) }
+        if shared && self.alone { return self.map_shared(r,i) }
         let size=self.size(f.backend,f.ino)? as u64;
         let first=(offset/PAGE_SIZE) as u32;
         let pages=len.div_ceil(PAGE_SIZE) as u64;
@@ -286,7 +309,7 @@ impl Vfs {
             else if shared { (pages*PAGE).min(size.div_ceil(PAGE)*PAGE).saturating_sub(offset as u64) }
             else { (len as u64).min(size.saturating_sub(offset as u64)) };
         let count=data.div_ceil(PAGE) as u32;
-        if count as usize>CACHE_PAGES || first as u64+pages>u32::MAX as u64 { return Err(ENOMEM) }
+        if count as usize>self.cache_limit() || first as u64+pages>u32::MAX as u64 { return Err(ENOMEM) }
         let s=self.stage(r)?;
         let e=self.cache(f.backend,f.ino,first,count)?;
         if shared && access==2 { self.entries[e].writable=true; }
@@ -316,7 +339,71 @@ impl Vfs {
     }
 
     pub(super) fn exec(&mut self,t:usize,r:&Request,res:&Resolved,name:&[u8],arg:usize,dirfd:Option<usize>)->Result<Step,i64> {
-        let node=res.node.ok_or(ENOENT)?;
+        // What a script's first line puts before its arguments, and the
+        // script that runs it when that one is a script too.
+        let mut block=[0u8;PATH];
+        let (mut used,mut count)=(0,0);
+        let mut found=[0u8;PATH];
+        let (mut res,mut len)=(*res,name.len().min(PATH));
+        found[..len].copy_from_slice(&name[..len]);
+        for _ in 0..5 {
+            let Some(line)=self.script(t,&res)? else {
+                let step=self.exec_file(t,r,&res,&found[..len],arg,dirfd)?;
+                if let Step::Proxy(_,Some(s))=step {
+                    if count>0 {
+                        area(slot_base(s)+PATH,used).copy_from_slice(&block[..used]);
+                        (head(s)[29],head(s)[30])=(used as i64,count);
+                    }
+                }
+                return Ok(step)
+            };
+            let line=line.0.trim_ascii();
+            let end=line.iter().position(|b|b" \t".contains(b)).unwrap_or(line.len());
+            let (program,option)=(&line[..end],line[end..].trim_ascii());
+            // Those of a script's own interpreter go before its path.
+            let mut add=[0u8;2*SCRIPT+2];
+            let mut n=0;
+            for part in [program,option] {
+                if part.is_empty() { continue }
+                add[n..n+part.len()].copy_from_slice(part);
+                n+=part.len()+1;
+                count+=1;
+            }
+            if used+n>PATH { return Err(ENAMETOOLONG) }
+            block.copy_within(..used,n);
+            block[..n].copy_from_slice(&add[..n]);
+            used+=n;
+            res=self.resolve(t,AT_FDCWD as usize,program,true,&mut found)?;
+            len=res.len;
+        }
+        Err(-40)
+    }
+
+    // The first line of a program that is a script, after its "#!".
+    fn script(&mut self,t:usize,res:&Resolved)->Result<Option<Line>,i64> {
+        let Some(node)=res.node.filter(|n|n.mode&TYPE==REG && !res.fs.proxy()) else { return Ok(None) };
+        if !self.alone { return Ok(None) }
+        self.check_mode(t,res.fs,node.ino,1)?;
+        let size=self.size(res.fs,node.ino)? as u64;
+        if size<3 { return Ok(None) }
+        let e=self.cache(res.fs,node.ino,0,1)?;
+        let mut line=Line([0;SCRIPT]);
+        let n=(size as usize).min(SCRIPT);
+        let read=self.cached(e,0,&mut line.0[..n]);
+        self.settle(e);
+        if !read || line.0[..2]!=*b"#!" { return Ok(None) }
+        let end=line.0.iter().position(|&b|b==b'\n'||b==0);
+        // A path that the first bytes cut short is not one to run.
+        let cut=end.is_none() && !line.0[2..].trim_ascii().iter().any(|b|b" \t".contains(b));
+        line.0[..2].fill(b' ');
+        line.0[end.unwrap_or(SCRIPT)..].fill(b' ');
+        if cut || line.0.trim_ascii().is_empty() { return Err(-8) }
+        if self.node_mode(res.fs,node.ino)?&0o111==0 { return Err(EACCES) }
+        Ok(Some(line))
+    }
+
+    fn exec_file(&mut self,t:usize,r:&Request,res:&Resolved,name:&[u8],arg:usize,dirfd:Option<usize>)->Result<Step,i64> {
+        let node=res.node.ok_or(if res.fs.proxy() {EACCES} else {ENOENT})?;
         // A restart for the program's loader or interpreter keeps the program.
         if self.redirect_lengths==[0,0] { self.next_exe[t]=(res.fs,node.ino,res.ro); }
         if node.dir() || node.mode&TYPE!=REG { return Err(EACCES) }
@@ -327,7 +414,7 @@ impl Vfs {
         let e=self.cache(res.fs,node.ino,0,count)?;
         let s=match self.stage(r) {
             Ok(s)=>s,
-            Err(err)=>{self.entries[e].maps-=1;self.settle(e);return Err(err)}
+            Err(err)=>{self.settle(e);return Err(err)}
         };
         self.stage_path(s,0,arg,dirfd,name,res);
         head(s)[0]|=STAGE_EXEC;

@@ -128,7 +128,7 @@ guard let kernelPath = cliArgs.popFirst(), !cliArgs.isEmpty else { fail(usage) }
 if interactive { enableInteractiveTerminal() }
 let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
 let ramBase: UInt64 = 0x4000_0000
-let ramSize = 32 * 1024 * 1024
+let ramSize = 256 * 1024 * 1024
 let catalogOffset = 2 * 1024 * 1024
 let logOffset = 0x8_4000
 let logCapacity = 4096

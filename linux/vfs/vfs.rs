@@ -113,9 +113,20 @@ const MOUNT_RO: u32 = 1;      // Mounted read-only
 const BACKEND_RO: u32 = 2;    // The backend itself cannot write
 const STACKED: u32 = 1;       // pivot_root(".", ".") left the old root beneath
 const DETACHED: u32 = 2;
-const CACHE_PAGES: usize = (net::MEMORY - CACHE_OFFSET) / PAGE_SIZE;
-const ENTRIES: usize = 64;
-const EXTENTS: usize = 32;
+const CACHE_PAGES: usize = (0x1e70_0000 - CACHE_OFFSET) / PAGE_SIZE;
+// Without the host service the cache is the window past its first 768 MiB
+// instead, at an address of its own (runner/FileServer.swift).
+const LARGE_CACHE: usize = 0xb000_0000;
+const LARGE_OFFSET: usize = 0x3000_0000;
+// Open descriptions: with the service, as many as Python has room for, and
+// without it more, whose paths and names take the smaller cache's place.
+const DESCRIPTIONS: usize = 8192;
+const LARGE_PATHS: usize = GRANT + CACHE_OFFSET;
+const LARGE_NAMES: usize = LARGE_PATHS + DESCRIPTIONS*PATH;
+const _: () = assert!(LARGE_NAMES + DESCRIPTIONS*256 <= GRANT + net::MEMORY);
+const LARGE_PAGES: usize = 0x5000_0000 / PAGE_SIZE;
+const ENTRIES: usize = crate::handoff::MAX_OBJECTS;
+const EXTENTS: usize = 256;
 const RUNS: usize = 240;
 const HEAD: usize = 256;
 // Shared mappings up to this many pages get a cache page each. Longer
@@ -152,6 +163,7 @@ const NOTE_FS: usize = 12;    // A thread unshared CLONE_FS (kind 1) or exited (
 // A thread with its own cwd, root and mount namespace keeps them in a table
 // of its own, keyed by this bit and its tid. Its descriptors stay its group's.
 const THREAD_FS: usize = 1<<40;
+const FAULTED: usize = 0x1001; // A fault, as the kernel numbers it
 const NOTE_EVENTS: usize = 11; // Python appended host events to the ring(2) to the staged canonical path
 const FD_DIR: usize = 1 << 14;
 
@@ -163,7 +175,7 @@ unsafe extern "C" {
 
 #[repr(u8)]
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Backend { Disk, Tmp(u16), Host, Proc, Notify, Remote(u32), Ipc }
+enum Backend { Disk, Tmp(u16), Host, Proc, Notify, Remote(u32), Ipc, Memory }
 
 // A backend-local object. Inode zero is reserved for unused slots.
 #[derive(Clone,Copy)]
@@ -186,10 +198,12 @@ const EMPTY_ROOT:Location=Location{fs:Backend::Disk,ino:0};
 #[path = "by_fd.rs"] mod by_fd;          // Calls on a descriptor
 #[path = "poll.rs"] mod poll;            // poll and select
 #[path = "cache.rs"] mod cache;          // Page cache for mappings and exec
+#[path = "shared.rs"] mod shared;        // Shared mappings without the service, memfd
 #[path = "locks.rs"] mod locks;          // Record locks and flock
 #[path = "inotify.rs"] mod inotify;      // inotify
 #[path = "kmsg.rs"] mod kmsg;            // /dev/kmsg and syslog(2)
 #[path = "pty.rs"] mod pty;              // Pseudoterminals
+#[path = "timer.rs"] mod timer;          // timerfd and the cgroup device programs of bpf(2)
 #[path = "ipc.rs"] mod ipc;              // Pipes, socketpairs, poll and epoll without the service
 #[path = "unix.rs"] mod unix;            // Unix sockets without the service
 #[path = "net.rs"] mod net;              // The TCP/IP stack, smoltcp over loopback
@@ -268,7 +282,7 @@ struct Reader { token:Token, k:usize, addr:usize, count:usize }
 struct Buffer([u8;block::MAX]);
 struct Vfs {
     tables:[Table;GROUPS],
-    files:[Description;FDS+3],
+    files:[Description;DESCRIPTIONS],
     volumes:[Volume;2],
     roots:[&'static [u8];2],
     disk_size:u64,
@@ -291,7 +305,8 @@ struct Vfs {
     slot_groups:[u32;SLOTS],
     seq:u32,
     entries:[Entry;ENTRIES],
-    pages:[u64;CACHE_PAGES/64],
+    pages:[u64;LARGE_PAGES/64],
+    memory_fs:u16,        // The tmpfs of memfd_create's files
     generation:u32,
     locks:[Lock;LOCKS],
     nlocks:usize,
@@ -372,12 +387,17 @@ fn store(addr:usize, path:&[u8]) {
 }
 
 fn cwd(t:usize)->usize { CWDS+t*PATH }
-fn fd_path(i:usize)->usize { FD_PATHS+i*PATH }
+// Where the descriptions' paths and names are, set at startup.
+static mut PATHS: (usize,usize) = (FD_PATHS,NAMES);
+fn fd_path(i:usize)->usize { unsafe { PATHS.0+i*PATH } }
 fn dir_path(d:u16)->usize { DIR_PATHS+(d as usize-1)*PATH }
 fn slot_base(s:usize)->usize { GRANT+SLOT_OFFSET+s*SLOT_SIZE }
 fn head(s:usize)->&'static mut [i64;32] { unsafe { &mut *(slot_base(s) as *mut [i64;32]) } }
 fn pending(s:usize)->usize { slot_base(s)+3*PATH }
-fn page_bytes(page:u32)->&'static mut [u8] { area(GRANT+CACHE_OFFSET+page as usize*PAGE_SIZE, PAGE_SIZE) }
+// Where the cache is, set at startup.
+static mut CACHE: usize = GRANT+CACHE_OFFSET;
+fn cache_bytes(page:u32,len:usize)->&'static mut [u8] { area(unsafe { CACHE }+page as usize*PAGE_SIZE, len) }
+fn page_bytes(page:u32)->&'static mut [u8] { cache_bytes(page, PAGE_SIZE) }
 
 fn root_path(t:usize)->usize { ROOTS+t*PATH }
 

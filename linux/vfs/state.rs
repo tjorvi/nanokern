@@ -20,7 +20,10 @@ impl Vfs {
             unsafe { *root=core::slice::from_raw_parts(p,n); p=p.add(n); }
         }
         self.alone=word(&mut p)!=0;
-        if self.alone { self.log_boot(); }
+        if self.alone {
+            unsafe { CACHE=LARGE_CACHE; PATHS=(LARGE_PATHS,LARGE_NAMES); }
+            self.log_boot();
+        }
         self.files[1].backend=Backend::Host;
         self.files[2].backend=Backend::Proc;
         if !self.roots[0].is_empty() {
@@ -169,7 +172,7 @@ impl Vfs {
     }
 
     pub(super) fn describe(&mut self,d:Description)->Result<usize,i64> {
-        let idx=(3..self.files.len()).find(|&i|self.files[i].refs==0).ok_or(ENFILE)?;
+        let idx=(3..if self.alone {DESCRIPTIONS} else {FDS+3}).find(|&i|self.files[i].refs==0).ok_or(ENFILE)?;
         self.serial=self.serial.wrapping_add(1);
         self.files[idx]=Description{serial:self.serial,..d};
         store(fd_path(idx),match d.backend { Backend::Notify=>b"anon_inode:inotify" as &[u8], _=>b"" });
@@ -294,7 +297,10 @@ impl Vfs {
         if op==3 && !self.tables.iter().any(|x|x.group==group) {return}
         // The supervisor bound a direct child. Fork copies the flag.
         if self.alone && op==crate::handoff::NOTE_DELEGATE {
-            if let Some(table)=self.tables.iter_mut().find(|t|t.group==arg) { table.dispatcher=group; }
+            if let Some(t)=self.tables.iter().position(|t|t.group==arg) {
+                self.tables[t].dispatcher=group;
+                self.delegate_mounts(t);
+            }
             return
         }
         if self.alone && op==crate::handoff::NOTE_JOB {
@@ -315,6 +321,7 @@ impl Vfs {
             else { (creds.real.1,creds.fs.1)=ids; }
             return
         }
+        if self.alone && op==crate::handoff::NOTE_OBJECTS { self.objects_released(); return }
         if op==NOTE_RELEASE { self.release_entry(arg,kind as u32); return }
         let t=self.table(group);
         match op {
@@ -326,11 +333,11 @@ impl Vfs {
                 self.tables[child].group=arg;
                 self.exe[child]=self.exe[t];
                 self.next_exe[child]=(Backend::Disk,0,false);
-                let here=stored(cwd(t));
-                store(cwd(child),here);
-                let root=stored(root_path(t));
-                store(root_path(child),root);
-                if !named { self.set_ns(child,self.tns[t] as usize); }
+                // The thread that forked may have a root of its own.
+                let from=if self.alone {self.fs_of(t,kind)} else {t};
+                store(cwd(child),stored(cwd(from)));
+                store(root_path(child),stored(root_path(from)));
+                if !named { self.set_ns(child,self.tns[from] as usize); }
                 for &slot in &self.tables[t].slots {
                     let i=(slot & !CLOEXEC) as usize;
                     if i>2 { self.files[i].refs+=1; }
@@ -412,7 +419,7 @@ impl Vfs {
                 let id=kind as u64;
                 let n=match self.ns_index(id) {
                     Some(n)=>Some(n),
-                    None=>self.copy_ns(self.tns[t] as usize,id),
+                    None=>self.copy_ns(self.tns[if self.alone {target} else {t}] as usize,id),
                 };
                 if let Some(n)=n { self.set_ns(target,n); }
             }

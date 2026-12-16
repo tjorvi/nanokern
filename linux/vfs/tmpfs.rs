@@ -10,7 +10,7 @@ unsafe extern "C" {
 
 #[derive(Clone,Copy)]
 pub(super) struct Instance {
-    root:i64,
+    pub(super) root:i64,
     pub(super) pages:i64,
     pub(super) mounts:u32,
     writable:bool,
@@ -94,8 +94,20 @@ impl Vfs {
             }
         }
         if target.len()>MOUNT_PATH {return Err(ENAMETOOLONG)}
-        // Slot zero belongs to the startup mount. Other slots last until
-        // the last mount, description and mapping release their references.
+        let id=self.new_tmpfs(size,mode,uid,gid)?;
+        let root=self.tmp[id].root;
+        self.changing(ns);
+        self.drop_under(ns,target,true);
+        let ro=if flags&MS_RDONLY!=0 { MOUNT_RO } else { 0 };
+        let result=self.add_mount(ns,target,1|(id as u32)<<8,root as u64,ro);
+        self.changing(ns);
+        if result.is_err() { self.reap=true; }
+        result.map(|_|0)
+    }
+
+    // Slot zero belongs to the startup mount. Other slots last until the
+    // last mount, description and mapping release their references.
+    pub(super) fn new_tmpfs(&mut self,size:u64,mode:u32,uid:u32,gid:u32)->Result<usize,i64> {
         let id=(1..MOUNTS).find(|&i|self.tmp[i].root==0).ok_or(ENOMEM)?;
         if unsafe { mount_tmp() }==0 {return Err(ENOMEM)}
         unsafe { select_db(1); }
@@ -105,13 +117,7 @@ impl Vfs {
             if ino>0 {Ok(ino)} else {Err(ENOMEM)}
         })?;
         self.tmp[id]=Instance::new(root,size,true);
-        self.changing(ns);
-        self.drop_under(ns,target,true);
-        let ro=if flags&MS_RDONLY!=0 { MOUNT_RO } else { 0 };
-        let result=self.add_mount(ns,target,1|(id as u32)<<8,root as u64,ro);
-        self.changing(ns);
-        if result.is_err() { self.reap=true; }
-        result.map(|_|0)
+        Ok(id)
     }
 
     pub(super) fn check_detached(&mut self,fs:Backend) {

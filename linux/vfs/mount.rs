@@ -45,7 +45,7 @@ impl Vfs {
             if detach && *f&DETACHED!=0 { *f&=!DETACHED; return Err(-22) }
             return Err(EBUSY)
         }
-        if path==b"/dev/pts" { return Ok(0) }
+        if path==b"/dev/pts" && !self.alone { return Ok(0) }
         let at=self.mounts(ns).any(|m| rec(m).path()==path);
         let children=self.mounts(ns).any(|m| matches_path(rec(m).path(),path) && rec(m).path()!=path);
         if !at && !(detach && children) { return Err(if exists {-22} else {ENOENT}) }
@@ -95,6 +95,9 @@ impl Vfs {
                 let node=s.node.ok_or(ENOENT)?;
                 return Ok(Step::Reply(self.bind_guest(ns,&s,node,&sout[..s.len],tpath,flags)?))
             }
+            if self.alone {
+                return if s.fs==Backend::Proc { self.bind_node(r,&s,&sout[..s.len],tpath,flags) } else { Err(ENOENT) }
+            }
             return self.mount_python(r,&target,&tout,src.as_ref(),&sout,flags)
         }
         self.is_dir(&target)?;
@@ -108,10 +111,17 @@ impl Vfs {
         if &ty[..n]==b"overlay" {
             return self.mount_overlay(t,r,tpath).map(Step::Reply)
         }
-        if &ty[..n]==b"proc" {
+        let kind=if self.alone {synthetic::kind_of(&ty[..n]).or((self.tables[t].dispatcher!=0).then_some(0))}
+            else {(&ty[..n]==b"proc").then_some(3)};
+        // No other file systems exist without the service.
+        if kind==Some(0) { return Err(-19) }
+        if kind.is_some() && &ty[..n]==b"cgroup2" {
+            return self.bind_node(r,&NOWHERE,b"/cgroup2//",tpath,flags&MS_RDONLY)
+        }
+        if let Some(kind)=kind {
             self.changing(ns);
             self.drop_under(ns,tpath,true);
-            let added=self.add_mount(ns,tpath,3,0,(flags&MS_RDONLY) as u32);
+            let added=self.add_mount(ns,tpath,kind,0,(flags&MS_RDONLY) as u32);
             self.changing(ns);
             return Ok(Step::Reply(added.map(|_|0)?))
         }

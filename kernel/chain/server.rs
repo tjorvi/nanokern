@@ -243,23 +243,23 @@ impl Handler for Forward {
 // writable) once in its address space, then copied in the server's.
 pub const TRANSFER: usize = 256 * 1024;
 
-fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> bool {
+// A failure names the client's address the copy could not reach.
+fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> Result<(), usize> {
     let [_, address, buffer, len, ..] = frame.regs;
-    if len > TRANSFER { return false }
-    if len == 0 { return true }
-    let Some(end) = address.checked_add(len - 1) else { return false };
+    if len > TRANSFER { return Err(0) }
+    if len == 0 { return Ok(()) }
+    let end = address.checked_add(len - 1).ok_or(0usize)?;
     let mut physical = [0usize; TRANSFER / PAGE + 1];
     let pages = end / PAGE - address / PAGE + 1;
     let p = unsafe { &*process(client) };
     memory::activate(p.root);
-    let ok = (0..pages).all(|i| {
-        let va = (address & !(PAGE - 1)) + i * PAGE;
-        if write && !memory::make_writable(p.root, va.max(address)) { return false }
-        memory::translate(va.max(address), write).map(|pa| physical[i] = pa & !(PAGE - 1)).is_some()
+    let missing = (0..pages).map(|i| ((address & !(PAGE - 1)) + i * PAGE).max(address)).enumerate().find(|&(i, va)| {
+        if write && !memory::make_writable(p.root, va) { return true }
+        memory::translate(va, write).map(|pa| physical[i] = pa & !(PAGE - 1)).is_none()
     });
     memory::activate(unsafe { (*process(server)).root });
-    if !ok { return false }
-    let Some(chunks) = memory::user_chunks(buffer, len, !write) else { return false };
+    if let Some((_, va)) = missing { return Err(va) }
+    let chunks = memory::user_chunks(buffer, len, !write).ok_or(0usize)?;
     let mut offset = 0;
     for chunk in chunks {
         let mut done = 0;
@@ -276,7 +276,7 @@ fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> bool {
         }
         offset += chunk.len();
     }
-    true
+    Ok(())
 }
 
 // A blocked caller's saved state as the server sees it: the frame, eight
@@ -358,8 +358,9 @@ impl Handler for Mailbox {
         let client = scheduler.servers[index].client(token, scheduler.processes());
         match call.number {
             ipc::READ | ipc::WRITE => {
-                let ok = client.is_some_and(|b| transfer(b, call.caller, frame, call.number == ipc::WRITE));
-                frame.regs[0] = if ok { 0 } else { usize::MAX };
+                let copied = client.ok_or(0).and_then(|b| transfer(b, call.caller, frame, call.number == ipc::WRITE));
+                frame.regs[0] = if copied.is_ok() { 0 } else { usize::MAX };
+                frame.regs[1] = copied.err().unwrap_or(0);
                 return Verdict::Done;
             }
             ipc::CONTEXT => {

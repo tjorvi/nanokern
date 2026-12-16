@@ -14,7 +14,7 @@ pub(super) const ROOT:Credentials=Credentials{fs:(0,0),real:(0,0),page:0,count:0
 
 impl Credentials {
     fn groups(self)->&'static mut [u8] {
-        area(GRANT+CACHE_OFFSET+self.page as usize*PAGE_SIZE,self.count*4)
+        cache_bytes(self.page,self.count*4)
     }
 
     fn member(self,primary:u32,gid:u32)->bool {

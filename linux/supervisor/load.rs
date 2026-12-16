@@ -26,7 +26,7 @@ const _: () = assert!(include_bytes!(env!("VDSO")).len() <= PAGE);
 pub const PIE_BASE: usize = 0x4_0000_0000;
 pub const INTERP_BASE: usize = 0x8_0000_0000;
 // Ranges no process can map (SPEC.md): MMIO, the kernel's RAM, the host window.
-pub const RESERVED: [(usize, usize); 3] = [(0x1000_0000, 0x1600_0000), (0x4000_0000, 0x4200_0000),
+pub const RESERVED: [(usize, usize); 3] = [(0x1000_0000, 0x1600_0000), (0x4000_0000, 0x5000_0000),
                                            (0x1_0000_0000, 0x3_0000_0000)];
 
 // Completion operations (kernel/chain/supervisor.rs).
@@ -195,14 +195,20 @@ impl Strings {
         true
     }
 
-    // Adds one string made of `parts`.
-    pub fn add(&mut self, parts: &[&[u8]]) -> bool {
+    // Adds the start of a string, which the next addition goes on with.
+    pub fn prefix(&mut self, parts: &[&[u8]]) -> bool {
         let len: usize = parts.iter().map(|p| p.len()).sum();
         if self.len + len + 1 > STRING_BYTES { return false }
         for part in parts {
             self.bytes[self.len..self.len + part.len()].copy_from_slice(part);
             self.len += part.len();
         }
+        true
+    }
+
+    // Adds one string made of `parts`.
+    pub fn add(&mut self, parts: &[&[u8]]) -> bool {
+        if !self.prefix(parts) { return false }
         self.bytes[self.len] = 0;
         self.len += 1;
         self.count += 1;

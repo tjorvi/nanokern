@@ -39,11 +39,23 @@ impl Token {
     pub const NONE: Token = Token(0); // Never names a caller.
 }
 
+// The last copy that failed: the caller, its address and whether it was a
+// write to it.
+static mut MISSING: (usize, usize, bool) = (0, 0, false);
+
 pub fn receive() -> Message {
     exchange::<{ ipc::REPLY_RECEIVE }>(0, 0, 0)
 }
 
 impl Token {
+    // The address that stopped this caller's last failed copy, if it was the
+    // latest one, and whether the copy was to it.
+    #[allow(dead_code)]
+    pub fn missing(self) -> Option<(usize, bool)> {
+        let (token, address, write) = unsafe { MISSING };
+        (token == self.0 && address != 0).then_some((address, write))
+    }
+
     pub fn reply_and_receive(self, result: usize, ops: &[[usize; 4]]) -> Message {
         exchange::<{ ipc::REPLY_RECEIVE }>(self.0, result, completion(ops))
     }
@@ -85,20 +97,22 @@ impl Token {
     }
 
     pub fn read(self, address: usize, out: &mut [u8]) -> bool {
-        let status: usize;
+        let (status, missing): (usize, usize);
         unsafe {
             asm!("svc {op}", op = const ipc::READ, inlateout("x0") self.0 => status,
-                 in("x1") address, in("x2") out.as_mut_ptr(), in("x3") out.len(), options(nostack));
+                 inlateout("x1") address => missing, in("x2") out.as_mut_ptr(), in("x3") out.len(), options(nostack));
         }
+        if status != 0 { unsafe { MISSING = (self.0, missing, false); } }
         status == 0
     }
 
     pub fn write(self, address: usize, data: &[u8]) -> bool {
-        let status: usize;
+        let (status, missing): (usize, usize);
         unsafe {
             asm!("svc {op}", op = const ipc::WRITE, inlateout("x0") self.0 => status,
-                 in("x1") address, in("x2") data.as_ptr(), in("x3") data.len(), options(nostack));
+                 inlateout("x1") address => missing, in("x2") data.as_ptr(), in("x3") data.len(), options(nostack));
         }
+        if status != 0 { unsafe { MISSING = (self.0, missing, true); } }
         status == 0
     }
 }

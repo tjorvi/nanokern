@@ -9,22 +9,23 @@
 // packet is for, so idle sockets cost nothing.
 
 use super::*;
+use core::mem::MaybeUninit;
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
 
-pub(super) const SOCKETS: usize = 256;
+pub(super) const SOCKETS: usize = 1024;
 // Each way. A datagram fits in one buffer.
 pub(super) const BUFFER: usize = 32768;
 const FRAME: usize = 65536;
 const FRAMES: usize = 8;
 const DATAGRAMS: usize = 64;
 
-// The grant between the page cache and the channels' rings: the sockets'
-// buffers, the link's frames and one for staging a copy.
-pub(super) const MEMORY: usize = 0x1e70_0000;
+// The grant before the channels' rings, where the page cache is with the
+// service: the sockets' buffers, the link's frames and one for staging a copy.
+pub(super) const MEMORY: usize = 0x1a00_0000;
 const LINK: usize = MEMORY+SOCKETS*2*BUFFER;
 const STAGING: usize = LINK+FRAMES*FRAME;
 const _: () = assert!(STAGING+FRAME<=ipc::BUFFERS);
@@ -96,7 +97,8 @@ pub(super) fn now()->Instant {
 
 impl Stack {
     pub fn new()->Stack {
-        static mut STORAGE:[[SocketStorage<'static>;1];SOCKETS]=[const {[SocketStorage::EMPTY]};SOCKETS];
+        static mut STORAGE:MaybeUninit<[[SocketStorage<'static>;1];SOCKETS]>=MaybeUninit::uninit();
+        for i in 0..SOCKETS { unsafe { (&raw mut STORAGE).cast::<[SocketStorage;1]>().add(i).write([SocketStorage::EMPTY]); } }
         let mut link=Link{first:0,count:0,lengths:[0;FRAMES]};
         let mut config=Config::new(HardwareAddress::Ip);
         config.random_seed=counter() as u64;
@@ -107,7 +109,7 @@ impl Stack {
         });
         // All of 127/8 is this host. What to let in is inet.rs's to say.
         iface.set_any_ip(true);
-        let mut storage=unsafe { &mut *(&raw mut STORAGE) }.iter_mut();
+        let mut storage=unsafe { (&mut *(&raw mut STORAGE)).assume_init_mut() }.iter_mut();
         let sets=core::array::from_fn(|_|SocketSet::new(storage.next().unwrap().as_mut_slice()));
         Stack{iface,sets,nobody:SocketSet::new(&mut [][..]),handles:[None;SOCKETS],link}
     }
@@ -121,8 +123,13 @@ impl Stack {
     }
 
     pub fn add_udp(&mut self,i:usize) {
-        static mut RECORDS:[[[udp::PacketMetadata;DATAGRAMS];2];SOCKETS]=[[[udp::PacketMetadata::EMPTY;DATAGRAMS];2];SOCKETS];
-        let [rx,tx]=unsafe { &mut *(&raw mut RECORDS[i]) };
+        // Empty records are not all zeros, and would fill the program's file.
+        static mut RECORDS:MaybeUninit<[[[udp::PacketMetadata;DATAGRAMS];2];SOCKETS]>=MaybeUninit::uninit();
+        let [rx,tx]=unsafe {
+            let own=(&raw mut RECORDS).cast::<[[udp::PacketMetadata;DATAGRAMS];2]>().add(i);
+            own.write([[udp::PacketMetadata::EMPTY;DATAGRAMS];2]);
+            &mut *own
+        };
         self.handles[i]=Some(self.sets[i].add(udp::Socket::new(
             udp::PacketBuffer::new(rx.as_mut_slice(),buffer(i,0)),udp::PacketBuffer::new(tx.as_mut_slice(),buffer(i,1)))));
     }

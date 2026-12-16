@@ -10,6 +10,7 @@
 // thread's saved registers at the handler. rt_sigreturn undoes the frame.
 use crate::abi::{self, Message, Request, Token, CONTEXT_BYTES};
 use crate::process::processes;
+use crate::pids;
 use crate::abi::events::{CHECK, TIMER};
 use core::arch::asm;
 
@@ -70,9 +71,11 @@ pub const CLD_KILLED: i32 = 2;
 pub struct Info { pub code: i32, pub words: [u64; 2] }
 
 impl Info {
-    pub fn from(code: i32, pid: usize) -> Info {
+    // From one process to another, which may know it by another number.
+    pub fn from(code: i32, pid: usize, to: usize) -> Info {
         let uid = processes().ids(pid)[0];
-        Info { code, words: [pid as u32 as u64 | (uid as u64) << 32, 0] }
+        let number = pids::local(pids::of(to), pid);
+        Info { code, words: [number as u32 as u64 | (uid as u64) << 32, 0] }
     }
 }
 
@@ -246,8 +249,8 @@ impl Signals {
             if sig != SIGKILL && (action.handler == SIG_IGN || action.handler == SIG_DFL && default_action_ignores(sig)) {
                 continue
             }
-            // Like Linux's init, PID 1 never takes a default action.
-            if t.group == 1 && action.handler == SIG_DFL { continue }
+            // One that waited for its mask to let it through is dropped now.
+            if self.shielded(t.group, sig) { continue }
             return Some((sig, info))
         }
     }
@@ -276,19 +279,26 @@ impl Signals {
         crate::delegate::job_change(group, status);
         if parent != 0 && self.action(parent, SIGCHLD).flags & SA_NOCLDSTOP == 0 {
             let code = if stopped { CLD_STOPPED } else { CLD_CONTINUED };
-            let mut info = Info::from(code, group);
+            let mut info = Info::from(code, group, parent);
             info.words[1] = sig as u64;
             self.send_group(parent, SIGCHLD, info);
         }
     }
 
-    // A signal for one thread. Ignored signals are dropped unless blocked.
+    // Signals without a handler do not touch the first process of a PID
+    // namespace. Those that take none still end or stop it from outside;
+    // kill_one and tkill turn them down from inside.
+    fn shielded(&self, group: usize, sig: usize) -> bool {
+        pids::is_init(group) && self.action(group, sig).handler == SIG_DFL && (group == 1 || !matches!(sig, SIGKILL | SIGSTOP))
+    }
+
+    // A signal for one thread. Ignored signals are dropped unless blocked,
+    // which one that rt_sigtimedwait awaits still counts as.
     fn send_thread(&mut self, tid: usize, sig: usize, info: Info) -> bool {
         let Some(t) = self.thread(tid).copied() else { return false };
         if sig == 0 { return true }
         self.generated(t.group, sig);
-        if self.ignores(t.group, sig) && Self::open(&t) & bit(sig) != 0 { return true }
-        if t.group == 1 && self.action(1, sig).handler == SIG_DFL { return true }
+        if t.mask & bit(sig) == 0 && (self.ignores(t.group, sig) || self.shielded(t.group, sig)) { return true }
         self.thread(tid).unwrap().pending |= bit(sig);
         self.record(tid, sig, info);
         if Self::open(&t) & bit(sig) != 0 { abi::nudge(tid); }
@@ -302,8 +312,8 @@ impl Signals {
         if sig == 0 { return true }
         self.generated(group, sig);
         let open = self.threads.iter().find(|t| t.tid != 0 && t.group == group && Self::open(t) & bit(sig) != 0).map(|t| t.tid);
-        if self.ignores(group, sig) && open.is_some() { return true }
-        if group == 1 && self.action(1, sig).handler == SIG_DFL { return true }
+        let awaited = self.threads.iter().any(|t| t.tid != 0 && t.group == group && t.waiting & bit(sig) != 0);
+        if open.is_some() && !awaited && (self.ignores(group, sig) || self.shielded(group, sig)) { return true }
         self.group(group).unwrap().pending |= bit(sig);
         self.record(group | GROUP, sig, info);
         if let Some(tid) = open { abi::nudge(tid); }
@@ -366,6 +376,7 @@ pub fn exited(group: usize) {
     let s = state();
     for t in s.threads.iter_mut().filter(|t| t.group == group) {
         let tid = t.tid;
+        if tid != group { pids::forget(tid); }
         *t = NO_THREAD;
         for p in s.infos.iter_mut().filter(|p| p.target == tid) { *p = NO_PENDING; }
     }
@@ -379,7 +390,11 @@ pub fn exited(group: usize) {
 // their defaults and ignored signals stay ignored; the alternate stack goes.
 pub fn executed(tid: usize, group: usize) {
     let s = state();
-    for t in s.threads.iter_mut().filter(|t| t.group == group && t.tid != tid) { *t = NO_THREAD; }
+    for t in s.threads.iter_mut().filter(|t| t.group == group && t.tid != tid) {
+        if t.tid != group { pids::forget(t.tid); }
+        *t = NO_THREAD;
+    }
+    if tid != group { pids::forget(tid); }
     if let Some(t) = s.thread(tid) {
         *t = Thread { tid: group, alt_sp: 0, alt_size: 0, alt_flags: SS_DISABLE, ..*t };
     }
@@ -410,9 +425,11 @@ pub fn notice([_group, sig, tid, number]: [usize; 4]) {
         let mut cursor = 0;
         while let Some(pid) = processes().next_member(tid, &mut cursor) { state().send_group(pid, number, info); }
     }
+    // A timer is due before the thread's call in the VFS looks again.
+    if sig == crate::handoff::NOTE_RETRY { abi::nudge(tid); }
     if sig == SIGPIPE {
         let group = state().thread(tid).map_or(0, |t| t.group);
-        state().send_thread(tid, SIGPIPE, Info::from(SI_USER, group));
+        state().send_thread(tid, SIGPIPE, Info::from(SI_USER, group, group));
     }
 }
 
@@ -424,6 +441,12 @@ pub fn leader_only(group: usize) -> bool {
 
 // Whether a process can be signalled: alive, with this server's records.
 pub fn exists(group: usize) -> bool { state().group(group).is_some() }
+
+// The end of a process whose PID namespace ended.
+pub fn end(group: usize) { send(group, SIGKILL, Info { code: 128, words: [0; 2] }); }
+
+// PR_SET_PDEATHSIG: a process's parent has exited.
+pub fn bereaved(group: usize, parent: usize, sig: usize) { send(group, sig, Info::from(SI_USER, parent, group)); }
 
 // Sends to a live process, as kill does.
 pub fn send(group: usize, sig: usize, info: Info) -> bool { state().send_group(group, sig, info) }
@@ -639,6 +662,8 @@ pub fn fault(req: Request) -> Message {
     if !token.context(context) { return kill(token, SIGSEGV) }
     let (pc, sp) = (reg(context, PC), reg(context, SP));
     let (sig, code, address) = match esr >> 26 {
+        // A shared mapping goes on past its file's last page.
+        _ if req.handoff & !crate::handoff::VALUE == crate::handoff::NO_PAGE => (SIGBUS, 2, address),
         0x20 | 0x21 | 0x24 | 0x25 => (SIGSEGV, if esr & 0x3c == 0x0c { 2 } else { 1 }, address),
         0x22 => (SIGBUS, 1, pc),
         0x26 => (SIGBUS, 1, sp),
@@ -662,10 +687,10 @@ pub fn handle(req: Request) -> Message {
     let [a, b, c, d, ..] = req.args;
     let result = match req.number {
         129 => kill_call(&req, a as i32 as isize, b),
-        130 => tkill(&req, None, a, b, Info::from(SI_TKILL, req.group)),
-        131 => tkill(&req, Some(a), b, c, Info::from(SI_TKILL, req.group)),
-        138 => match queued(&req, a, b, c) { Ok(info) => kill_one(&req, a, b, info), Err(e) => e },
-        240 => match queued(&req, a, c, d) { Ok(info) => tkill(&req, Some(a), b, c, info), Err(e) => e },
+        130 => tkill(&req, None, a, b, None),
+        131 => tkill(&req, Some(a), b, c, None),
+        138 => match queued(&req, a, b, c) { Ok(info) => kill_one(&req, a, b, Some(info)), Err(e) => e },
+        240 => match queued(&req, a, c, d) { Ok(info) => tkill(&req, Some(a), b, c, Some(info)), Err(e) => e },
         134 => sigaction(&req, a, b, c, d),
         135 => sigprocmask(&req, a, b, c, d),
         136 => sigpending(&req, a, b),
@@ -685,40 +710,51 @@ fn valid(sig: usize) -> bool { sig <= SIGNALS }
 // that has exited but not been collected still exists.
 fn kill_call(req: &Request, pid: isize, sig: usize) -> usize {
     if !valid(sig) { return EINVAL }
-    let info = Info::from(SI_USER, req.group);
-    if pid > 0 { return kill_one(req, pid as usize, sig, info) }
+    if pid > 0 { return kill_one(req, pid as usize, sig, None) }
+    let space = pids::of(req.group);
     let pgid = match pid {
         0 => processes().pgid(req.group).unwrap_or(req.group),
         -1 => 0,
-        p => p.unsigned_abs(),
+        p => match pids::global(space, p.unsigned_abs()) { 0 => return ESRCH, g => g },
     };
     let mut found = false;
     let mut denied = false;
     let mut cursor = 0;
     while let Some(target) = processes().next_member(pgid, &mut cursor) {
-        if pid == -1 && (target == req.group || target == 1) { continue }
+        let number = pids::local(space, target);
+        if number == 0 || pid == -1 && (target == req.group || number == 1) { continue }
         if !processes().may_signal(req.group, target, sig) { denied = true; continue }
         found = true;
-        if exists(target) { send(target, sig, info); }
+        if exists(target) && !refused(req.group, target, sig) { send(target, sig, Info::from(SI_USER, req.group, target)); }
     }
     if found { 0 } else if denied { EPERM } else { ESRCH }
 }
 
-fn kill_one(req: &Request, pid: usize, sig: usize, info: Info) -> usize {
+// SIGKILL and SIGSTOP from inside a PID namespace do not touch its first
+// process. Linux reports no error.
+fn refused(sender: usize, target: usize, sig: usize) -> bool {
+    matches!(sig, SIGKILL | SIGSTOP) && pids::is_init(target) && pids::within(pids::of(sender), pids::of(target))
+}
+
+fn kill_one(req: &Request, pid: usize, sig: usize, info: Option<Info>) -> usize {
     if !valid(sig) { return EINVAL }
+    let pid = pids::global(pids::of(req.group), pid);
     if !processes().known(pid) && !exists(pid) { return ESRCH }
     if !processes().may_signal(req.group, pid, sig) { return EPERM }
-    if exists(pid) { send(pid, sig, info); }
+    if exists(pid) && !refused(req.group, pid, sig) { send(pid, sig, info.unwrap_or(Info::from(SI_USER, req.group, pid))); }
     0
 }
 
-fn tkill(req: &Request, group: Option<usize>, tid: usize, sig: usize, info: Info) -> usize {
+fn tkill(req: &Request, group: Option<usize>, tid: usize, sig: usize, info: Option<Info>) -> usize {
     if !valid(sig) || tid as isize <= 0 || group.is_some_and(|g| g as isize <= 0) { return EINVAL }
     let s = state();
-    match s.thread(tid) {
+    let space = pids::of(req.group);
+    let (tid, group) = (pids::global(space, tid), group.map(|g| pids::global(space, g)));
+    match s.thread(tid).copied() {
         Some(t) if group.is_none_or(|g| g == t.group) => {
             if !processes().may_signal(req.group, t.group, sig) { return EPERM }
-            s.send_thread(tid, sig, info);
+            if refused(req.group, t.group, sig) { return 0 }
+            s.send_thread(tid, sig, info.unwrap_or(Info::from(SI_TKILL, req.group, t.group)));
             0
         }
         _ => ESRCH,
@@ -731,7 +767,7 @@ fn queued(req: &Request, group: usize, sig: usize, address: usize) -> Result<Inf
     let mut raw = [0u8; 32];
     if !req.token.read(address, &mut raw) { return Err(EFAULT) }
     let code = i32::from_le_bytes(raw[8..12].try_into().unwrap());
-    if (code >= 0 || code == SI_TKILL) && group != req.group { return Err(EPERM) }
+    if (code >= 0 || code == SI_TKILL) && pids::global(pids::of(req.group), group) != req.group { return Err(EPERM) }
     if !valid(sig) { return Err(EINVAL) }
     Ok(Info { code, words: [get(&raw, 16), get(&raw, 24)] })
 }

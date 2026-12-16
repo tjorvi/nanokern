@@ -1,8 +1,8 @@
 // Private futex waits, wakes and requeues for groups bound to this server.
 // Python keeps everything else: shared futexes, CLOCK_REALTIME and absolute
-// deadlines. Without the service this server keeps those too: no memory is
-// shared between processes then, so every futex is the group's own, and
-// every clock reads the counter. See ARCHITECTURE.md, "Threads and
+// deadlines. Without the service this server keeps those too: a word in
+// shared memory goes by its object and offset there, and every clock reads
+// the counter. See ARCHITECTURE.md, "Threads and
 // futex", for how wakes reach waiters held on the other side.
 use crate::abi::{Message, Request, Token, events::{CHECK, TIMER}};
 use core::arch::asm;
@@ -82,6 +82,7 @@ fn now() -> usize {
 impl Futexes {
     pub fn handle(&mut self, req: Request) -> Message {
         let token = req.token;
+        let keyed = |address| if crate::standalone::alone() { crate::standalone::futex_key(req.group, address) } else { (req.group, address) };
         match req.event {
             TIMER => {
                 self.remove(token);
@@ -120,7 +121,8 @@ impl Futexes {
                 let bitset = if command == WAKE { u32::MAX } else { value3 as u32 };
                 if address % 4 != 0 || bitset == 0 { return token.reply_and_receive(EINVAL, &[]) }
                 let count = value as u32 as usize; // As Python reads it.
-                let woken = self.wake(req.group, address, count, bitset);
+                let (group, key) = keyed(address);
+                let woken = self.wake(group, key, count, bitset);
                 if woken < count && self.recorded(req.group, address) {
                     // Python wakes the rest of the count and adds ours.
                     return token.forward_with(woken + 1)
@@ -143,7 +145,7 @@ impl Futexes {
                     if !token.read(address, &mut word) { return self.forward(req) }
                     if u32::from_le_bytes(word) != value3 as u32 { return token.reply_and_receive(EAGAIN, &[]) }
                 }
-                let (woken, moved) = self.requeue(req.group, address, target, wake as usize, limit as usize);
+                let (woken, moved) = self.requeue(keyed(address), keyed(target), wake as usize, limit as usize);
                 if shared && (woken < wake as usize || moved < limit as usize) {
                     // Python wakes and moves the rest of both counts, without
                     // comparing again, and adds ours.
@@ -199,6 +201,7 @@ impl Futexes {
         if u32::from_le_bytes(word) != expected { return token.reply_and_receive(EAGAIN, &[]) }
         if deadline != 0 && deadline <= now() { return token.reply_and_receive(ETIMEDOUT, &[]) }
         if self.len == WAITERS { return self.forward(req) }
+        let (group, address) = if crate::standalone::alone() { crate::standalone::futex_key(group, address) } else { (group, address) };
         self.waiters[self.len] = Waiter { token, group, address, bitset };
         self.len += 1;
         // Nothing else runs in the server between the read and here, so
@@ -210,7 +213,7 @@ impl Futexes {
     fn forward(&mut self, req: Request) -> Message {
         // Nothing follows this server without the service: the word was
         // unreadable, or the queue or the deadline overflowed.
-        if crate::standalone::alone() { return req.token.reply_and_receive(EFAULT, &[]) }
+        if crate::standalone::alone() { return crate::standalone::faulted(req, EFAULT) }
         self.record(req.group, req.args[0]);
         req.token.forward_and_receive()
     }
@@ -236,7 +239,7 @@ impl Futexes {
     // Wakes up to wake waiters on from, oldest first, then moves up to
     // limit more to the end of the queue as waiters on to, as Linux appends
     // them to the target's queue. Requeue ignores bitsets, as on Linux.
-    fn requeue(&mut self, group: usize, from: usize, to: usize, wake: usize, limit: usize) -> (usize, usize) {
+    fn requeue(&mut self, (group, from): (usize, usize), to: (usize, usize), wake: usize, limit: usize) -> (usize, usize) {
         let (mut woken, mut moved) = (0, 0);
         let mut i = 0;
         let mut end = self.len; // Waiters from end onwards have just moved.
@@ -253,7 +256,7 @@ impl Futexes {
                 if w.token.reply(0, &[]) { woken += 1; }
             } else {
                 self.waiters[i..self.len].rotate_left(1);
-                self.waiters[self.len - 1].address = to;
+                (self.waiters[self.len - 1].group, self.waiters[self.len - 1].address) = to;
                 moved += 1;
             }
         }

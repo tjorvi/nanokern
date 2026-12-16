@@ -79,6 +79,7 @@ impl Vfs {
     }
 
     pub(super) fn dispatch(&mut self,r:Request)->Message {
+        if self.alone && r.handoff&!crate::handoff::VALUE==crate::handoff::PAGE_IN { return self.page_in(r) }
         self.collect_layers();
         if self.reap { self.reap_tmpfs(); }
         // Writeback runs between requests: the VFS has no timer of its own.
@@ -109,6 +110,11 @@ impl Vfs {
             Ok(Step::Wait)=>r.token.wait_and_receive(CHECK,0),
             Ok(Step::Until(deadline))=>r.token.wait_and_receive(ipc::mask(deadline),deadline),
             Err(e)=>{
+                // It may be that a shared mapping's page is not there yet.
+                if self.alone && e==EFAULT && let Some((address,write))=r.token.missing() {
+                    let write=if write {crate::handoff::COPY_WRITE} else {0};
+                    return r.token.forward_with(crate::handoff::COPY_FAULT | write | address&(crate::handoff::COPY_WRITE-1))
+                }
                 let signal=if self.alone {ipc::sigpipe(r.number,&r.args,r.tid,e)} else {&[]};
                 r.token.reply_and_receive(e as usize,signal)
             }
@@ -215,6 +221,7 @@ impl Vfs {
             if n==25 && b==0x4e505243 { return Ok(Step::Reply(self.synthetic_control(r)?)) }
             if n==25 && b==0x4e475250 { return Ok(Step::Reply(self.set_groups(r)?)) }
             if n==25 && b==0x4e545459 { return Ok(Step::Reply(self.console_control(r)?)) }
+            if n==25 && b==0x4e534e53 { return Ok(Step::Reply(self.edit_ns(r)?)) }
             if n==25 && b==0x4e464453 { return Ok(Step::Reply(self.edit_fd(r)?)) }
             if self.tables[t].dispatcher!=0 && (matches!(n,23|24) || n==25 && matches!(b,0|2|4|1030)) {
                 return Ok(Step::Snapshot(0))
@@ -266,7 +273,7 @@ impl Vfs {
                     let mut out=[0u8;PATH];
                     let res=self.resolve(t,AT_FDCWD as usize,b".",true,&mut out)?;
                     if self.tables[t].dispatcher!=0 && res.fs==Backend::Proc {
-                        return self.synthetic_path(r,&out[..res.len],follow,false)
+                        return self.synthetic_path(r,&res,&out[..res.len],follow,false)
                     }
                     return self.at_path(t,r,res,&out,arg,dirfd)
                 }
@@ -297,8 +304,8 @@ impl Vfs {
             let mut out=[0u8;PATH];
             let res=self.user_path(t,r,arg,dirfd_value,follow,&mut out)?;
             if res.fs==Backend::Ipc { return self.ipc_path(t,r,res.mount.unwrap()) }
-            if self.tables[t].dispatcher!=0 && res.fs==Backend::Proc {
-                return self.synthetic_path(r,&out[..res.len],follow,res.slash)
+            if self.tables[t].dispatcher!=0 && res.fs==Backend::Proc && n!=39 {
+                return self.synthetic_path(r,&res,&out[..res.len],follow,res.slash)
             }
             return self.at_path(t,r,res,&out,arg,dirfd)
         }
@@ -384,6 +391,7 @@ impl Vfs {
                 Ok(Step::Proxy(Backend::Host,None))
             }
             222=>self.mmap(t,r),
+            279 if self.alone=>Ok(Step::Reply(self.memfd(t,r)?)),
             267=>{
                 let Ok(i)=self.tables[t].index(a) else {return Err(EBADF)};
                 let f=self.files[i];
@@ -557,7 +565,7 @@ impl Vfs {
             let mut path=[0;32];
             path[..5].copy_from_slice(b"/dev/");
             path[5..5+name.len()].copy_from_slice(name);
-            return self.synthetic_path(r,&path[..5+name.len()],true,false)
+            return self.synthetic_path(r,&NOWHERE,&path[..5+name.len()],true,false)
         }
         self.stage_name(r,b"/.nano-device",name,1)
     }

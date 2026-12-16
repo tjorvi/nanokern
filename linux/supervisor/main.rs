@@ -15,11 +15,17 @@ mod process;
 mod random;
 mod signal;
 mod sleep;
+mod pids;
 mod standalone;
 
 fn handle(futexes: &mut futex::Futexes, req: abi::Request) -> abi::Message {
     // Python supplies the namespace-local PID as the binding.
     // A wait registered before the binding went away still ends here.
+    match req.handoff & !handoff::VALUE {
+        handoff::COPY_FAULT => return standalone::copy_fault(req),
+        handoff::NO_PAGE => return standalone::no_page(req),
+        _ => {}
+    }
     match req.number {
         routes::GETPID if req.context != 0 => req.token.reply_and_receive(req.context, &[]),
         routes::NANOSLEEP if req.context != 0 || req.event != 0 => sleep::handle(req),
@@ -45,7 +51,10 @@ fn serve() -> ! {
     let mut message = abi::receive();
     loop {
         message = match message {
-            abi::Message::Request(req) => handle(futexes, req),
+            abi::Message::Request(req) => {
+                standalone::release_objects();
+                handle(futexes, req)
+            }
             // The scheduler removes registered waits when a caller exits,
             // but the futex queues keep tokens of their own.
             abi::Message::Revoked => {
@@ -62,6 +71,7 @@ fn serve() -> ! {
             }
             abi::Message::Exited([pid, status]) => {
                 standalone::exited(pid, status);
+                standalone::release_objects();
                 abi::receive()
             }
             abi::Message::Lost => {

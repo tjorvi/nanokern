@@ -598,7 +598,7 @@ impl Scheduler {
             if flags & supervisor::VFORK_WAIT != 0 { (*process(parent)).check = true; }
         }
         self.processes = base;
-        self.lifecycle_notice([unsafe { (*process(parent)).group }, 1, id, 0]);
+        self.lifecycle_notice([unsafe { (*process(parent)).group }, 1, id, unsafe { (*process(parent)).id }]);
         self.enqueue(base);
         Some(())
     }

@@ -20,4 +20,6 @@ pub const FILES: &[usize] = &[
     201, // listen, which only the VFS's own sockets answer
     // syslog, whose log the VFS keeps without the service.
     116,
+    // timerfd_settime, timerfd_gettime and sendmmsg on its own descriptors.
+    86,87,269,
 ];

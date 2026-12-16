@@ -52,6 +52,8 @@ func fileServer(disk: MountSpec?, tmp: MountSpec?, other: [MountSpec]) -> App {
         grant(0x8000_0000, 0x2000_0000, 16384)
         grant(0x9000_0000, 0x1000_0000, 16384)
         grant(0xa000_0000, UInt64(pageSize), 1)
+        // The rest of the window caches mapped files and shared memory.
+        grant(0xb000_0000, 0x3000_0000, 81920)
     } else {
         grant(0x8000_0000, 0, 32768)
     }

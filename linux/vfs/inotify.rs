@@ -32,7 +32,7 @@ pub(super) const GONE: i64 = 0x4e43 << 48;   // Host message: an instance closed
 pub(super) fn info(k:usize)->&'static mut [u32;4] { unsafe { &mut *((NOTIFY_INFO+64+k*16) as *mut [u32;4]) } }
 pub(super) fn ring()->&'static mut [u64;3] { unsafe { &mut *(NOTIFY_INFO as *mut [u64;3]) } }
 pub(super) fn queue(k:usize)->&'static mut [u8] { area(NOTIFY_QUEUES+k*QUEUE,QUEUE) }
-pub(super) fn name_of(i:usize)->&'static mut [u8] { area(NAMES+i*256,256) }
+pub(super) fn name_of(i:usize)->&'static mut [u8] { area(unsafe { PATHS.1 }+i*256,256) }
 
 impl Vfs {
     pub(super) fn inotify_init(&mut self,t:usize,flags:usize)->Result<Step,i64> {
@@ -89,20 +89,26 @@ impl Vfs {
             return Ok(Step::Proxy(res.fs,Some(s)))
         }
         let node=res.node.ok_or(ENOENT)?;
-        if (mask&IN_ONLYDIR!=0 || res.slash) && !node.dir() { return Err(ENOTDIR) }
+        if res.slash && !node.dir() { return Err(ENOTDIR) }
+        Ok(Step::Reply(self.watch(k,mask,res.fs,node.ino,node.dir())?))
+    }
+
+    pub(super) fn watch(&mut self,k:usize,mask:u32,fs:Backend,ino:i64,dir:bool)->Reply {
+        if mask&IN_ALL_EVENTS==0 || mask&IN_MASK_ADD!=0 && mask&IN_MASK_CREATE!=0 { return Err(-22) }
+        if mask&IN_ONLYDIR!=0 && !dir { return Err(ENOTDIR) }
         let keep=mask&(IN_ALL_EVENTS|IN_ONESHOT);
         let inst=k as u8+1;
-        if let Some(w)=self.watches.iter_mut().find(|w| w.inst==inst && w.fs==res.fs && w.ino==node.ino) {
+        if let Some(w)=self.watches.iter_mut().find(|w| w.inst==inst && w.fs==fs && w.ino==ino) {
             if mask&IN_MASK_CREATE!=0 { return Err(EEXIST) }
             w.mask=if mask&IN_MASK_ADD!=0 {w.mask|keep} else {keep};
-            return Ok(Step::Reply(w.wd as i64))
+            return Ok(w.wd as i64)
         }
         let free=self.watches.iter().position(|w| w.inst==0).ok_or(-28)?;
         let wd=self.notifiers[k].wd;
         self.notifiers[k].wd+=1;
-        self.watches[free]=Watch{inst,wd,mask:keep,fs:res.fs,ino:node.ino};
+        self.watches[free]=Watch{inst,wd,mask:keep,fs,ino};
         self.nwatch+=1;
-        Ok(Step::Reply(wd as i64))
+        Ok(wd as i64)
     }
 
     pub(super) fn rm_watch(&mut self,t:usize,r:&Request)->Result<Step,i64> {

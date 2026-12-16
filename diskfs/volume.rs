@@ -46,11 +46,14 @@ pub(crate) const EIO: i64 = -5;
 pub(crate) const EINVAL: i64 = -22;
 pub(crate) type Reply = Result<i64, i64>;
 
+// Objects open at once, for all processes together.
+pub(crate) const FILES: usize = 8192;
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct File { pub(crate) ino: i64, pub(crate) pos: i64 }
 
 pub(crate) struct Volume {
-    pub(crate) files: [File; 1024],
+    pub(crate) files: [File; FILES],
     pub(crate) quota: Option<(i64, i64)>, // TmpFS root and limit in pages
     pub(crate) writable: bool,
 }
@@ -255,7 +258,7 @@ impl Volume {
                 Ok(unsafe { directory(id, buf.as_mut_ptr(), capacity as i32, a as i32) } as i64)
             }
             OPEN => {
-                let slot = self.files.iter().position(|f| f.ino == 0).ok_or(-24)?;
+                let slot = self.files.iter().position(|f| f.ino == 0).ok_or(-23)?;
                 if id == 0 || unsafe { file_size(id) } < 0 { return Err(-2) }
                 self.files[slot] = File { ino: id, pos: 0 };
                 Ok(slot as i64)

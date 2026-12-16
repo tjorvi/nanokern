@@ -149,7 +149,7 @@ impl Vfs {
                     out[8..16].copy_from_slice(&(h.start as i64).to_le_bytes());
                     let len=if h.end==END {0} else {(h.end-h.start) as i64};
                     out[16..24].copy_from_slice(&len.to_le_bytes());
-                    let pid=if h.kind==POSIX {h.pid as i32} else {-1};
+                    let pid=if h.kind==POSIX {self.pid_for(t,h.pid as u32) as i32} else {-1};
                     out[24..28].copy_from_slice(&pid.to_le_bytes());
                 }
                 None=>out[..2].copy_from_slice(&2i16.to_le_bytes()),

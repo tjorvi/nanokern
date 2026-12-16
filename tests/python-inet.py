@@ -309,6 +309,16 @@ def many():
 def exhausted():
     """With no socket left connect says so, and closing some makes room."""
     server = listener(backlog=64)
+    # There are as many as a process has descriptors, so another holds some.
+    ready, done = os.pipe(), os.pipe()
+    other = os.fork()
+    if other == 0:
+        os.close(done[1])
+        some = [socket.socket() for _ in range(200)]
+        os.write(ready[1], b"x")
+        os.read(done[0], 1)
+        os._exit(0)
+    os.read(ready[0], 1)
     held = []
     try:
         while len(held) < 1000:
@@ -316,7 +326,7 @@ def exhausted():
             held.append(server.accept()[0])
     except OSError as error:
         assert error.errno == errno.ENOBUFS, error
-    assert len(held) >= 250
+    assert 750 <= len(held) < 1000, len(held)
     # An odd one out takes the last place, so its peer has none.
     spare = []
     try:
@@ -337,6 +347,9 @@ def exhausted():
     again.close()
     for s in (*spare[:1], server):
         s.close()
+    for fd in (*done, *ready):
+        os.close(fd)
+    assert os.waitpid(other, 0) == (other, 0)
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):

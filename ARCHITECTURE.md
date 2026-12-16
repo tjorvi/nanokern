@@ -144,6 +144,10 @@ TCP and UDP without the service run in the VFS process too (`linux/vfs/net.rs`, 
 
 The log behind `/dev/kmsg` and the pseudoterminals (`linux/vfs/kmsg.rs`, `linux/vfs/pty.rs`) are further kinds of description there, so they share those waits and wakeups. The VFS decides which process group a terminal's signal is for, and the supervisor, which owns signals, delivers it. The kernel only carries the notice between the two servers and gives it no meaning.
 
+Shared mappings without the service use the VFS's page-cache pages, because reads and writes go through the same pages (`linux/vfs/shared.rs`). The supervisor owns address spaces, so it keeps the areas and asks the VFS for a page a fault needs. The two share a small table in the window rather than a message for every mapping.
+
+Namespaces are split by who owns the object they name: the VFS has mounts, the supervisor process numbers (`linux/supervisor/pids.rs`), and the dispatcher the rest, along with the handles that tie them together. The dispatcher's procfs, devices, sysfs and cgroups are mounts in the VFS like any other, so bind mounts, pivot_root and path walks need no special cases. Cgroup limits are only stored; enforcing them belongs where the resource is, pages in the kernel's frame accounting and processes in the supervisor, without Linux's names for them in EL1.
+
 Revisit placement once we can measure the cost of the extra handoff against the benefit of keeping the supervisor responsive during I/O. Compare cached lookups and reads, image unpacking and unrelated syscall latency under load. DiskFS can move into the supervisor if that works better without changing the filesystem interface.
 
 ### Threads and futex

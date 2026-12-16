@@ -15,29 +15,130 @@ struct Snapshot {
     len:usize,
     page:u32,
     pages:u32,
+    name:[u8;NAME], // What the dispatcher calls it, wherever it is mounted
 }
-static mut POOL:[Snapshot;512]=[const { Snapshot{used:false,fresh:false,info:[0;13],len:0,page:0,pages:0} };512];
+static mut POOL:[Snapshot;2048]=[const { Snapshot{used:false,fresh:false,info:[0;13],len:0,page:0,pages:0,name:[0;NAME]} };2048];
+
+// The dispatcher's nodes are mounts of kind 3. The second byte of the kind
+// says which file system, whose nodes the dispatcher knows below this name.
+// A bind mount of a node inside one has a root of its own instead.
+pub(super) const KINDS:[(&[u8],&[u8]);7]=[(b"proc",b"/proc"),(b"devtmpfs",b"/dev"),(b"devpts",b"/dev/pts"),
+    (b"sysfs",b"/sys"),(b"cgroup2",b"/cgroup2"),(b"mqueue",b"/mqueue"),(b"nsfs",b"/proc/.ns")];
+const NAME:usize=512;
+#[derive(Clone,Copy)]
+struct Root { mounts:u32, name:[u8;NAME] }
+static mut ROOTS_BOUND:[Root;512]=[Root{mounts:0,name:[0;NAME]};512];
+fn bound_roots()->&'static mut [Root;512] { unsafe { &mut *(&raw mut ROOTS_BOUND) } }
+
+fn text(name:&[u8;NAME])->&[u8] { &name[..name.iter().position(|&b|b==0).unwrap_or(NAME)] }
+fn set_text(to:&mut [u8;NAME],name:&[u8])->Result<(),i64> {
+    if name.len()>=NAME { return Err(ENAMETOOLONG) }
+    to[..name.len()].copy_from_slice(name);
+    to[name.len()]=0;
+    Ok(())
+}
+
+pub(super) fn mounted(m:Option<usize>)->bool { m.is_some_and(|m|rec(m).kind&255==3) }
+
+// The kind for mounting a file system by its type's name.
+pub(super) fn kind_of(name:&[u8])->Option<u32> {
+    KINDS.iter().position(|k|k.0==name && name!=b"nsfs").map(|k|3|(k as u32)<<8)
+}
+
+// A mount of kind 3 came or went. Its backend is its bound root's number.
+pub(super) fn count_root(kind:u32,backend:u64,up:bool) {
+    if kind&255!=3 || backend==0 { return }
+    let n=&mut bound_roots()[backend as usize-1].mounts;
+    *n=if up {*n+1} else {*n-1};
+}
+
+fn root_of(m:usize)->&'static [u8] {
+    let r=rec(m);
+    if r.backend!=0 { return text(&bound_roots()[r.backend as usize-1].name) }
+    KINDS[(r.kind>>8&255) as usize%KINDS.len()].1
+}
 
 impl Snapshot {
-    fn data(&self)->&'static mut [u8] { area(GRANT+CACHE_OFFSET+self.page as usize*PAGE_SIZE,self.len) }
+    fn data(&self)->&'static mut [u8] { cache_bytes(self.page,self.len) }
 }
 
-pub(super) fn inside(path:&[u8])->bool { under(path,b"/proc") || under(path,b"/dev") }
-
 impl Vfs {
-    pub(super) fn synthetic_path(&mut self,r:&Request,name:&[u8],follow:bool,slash:bool)->Result<Step,i64> {
+    // The dispatcher's name for a node at a canonical path: its length, and
+    // how much of the path and of the name are the mount's. A descriptor's
+    // node is in `parent`, and any other is what its path says.
+    pub(super) fn node_name(&self,res:&Resolved,path:&[u8],out:&mut [u8;PATH])->Result<(usize,usize,usize),i64> {
+        let (root,base):(&[u8],usize)=match res.mount {
+            Some(m)=>(root_of(m),rec(m).path().len()),
+            None if res.parent>2=>(text(unsafe { &(&*(&raw const POOL))[self.files[res.parent as usize].ino as usize].name }),path.len()),
+            None=>(b"",0),
+        };
+        let rest=&path[base..];
+        if root.len()+rest.len()>=PATH { return Err(ENAMETOOLONG) }
+        out[..root.len()].copy_from_slice(root);
+        out[root.len()..root.len()+rest.len()].copy_from_slice(rest);
+        Ok((root.len()+rest.len(),base,root.len()))
+    }
+
+    // The dispatcher's mounts, in a namespace for the processes it serves.
+    pub(super) fn delegate_mounts(&mut self,t:usize) {
+        let group=self.tables[t].group as u64;
+        let Some(n)=self.copy_ns(self.tns[t] as usize,crate::handoff::MOUNTS_OF as u64+group) else {return};
+        self.changing(n);
+        for k in 0..4 { let _=self.add_mount(n,KINDS[k].1,3|(k as u32)<<8,0,0); }
+        let _=self.add_mount(n,b"/sys/fs/cgroup",3|4<<8,0,0);
+        self.changing(n);
+        self.set_ns(t,n);
+    }
+
+    // mount(2) with MS_BIND of a node: the dispatcher finds which it is.
+    pub(super) fn bind_node(&mut self,r:&Request,res:&Resolved,from:&[u8],to:&[u8],flags:usize)->Result<Step,i64> {
+        let step=self.synthetic_path(r,res,from,true,false)?;
+        let Step::Snapshot(key)=step else {return Err(EIO)};
+        let s=key&4095;
+        store(slot_base(s)+2*PATH,to);
+        head(s)[11]=flags as i64;
+        Ok(step)
+    }
+
+    fn finish_bind(&mut self,t:usize,s:usize,name:&[u8])->Reply {
+        let flags=head(s)[11] as usize;
+        let (from,to)=(stored(slot_base(s)+PATH),stored(slot_base(s)+2*PATH));
+        let roots=bound_roots();
+        let k=roots.iter().position(|b|b.mounts>0 && text(&b.name)==name)
+            .or_else(||roots.iter().position(|b|b.mounts==0)).ok_or(ENOMEM)?;
+        set_text(&mut roots[k].name,name)?;
+        let kind=(0..KINDS.len()).filter(|&k|under(name,KINDS[k].1)).max_by_key(|&k|KINDS[k].1.len()).unwrap_or(0);
+        let c=self.fs_of(t,self.slot_tids[s] as usize);
+        let ns=self.tns[c] as usize;
+        let ro=(flags&mount::MS_RDONLY!=0) as u32*MOUNT_RO;
+        let list=if flags&mount::MS_REC!=0 { self.submounts(ns,from) } else { Smallvec{items:[0;MOUNTS],n:0} };
+        self.changing(ns);
+        if from!=to { self.drop_under(ns,to,true); }
+        let done=self.add_mount(ns,to,3|(kind as u32)<<8,k as u64+1,ro).and_then(|_|if from!=to {self.copy_below(ns,&list,from,to,ro)} else {Ok(())});
+        self.changing(ns);
+        done.map(|_|0)
+    }
+
+    pub(super) fn synthetic_path(&mut self,r:&Request,res:&Resolved,path:&[u8],follow:bool,slash:bool)->Result<Step,i64> {
         match r.number {
             79 if r.args[3]&!0x1900!=0=>return Err(EINVAL),
             291 if r.args[2]&!0x7900!=0 || r.args[2]&0x6000==0x6000 || r.args[3]&0x80000000!=0=>return Err(EINVAL),
-            43|48|49|53|54|56|78|79|291|439|452=>(),
+            34|35 if res.mount.is_some_and(|m|rec(m).flags&MOUNT_RO!=0)=>return Err(EROFS),
+            27=>{ self.instance(self.tables.iter().position(|t|t.group==r.group).ok_or(EPERM)?,r.args[0])?; }
+            34|35|40|43|48|49|53|54|56|78|79|291|439|452=>(),
             _=>return Err(EROFS),
         }
+        let mut name=[0u8;PATH];
+        let (len,base,root)=self.node_name(res,path,&mut name)?;
         let s=self.stage(r)?;
         let h=head(s);
         h[0]=handoff::SYNTHETIC as i64;
         h[2]=r.number as i64;
         h[3]=r.args[2] as u32 as i64;
-        store(pending(s),name);
+        (h[7],h[8],h[9])=(base as i64,root as i64,r.args[0] as i64);
+        h[10]=res.mount.is_some_and(|m|rec(m).flags&MOUNT_RO!=0) as i64;
+        store(slot_base(s)+PATH,path);
+        store(pending(s),&name[..len]);
         Ok(Step::Snapshot(handoff::SYNTHETIC | (slash as usize)<<45 | (follow as usize)<<44 |
             (h[15] as u32 as usize)<<12 | s))
     }
@@ -52,7 +153,7 @@ impl Vfs {
         h[4]=i as i64;
         h[5]=self.files[i].serial as i64;
         h[6]=payload as i64;
-        store(pending(s),stored(fd_path(i)));
+        store(pending(s),text(unsafe { &(&*(&raw const POOL))[self.files[i].ino as usize].name }));
         Ok(Step::Snapshot(handoff::SYNTHETIC | (h[15] as u32 as usize)<<12 | s))
     }
 
@@ -69,7 +170,7 @@ impl Vfs {
         let mut pages=(0,0);
         if need>0 {
             pages=self.take(need).ok_or(ENOMEM)?;
-            let result=if pages.1==need { copy(token,addr,area(GRANT+CACHE_OFFSET+pages.0 as usize*PAGE_SIZE,len),false) } else { Err(ENOMEM) };
+            let result=if pages.1==need { copy(token,addr,cache_bytes(pages.0,len),false) } else { Err(ENOMEM) };
             if let Err(e)=result {
                 for page in pages.0..pages.0+pages.1 { self.mark(page as usize,false); }
                 return Err(e)
@@ -95,13 +196,22 @@ impl Vfs {
                 let path=mount.path();
                 let size=20+path.len();
                 if used+size>len { return Err(ERANGE) }
-                let fields=[mount.id,mount.parent,mount.kind&255,mount.flags&3,path.len() as u32];
+                let fields=[mount.id,mount.parent,if mount.kind&255==3 {mount.kind&0xffff} else {mount.kind&255},mount.flags&3,path.len() as u32];
                 let at=addr.checked_add(used).ok_or(EFAULT)?;
                 copy_out(r.token,at,fields.map(u32::to_le_bytes).as_flattened())?;
                 copy_out(r.token,at.checked_add(20).ok_or(EFAULT)?,path)?;
                 used+=size;
             }
             return Ok(used as i64)
+        }
+        if op==16 {
+            // A change to a node: raise what its watchers want to know.
+            let mut raw=[0u8;32+256];
+            if !(32..raw.len()).contains(&len) { return Err(EINVAL) }
+            if !r.token.read(addr,&mut raw[..len]) { return Err(EFAULT) }
+            let n=|i:usize|u32::from_le_bytes(raw[16+4*i..20+4*i].try_into().unwrap());
+            self.notify(Backend::Proc,word(&raw,0),n(0),word(&raw,1),&raw[32..len],n(1),0,n(3)!=0,n(2)!=0);
+            return Ok(0)
         }
         match op {
             10=>return self.list_unix(r.token,addr,len),
@@ -148,9 +258,32 @@ impl Vfs {
             let mut raw=[0u8;PATH];
             if len>=PATH { return Err(ENAMETOOLONG) }
             if !r.token.read(addr,&mut raw[..len]) { return Err(EFAULT) }
-            store(pending(s),&raw[..len]);
+            let named=&raw[..len];
+            // The path changes with the name, unless that is in no mount.
+            let (base,root)=(h[7] as usize,h[8] as usize);
+            let mut path=[0u8;PATH];
+            path[..base].copy_from_slice(&stored(slot_base(s)+PATH)[..base]);
+            let rest=if root>0 && under(named,&name[..root]) {&named[root..]} else {
+                // Not below the mount's root: its name will have to do.
+                (h[7],h[8])=(0,0);
+                named
+            };
+            let base=h[7] as usize;
+            if base+rest.len()>=PATH { return Err(ENAMETOOLONG) }
+            path[base..base+rest.len()].copy_from_slice(rest);
+            store(slot_base(s)+PATH,&path[..base+rest.len()]);
+            store(pending(s),named);
             return Ok(0)
         }
+        if op==14 && h[2]==40 {
+            // The node to bind, by its name.
+            let mut raw=[0u8;NAME];
+            if len>=NAME { return Err(ENAMETOOLONG) }
+            if !r.token.read(addr,&mut raw[..len]) { return Err(EFAULT) }
+            h[0]=0;
+            return self.finish_bind(t,s,&raw[..len])
+        }
+        let path=stored(slot_base(s)+PATH);
         if op==7 {
             let n=h[6] as usize;
             if !matches!(h[2],64|66|68|70) || n>len { return Err(EINVAL) }
@@ -169,8 +302,15 @@ impl Vfs {
             self.files[i].cursor+=usize::from_le_bytes(advance);
             return Ok(0)
         }
+        if op==15 && h[2]==27 {
+            let mut raw=[0u8;16];
+            if !r.token.read(addr,&mut raw) { return Err(EFAULT) }
+            h[0]=0;
+            let k=self.instance(t,h[9] as usize)?;
+            return self.watch(k,h[3] as u32,Backend::Proc,word(&raw,0),word(&raw,1)!=0)
+        }
         if op==5 && h[2]==49 {
-            store(cwd(self.fs_of(t,self.slot_tids[s] as usize)),name);
+            store(cwd(self.fs_of(t,self.slot_tids[s] as usize)),path);
             h[0]=0;
             return Ok(0)
         }
@@ -186,6 +326,7 @@ impl Vfs {
             if flags&3==3 { return Err(EINVAL) }
             if mode&TYPE==DIR && flags&3!=0 { return Err(EISDIR) }
             if mode&0o222==0 && flags&3!=0 { return Err(EACCES) }
+            if mode&TYPE==REG && flags&3!=0 && h[10]!=0 { return Err(EROFS) }
         }
         if flags&0o40000!=0 && mode&TYPE!=DIR { return Err(ENOTDIR) }
         if flags&O_PATH==0 {
@@ -211,19 +352,20 @@ impl Vfs {
         let k=pool.iter().position(|p|!p.used).ok_or(ENFILE)?;
         self.fill_contents(k,r.token,addr.checked_add(raw.len()).ok_or(EFAULT)?,len)?;
         let p=&mut pool[k];
+        set_text(&mut p.name,name)?;
         p.fresh=false;
         let i=match self.describe(Description{backend:Backend::Proc,ino:k as i64,handle:-1,flags,refs:1,..EMPTY}) {
             Ok(i)=>i,
             Err(e)=>{ self.drop_contents(k); return Err(e) }
         };
         if mode&TYPE==DIR {
-            let dir=self.keep_dir(name);
+            let dir=self.keep_dir(path);
             if dir==0 { self.files[i]=EMPTY; self.drop_contents(k); return Err(ENFILE) }
             self.files[i].dir=dir;
         }
         p.info=info;
         p.used=true;
-        store(fd_path(i),name);
+        store(fd_path(i),path);
         self.tables[t].slots[fd]=i as u16 | if flags&0o2000000!=0 {CLOEXEC} else {0};
         h[0]=0;
         Ok(fd as i64)
@@ -250,7 +392,8 @@ impl Vfs {
             }
             44=>return Ok(Step::Snapshot(handoff::SYNTHETIC|p.info[0] as usize&255)),
             78 if p.info[4] as i64&TYPE==0o120000=>{
-                return self.synthetic_path(r,stored(fd_path(i)),false,false)
+                let res=Resolved{parent:i as i64,..NOWHERE};
+                return self.synthetic_path(r,&res,stored(fd_path(i)),false,false)
             }
             50 if f.dir!=0=>return self.fchdir_host(t,r,f),
             50=>return Err(ENOTDIR),

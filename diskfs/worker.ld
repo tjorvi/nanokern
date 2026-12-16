@@ -20,7 +20,8 @@ SECTIONS {
     .bss (NOLOAD) : {
         *(.bss .bss.* COMMON)
         . = ALIGN(16);
-        . += 131072;
+        /* The VFS builds its table of sockets here before it moves it. */
+        . += 1048576;
         stack_top = .;
     } :data
     /DISCARD/ : { *(.eh_frame*) }
