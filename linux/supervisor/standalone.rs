@@ -232,6 +232,7 @@ pub fn handle(req: Request) -> Message {
         // leaving thread's address is cleared.
         93 => exit(&req),
         94 => {
+            cgroup::record_exit_cpu(req.group);
             clears().iter_mut().filter(|t| t.group == req.group).for_each(|t| t.tid = 0);
             0
         }
@@ -643,6 +644,9 @@ pub fn resident_bytes(id: usize) -> usize {
     let Some(g) = groups.iter().find(|g| g.id == id) else { return 0 };
     let mut total = 0usize;
     for area in areas::each(g.areas) {
+        // Clean read-only file mappings (such as eagerly-copied ELF text) are
+        // reclaimable on Linux; charge anonymous and writable memory.
+        if area.file > areas::STACK && area.flags & 2 == 0 { continue }
         total = total.saturating_add(abi::resident(id, area.start, (area.end - area.start) / PAGE) * PAGE);
     }
     total
@@ -662,7 +666,9 @@ fn shared_fault(req: Request) -> Message {
         }
         if reserved_fault(req.group, address, write, execute) {
             if cgroup::charge_fault(req.group) {
-                return req.token.reply_and_receive(0, &[])
+                let mut ctx = [0u8; abi::CONTEXT_BYTES];
+                let x0 = if req.token.context(&mut ctx) { usize::from_le_bytes(ctx[..8].try_into().unwrap()) } else { 0 };
+                return req.token.reply_and_receive(x0, &[])
             }
             return signal::kill(req.token, signal::SIGKILL)
         }

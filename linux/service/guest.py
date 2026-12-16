@@ -81,6 +81,12 @@ class CallMemory:
         # Only delegated waits are visible to the dispatcher.
         return None
 
+    def cpu_usec(self, tgid):
+        try:
+            return control(CGROUP, self.pid, 10, tgid, 0)
+        except OSError:
+            return 0
+
     def copy(self, op, root, address, buffer):
         sequence, number, args = root
         size = len(buffer)

@@ -412,6 +412,20 @@ impl Handler for Mailbox {
                 frame.regs[0] = if found { 0 } else { usize::MAX };
                 return Verdict::Done;
             }
+            ipc::CPU_TIME => {
+                scheduler.charge();
+                let id = frame.regs[0];
+                let mut ticks = 0u64;
+                for base in scheduler.processes() {
+                    let p = unsafe { &*process(base) };
+                    if p.id != 0 && p.group == id && calls::lifecycle(p).is_some() {
+                        ticks = ticks.saturating_add(p.cpu_ticks);
+                    }
+                }
+                let freq = crate::frequency() as u128;
+                frame.regs[0] = if freq > 0 { (ticks as u128 * 1_000_000 / freq) as usize } else { 0 };
+                return Verdict::Done;
+            }
             ipc::LIVE => {
                 frame.regs[0] = client.is_some() as usize;
                 return Verdict::Done;

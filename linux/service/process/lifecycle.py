@@ -114,6 +114,7 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
     if flags & CLONE_CHILD_CLEARTID:
         leader.clear_child_tid = child_tid
     child.dumpable = parent.dumpable
+    child.personality = parent.personality
     with service.records_lock:
         service.groups[pid] = child
         service.threads[pid] = leader

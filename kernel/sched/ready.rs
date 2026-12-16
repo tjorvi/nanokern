@@ -87,6 +87,7 @@ impl Scheduler {
             return
         }
         let p = unsafe { &mut *process(self.payer) };
+        p.cpu_ticks = p.cpu_ticks.saturating_add(spent as u64);
         p.slice = p.slice.saturating_sub(spent);
         if p.busy { self.given += spent; }
         p.given = self.given;

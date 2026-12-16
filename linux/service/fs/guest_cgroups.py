@@ -246,6 +246,11 @@ def pids_events(cgroup):
     return f"max {cgroup_events(cgroup)[0]}\n"
 
 
+def cpu_stat(cgroup):
+    u = enforce(9, cgroup.number, 0) if enforce is not None else 0
+    return f"usage_usec {u}\nuser_usec {u}\nsystem_usec 0\n"
+
+
 def files(cgroup):
     """The files of a cgroup: name -> (what it reads as, what takes writes)."""
     found = {
@@ -256,7 +261,7 @@ def files(cgroup):
             thread.tid for tgid in cgroup.members if tgid in service.groups
             for thread in service.members(service.groups[tgid])), join_thread),
         "cgroup.stat": (lambda: f"nr_descendants {sum(1 for _ in cgroup.subtree()) - 1}\nnr_dying_descendants 0\n", None),
-        "cpu.stat": (lambda: "usage_usec 0\nuser_usec 0\nsystem_usec 0\n", None),
+        "cpu.stat": (lambda: cpu_stat(cgroup), None),
     }
     if cgroup.parent:
         found.update({

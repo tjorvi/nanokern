@@ -21,12 +21,14 @@ struct Node {
     oom_events: u32,
     oom_kills: u32,
     oom_group_kills: u32,
+    cpu_usec: u64,
 }
 
 const EMPTY: Node = Node {
     id: 0, parent: 0, oom_group: false, frozen: false,
     pids_limit: 0, pids_events: 0, mem_limit: 0,
     mem_max_events: 0, oom_events: 0, oom_kills: 0, oom_group_kills: 0,
+    cpu_usec: 0,
 };
 
 #[derive(Clone, Copy)]
@@ -181,6 +183,19 @@ pub fn exited(group: usize) {
     if let Some(m) = s.members.iter_mut().find(|m| m.group == group) { *m = NO_MEMBER; }
 }
 
+// Captures a thread group's CPU time into its cgroup hierarchy before exit.
+pub fn record_exit_cpu(group: usize) {
+    let usec = abi::cpu_time(group);
+    if usec == 0 { return }
+    let s = state();
+    let mut slot = s.slot_of(group);
+    for _ in 0..CGROUPS {
+        s.nodes[slot].cpu_usec = s.nodes[slot].cpu_usec.saturating_add(usec);
+        if slot == 0 { break }
+        slot = s.nodes[slot].parent as usize;
+    }
+}
+
 // Called before clone/fork creates a new task. Returns false (EAGAIN) if any
 // ancestor cgroup has reached its pids.max limit.
 pub fn check_pids(group: usize) -> bool {
@@ -315,6 +330,19 @@ pub fn control(req: &Request) -> isize {
             for (i, w) in words.iter().enumerate() { raw[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes()); }
             if req.token.write(b, &raw) { 0 } else { -14 }
         }
+        // 9: read cgroup subtree cpu_usec(id)
+        9 => {
+            let Some(slot) = s.find(a as u32) else { return 0 };
+            let mut total = s.nodes[slot].cpu_usec;
+            for m in s.members.iter().filter(|m| m.group != 0) {
+                if s.is_descendant(m.cgroup as usize, slot) {
+                    total = total.saturating_add(abi::cpu_time(m.group));
+                }
+            }
+            total as isize
+        }
+        // 10: read process group cpu_usec(group)
+        10 => abi::cpu_time(a) as isize,
         _ => -22,
     }
 }

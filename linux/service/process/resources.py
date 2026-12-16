@@ -78,11 +78,15 @@ def limits(call, group):
 
 
 def getrusage(call):
-    """getrusage (165): usage is not measured, so every field reads zero."""
+    """getrusage (165): reports accumulated CPU time when measured in guest mode."""
     who = linux_files.signed(call.args[0], 32)
     if who not in (RUSAGE_SELF, RUSAGE_CHILDREN, RUSAGE_THREAD):
         return -EINVAL
-    return 0 if service.memory.write(call.root, call.args[1], bytes(RUSAGE_SIZE)) else -EFAULT
+    buf = bytearray(RUSAGE_SIZE)
+    if who in (RUSAGE_SELF, RUSAGE_THREAD) and hasattr(service.memory, "cpu_usec"):
+        sec, usec = divmod(service.memory.cpu_usec(call.tgid), 1_000_000)
+        struct.pack_into("<qq", buf, 0, sec, usec)
+    return 0 if service.memory.write(call.root, call.args[1], bytes(buf)) else -EFAULT
 
 
 def sysinfo(call):

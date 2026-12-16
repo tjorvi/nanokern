@@ -92,7 +92,7 @@ NAMES.update({26: "inotify_init1", 27: "inotify_add_watch", 28: "inotify_rm_watc
          133: "rt_sigsuspend", 136: "rt_sigpending", 137: "rt_sigtimedwait", 138: "rt_sigqueueinfo", 139: "rt_sigreturn",
          240: "rt_tgsigqueueinfo", 167: "prctl",
          163: "getrlimit", 164: "setrlimit", 165: "getrusage", 179: "sysinfo",
-         261: "prlimit64", 277: "seccomp", 278: "getrandom", 280: "bpf", 90: "capget", 91: "capset", 114: "clock_getres", 283: "membarrier",
+         92: "personality", 261: "prlimit64", 277: "seccomp", 278: "getrandom", 280: "bpf", 90: "capget", 91: "capset", 114: "clock_getres", 283: "membarrier",
          19: "eventfd2", 20: "epoll_create1", 21: "epoll_ctl", 22: "epoll_pwait", 74: "signalfd4",
          85: "timerfd_create", 86: "timerfd_settime", 87: "timerfd_gettime",
          424: "pidfd_send_signal", 434: "pidfd_open", 438: "pidfd_getfd", 441: "epoll_pwait2",
@@ -162,6 +162,7 @@ class Group:
         # until a fault forces one on it.
         self.unkillable = tgid == 1
         self.dumpable = 1
+        self.personality = 0
         self.child_subreaper = False
         self.vfork_parent = None  # Parent tid parked in CLONE_VFORK until exec or exit.
 
@@ -429,6 +430,13 @@ def dispatch(call, backend):
         return capget(call)
     if number == 91:
         return capset(call)
+    if number == 92:
+        persona = args[0] & 0xFFFFFFFF
+        grp = groups[call.tgid]
+        old = grp.personality
+        if persona != 0xFFFFFFFF:
+            grp.personality = persona
+        return old
     if number == 283:
         return membarrier(call)
     if number == 169:  # gettimeofday(tv, tz)

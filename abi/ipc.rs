@@ -26,6 +26,8 @@ pub const POST: usize = 11;
 pub const RESIDENT: usize = 17;
 // Set a thread group's first-touch page budget (usize::MAX for unlimited).
 pub const BUDGET: usize = 18;
+// Query a thread group's accumulated CPU time in microseconds.
+pub const CPU_TIME: usize = 19;
 // With token zero, x1 says what a receive returned instead of a request.
 pub const REVOKED: usize = 0; // Recheck retained tokens.
 pub const NOTICE: usize = 1;  // A supervisor's notice in x5-x8.

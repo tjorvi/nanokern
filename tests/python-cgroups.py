@@ -248,8 +248,8 @@ def oom_hog(flags=mmap.MAP_PRIVATE):
     put(f"{two}/cgroup.procs", 0)
     os.write(up[1], b"r")
     os.read(down[0], 1)
-    buf = mmap.mmap(-1, 8 << 20, flags=flags)
-    for off in range(0, 8 << 20, 4096):
+    buf = mmap.mmap(-1, 24 << 20, flags=flags)
+    for off in range(0, 24 << 20, 4096):
         buf[off] = 1
 
 
@@ -275,6 +275,20 @@ ev = dict(line.split() for line in get(f"{two}/memory.events").splitlines())
 assert int(ev["oom_group_kill"]) >= 1, ev
 put(f"{two}/memory.oom.group", 0)
 put(f"{two}/memory.max", "max")
+
+# cpu.stat accounts real CPU time across running and exited members.
+def burner():
+    put(f"{two}/cgroup.procs", 0)
+    s = 0
+    for i in range(200000):
+        s += i
+    assert s > 0
+
+
+pid = clone(0, burner)
+assert os.waitpid(pid, 0) == (pid, 0)
+cpu = dict(line.split() for line in get(f"{two}/cpu.stat").splitlines())
+assert int(cpu["usage_usec"]) > 0, cpu
 os.rmdir(two)
 
 fails(errno.EPERM, os.unlink, f"{one}/cgroup.procs")

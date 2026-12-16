@@ -243,6 +243,7 @@ struct Process {
     group: usize,
     reserved: usize, // ID set aside for the thread a pending clone creates.
     budget: usize,   // Reserved-page first-touch budget (usize::MAX = unlimited).
+    cpu_ticks: u64,  // Virtual counter ticks charged to this thread.
     zombie: bool,    // A group leader that exited while its threads run on.
     call: usize,     // Call number of the pending request.
     check: bool,     // The supervisor asked to see this thread before it returns to EL0.
@@ -366,7 +367,7 @@ impl Scheduler {
         if supervised { [frame.regs[0], frame.regs[1]] = [image.name, image.name_len]; }
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         unsafe {
-            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, slice: ready::slice(), busy: false, given: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, budget: usize::MAX, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
+            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, slice: ready::slice(), busy: false, given: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, budget: usize::MAX, cpu_ticks: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
         }
         Some(base)
     }
@@ -543,7 +544,9 @@ impl Scheduler {
             child.frame.regs[0] = 0;
             if stack != 0 { child.frame.sp = stack; }
             if flags & supervisor::SET_TLS != 0 { child.frame.thread_pointer = tls; }
+            child.cpu_ticks = 0;
             child.id = id;
+            child.cpu_ticks = 0;
             child.owner = 0;
             child.waiter = 0;
             child.exit_status = None;
@@ -584,7 +587,9 @@ impl Scheduler {
             child.frame.regs[0] = 0;
             if stack != 0 { child.frame.sp = stack; }
             if flags & supervisor::SET_TLS != 0 { child.frame.thread_pointer = tls; }
+            child.cpu_ticks = 0;
             child.id = id;
+            child.cpu_ticks = 0;
             child.group = id;
             child.root = root;
             child.owner = 0;

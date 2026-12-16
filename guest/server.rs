@@ -172,6 +172,16 @@ pub fn set_budget(group: usize, pages: usize) -> bool {
     result == 0
 }
 
+// Returns a thread group's accumulated CPU time in microseconds.
+#[allow(dead_code)]
+pub fn cpu_time(group: usize) -> u64 {
+    let usec: u64;
+    unsafe {
+        asm!("svc {op}", op = const ipc::CPU_TIME, inlateout("x0") group => usec, options(nostack));
+    }
+    usec
+}
+
 // Posts a notice to the other private server, which receives the words as
 // they are, in order with the notices and requests that reach it.
 #[allow(dead_code)]

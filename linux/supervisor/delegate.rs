@@ -715,7 +715,7 @@ pub fn forward(req: Request) -> Message {
     call.packet[2] = req.number;
     // Never expose unrelated register contents to the parent.
     let count = match req.number {
-        23 | 97 | 109 | 111 | 144 | 146 | 151 | 152 | 155 | 156 | 160 | 166 | 179 => 1,
+        23 | 92 | 97 | 109 | 111 | 144 | 146 | 151 | 152 | 155 | 156 | 160 | 166 | 179 => 1,
         43 | 44 | 80 | 268 | 90 | 91 | 101 | 102 | 108 | 141 | 143 | 145 | 154 | 158..=159 |
         161..=165 | 169 | 186 => 2,
         167 if link.service && matches!(req.args[0] as u32, 38 | 39 | 47) => 5,
