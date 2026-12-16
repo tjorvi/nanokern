@@ -3,7 +3,9 @@
 # Each container has a loopback of its own, and two are put on a bridge.
 # Not part of tests/processes, as it needs the programs (Linux, arm64; runc
 # 1.1.13 and containerd 1.7.18 are known to work) and glibc with libseccomp
-# where runc is linked to them:
+# where runc is linked to them. With the bridge, ptp and host-local network
+# plugins (v1.10.0 of github.com/containernetworking/plugins) in /opt/cni/bin
+# it tries those too:
 #
 #   ./diskfs/pack containers.img --size 2G build/python-root:/ \
 #       linux/service:/linux/service diskfs/image.py:/diskfs/image.py hosts:/etc/hosts \
@@ -20,7 +22,9 @@ IMAGE = "docker.io/library/test:1"
 
 
 def run(*args, code=0):
-    # To a file: a detached container keeps its output open.
+    # To a file, and a new one each time: a detached container keeps its
+    # output open and may still write to it.
+    if os.path.exists(OUTPUT): os.unlink(OUTPUT)
     with open(OUTPUT, "w") as f:
         done = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=f, stderr=f, timeout=60)
     text = open(OUTPUT).read()
@@ -148,6 +152,54 @@ def bridged_containers():
     ip("link", "del", "cni0")
 
 
+PLUGINS = "/opt/cni/bin"
+
+
+def plugin(command, name, config, netns):
+    """Calls a network plugin as a container runtime does."""
+    env = dict(os.environ, CNI_COMMAND=command, CNI_CONTAINERID=name, CNI_NETNS=netns, CNI_IFNAME="eth0", CNI_PATH=PLUGINS)
+    done = subprocess.run([f"{PLUGINS}/{config['type']}"], env=env, input=json.dumps(config), capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, (command, done.returncode, done.stdout[-1500:], done.stderr[-1500:])
+    return json.loads(done.stdout) if done.stdout.strip() else None
+
+
+def plugged_containers():
+    """Two pods on the standard bridge plugin's network, then on ptp's, where
+    the node routes between them. Both have IPv4 and IPv6."""
+    ipam = {"type": "host-local", "dataDir": "/run/cni", "ranges": [[{"subnet": "10.2.0.0/24"}], [{"subnet": "fd00:2::/64"}]]}
+    everywhere = {"routes": [{"dst": "0.0.0.0/0"}, {"dst": "::/0"}]}
+    bundle("until test -e /sys/fs/cgroup/never; do sleep 1; done")
+    pods = {}
+    for name in ("ten", "eleven"):
+        run("runc", "run", "--detach", "--pid-file", "/tmp/pid", name)
+        pods[name] = f"/proc/{open('/tmp/pid').read()}/ns/net"
+    for network in ({"type": "bridge", "bridge": "cni0", "isDefaultGateway": True, "hairpinMode": True, "ipam": ipam},
+                    {"type": "ptp", "ipam": ipam | everywhere}):
+        network |= {"cniVersion": "1.0.0", "name": network["type"]}
+        results = {}
+        for name, netns in pods.items():
+            results[name] = plugin("ADD", name, network, netns)
+            plugin("CHECK", name, network | {"prevResult": results[name]}, netns)
+        assert [[ip["address"].split("/")[0] for ip in result["ips"]] for result in results.values()] \
+            == [["10.2.0.2", "fd00:2::2"], ["10.2.0.3", "fd00:2::3"]]
+        assert "default via 10.2.0.1" in run("runc", "exec", "ten", "/bin/ip", "route")
+        server = subprocess.Popen(["runc", "exec", "eleven", "/bin/sh", "-c", "for k in 1 2 3; do echo from eleven | nc -l -p 80; done"])
+        time.sleep(1)
+        assert run("runc", "exec", "ten", "/bin/sh", "-c", "nc 10.2.0.3 80 </dev/null") == "from eleven\n"
+        for address, own in (("10.2.0.3", "10.2.0.1"), ("fd00:2::3", "fd00:2::1")):
+            time.sleep(0.5)
+            with socket.create_connection((address, 80), timeout=5) as node:
+                assert node.getsockname()[0] == own and node.makefile().read() == "from eleven\n"
+        assert server.wait(20) == 0
+        for name, netns in pods.items():
+            plugin("DEL", name, network | {"prevResult": results[name]}, netns)
+            assert "eth0" not in run("runc", "exec", name, "/bin/ip", "link")
+        assert "veth" not in run("/bin/busybox", "ip", "link")
+        assert not [f for f in os.listdir(f"/run/cni/{network['name']}") if f[0].isdigit()]
+    for name in pods: run("runc", "delete", "--force", name)
+    run("/bin/busybox", "ip", "link", "del", "cni0")
+
+
 def image():
     """A docker archive with the bundle's root as its only layer."""
     layer = io.BytesIO()
@@ -187,6 +239,8 @@ def containerd_task():
 
 
 for work in (prepare, container, running_container, created_container, networks, bridged_containers): step(work)
+if os.path.exists(PLUGINS): step(plugged_containers)
+else: print("no network plugins to try")
 with open("/tmp/containerd.log", "w") as log:
     daemon = subprocess.Popen(["containerd"], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
 try:
