@@ -146,7 +146,7 @@ int mount_db(int rw) {
 
 static int prepare_mount(int index) {
     int ok = !sqlite3_prepare_v2(db, "SELECT ino FROM dirents WHERE parent=? AND name=?", -1, &child, NULL)
-        && !sqlite3_prepare_v2(db, "SELECT size FROM inodes WHERE ino=? AND (mode & 61440)=32768", -1, &info, NULL)
+        && !sqlite3_prepare_v2(db, "SELECT size FROM inodes WHERE ino=? AND (mode & 61440) IN (32768,4096)", -1, &info, NULL)
         && !sqlite3_prepare_v2(db, "SELECT dev_page FROM extents WHERE ino=? AND file_page=?", -1, &extent, NULL);
     if (ok) mounts[index] = (Database){db,child,info,extent,writable};
     return ok;

@@ -130,6 +130,13 @@ impl Vfs {
         self.timer_value(k,r.token,r.args[1]).map(|_|0)
     }
 
+    // EBADF unless the descriptor is of a cgroup's directory.
+    fn cgroup_of(&self,t:usize,fd:u32)->Result<(),i64> {
+        let f=self.files[self.tables[t].index(fd as usize)?];
+        let name=self.opened_name(f).filter(|_|f.dir!=0);
+        if name.is_some_and(|n|under(n,b"/cgroup2")) {Ok(())} else {Err(EBADF)}
+    }
+
     // bpf(2), as far as container runtimes need it: they load a program
     // that decides which devices a cgroup may use and attach it. It is
     // accepted and never run; the only devices here are harmless ones.
@@ -143,12 +150,13 @@ impl Vfs {
         let at=|i:usize|u32::from_le_bytes(raw[4*i..4*i+4].try_into().unwrap());
         match command {
             LOAD=>{
-                // BPF_PROG_TYPE_CGROUP_DEVICE
-                if at(0)!=15 || at(1)==0 { return Err(EINVAL) }
+                // BPF_PROG_TYPE_CGROUP_DEVICE, and CGROUP_SKB, which is how
+                // runc finds out whether programs attach to cgroups at all.
+                if !matches!(at(0),8|15) || at(1)==0 { return Err(EINVAL) }
                 self.install(t,ipc::encode(ipc::PROGRAM,None,None),2,true,b"")
             }
             ATTACH|DETACH=>{
-                self.tables[t].index(at(0) as usize)?;
+                self.cgroup_of(t,at(0))?;
                 if command==ATTACH || at(1)!=0 {
                     let f=self.files[self.tables[t].index(at(1) as usize)?];
                     if f.backend!=Backend::Ipc || ipc::decode(f.ino).0!=ipc::PROGRAM { return Err(EINVAL) }
@@ -157,7 +165,7 @@ impl Vfs {
                 Ok(0)
             }
             _=>{
-                self.tables[t].index(at(0) as usize)?;
+                self.cgroup_of(t,at(0))?;
                 if at(1)!=CGROUP_DEVICE { return Err(EINVAL) }
                 put(r.token,address+24,&0u32.to_le_bytes())
             }

@@ -25,6 +25,7 @@ static mut POOL:[Snapshot;SYNTHETIC_FILES]=[const { Snapshot{used:false,fresh:fa
 pub(super) const KINDS:[(&[u8],&[u8]);7]=[(b"proc",b"/proc"),(b"devtmpfs",b"/dev"),(b"devpts",b"/dev/pts"),
     (b"sysfs",b"/sys"),(b"cgroup2",b"/cgroup2"),(b"mqueue",b"/mqueue"),(b"nsfs",b"/proc/.ns")];
 const NAME:usize=512;
+const TARGET:i64=-1; // In place of a bind's flags: the node is what to mount on
 #[derive(Clone,Copy)]
 struct Root { mounts:u32, name:[u8;NAME] }
 static mut ROOTS_BOUND:[Root;SYNTHETIC_MOUNTS]=[Root{mounts:0,name:[0;NAME]};SYNTHETIC_MOUNTS];
@@ -63,6 +64,11 @@ impl Snapshot {
 }
 
 impl Vfs {
+    // The dispatcher's name for an open node.
+    pub(super) fn opened_name(&self,f:Description)->Option<&'static [u8]> {
+        (self.alone && f.backend==Backend::Proc).then(||text(unsafe { &(&*(&raw const POOL))[f.ino as usize].name }))
+    }
+
     // The dispatcher's name for a node at a canonical path: its length, and
     // how much of the path and of the name are the mount's. A descriptor's
     // node is in `parent`, and any other is what its path says.
@@ -98,6 +104,17 @@ impl Vfs {
         store(slot_base(s)+2*PATH,to);
         head(s)[11]=flags as i64;
         Ok(step)
+    }
+
+    // Whether a node to mount on exists, and is a directory if it must be,
+    // only the dispatcher knows. It notes the answer and has the call start
+    // over, which then finds the note.
+    pub(super) fn check_target(&mut self,r:&Request,res:&Resolved,path:&[u8],dir:bool)->Result<Option<Step>,i64> {
+        if !self.alone || !mounted(res.mount) || core::mem::take(&mut self.checked)==r.tid { return Ok(None) }
+        let step=self.synthetic_path(r,res,path,true,dir)?;
+        let Step::Snapshot(key)=step else {return Err(EIO)};
+        head(key&4095)[11]=TARGET;
+        Ok(Some(step))
     }
 
     fn finish_bind(&mut self,t:usize,s:usize,name:&[u8])->Reply {
@@ -276,6 +293,11 @@ impl Vfs {
             return Ok(0)
         }
         if op==14 && h[2]==40 {
+            if h[11]==TARGET {
+                h[0]=0;
+                self.checked=self.slot_tids[s] as _;
+                return Ok(1)
+            }
             // The node to bind, by its name.
             let mut raw=[0u8;NAME];
             if len>=NAME { return Err(ENAMETOOLONG) }

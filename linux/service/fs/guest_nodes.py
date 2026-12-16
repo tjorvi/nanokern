@@ -263,7 +263,7 @@ def lookup(parts, follow):
                 raise PermissionError(errno.EACCES, "private process information")
         if parts[-1] == "cwd":
             target.files.cwd = path(target.tgid, 4, 0)
-        if len(parts) >= 3 and parts[-1] == "cgroup":
+        if parts[-1] == "cgroup" and parts[-2] != "ns":
             node = proc.lookup(parts)
             if node:
                 home = guest_cgroups.shown(guest_cgroups.of(target.tgid), caller.ns.cgroup)
@@ -407,7 +407,9 @@ def dispatch(call, group):
             control(group.tgid, 9, key, ctypes.create_string_buffer(canonical), len(canonical))
         if number == 40:
             canonical = os.fsencode("/" + "/".join(node.parts))
-            return control(group.tgid, 14, key, ctypes.create_string_buffer(canonical), len(canonical))
+            # 1 if this was what to mount on, and the mount itself comes now.
+            target = control(group.tgid, 14, key, ctypes.create_string_buffer(canonical), len(canonical))
+            return -proc.service.ERESTARTSYS if target else 0
         info = node_stat(node)
         if number == 49:
             if node.mode != proc.DIR:

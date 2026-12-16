@@ -82,6 +82,24 @@ class Pipe:
 def label(kind, pid="self"): return os.readlink(f"/proc/{pid}/ns/{kind}")
 
 
+def targets():
+    # What is mounted on must exist, on the dispatcher's file systems too:
+    # runc hides files of /proc that are not there, and relies on the error.
+    call(97, NS)
+    open("/tmp/plain", "w").close()
+    for path in ("/proc/no-such", "/sys/no-such", "/tmp/no-such"):
+        fails(errno.ENOENT, mount, "/dev/null", path, None, BIND)
+        fails(errno.ENOENT, mount, "tmpfs", path, "tmpfs")
+    for path in ("/proc/version", "/tmp/plain"):
+        fails(errno.ENOTDIR, mount, "tmpfs", path, "tmpfs")
+        mount("/dev/null", path, None, BIND)
+        with open(path) as f:
+            assert f.read() == ""
+        fails(errno.ENOTDIR, mount, "tmpfs", path, "tmpfs")
+    mount("tmpfs", "/proc/sys", "tmpfs")
+    assert os.listdir("/proc/sys") == []
+
+
 def mounts():
     before = label("mnt")
     os.makedirs("/tmp/a", exist_ok=True)
@@ -398,7 +416,7 @@ def mourning():
     assert os.read(held[0], 2) == b"m"
 
 
-for check in (mounts, threads, root, names, unprivileged, numbers, later, joined, siblings,
+for check in (targets, mounts, threads, root, names, unprivileged, numbers, later, joined, siblings,
               endings, senders, orphans, mourning):
     if len(sys.argv) < 2 or check.__name__ in sys.argv[1:]:
         pid = clone(0, check)

@@ -533,7 +533,7 @@ pub fn control(req: Request) -> Message {
                 let group = call.packet[9];
                 let mut value = req.args[4];
                 // New contents for a proc file or directory: read them.
-                if value == ERESTARTSYS && call.interrupt.is_none() && matches!(number, 61 | 63 | 65 | 67 | 69) {
+                if value == ERESTARTSYS && call.interrupt.is_none() && matches!(number, 40 | 61 | 63 | 65 | 67 | 69) {
                     signal::restart(call.caller, &[]);
                     return token.reply_and_receive(0, &[])
                 }

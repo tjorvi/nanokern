@@ -291,13 +291,14 @@ impl Vfs {
                     return self.stage_stat(r,f.backend,f.ino)
                 }
                 if self.tables[t].dispatcher!=0 && matches!(n,79|291) && f.backend==Backend::Ipc {
-                    return self.stage_info(r,&self.ipc_info(f))
+                    let info=self.ipc_info(f);
+                    return self.stage_info(r,&info)
                 }
                 if !matches!(f.backend,Backend::Ipc|Backend::Notify) {
                     if matches!(n,54|88|452) { self.check_attr(t,f.backend,f.ino,r)?; }
                     if n==439 { self.check_mode(t,f.backend,f.ino,(c&7) as i64)?; }
                 }
-                let done=self.fd_meta(r,f)?;
+                let done=self.fd_meta(t,r,f)?;
                 if matches!(n,54|88|452) { self.fd_event(i,IN_ATTRIB); }
                 return Ok(Step::Reply(done))
             }
@@ -578,14 +579,19 @@ impl Vfs {
     }
 
     // fstat, statx, fchownat and utimensat of a descriptor itself.
-    pub(super) fn fd_meta(&mut self,r:&Request,f:Description)->Reply {
+    pub(super) fn fd_meta(&mut self,t:usize,r:&Request,f:Description)->Reply {
         let [_,_,c,d,e,_]=r.args;
         if f.view.is_some_and(|v|v.lower()) && matches!(r.number,54|88|452) {return Err(EOPNOTSUPP)}
         if f.backend==Backend::Notify {
             return match r.number { 79=>self.anon_stat(f,r.token,c), 78=>Err(ENOENT), _=>Err(-22) }
         }
         if f.backend==Backend::Ipc {
-            return match r.number { 79=>self.ipc_stat(f,r.token,c), 78=>Err(ENOENT), _=>Err(-22) }
+            return match r.number {
+                79=>self.ipc_stat(f,r.token,c),
+                78=>Err(ENOENT),
+                54|452=>self.ipc_own_at(t,f,r),
+                _=>Err(-22),
+            }
         }
         match r.number {
             79=>self.stat(f.backend,f.ino,r.token,c),

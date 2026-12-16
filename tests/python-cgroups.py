@@ -155,6 +155,29 @@ pid = clone(0, inside)
 assert os.waitpid(pid, 0) == (pid, 0)
 assert os.listdir("/tmp/cg") == []
 
+# A cgroup's device program, as runc loads, attaches and looks for one. Its
+# first attempt is with a program of another type and a bad descriptor.
+def load(kind):
+    return call(280, 5, struct.pack("<2I5Q", kind, 2, 0, 0, 0, 0, 0), 48)
+
+
+program = load(15)
+load(8)
+folder = os.open(one, os.O_RDONLY)
+call(280, 8, struct.pack("<4I", folder, program, 6, 0), 16)
+query = ctypes.create_string_buffer(struct.pack("<4IQ2I", folder, 6, 0, 0, 0, 9, 0), 32)
+call(280, 16, query, 32)
+assert struct.unpack_from("<I", query, 24)[0] == 0
+fails(errno.EINVAL, load, 1)
+other = os.open("/", os.O_RDONLY)
+for bad in (999, other, program):
+    fails(errno.EBADF, call, 280, 8, struct.pack("<4I", bad, program, 6, 0), 16)
+for fd in (folder, other):
+    os.close(fd)
+
+# The namespace's link opens, though /proc/<pid>/cgroup is another file.
+os.close(os.open("/proc/self/ns/cgroup", os.O_RDONLY))
+
 fails(errno.EPERM, os.unlink, f"{one}/cgroup.procs")
 fails(errno.EBUSY, os.rmdir, one)
 os.rmdir(f"{one}/nested")

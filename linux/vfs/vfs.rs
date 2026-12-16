@@ -326,6 +326,7 @@ struct Vfs {
     next_exe:[(Backend,i64,bool);GROUPS],
     threads_fs:usize,     // How many threads have their own
     real_access:bool,
+    checked:usize, // The thread whose mount target the dispatcher just found fit
     caller:(usize,usize), // The request's descriptor table and filesystem table
     mount_id:u32,
     init_group:usize,     // The initial process, whose exit ends the VM

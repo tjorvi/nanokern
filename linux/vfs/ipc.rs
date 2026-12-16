@@ -11,7 +11,7 @@
 // With the service, Python keeps its own pipes and sockets and none of this
 // runs. The log and pseudoterminals (kmsg.rs, pty.rs), internet sockets
 // (inet.rs) and eventfds are kinds of description here too, for the same
-// waits. Named FIFOs can use the same channels later.
+// waits. A named pipe is a channel that remembers its inode.
 
 use super::*;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -80,6 +80,9 @@ pub(super) struct Channel {
     start:u32, pub len:u32, pub generation:u32,
     pub taken:u64,      // Bytes read since it was made
     pub notes:u16,      // What unix.rs keeps beside the bytes
+    mode:u16, uid:u32, gid:u32, // A pipe's, which fstat shows
+    node:Option<(Backend,i64)>, // The inode of a named pipe, which has them instead
+    hup:bool,           // Whether a writer was there to hang up
     parts:[u16;PARTS],  // Which part of the pool holds each quarter of the ring, plus one
 }
 
@@ -452,7 +455,7 @@ impl Vfs {
     pub(super) fn channel(&mut self,message:bool)->Result<usize,i64> {
         let c=self.ipc.channels.iter().position(|ch|!ch.used).ok_or(ENFILE)?;
         let generation=self.ipc.channels[c].generation.wrapping_add(1);
-        self.ipc.channels[c]=Channel{used:true,message,readers:0,writers:0,ends:0,start:0,len:0,generation,taken:0,notes:0,parts:[0;PARTS]};
+        self.ipc.channels[c]=Channel{used:true,message,readers:0,writers:0,ends:0,start:0,len:0,generation,taken:0,notes:0,mode:0o600,uid:0,gid:0,node:None,hup:true,parts:[0;PARTS]};
         Ok(c)
     }
 
@@ -624,6 +627,8 @@ impl Vfs {
         self.ipc.pending.copy_within(k+1..self.ipc.npending,k);
         self.ipc.npending-=1;
         if r.event&TIMER==0 {
+            // An open gives its end up, and starts over if it restarts.
+            if w.number==56 { let _=self.close(w.t,w.args[0]); self.ipc_settle(); }
             // Bytes that went out stay written, so the call ends with them.
             if w.done>0 { return Some(r.token.reply_and_receive(w.done,&[[CHECK_IN,0,0,0]])) }
             let kind=if matches!(w.number,22|441|72|73) {INTERRUPTED_NOHAND} else {INTERRUPTED_SYS};
@@ -730,11 +735,85 @@ impl Vfs {
     fn pipe(&mut self,t:usize,token:Token,address:usize,flags:usize)->Reply {
         if flags&!(O_NONBLOCK|O_CLOEXEC|O_DIRECT)!=0 { return Err(EINVAL) }
         let c=self.channel(flags&O_DIRECT!=0)?;
+        let (uid,gid)=self.tables[t].creds.fs;
+        let ch=&mut self.ipc.channels[c];
+        (ch.uid,ch.gid)=(uid,gid);
         let nonblock=flags&O_NONBLOCK;
         let ends=[(encode(PIPE,Some(c),None),nonblock),(encode(PIPE,None,Some(c)),1|nonblock)];
         let made=self.pair(t,token,address,ends,flags&O_CLOEXEC!=0);
         if made.is_err() { self.ipc.channels[c].used=false; }
         made
+    }
+
+    // chmod and chown of a pipe. Nothing keeps those of the other kinds, which
+    // take them as Linux's do.
+    fn ipc_own(&mut self,t:usize,f:Description,mode:Option<usize>,uid:usize,gid:usize)->Reply {
+        let (kind,rx,tx)=decode(f.ino);
+        let creds=self.tables[t].creds;
+        let (me,group)=creds.fs;
+        let (uid,gid)=(uid as u32,gid as u32);
+        let Some(c)=rx.or(tx).filter(|_|kind==PIPE) else { return if me==0 {Ok(0)} else {Err(EPERM)} };
+        if let Some((fs,ino))=self.ipc.channels[c].node {
+            if me!=0 { return Err(EPERM) }
+            if let Some(mode)=mode { return self.call(fs,ATTR,ino,0,mode as i64&0o7777,0) }
+            return self.call(fs,ATTR,ino,1,uid as i64,gid as i64)
+        }
+        let ch=&mut self.ipc.channels[c];
+        if me!=0 && (me!=ch.uid || uid!=u32::MAX && uid!=me
+            || gid!=u32::MAX && gid!=ch.gid && !creds.member(group,gid)) { return Err(EPERM) }
+        if let Some(mode)=mode { ch.mode=mode as u16&0o7777; }
+        if uid!=u32::MAX { ch.uid=uid; }
+        if gid!=u32::MAX { ch.gid=gid; }
+        Ok(0)
+    }
+
+    // The calls that name a descriptor by path, or with AT_EMPTY_PATH.
+    pub(super) fn ipc_own_at(&mut self,t:usize,f:Description,r:&Request)->Reply {
+        let [_,_,c,d,..]=r.args;
+        if matches!(decode(f.ino).0,PTM|PTS) { return Err(EINVAL) }
+        if r.number==54 { self.ipc_own(t,f,None,c,d) } else { self.ipc_own(t,f,Some(c),usize::MAX,usize::MAX) }
+    }
+
+    // Opens a named pipe: one channel per inode, as long as any end of it is
+    // open. Opening one end waits for the other, unless it may not wait.
+    // The descriptor is there from the start, so the other side sees it.
+    pub(super) fn open_fifo(&mut self,t:usize,r:&Request,fs:Backend,ino:i64,name:&[u8])->Result<Step,i64> {
+        let flags=r.args[2];
+        if flags&0o200000!=0 { return Err(ENOTDIR) }
+        if flags&0o300==0o300 { return Err(EEXIST) }
+        let (read,write)=(flags&3!=1,flags&3!=0);
+        let found=self.ipc.channels.iter().position(|c|c.used && c.node==Some((fs,ino)));
+        let readers=found.map_or(0,|c|self.ipc.channels[c].readers);
+        if write && !read && flags&O_NONBLOCK!=0 && readers==0 { return Err(ENXIO) }
+        let c=match found { Some(c)=>c, None=>{
+            let c=self.channel(false)?;
+            (self.ipc.channels[c].node,self.ipc.channels[c].hup)=(Some((fs,ino)),false);
+            c
+        }};
+        let end=encode(PIPE,Some(c).filter(|_|read),Some(c).filter(|_|write));
+        let made=self.install(t,end,flags&(3|O_NONBLOCK),flags&O_CLOEXEC!=0,name);
+        self.touch(c); // It goes again if no end could be opened.
+        let fd=made?;
+        if write { self.ipc.channels[c].hup=true; }
+        let mut call=Call{token:r.token,t,tid:r.tid,number:56,args:[fd as usize,0,0,0,0,0],deadline:usize::MAX,wake:0,done:0};
+        if flags&O_NONBLOCK!=0 || self.fifo_met(&call).is_ok() { return Ok(Step::Reply(fd)) }
+        if self.ipc.npending==PENDING { let _=self.close(t,fd as usize); return Err(ENOMEM) }
+        call.wake=self.wake_at(call.deadline);
+        self.ipc.pending[self.ipc.npending]=call;
+        self.ipc.npending+=1;
+        Ok(Step::Until(call.wake))
+    }
+
+    // Whether the other end of a named pipe being opened is there too.
+    fn fifo_met(&self,c:&Call)->Reply {
+        let i=self.ipc_index(c.t,c.args[0]).ok_or(EBADF)?;
+        let (_,rx,tx)=decode(self.files[i].ino);
+        let met=match (rx,tx) {
+            (Some(ch),None)=>self.ipc.channels[ch].writers>0,
+            (None,Some(ch))=>self.ipc.channels[ch].readers>0,
+            _=>true,
+        };
+        if met { Ok(c.args[0] as i64) } else { Err(BLOCK) }
     }
 
     fn eventfd(&mut self,t:usize,count:usize,flags:usize)->Reply {
@@ -806,9 +885,10 @@ impl Vfs {
                 Ok(Step::Reply(fd))
             }
             56=>Err(ENXIO),
-            79|291 if self.tables[t].dispatcher!=0=>self.stage_info(r,&self.ipc_info(f)),
+            79|291 if self.tables[t].dispatcher!=0=>{ let info=self.ipc_info(f); self.stage_info(r,&info) }
             79=>Ok(Step::Reply(self.ipc_stat(f,r.token,r.args[2])?)),
             48|439=>Ok(Step::Reply(0)),
+            53|54|452=>Ok(Step::Reply(self.ipc_own_at(t,f,r)?)),
             221|281=>Err(EACCES),
             _=>Err(EINVAL),
         }
@@ -953,8 +1033,9 @@ impl Vfs {
         let mut r=0;
         if let Some(c)=rx {
             let ch=&self.ipc.channels[c];
-            if ch.len>0 || ch.writers==0 { r|=IN|RDNORM; }
-            if ch.writers==0 { r|=HUP; }
+            let hup=ch.writers==0 && ch.hup;
+            if ch.len>0 { r|=IN|RDNORM; }
+            if hup { r|=HUP; }
         }
         if let Some(c)=tx {
             if self.ipc.channels[c].readers==0 { r|=ERR; }
@@ -966,6 +1047,7 @@ impl Vfs {
     // Runs a call; Err(BLOCK) means it must wait.
     fn attempt(&mut self,c:&Call)->Reply {
         match c.number {
+            56=>self.fifo_met(c),
             63|65 if self.tables[c.t].index(c.args[0])==Ok(1) && terminal()!=0=>self.console_read(c),
             116=>self.syslog(c),
             73=>self.ipc_poll(c),
@@ -990,6 +1072,8 @@ impl Vfs {
             return if kind!=PIPE { Err(EBADF) } else if b==1032 { Ok(CAPACITY as i64) } else { Err(EPERM) }
         }
         if matches!(c.number,243|269) { return self.messages(c,i) }
+        if c.number==52 && !matches!(kind,PTM|PTS) { return self.ipc_own(c.t,f,Some(b),usize::MAX,usize::MAX) }
+        if c.number==55 && !matches!(kind,PTM|PTS) { return self.ipc_own(c.t,f,None,b,cc) }
         match kind {
             INET=>return self.inet_fd(c,i,rx.unwrap()),
             SOCKET=>return self.unix_fd(c,i,rx.unwrap()),
@@ -1127,7 +1211,7 @@ impl Vfs {
         }
     }
 
-    pub(super) fn ipc_stat(&self,f:Description,token:Token,address:usize)->Reply {
+    pub(super) fn ipc_stat(&mut self,f:Description,token:Token,address:usize)->Reply {
         let mut out=[0u8;128];
         let [dev,rdev,block,ino,mode,uid,gid,links,..]=self.ipc_info(f);
         for (at,v) in [(0,dev),(8,ino),(32,rdev)] { out[at..at+8].copy_from_slice(&v.to_le_bytes()); }
@@ -1135,18 +1219,23 @@ impl Vfs {
         put(token,address,&out)
     }
 
-    pub(super) fn ipc_info(&self,f:Description)->crate::handoff::Metadata {
-        let mode=match decode(f.ino).0 {
+    pub(super) fn ipc_info(&mut self,f:Description)->crate::handoff::Metadata {
+        let (kind,rx,tx)=decode(f.ino);
+        let named=rx.or(tx).filter(|_|kind==PIPE).and_then(|c|self.ipc.channels[c].node);
+        if let Some((fs,ino))=named && let Ok(info)=self.metadata(fs,ino) { return info }
+        let pipe=rx.or(tx).filter(|_|kind==PIPE).map(|c|&self.ipc.channels[c]);
+        let (uid,gid)=pipe.map_or((0,0),|c|(c.uid as u64,c.gid as u64));
+        let mode=match kind {
             PTM|PTS=>return self.pty_info(f.ino),
             KMSG=>{
                 let now=self.now() as u64;
                 return [0,0x10b,ATOMIC as u64,11,(CHR|0o644) as u64,0,0,1,0,now,now,now,0]
             }
-            PIPE=>FIFO|0o600,
+            PIPE=>FIFO|pipe.map_or(0o600,|c|c.mode as i64),
             SOCKET|INET=>SOCK|0o777,
             _=>0o600,
         };
-        [0,0,ATOMIC as u64,inode(f.ino),mode as u64,0,0,1,0,0,0,0,0]
+        [0,0,ATOMIC as u64,inode(f.ino),mode as u64,uid,gid,1,0,0,0,0,0]
     }
 
     fn ipc_poll(&mut self,c:&Call)->Reply {

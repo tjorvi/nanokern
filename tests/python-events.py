@@ -1,10 +1,12 @@
-# timerfd, epoll instances inside others, sendmmsg and recvmmsg, and bpf(2)
-# as container runtimes call it.
+# timerfd, epoll instances inside others, sendmmsg and recvmmsg, inotify with
+# all of them, named pipes and the owners of unnamed ones.
 import ctypes
 import errno
 import os
 import select
+import signal
 import socket
+import stat
 import struct
 import threading
 import time
@@ -145,17 +147,6 @@ assert [buffer.value for buffer in buffers[:3]] == [b"x", b"hello", b"abc"]
 fails(errno.EAGAIN, call, 243, b.fileno(), into, 4, 0x40, 0)
 fails(errno.ENOTSOCK, call, 269, r, out, 1, 0)
 
-# A cgroup's device program, as runc loads, attaches and looks for one.
-load = struct.pack("<2I5Q", 15, 2, 0, 0, 0, 0, 0)
-program = call(280, 5, load, len(load))
-folder = os.open("/", os.O_RDONLY)
-call(280, 8, struct.pack("<4I", folder, program, 6, 0), 16)
-query = ctypes.create_string_buffer(struct.pack("<4IQ2I", folder, 6, 0, 0, 0, 9, 0), 32)
-call(280, 16, query, 32)
-assert struct.unpack_from("<I", query, 24)[0] == 0
-fails(errno.EINVAL, call, 280, 5, struct.pack("<2I5Q", 1, 2, 0, 0, 0, 0, 0), 48)
-fails(errno.EBADF, call, 280, 8, struct.pack("<4I", 999, program, 6, 0), 16)
-
 # inotify through poll, select and epoll, as Go's file watchers use it.
 folder = "/tmp/watched"
 os.mkdir(folder)
@@ -194,4 +185,94 @@ assert not level.poll(0)
 again = call(26, 0o4000)
 fails(errno.ENOENT, level.modify, again, select.EPOLLIN)  # The old interest is gone
 os.close(again)
+# Named pipes. Opening one end waits for the other.
+class Hit(Exception):
+    pass
+
+
+def hit(*_):
+    raise Hit
+
+
+def later(work, *args):
+    thread = threading.Thread(target=lambda: (time.sleep(0.1), work(*args)))
+    thread.start()
+    return thread
+
+
+def writer(path, data):
+    fd = os.open(path, os.O_WRONLY)
+    os.write(fd, data)
+    os.close(fd)
+
+
+signal.signal(signal.SIGALRM, hit)
+fifo = "/tmp/fifo"
+os.mkfifo(fifo, 0o600)
+start = time.monotonic()
+thread = later(writer, fifo, b"hello")
+r = os.open(fifo, os.O_RDONLY)
+assert time.monotonic() - start > 0.08
+assert os.read(r, 9) == b"hello" and os.read(r, 9) == b""
+thread.join()
+assert os.fstat(r).st_ino == os.stat(fifo).st_ino
+if os.path.exists("/proc/self"):  # Not without the dispatcher
+    assert os.readlink(f"/proc/self/fd/{r}") == fifo
+os.fchmod(r, 0o640)
+assert stat.S_IMODE(os.stat(fifo).st_mode) == 0o640
+os.close(r)
+got = []
+thread = later(lambda: got.append(os.open(fifo, os.O_RDONLY)))
+w = os.open(fifo, os.O_WRONLY)
+thread.join()
+os.write(w, b"x")
+assert os.read(got[0], 5) == b"x"
+os.close(w)
+os.close(got[0])
+fails(errno.ENXIO, os.open, fifo, os.O_WRONLY | os.O_NONBLOCK)
+fails(errno.EINVAL, os.truncate, fifo, 0)
+# Only a writer that was there can hang up.
+r = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+p = select.poll()
+p.register(r, select.POLLIN)
+assert p.poll(0) == []
+w = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+fails(errno.EAGAIN, os.read, r, 1)
+os.write(w, b"z")
+assert p.poll(0) == [(r, select.POLLIN)] and os.read(r, 1) == b"z"
+os.close(w)
+assert p.poll(0) == [(r, select.POLLHUP)]
+os.close(r)
+# As runc starts a container: through a descriptor, the name gone.
+fd = os.open(fifo, os.O_PATH)
+os.unlink(fifo)
+thread = later(writer, f"/proc/self/fd/{fd}", b"0")
+r = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY)
+assert os.read(r, 9) == b"0"
+thread.join()
+os.close(fd)
+# A signal ends the wait and leaves no end open.
+os.mkfifo(fifo)
+before = os.dup(r)
+os.close(before)
+thread = later(signal.pthread_kill, threading.get_ident(), signal.SIGALRM)
+try:
+    os.open(fifo, os.O_RDONLY)
+except Hit:
+    pass
+else:
+    raise AssertionError("opened alone")
+thread.join()
+assert os.dup(r) == before  # The lowest free one
+os.close(before)
+fails(errno.ENXIO, os.open, fifo, os.O_WRONLY | os.O_NONBLOCK)
+os.unlink(fifo)
+
+# An unnamed pipe has an owner and a mode too, the same at both ends.
+r, w = os.pipe()
+os.fchown(r, 12, 34)
+os.fchmod(w, 0o620)
+for fd in (r, w):
+    info = os.fstat(fd)
+    assert (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (12, 34, 0o620), info
 print("events checks passed")

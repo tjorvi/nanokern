@@ -62,6 +62,12 @@ impl Vfs {
             if let Some(node)=res.node {
                 if node.mode&TYPE==SOCK { return Err(ENXIO) }
                 if node.mode&TYPE==CHR { return self.guest_device(r,res.fs,node.ino) }
+                if node.mode&TYPE==FIFO && self.alone {
+                    let mut want=match c&3 {0=>4,1=>2,_=>6};
+                    if c&0o1000!=0 { want|=2; }
+                    self.check_mode(t,res.fs,node.ino,want)?;
+                    return self.open_fifo(t,r,res.fs,node.ino,&out[..res.len])
+                }
                 // Python opens a host FIFO kept for this node.
                 if node.mode&TYPE==FIFO && !matches!(res.fs,Backend::Remote(_)) {
                     let identity=self.identity(res.fs,node.ino);
@@ -149,6 +155,7 @@ impl Vfs {
             45=>{
                 let node=exists(&res)?;
                 if node.dir() { return Err(EISDIR) }
+                if node.mode&TYPE!=REG { return Err(EINVAL) }
                 self.check_mode(t,fs,node.ino,2)?;
                 let r=self.call(fs,RESIZE,node.ino,b as i64,0,0)?;
                 self.truncated(fs,node.ino,b as u64);
@@ -290,9 +297,9 @@ impl Vfs {
             Some(v)=>Some(v),
             None=>res.mount.and_then(|m|self.view(m)).map(|v|v.upper_file(node.ino)),
         };
-        // An O_PATH descriptor of a file keeps it alive too, as on Linux:
+        // An O_PATH descriptor of a file or named pipe keeps it alive too, as on Linux:
         // runc execs one after unlinking its name.
-        let handle=if node.dir() || path && node.mode&TYPE!=REG {-1} else {
+        let handle=if node.dir() || path && !matches!(node.mode&TYPE,REG|FIFO) {-1} else {
             if flags&0o1000!=0 && !path {
                 self.call(fs,RESIZE,node.ino,0,0,0)?;
                 self.truncated(fs,node.ino,0);
@@ -317,11 +324,15 @@ impl Vfs {
     }
 
     pub(super) fn stage_stat(&mut self,r:&Request,fs:Backend,ino:i64)->Result<Step,i64> {
+        let info=self.metadata(fs,ino)?;
+        self.stage_info(r,&info)
+    }
+
+    pub(super) fn metadata(&mut self,fs:Backend,ino:i64)->Result<crate::handoff::Metadata,i64> {
         let length=self.call(fs,INFO,ino,0,0,0)?;
         let get=|i|word(&self.buf.0,i) as u64;
-        let info:crate::handoff::Metadata=[self.dev(fs),self.rdev(length),PAGE,
-            get(0),get(1),get(2),get(3),get(4),get(5),get(6),get(7),get(8),get(10)];
-        self.stage_info(r,&info)
+        Ok([self.dev(fs),self.rdev(length),PAGE,
+            get(0),get(1),get(2),get(3),get(4),get(5),get(6),get(7),get(8),get(10)])
     }
 
     // Inode fields for the dispatcher to pack.

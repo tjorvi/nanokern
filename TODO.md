@@ -14,7 +14,7 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 
 ## Signals
 
-- **Uninterruptible waits.** `sendfile` and opening a FIFO block without watching for signals. A restarted call starts its full timeout again, where Linux would use `restart_syscall` with the time left, but that only happens when no handler ran.
+- **Uninterruptible waits.** With the service, `sendfile` and opening a FIFO block without watching for signals. A restarted call starts its full timeout again, where Linux would use `restart_syscall` with the time left, but that only happens when no handler ran.
 
 ## Processes
 
@@ -32,7 +32,7 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 
 ## Guest VFS
 
-- **Missing file types and calls on guest mounts.** DiskFS and EL0 tmpfs mounts have no extended attributes, `O_TMPFILE`, device nodes or FIFOs, and `sendfile`, `splice`, and `copy_file_range` with a guest descriptor fail so callers fall back to read and write.
+- **Missing file types and calls on guest mounts.** DiskFS and EL0 tmpfs mounts have no extended attributes or `O_TMPFILE`, and `sendfile`, `splice`, and `copy_file_range` with a guest descriptor fail so callers fall back to read and write.
 - **Guest descriptors stay in the VFS.** With the host service, passing one over a Unix socket (`SCM_RIGHTS`) and `execveat` on one are not supported.
 - **Interpreters behind host links.** Exec of a program whose ELF interpreter lies on a guest mount, reached through a host symlink, returns `-ENOENT`.
 - **inotify limits.** 32 instances, 512 watches on guest files, and 8 KiB of queued events per instance; a full queue reports `IN_Q_OVERFLOW`. `readlink` of `/proc/self/fd` does not name an EL0 instance.
@@ -59,7 +59,7 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 - **Networking past loopback.** TCP and UDP run on smoltcp over a loopback link (`linux/vfs/net.rs`, `linux/vfs/inet.rs`, `tests/python-inet.py`), enough for Redis and Python's HTTP server. Next come an external device with a timer to drive the stack, then network namespaces with veth, bridges and routes through netlink, then filtering, conntrack and NAT. smoltcp has none of the last two groups. The 1024 sockets have fixed 64 KiB buffer pairs, and a process has at most 1024 descriptors, which a Kubernetes node may exhaust. IP_PKTINFO and ICMP sockets are missing.
 - **Share one loader.** The EL0 loader in `linux/supervisor/load.rs` and Python's `linux/service/process/loader.py` now duplicate ELF loading and stack layout. Python's should go once EL0 can read files from Python mounts.
 - **The rest of signals.** Signals work (`linux/supervisor/signal.rs`), but interval and POSIX timers require the guest Python dispatcher. Virtual and profiling timers use elapsed time. ppoll, pselect6 and epoll_pwait ignore their temporary masks. Real-time signals do not queue. A restarted wait starts its full timeout again. A vfork parent cannot be killed while it waits, and a lost exit notice leaves its parent waiting for good. The interactive console still needs complete termios output handling.
-- **Containers.** Namespaces (`linux/supervisor/pids.rs`, `linux/vfs/namespaces.rs`, `tests/python-namespaces.py`) and cgroups (`linux/service/fs/guest_cgroups.py`, `tests/python-cgroups.py`) work in our own tests; runc and containerd have not been run. etcd 3.5.15 runs, on a tmpfs and on a guest disk (`tests/python-etcd.py`), and so does a Kubernetes 1.31.2 control plane with kubectl (`tests/python-control.py`); no kubelet yet. Enforce at least `pids.max` and `memory.max`, account processor time, and freeze groups. Cgroup device programs are accepted and never run.
+- **Containers.** Namespaces (`linux/supervisor/pids.rs`, `linux/vfs/namespaces.rs`, `tests/python-namespaces.py`) and cgroups (`linux/service/fs/guest_cgroups.py`, `tests/python-cgroups.py`) work in our own tests. runc 1.1.13 runs containers, and containerd 1.7.18 imports an image and runs it through its shim (`tests/python-containers.py`), both on the host's network: `unshare` refuses network namespaces, and there is no netlink. etcd 3.5.15 runs, on a tmpfs and on a guest disk (`tests/python-etcd.py`), and so does a Kubernetes 1.31.2 control plane with kubectl (`tests/python-control.py`); no kubelet yet. Enforce at least `pids.max` and `memory.max`, account processor time, and freeze groups. Cgroup device programs are accepted and never run.
 - **Shared memory.** A file can be mapped after it is truncated without SIGBUS for the pages already there. Only 256 objects can be mapped at once, and System V segments are missing.
 - **Limits that cost time or fail badly** (`limits.rs`). A VFS call outside the dispatcher looks through all 4096 staging slots for the caller's, about 1 µs, where `Vfs::slot` hashes; supervisor calls look through the dispatcher's 1024 tasks, closing a Unix socket through all of them, and a TCP connection through all TCP sockets. The VFS panics when its 1024 process tables, which threads with their own working directory share, run out. A sendmsg of more than 64 buffers sends a message cut short.
 - **Timers.** Setting a timerfd restarts the relative timeouts of calls that are already waiting, since the VFS has no timer of its own.

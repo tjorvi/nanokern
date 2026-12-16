@@ -87,6 +87,7 @@ impl Vfs {
         if flags&MS_PROPAGATION!=0 { return Ok(Step::Reply(0)) }
         let tpath=&tout[..target.len];
         if flags&MS_REMOUNT!=0 { return Ok(Step::Reply(self.remount(ns,tpath,flags&MS_RDONLY!=0)?)) }
+        if let Some(step)=self.check_target(r,&target,tpath,flags&MS_BIND==0)? { return Ok(step) }
         if flags&MS_BIND!=0 {
             let s=src.unwrap();
             if self.guest(target.mount) { target.node.ok_or(ENOENT)?; }

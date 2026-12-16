@@ -17,7 +17,7 @@ impl Credentials {
         cache_bytes(self.page,self.count*4)
     }
 
-    fn member(self,primary:u32,gid:u32)->bool {
+    pub(super) fn member(self,primary:u32,gid:u32)->bool {
         primary==gid || self.groups().chunks_exact(4).any(|g|g==gid.to_le_bytes())
     }
 }
