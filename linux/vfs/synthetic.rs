@@ -242,6 +242,8 @@ impl Vfs {
         }
         match op {
             10=>return self.list_unix(r.token,addr,len,key as u32),
+            19=>{ let done=topology::replace(r.token,addr,len); self.inet_rerouted(); return done }
+            20=>return Ok(self.net_used(key as u32) as i64),
             11=>return self.list_ptys(r.token,addr,len),
             13=>return self.list_inet(r.token,addr,len,key as u32),
             12=>{
@@ -325,7 +327,7 @@ impl Vfs {
         let path=stored(slot_base(s)+PATH);
         if op==7 {
             let n=h[6] as usize;
-            if !matches!(h[2],64|66|68|70|206|211) || n>len { return Err(EINVAL) }
+            if !matches!(h[2],29|64|66|68|70|206|211) || n>len { return Err(EINVAL) }
             copy_out(r.token,addr,area(slot_base(s)+PATH,n))?;
             return Ok(n as i64)
         }

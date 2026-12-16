@@ -923,9 +923,12 @@ def _caller_netns():
     call = getattr(caller, "call", None)
     if call is not None and service is not None:
         with service.records_lock:
+            thread = service.threads.get(getattr(call, "tid", None))
             group = service.groups.get(call.tgid)
-        if group is not None and group.ns is not None:
-            return group.ns.net
+        # Each thread may be in a network namespace of its own.
+        owner = thread if thread is not None and getattr(thread, "ns", None) is not None else group
+        if owner is not None and owner.ns is not None:
+            return owner.ns.net
     return None
 
 

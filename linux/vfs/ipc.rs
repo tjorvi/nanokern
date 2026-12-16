@@ -576,6 +576,11 @@ impl Vfs {
         if matches!(n,64|66|206|211) && self.socket_index(t,a,NETLINK).is_some() {
             return self.netlink_send(t,r,self.ipc_index(t,a).unwrap()).map(Some)
         }
+        // Interfaces are the dispatcher's, whatever the socket is.
+        let net=on_inet.map(inet::net_at).or(on_unix.map(unix::net_at));
+        if let Some(net)=net && n==29 && b>>8==0x89 && self.tables[t].dispatcher!=0 {
+            return self.interface_ioctl(r,self.ipc_index(t,a).unwrap(),net).map(Some)
+        }
         let mut result=match n {
             63|65 if self.tables[t].index(a)==Ok(1) && terminal()!=0 && self.tables[t].dispatcher!=0=>self.console_read(&call),
             59=>self.pipe(t,r.token,a,b),

@@ -1,8 +1,8 @@
 // Network namespaces, and the netlink sockets that describe them. A
 // namespace is a number that sockets carry, zero for the first: inet.rs and
 // unix.rs only let sockets with the same one meet. The dispatcher makes up
-// the numbers and has the interfaces, addresses and routes. All the VFS
-// knows of those is where the loopback is up.
+// the numbers and has the interfaces, addresses and routes. What the VFS
+// needs of those is in topology.rs.
 //
 // A netlink socket is a channel of messages. What a program sends goes to
 // the dispatcher, which puts its answers in the channel before the call
@@ -11,7 +11,6 @@
 use super::*;
 use super::ipc::*;
 use super::synthetic::PAYLOAD;
-use crate::limits::net::LOOPBACKS;
 use crate::limits::processes::THREADS;
 
 const EINVAL: i64 = -22;
@@ -36,7 +35,6 @@ pub(super) struct Networks {
     // Threads in another namespace than their process: thread, process and
     // namespace. The rest are where their descriptor table says.
     threads:[[u32;3];THREADS], n:usize,
-    up:[u32;LOOPBACKS], // Namespaces but the first whose loopback is up
 }
 
 // The port in an address. Only the kernel's, zero, answers here.
@@ -77,25 +75,8 @@ impl Vfs {
         Ok(0)
     }
 
-    pub(super) fn net_up(&self,net:u32)->bool { net==0 || self.nets.up.contains(&net) }
-
-    pub(super) fn set_net_up(&mut self,net:u32,up:bool)->Reply {
-        if net==0 || self.net_up(net)==up { return Ok(0) }
-        if !up {
-            for x in &mut self.nets.up { if *x==net { *x=0; } }
-            return Ok(0)
-        }
-        if !self.nets.up.contains(&0) {
-            // Nobody says when a namespace is gone.
-            for k in 0..LOOPBACKS { if !self.net_used(self.nets.up[k]) { self.nets.up[k]=0; } }
-        }
-        let k=self.nets.up.iter().position(|&x|x==0).ok_or(ENOBUFS)?;
-        self.nets.up[k]=net;
-        Ok(0)
-    }
-
     // Whether a process, a socket or a descriptor or mount of it is left.
-    fn net_used(&self,net:u32)->bool {
+    pub(super) fn net_used(&self,net:u32)->bool {
         self.tables.iter().any(|t|t.group!=0 && t.net==net)
             || self.nets.threads[..self.nets.n].iter().any(|x|x[2]==net)
             || inet::net_used(net) || unix::net_used(net)
@@ -168,6 +149,13 @@ impl Vfs {
         out[..8].copy_from_slice(&self.files[i].cursor.to_le_bytes());
         out[8..BEFORE].fill(0);
         self.synthetic_send(r,i,BEFORE+iovs.total,b"/netlink")
+    }
+
+    // Hands on an ioctl about interfaces, with the socket's namespace.
+    pub(super) fn interface_ioctl(&mut self,r:&Request,i:usize,net:u32)->Result<Step,i64> {
+        let s=self.slot(r.tid,r.group).ok_or(EAGAIN)?;
+        area(slot_base(s)+PATH,4).copy_from_slice(&net.to_le_bytes());
+        self.synthetic_send(r,i,4,b"/netlink")
     }
 
     // One of the dispatcher's answers.

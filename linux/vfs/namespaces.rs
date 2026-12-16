@@ -163,14 +163,13 @@ impl Vfs {
     // working directory it shares with its process's others, as with
     // CLONE_FS (1), also gets a copy of the mounts under a new number (2),
     // joins a namespace (3), or has exited (4). It moves to a network
-    // namespace (5), or brings one's loopback up or down (6). Whether the
-    // process has other threads only the dispatcher knows.
+    // namespace (5). Whether the process has other threads only the
+    // dispatcher knows.
     pub(super) fn edit_ns(&mut self,r:&Request)->Reply {
         let [group,_,op,tid,id,alone]=r.args;
         let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
             x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
         if op==5 { return self.set_net(t,tid,id as u32,alone!=0) }
-        if op==6 { return self.set_net_up(id as u32,alone!=0) }
         let mut c=self.fs_of(t,tid);
         if op==4 {
             self.forget_nets(group,Some(tid));

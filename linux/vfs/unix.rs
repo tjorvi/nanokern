@@ -150,6 +150,7 @@ struct Table {
 // All zero, which every field can be: no socket is used and no note held.
 static mut TABLE: core::mem::MaybeUninit<Table> = core::mem::MaybeUninit::zeroed();
 
+pub(super) fn net_at(i:usize)->u32 { unix().list[i].net }
 pub(super) fn net_used(net:u32)->bool { unix().list.iter().any(|s|s.used && s.net==net) }
 
 fn unix()->&'static mut Table { unsafe { (&mut *(&raw mut TABLE)).assume_init_mut() } }

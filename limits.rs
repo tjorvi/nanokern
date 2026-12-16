@@ -259,8 +259,15 @@ pub mod net {
     // The most listen's backlog counts for; Linux has 4096. Connecting past
     // it waits. Each connection in it is one of SOCKETS.
     pub const BACKLOG: usize = 64;
-    // Network namespaces whose loopback is up, besides the first. RAM: 4
-    // bytes each. Time, per bind or connect in one: a look through them.
-    // When full, those nobody uses go; then bringing one up is -ENOBUFS.
-    pub const LOOPBACKS: usize = 256;
+    // Addresses and routes of links that are up, in all network namespaces,
+    // and namespaces that forward. One with a loopback and a veth pair has
+    // seven or so. RAM: 64 bytes each. Time, per packet that is not for a
+    // loopback: about four looks through those in use for each hop. Past it
+    // a change over netlink is -ENOBUFS, and no later ones count until
+    // enough links are gone.
+    pub const RECORDS: usize = 4096;
+    // How many namespaces a packet may go through, as the TTL of 64 that
+    // smoltcp gives it would allow. Costs nothing but the time of a loop in
+    // the routes. The packet is lost.
+    pub const HOPS: usize = 64;
 }

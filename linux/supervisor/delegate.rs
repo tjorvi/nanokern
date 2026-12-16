@@ -293,6 +293,7 @@ impl Link {
             (READ, 29) if b==0x5410 => (2, 4),
             (WRITE, 29) if b==0x5413 => (2, 8),
             (READ, 29) if b==0x5414 => (2, 8),
+            (READ | WRITE, 29) if b >> 8 == 0x89 && matches!(length, 16 | 40) => (2, length), // Interfaces
             (WRITE, 79) => (2, 128),
             (WRITE, 291) => (4, 256),
             (WRITE, 80) => (1, 128),

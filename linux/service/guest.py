@@ -472,10 +472,10 @@ def dispatch(call):
 def serve(pid):
     guest_namespaces.service, guest_namespaces.control = service, control
     guest_namespaces.networks = guest_netlink
-    guest_netlink.serve(service)
     guest_cgroups.service, guest_cgroups.notify = service, guest_nodes.notify
     guest_cgroups.move(pid, guest_cgroups.root)
     service.root_ns = service.linux_ns.Namespaces(mnt=guest_namespaces.MountNamespace(guest_namespaces.MOUNTS_OF + pid))
+    guest_netlink.serve(service)
     root = service.groups[pid] = service.Group(pid)
     root.parent = os.getpid()
     root.pgid, root.sid = os.getpgid(pid), os.getsid(pid)
@@ -572,6 +572,9 @@ def serve(pid):
             group.waiters.clear()
             group.timers.clear()
             process_exit(group, packet[3], packet[4])
+            if service.groups and group.ns.net is not service.root_ns.net:
+                guest_netlink.sweep()
+                guest_netlink.publish()
             group.children.clear()
             # PID 1 can adopt children that were already zombies at
             # their parent's exit. Drain all waitable statuses each time.

@@ -101,6 +101,31 @@ def bulk():
     b.close()
 
 
+def half_closed():
+    """What is still queued when a side ends arrives before the end does."""
+    data = os.urandom(300000)
+    a, b = pair()
+    a.shutdown(socket.SHUT_WR)
+    assert b.recv(1) == b""
+    sender = threading.Thread(target=lambda: (b.sendall(data), b.close()))
+    sender.start()
+    a.settimeout(5)
+    with a, a.makefile("rb") as f:
+        assert f.read() == data
+    sender.join()
+    # Both ends, with all of it queued before anybody reads.
+    a, b = pair()
+    for s in (a, b):
+        s.settimeout(5)
+        s.sendall(data[:60000])
+        s.shutdown(socket.SHUT_WR)
+    for s in (a, b):
+        with s.makefile("rb") as f:
+            assert f.read() == data[:60000]
+    a.close()
+    b.close()
+
+
 def one_way():
     """The same length each time, to a reader that says nothing back."""
     a, b = pair()
@@ -397,7 +422,7 @@ async def loops():
         await asyncio.gather(*(client(k, server.sockets[0].getsockname()[1]) for k in range(20)))
 
 
-for test in (streams, bulk, one_way, errors, backlog, datagrams, six, inherited, events, many, exhausted, web):
+for test in (streams, bulk, half_closed, one_way, errors, backlog, datagrams, six, inherited, events, many, exhausted, web):
     test()
 asyncio.run(loops())
 if os.path.exists("/proc/net/tcp"):

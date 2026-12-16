@@ -19,7 +19,7 @@ TERMINALS = {"tty": 0x500, "console": 0x501, "ptmx": 0x502}
 DEVPTS_DEV, DEVPTS_MAGIC = 14, 0x1CD1
 # Calls the VFS passes on by a node's name: those on a path, then reads
 # and writes of an open node or a netlink socket.
-CALLS = (27, 34, 35, 40, 43, 44, 48, 49, 53, 54, 56, 78, 79, 291, 439, 452, *range(61, 71), 206, 211)
+CALLS = (27, 29, 34, 35, 40, 43, 44, 48, 49, 53, 54, 56, 78, 79, 291, 439, 452, *range(61, 71), 206, 211)
 console = None  # The dispatcher's Console, set when it starts serving.
 
 ALIASES = {"fd": "/proc/self/fd", "stdin": "/proc/self/fd/0",
@@ -369,7 +369,7 @@ def change(call, group, node, info):
 def dispatch(call, group):
     number = call.number
     _, address, arg, size, buf, key = call.args
-    if number in (64, 66, 206, 211) and path(group.tgid, 0, key) == guest_netlink.NODE:
+    if number in (29, 64, 66, 206, 211) and path(group.tgid, 0, key) == guest_netlink.NODE:
         return guest_netlink.handle(call, group, key)
     if 61 <= number <= 70:
         return open_node(call, group, key)

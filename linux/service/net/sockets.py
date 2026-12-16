@@ -2158,6 +2158,7 @@ def recvmmsg(calls, fd, msgvec, vlen, flags, timeout_addr):
     return received
 
 
+SIOCGIFNAME, SIOCSIFNAME, SIOCGIFTXQLEN = 0x8910, 0x8923, 0x8942
 SIOCGIFCONF, SIOCGIFFLAGS, SIOCSIFFLAGS, SIOCGIFADDR, SIOCSIFADDR = 0x8912, 0x8913, 0x8914, 0x8915, 0x8916
 SIOCGIFNETMASK, SIOCSIFNETMASK, SIOCGIFMTU, SIOCSIFMTU = 0x891B, 0x891C, 0x8921, 0x8922
 SIOCSIFHWADDR, SIOCGIFHWADDR, SIOCGIFINDEX = 0x8924, 0x8927, 0x8933
@@ -2247,7 +2248,27 @@ def socket_ioctl(calls, description, request, argument):
                 return 0
         match = next((iface for iface in _all_interfaces(loopback_only=loopback_only, netns=netns) if iface[1] == name), None)
         return 0 if match is not None else -linux_files.ENODEV
-    if request in (SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFMTU, SIOCGIFINDEX, SIOCGIFHWADDR):
+    if request == SIOCSIFNAME and netns is not None:
+        raw = linux_files.memory.read(calls.root, argument, IFREQ_SIZE)
+        if raw is None:
+            return -EFAULT
+        old, new = (part.split(b"\0", 1)[0].decode("ascii", errors="replace") for part in (raw[:16], raw[16:32]))
+        link = linux_vnet.find_link(netns, name=old)
+        if link is None:
+            return -linux_files.ENODEV
+        if not new:
+            return -EINVAL
+        return linux_vnet.set_link(netns, index=link.index, new_name=new)
+    if request == SIOCGIFNAME:
+        raw = linux_files.memory.read(calls.root, argument, IFREQ_SIZE)
+        if raw is None:
+            return -EFAULT
+        index = struct.unpack_from("<i", raw, 16)[0]
+        match = next((iface for iface in _all_interfaces(loopback_only=loopback_only, netns=netns) if iface[0] == index), None)
+        if match is None:
+            return -linux_files.ENODEV
+        return 0 if linux_files.memory.write(calls.root, argument, match[1].ljust(16, b"\0")) else -EFAULT
+    if request in (SIOCGIFTXQLEN, SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFMTU, SIOCGIFINDEX, SIOCGIFHWADDR):
         raw = linux_files.memory.read(calls.root, argument, IFREQ_SIZE)
         if raw is None:
             return -EFAULT
@@ -2258,6 +2279,8 @@ def socket_ioctl(calls, description, request, argument):
         index, _, flags, mtu, v4, mac, arphrd = match
         if request == SIOCGIFFLAGS:
             out = struct.pack("<H", flags & 0xFFFF)
+        elif request == SIOCGIFTXQLEN:
+            out = struct.pack("<i", 1000)
         elif request == SIOCGIFMTU:
             out = struct.pack("<i", mtu)
         elif request == SIOCGIFINDEX:

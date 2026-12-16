@@ -1,0 +1,105 @@
+// Where a packet goes between network namespaces. The dispatcher has the
+// links, and works out of them which ones share a wire: the two ends of a
+// veth pair, or everything on a bridge. What arrives here is a list of
+// records, replaced as a whole when anything changes: the addresses of links
+// that are up, the routes over them in the order to try them, and which
+// namespaces forward. inet.rs asks of every packet that is not for a
+// loopback which namespace it ends up in.
+
+use super::*;
+use crate::limits::net::{HOPS, RECORDS};
+use smoltcp::wire::IpAddress;
+
+const EINVAL: i64 = -22;
+const ENETUNREACH: i64 = -101;
+const ENOBUFS: i64 = -105;
+const EHOSTUNREACH: i64 = -113;
+
+const ADDRESS: u8 = 0;
+const ROUTE: u8 = 1;
+const FORWARDS: u8 = 2; // prefix is 1 for IPv4, 2 for IPv6, 3 for both
+
+// IPv4 addresses are mapped ones, and their prefixes count from there. No
+// gateway or source is all zero. Nothing else is on wire zero.
+#[repr(C)]
+#[derive(Clone,Copy)]
+struct Record { kind:u8, prefix:u8, _pad:[u8;2], net:u32, wire:u32, _more:u32, to:[u8;16], gateway:[u8;16], source:[u8;16] }
+const SIZE: usize = size_of::<Record>();
+const NONE: Record = Record{kind:ADDRESS,prefix:0,_pad:[0;2],net:0,wire:0,_more:0,to:[0;16],gateway:[0;16],source:[0;16]};
+
+static mut TABLE: [Record;RECORDS] = [NONE;RECORDS];
+static mut USED: usize = 0;
+
+fn records(kind:u8)->impl Iterator<Item=&'static Record> {
+    unsafe { &(&*(&raw const TABLE))[..USED] }.iter().filter(move |r|r.kind==kind)
+}
+
+fn octets(a:IpAddress)->[u8;16] {
+    match a { IpAddress::Ipv4(a)=>a.to_ipv6_mapped().octets(), IpAddress::Ipv6(a)=>a.octets() }
+}
+
+fn four(a:&[u8;16])->bool { a[..12]==[0,0,0,0,0,0,0,0,0,0,0xff,0xff] }
+
+pub(super) fn loopback(a:IpAddress)->bool {
+    match a { IpAddress::Ipv4(a)=>a.is_loopback(), IpAddress::Ipv6(a)=>a.is_loopback() }
+}
+
+// Replaces the records. The dispatcher's memory is not a program's, so
+// there is no half of a list to fall back from.
+pub(super) fn replace(token:Token,address:usize,len:usize)->Reply {
+    if !len.is_multiple_of(SIZE) { return Err(EINVAL) }
+    if len>RECORDS*SIZE { return Err(ENOBUFS) }
+    unsafe { USED=0; }
+    let raw=unsafe { core::slice::from_raw_parts_mut((&raw mut TABLE).cast::<u8>(),len) };
+    if len>0 && !token.read(address,raw) { return Err(EFAULT) }
+    unsafe { USED=len/SIZE; }
+    Ok(0)
+}
+
+// Whether an address is one of the namespace's own. All of 127/8 is, with
+// the loopback up, and the first namespace's always is.
+pub(super) fn local(net:u32,a:IpAddress)->bool {
+    if loopback(a) && net==0 { return true }
+    let one=if loopback(a) && matches!(a,IpAddress::Ipv4(_)) { IpAddress::v4(127,0,0,1) } else { a };
+    let one=octets(one);
+    records(ADDRESS).any(|r|r.net==net && r.to==one)
+}
+
+fn route(net:u32,to:&[u8;16])->Option<&'static Record> {
+    let value=u128::from_be_bytes(*to);
+    records(ROUTE).find(|r|{
+        let mask=if r.prefix==0 {0} else {!0u128<<(128-r.prefix as u32)};
+        r.net==net && four(&r.to)==four(to) && (u128::from_be_bytes(r.to)^value)&mask==0
+    })
+}
+
+// The address a packet to another one starts from.
+pub(super) fn source(net:u32,to:IpAddress)->Result<IpAddress,i64> {
+    if local(net,to) {
+        if !loopback(to) { return Ok(to) }
+        return Ok(match to { IpAddress::Ipv4(_)=>IpAddress::v4(127,0,0,1), _=>to })
+    }
+    if loopback(to) { return Err(ENETUNREACH) }
+    let from=route(net,&octets(to)).ok_or(ENETUNREACH)?.source;
+    if from==[0;16] { return Err(ENETUNREACH) }
+    let from=core::net::Ipv6Addr::from(from);
+    Ok(from.to_ipv4_mapped().map_or(IpAddress::Ipv6(from),IpAddress::Ipv4))
+}
+
+// The namespace a packet to an address arrives in. It goes over the wire of
+// the best route to whoever there has the address, or the gateway's, which
+// sends it on from its own namespace.
+pub(super) fn travel(from:u32,to:IpAddress)->Result<u32,i64> {
+    let mut net=from;
+    if loopback(to) { return if local(net,to) {Ok(net)} else {Err(ENETUNREACH)} }
+    let wide=octets(to);
+    for hop in 0..HOPS {
+        if local(net,to) { return Ok(net) }
+        let family=if four(&wide) {1} else {2};
+        if hop>0 && !records(FORWARDS).any(|r|r.net==net && r.prefix&family!=0) { return Err(EHOSTUNREACH) }
+        let r=route(net,&wide).ok_or(if hop==0 {ENETUNREACH} else {EHOSTUNREACH})?;
+        let next=if r.gateway==[0;16] {wide} else {r.gateway};
+        net=records(ADDRESS).find(|a|a.wire==r.wire && a.wire!=0 && a.net!=net && a.to==next).ok_or(EHOSTUNREACH)?.net;
+    }
+    Err(EHOSTUNREACH)
+}

@@ -32,7 +32,8 @@ fn frame(k:usize)->&'static mut [u8] { area(GRANT+LINK+k*FRAME,FRAME) }
 pub(super) fn staging()->&'static mut [u8] { area(GRANT+STAGING,FRAME) }
 fn buffer(i:usize,half:usize)->&'static mut [u8] { area(GRANT+MEMORY+(2*i+half)*BUFFER,BUFFER) }
 
-struct Link { first:usize, count:usize, lengths:[u16;FRAMES] }
+// Each packet keeps the mark that was set when it was sent.
+struct Link { first:usize, count:usize, lengths:[u16;FRAMES], marks:[u32;FRAMES], mark:u32 }
 struct Received(usize,usize);
 struct Sending<'a>(&'a mut Link);
 
@@ -44,6 +45,7 @@ impl TxToken for Sending<'_> {
     fn consume<R,F:FnOnce(&mut [u8])->R>(self,len:usize,f:F)->R {
         let k=(self.0.first+self.0.count)%FRAMES;
         self.0.lengths[k]=len as u16;
+        self.0.marks[k]=self.0.mark;
         self.0.count+=1;
         f(&mut frame(k)[..len])
     }
@@ -97,7 +99,7 @@ impl Stack {
     pub fn new()->Stack {
         static mut STORAGE:MaybeUninit<[[SocketStorage<'static>;1];SOCKETS]>=MaybeUninit::uninit();
         for i in 0..SOCKETS { unsafe { (&raw mut STORAGE).cast::<[SocketStorage;1]>().add(i).write([SocketStorage::EMPTY]); } }
-        let mut link=Link{first:0,count:0,lengths:[0;FRAMES]};
+        let mut link=Link{first:0,count:0,lengths:[0;FRAMES],marks:[0;FRAMES],mark:0};
         let mut config=Config::new(HardwareAddress::Ip);
         config.random_seed=counter() as u64;
         let mut iface=Interface::new(config,&mut link,now());
@@ -105,8 +107,12 @@ impl Stack {
             let _=list.push(IpCidr::new(IpAddress::v4(127,0,0,1),8));
             let _=list.push(IpCidr::new(IpAddress::v6(0,0,0,0,0,0,0,1),128));
         });
-        // All of 127/8 is this host. What to let in is inet.rs's to say.
+        // Any address may be somebody's here. Whose, and what to let in, is
+        // inet.rs's to say. Without a route nothing would leave.
         iface.set_any_ip(true);
+        let routes=iface.routes_mut();
+        let _=routes.add_default_ipv4_route(smoltcp::wire::Ipv4Address::new(127,0,0,1));
+        let _=routes.add_default_ipv6_route(smoltcp::wire::Ipv6Address::LOCALHOST);
         let mut storage=unsafe { (&mut *(&raw mut STORAGE)).assume_init_mut() }.iter_mut();
         let sets=core::array::from_fn(|_|SocketSet::new(storage.next().unwrap().as_mut_slice()));
         Stack{iface,sets,nobody:SocketSet::new(&mut [][..]),handles:[None;SOCKETS],link}
@@ -169,6 +175,10 @@ impl Stack {
     }
 
     pub fn skip(&mut self) { self.link.skip(); }
+
+    // Marks what is sent from now on, and says how the next packet is.
+    pub fn mark(&mut self,mark:u32) { self.link.mark=mark; }
+    pub fn marked(&self)->u32 { self.link.marks[self.link.first] }
 
     // Gives the next packet to a socket, or has it refused.
     pub fn ingress(&mut self,to:Option<usize>) {

@@ -2,7 +2,8 @@
 
 The guest VFS (linux/vfs/networks.rs) has the sockets and hands over what is
 sent on a netlink one. The interfaces, addresses and routes are vnet's, and
-Netlink answers about them. Only a loopback carries anything so far.
+Netlink answers about them. The VFS carries packets by the records made of
+them here (linux/vfs/topology.rs).
 """
 import ctypes
 import errno
@@ -10,12 +11,12 @@ import struct
 from types import SimpleNamespace
 
 import limits
-from fs import guest_nodes
+from fs import files, guest_nodes
 from net import sockets, vnet
 from process import credentials, guest_namespaces, namespaces
 
 NODE = "/netlink"         # What the VFS calls the socket in place of a node
-NETWORK, LOOPBACK = 5, 6  # edit_ns in linux/vfs/namespaces.rs
+NETWORK = 5               # edit_ns in linux/vfs/namespaces.rs
 CAP_NET_ADMIN = 12
 service = None
 
@@ -26,6 +27,8 @@ def serve(main):
     service = main
     sockets.host_interfaces = lambda: []
     sockets.host_default_route = lambda ifaces=None: None
+    vnet.set_sysctl = set_sysctl
+    still(service.root_ns.net)
 
 
 def number(netns):
@@ -33,11 +36,21 @@ def number(netns):
     return 0 if netns is service.root_ns.net else netns.id
 
 
+def still(netns):
+    """As on Linux, nothing is forwarded until somebody asks for it."""
+    state = vnet.ensure_state(netns)
+    for family in "ipv4", "ipv6":
+        for name in "all", "default":
+            state.sysctls[f"{family}/conf/{name}/forwarding"] = "0"
+    state.sysctls["ipv4/ip_forward"] = "0"
+
+
 def begin(netns):
     """A new namespace's loopback is down and has no addresses."""
     loopback = vnet.ensure_state(netns).links_by_idx[1]
     loopback.flags &= ~vnet.IFF_UP
     loopback.addrs.clear()
+    still(netns)
 
 
 def enter(thread, netns):
@@ -45,22 +58,124 @@ def enter(thread, netns):
     return guest_namespaces.edit(thread.group, NETWORK, thread.tid, number(netns))
 
 
-def settle(group, netns):
-    """The VFS lets sockets use a loopback that is up."""
+LOCAL = ((vnet.AF_INET, bytes((127, 0, 0, 1)), 8), (vnet.AF_INET6, bytes(15) + b"\1", 128))
+FORWARDING = ("ipv4/ip_forward", "ipv6/conf/all/forwarding")
+
+
+def settle(netns):
+    """A loopback that comes up gets its addresses."""
     loopback = vnet.ensure_state(netns).links_by_idx[1]
-    if netns is service.root_ns.net or loopback.is_up() == getattr(netns, "loopback_up", False):
-        return 0
-    up = loopback.is_up()
-    if service.memory.syscall(25, group.tgid, guest_namespaces.CONTROL, LOOPBACK, 0,
-                              ctypes.c_ulong(netns.id), up) == -1:
-        loopback.flags &= ~vnet.IFF_UP
-        return -ctypes.get_errno()
-    netns.loopback_up = up
-    for family, address, prefix in ((vnet.AF_INET, bytes((127, 0, 0, 1)), 8), (vnet.AF_INET6, bytes(15) + b"\1", 128)):
-        if up and not any(a.address == address for a in loopback.addrs):
+    for family, address, prefix in LOCAL:
+        if loopback.is_up() and not any(a.address == address for a in loopback.addrs):
             loopback.addrs.append(vnet.InterfaceAddr(family, address, prefix, "lo" if prefix == 8 else "",
                                                      vnet.RT_SCOPE_HOST, vnet.IFA_F_PERMANENT))
+
+
+def wires(links):
+    """A number for each link that is up, the same for those that share a
+    wire. A bridge's ports have none: what is on them is on the bridge."""
+    parent = {}
+
+    def find(link):
+        while parent.setdefault(link, link) is not link:
+            link = parent[link]
+        return link
+
+    def end(link):
+        """Where a frame that comes in on a link goes."""
+        if link is None or not link.is_up():
+            return None
+        return end(link.master) if link.master is not None else link
+
+    for link in links:
+        here, there = end(link), end(link.peer)
+        if here is not None:
+            find(here)
+            if link.peer is not None and there is not None:
+                parent[find(here)] = find(there)
+    numbers = {}
+    return {link: numbers.setdefault(find(link), len(numbers) + 1) for link in parent}
+
+
+def wide(family, address):
+    return bytes(10) + b"\xff\xff" + address if family == vnet.AF_INET else address
+
+
+def records():
+    """What topology.rs wants: the addresses of links that are up, the
+    routes over them, best first, and which namespaces forward."""
+    states = [vnet.ensure_state(ns) for ns in namespaces._net_namespaces]
+    up = [link for state in states for link in state.links_by_idx.values() if link.is_up()]
+    wire = wires(up)
+    layout = struct.Struct("<2B2x2I4x16s16s16s")
+    found, routes = [], []
+    for link in up:
+        for a in link.addrs:
+            found.append(layout.pack(0, 0, number(link.netns), 0 if link.kind == "loopback" else wire.get(link, 0),
+                                     wide(a.family, a.address), b"", b""))
+    for state in states:
+        net = number(state.netns)
+        for r in state.routes:
+            link = state.links_by_idx.get(r.oif)
+            if r.family not in (vnet.AF_INET, vnet.AF_INET6) or link is None or link not in wire:
+                continue
+            others = [link, *state.links_by_idx.values()]
+            own = [a for one in others if one.is_up() and one.kind != "loopback" for a in one.addrs if a.family == r.family]
+            own.sort(key=lambda a: not vnet._ip_matches(r.family, r.gateway or r.dst, a.address, a.prefix))
+            source = r.prefsrc or (own[0].address if own else None)
+            routes.append(((net, -r.dst_len, r.priority), layout.pack(
+                1, r.dst_len + (96 if r.family == vnet.AF_INET else 0), net, wire[link], wide(r.family, r.dst),
+                wide(r.family, r.gateway) if r.gateway else b"", wide(r.family, source) if source else b"")))
+        forwards = sum(bit for bit, key in zip((1, 2), FORWARDING) if state.sysctls.get(key) != "0")
+        if forwards:
+            found.append(layout.pack(2, forwards, net, 0, b"", b"", b""))
+    return b"".join(found + [record for _, record in sorted(routes, key=lambda item: item[0])])
+
+
+published = b""
+
+
+def publish():
+    """Tells the VFS of what has changed. 0 or an error number."""
+    global published
+    data = records()
+    if data == published:
+        return 0
+    try:
+        tell(19, 0, data)
+    except OSError as error:
+        return -error.errno
+    published = data
     return 0
+
+
+def tell(op, key, data=b""):
+    # Any process the dispatcher serves will do for a message about none.
+    return guest_nodes.control(next(iter(service.groups)), op, key, ctypes.create_string_buffer(data, len(data) or 1), len(data))
+
+
+def sweep():
+    """Ends the namespaces nobody can reach any more, and with them their
+    links and the other ends of those."""
+    used = {thread.ns.net for thread in service.threads.values()} | {group.ns.net for group in service.groups.values()}
+    for netns in [ns for ns in namespaces._net_namespaces if ns not in used and ns is not service.root_ns.net]:
+        if not service.groups or tell(20, netns.id):
+            continue
+        for link in list(vnet.ensure_state(netns).links_by_idx.values()):
+            if link.kind != "loopback":
+                vnet.delete_link(netns, link.index)
+        namespaces._net_namespaces.remove(netns)
+        guest_namespaces.known.pop(("net", netns.id), None)
+
+
+def set_sysctl(netns, path, value, original=vnet.set_sysctl):
+    """Forwarding has two names, and the VFS wants to know."""
+    original(netns, path, value)
+    both = ("ipv4/ip_forward", "ipv4/conf/all/forwarding")
+    if path in both:
+        for name in both:
+            original(netns, name, value)
+    publish()
 
 
 class Descriptors:
@@ -104,7 +219,8 @@ def answer(thread, netns, port, header, message):
     if length < 0:
         return [link._ack(length, sequence, port, message[:16])]
     found = [bytes(m).ljust(len(m) + 3 & ~3, b"\0") for _, m in messages(link.queue.popleft())]
-    failed = settle(thread.group, netns)
+    settle(netns)
+    failed = publish()
     if failed:
         return [link._ack(failed, sequence, port, message[:16])]
     # A success is only worth a message to those who asked for it.
@@ -118,15 +234,60 @@ def answer(thread, netns, port, header, message):
     return found
 
 
+class Record:
+    """The caller's memory, for an ioctl: the supervisor lets us at the whole
+    record the argument points to."""
+
+    def __init__(self, start):
+        self.start, self.held = start, None
+
+    def read(self, root, address, length):
+        self.held = service.memory.read(root, address, length)
+        return self.held
+
+    def write(self, root, address, data):
+        at = address - self.start
+        return service.memory.write(root, self.start, self.held[:at] + data + self.held[at + len(data):])
+
+
+CHANGES = (sockets.SIOCSIFFLAGS, sockets.SIOCSIFADDR, sockets.SIOCSIFNETMASK, sockets.SIOCSIFMTU,
+           sockets.SIOCSIFHWADDR, sockets.SIOCSIFNAME, sockets.SIOCBRADDBR, sockets.SIOCBRDELBR, sockets.SIOCBRADDIF, sockets.SIOCBRDELIF)
+
+
+def ioctl(call, thread, netns):
+    """Interfaces by ioctl, as C libraries still look up their names."""
+    request, argument = call.args[1:3]
+    if request in CHANGES and not credentials.has_cap(thread, CAP_NET_ADMIN):
+        return -errno.EPERM
+    # Addresses take netlink; a list of them does not fit in one record.
+    if request in (sockets.SIOCSIFADDR, sockets.SIOCSIFNETMASK, sockets.SIOCGIFCONF):
+        return -errno.EOPNOTSUPP
+    files.memory = Record(argument)
+    try:
+        result = sockets.socket_ioctl(SimpleNamespace(root=call.root, ns=SimpleNamespace(net=netns)), None, request, argument)
+    finally:
+        files.memory = service.memory
+    if result == 0 and request in CHANGES:
+        settle(netns)
+        return publish()
+    return result
+
+
+def find(net):
+    return service.root_ns.net if net == 0 else next((ns for ns in namespaces._net_namespaces if ns.id == net), None)
+
+
 def handle(call, group, key):
-    """A message sent on a netlink socket."""
+    """A message sent on a netlink socket, or an ioctl on any."""
     thread = service.threads[call.tid]
+    sweep()
     buffer = ctypes.create_string_buffer(8192)
     length = guest_nodes.control(group.tgid, 7, key, buffer, len(buffer))
+    if call.number == 29:
+        return ioctl(call, thread, find(struct.unpack_from("<I", buffer.raw)[0]))
     port, net = struct.unpack_from("<2I", buffer.raw)
     data = buffer.raw[16:length]
-    netns = service.root_ns.net if net == 0 else next(
-        (ns for ns in namespaces._net_namespaces if ns.id == net), None)
+    netns = find(net)
     if netns is None:
         return -errno.EINVAL
     packets = [b""]

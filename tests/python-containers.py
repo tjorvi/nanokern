@@ -1,6 +1,6 @@
 # Containers without the host service: runc by itself, then containerd, which
 # imports an image, unpacks it on an overlay and starts runc through its shim.
-# Each container has a loopback of its own, the only network there is so far.
+# Each container has a loopback of its own, and two are put on a bridge.
 # Not part of tests/processes, as it needs the programs (Linux, arm64; runc
 # 1.1.13 and containerd 1.7.18 are known to work) and glibc with libseccomp
 # where runc is linked to them:
@@ -113,6 +113,41 @@ def networks():
     for name in ("six", "seven"): run("runc", "delete", "--force", name)
 
 
+def bridged_containers():
+    """Two pods and their node, set up with ip as a network plugin does."""
+    def ip(*args): return run("/bin/busybox", "ip", *args)
+    ip("link", "add", "cni0", "type", "bridge")
+    ip("addr", "add", "10.1.0.1/24", "dev", "cni0")
+    ip("link", "set", "cni0", "up")
+    bundle("until test -e /sys/fs/cgroup/never; do sleep 1; done")
+    for k, name in enumerate(("eight", "nine"), 2):
+        run("runc", "run", "--detach", "--pid-file", "/tmp/pid", name)
+        pid = open("/tmp/pid").read()
+        ip("link", "add", f"veth{k}", "type", "veth")
+        # This ip has no way to name the other end.
+        peer = ip("link").split(f"veth{k}@")[1].split(":")[0]
+        ip("link", "set", peer, "netns", pid)
+        ip("link", "set", f"veth{k}", "master", "cni0")
+        ip("link", "set", f"veth{k}", "up")
+        inside = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY)
+        for args in (("link", "set", peer, "name", "eth0"), ("addr", "add", f"10.1.0.{k}/24", "dev", "eth0"),
+                     ("link", "set", "eth0", "up"), ("route", "add", "default", "via", "10.1.0.1")):
+            subprocess.run(["/bin/busybox", "ip", *args], check=True,
+                           preexec_fn=lambda: ctypes.CDLL(None).setns(inside, 0) and 1 / 0)
+        os.close(inside)
+    server = subprocess.Popen(["runc", "exec", "nine", "/bin/sh", "-c", "for k in 1 2; do echo from nine | nc -l -p 80; done"])
+    time.sleep(1)
+    assert run("runc", "exec", "eight", "/bin/sh", "-c", "nc 10.1.0.3 80 </dev/null") == "from nine\n"
+    time.sleep(0.5)
+    with socket.create_connection(("10.1.0.3", 80), timeout=5) as node:
+        assert node.getsockname()[0] == "10.1.0.1" and node.makefile().read() == "from nine\n"
+    assert server.wait(20) == 0
+    assert "default via 10.1.0.1" in run("runc", "exec", "eight", "/bin/ip", "route")
+    for name in ("eight", "nine"): run("runc", "delete", "--force", name)
+    until("the links went with the containers", lambda: "veth" not in ip("link"))
+    ip("link", "del", "cni0")
+
+
 def image():
     """A docker archive with the bundle's root as its only layer."""
     layer = io.BytesIO()
@@ -151,7 +186,7 @@ def containerd_task():
     assert run("ctr", "containers", "ls", "--quiet") == ""
 
 
-for work in (prepare, container, running_container, created_container, networks): step(work)
+for work in (prepare, container, running_container, created_container, networks, bridged_containers): step(work)
 with open("/tmp/containerd.log", "w") as log:
     daemon = subprocess.Popen(["containerd"], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
 try:

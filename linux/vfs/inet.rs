@@ -2,9 +2,10 @@
 // service: Linux's side of them, over the stack in net.rs. A socket here is
 // a description of kind INET naming a record in a fixed table, and calls
 // that must wait do so in ipc.rs's list with the pipes and pseudoterminals.
-// Only loopback addresses exist so far, so every peer is in this table too,
-// in the same network namespace: the stack knows nothing of those, so
-// everything that looks for a socket here goes by its namespace first.
+// Nothing leaves the guest so far, so every peer is in this table too. The
+// stack knows nothing of network namespaces: everything that looks for a
+// socket here goes by its namespace first, packets on the link are marked
+// with the one they come from, and topology.rs says where they arrive.
 // A call that touches a socket marks it, and pump drives the marked ones and
 // whatever their packets reach.
 //
@@ -16,6 +17,7 @@
 use super::*;
 use super::ipc::*;
 use super::net::{self, BUFFER, SOCKETS, Stack};
+use super::topology::{self, loopback};
 use smoltcp::socket::tcp::State as Tcp;
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
 
@@ -34,6 +36,7 @@ const ECONNRESET: i64 = -104;
 const ENOBUFS: i64 = -105;
 const EISCONN: i64 = -106;
 const ENOTCONN: i64 = -107;
+const EHOSTUNREACH: i64 = -113;
 const EALREADY: i64 = -114;
 const EINPROGRESS: i64 = -115;
 
@@ -77,6 +80,7 @@ struct Socket {
     told:bool,                 // connect has returned success
     fin:bool, reset:bool,      // How the peer ended its side
     orphan:bool,
+    ending:bool,               // Its FIN waits for the bytes before it
     shut_rd:bool, shut_wr:bool,
     error:i64,
     generation:u32, seen:u64,
@@ -88,7 +92,7 @@ struct Socket {
 
 const UNUSED: Socket = Socket{used:false,udp:false,six:false,only6:false,phase:Phase::Open,made:false,
     address:None,port:0,bound:None,peer:None,parent:None,order:0,backlog:0,told:false,fin:false,reset:false,
-    orphan:false,shut_rd:false,shut_wr:false,error:0,generation:0,seen:0,reuse:false,share:false,
+    orphan:false,ending:false,shut_rd:false,shut_wr:false,error:0,generation:0,seen:0,reuse:false,share:false,
     nodelay:false,keep:false,broadcast:false,linger:None,timeouts:[0;2],uid:0,net:0};
 
 struct Inet { stack:Stack, list:[Socket;SOCKETS], order:u32, port:u16, marks:Marks, changed:bool }
@@ -119,11 +123,8 @@ fn inet()->&'static mut Inet {
         stack:Stack::new(),list:[UNUSED;SOCKETS],order:0,port:EPHEMERAL.start+(counter()%20000) as u16,marks:Marks::NONE,changed:false}) }
 }
 
+pub(super) fn net_at(i:usize)->u32 { inet().list[i].net }
 pub(super) fn net_used(net:u32)->bool { unsafe { &*(&raw const NET) }.as_ref().is_some_and(|n|n.list.iter().any(|s|s.used && s.net==net)) }
-
-fn loopback(a:IpAddress)->bool {
-    match a { IpAddress::Ipv4(a)=>a.is_loopback(), IpAddress::Ipv6(a)=>a.is_loopback() }
-}
 
 fn four(a:IpAddress)->bool { matches!(a,IpAddress::Ipv4(_)) }
 
@@ -235,11 +236,18 @@ impl Inet {
         Ok(())
     }
 
+    // The listener a connecting socket will reach, if there is a way there.
+    fn target(&self,i:usize)->Result<Option<usize>,i64> {
+        let to=self.list[i].peer.unwrap();
+        Ok(self.listener(topology::travel(self.list[i].net,to.addr)?,to))
+    }
+
     // Sends the SYN, or waits for the listener to have room for it.
     fn start(&mut self,i:usize)->Result<(),i64> {
         let to=self.list[i].peer.unwrap();
+        let target=self.target(i).inspect_err(|_|self.failed(i))?;
         self.list[i].phase=Phase::Queued;
-        if self.listener(self.list[i].net,to).is_some_and(|l|self.full(l)) { return Ok(()) }
+        if target.is_some_and(|l|self.full(l)) { return Ok(()) }
         self.stack.add_tcp(i);
         self.list[i].made=true;
         self.list[i].phase=Phase::Connecting;
@@ -282,18 +290,18 @@ impl Inet {
         Ok(Some(i))
     }
 
-    // The packets on the link all started with one socket's, and stay in its
-    // namespace.
-    fn deliver(&mut self,net:u32) {
+    // Takes every packet on the link to its socket. One that no route leads
+    // anywhere is lost, and so is one whose sender could get no answer.
+    fn deliver(&mut self) {
         while self.stack.waiting() {
-            let head=self.stack.head();
-            let to=match &head {
-                Some(h)=>match self.route(net,h) {
-                    None if h.syn=>match self.arrive(net,h) { Ok(to)=>to, Err(())=>{ self.stack.skip(); continue } },
-                    to=>to,
-                },
-                None=>None,
+            let from=self.stack.marked();
+            let way=self.stack.head().and_then(|h|topology::travel(from,h.to.addr).ok().map(|net|(h,net)));
+            let Some((h,net))=way.filter(|(h,net)|*net==from || !loopback(h.from.addr)) else { self.stack.skip(); continue };
+            let to=match self.route(net,&h) {
+                None if h.syn=>match self.arrive(net,&h) { Ok(to)=>to, Err(())=>{ self.stack.skip(); continue } },
+                to=>to,
             };
+            self.stack.mark(net);
             self.stack.ingress(to);
             if let Some(i)=to { self.marks.add(i); }
         }
@@ -304,15 +312,16 @@ impl Inet {
     fn pump(&mut self)->bool {
         loop {
             while let Some(i)=self.marks.take() {
+                self.stack.mark(self.list[i].net);
                 if self.list[i].used && self.list[i].made && self.stack.egress(i) {
                     self.marks.add(i);
-                    self.deliver(self.list[i].net);
+                    self.deliver();
                 } else { self.settle(i); }
             }
             // An accept or a close may have made room for these.
             for i in 0..SOCKETS {
                 if self.list[i].used && self.list[i].phase==Phase::Queued
-                    && !self.listener(self.list[i].net,self.list[i].peer.unwrap()).is_some_and(|l|self.full(l))
+                    && !self.target(i).is_ok_and(|l|l.is_some_and(|l|self.full(l)))
                     && self.vacant().is_some() {
                     if let Err(e)=self.start(i) { self.list[i].error=e; }
                 }
@@ -346,6 +355,11 @@ impl Inet {
 
     // Takes a connection's state from the stack's.
     fn follow(&mut self,i:usize) {
+        if self.list[i].ending && self.stack.tcp(i).send_queue()==0 {
+            self.list[i].ending=false;
+            self.stack.tcp_mut(i).close();
+            self.marks.add(i);
+        }
         let s=self.list[i];
         let t=self.stack.tcp(i);
         let (state,unread,gone)=(t.state(),t.recv_queue(),t.remote_endpoint().is_none());
@@ -359,6 +373,8 @@ impl Inet {
                 Tcp::Closed=>self.marks.add(i),
                 // Nobody will read this, which the peer hears as a reset.
                 _ if unread>0=>{ self.stack.tcp_mut(i).abort(); self.marks.add(i); }
+                // Nor can what is left reach the peer any more.
+                _ if s.peer.is_some_and(|p|topology::travel(s.net,p.addr).is_err())=>self.free(i),
                 _=>(),
             }
             return
@@ -380,12 +396,20 @@ impl Inet {
         }
     }
 
+    // Ends a connection's sending side. In LAST-ACK, where a FIN after the
+    // peer's leads, smoltcp ignores that the peer has room again, and the
+    // rest of the bytes would stay here. So they go first.
+    fn end(&mut self,i:usize) {
+        let t=self.stack.tcp_mut(i);
+        if t.state()==Tcp::CloseWait && t.send_queue()>0 { self.list[i].ending=true; } else { t.close(); }
+    }
+
     fn close(&mut self,i:usize) {
         let s=self.list[i];
         if s.phase==Phase::Listening { self.unlisten(i); }
         if !s.made || s.udp { return self.free(i) }
         let t=self.stack.tcp_mut(i);
-        if t.recv_queue()>0 || s.linger==Some(0) { t.abort(); } else { t.close(); }
+        if t.recv_queue()>0 || s.linger==Some(0) { t.abort(); } else { self.end(i); }
         self.list[i].orphan=true;
         self.marks.add(i);
     }
@@ -527,6 +551,17 @@ impl Vfs {
         self.pump();
     }
 
+    // Links or routes have changed. What was lost on the way may go out
+    // again now, and what waits for nothing can end.
+    pub(super) fn inet_rerouted(&mut self) {
+        let Some(net)=(unsafe { (*(&raw mut NET)).as_mut() }) else { return };
+        for i in 0..SOCKETS {
+            let s=&net.list[i];
+            if s.used && s.made && !s.udp && !s.address.is_some_and(loopback) { net.marks.add(i); }
+        }
+        self.pump();
+    }
+
     fn pump(&mut self) { if inet().pump() { self.ipc.changed=true; } }
 
     pub(super) fn inet_ready(&self,i:usize)->u32 { inet().readiness(i) }
@@ -591,7 +626,7 @@ impl Vfs {
             200=>{
                 let (address,port)=read_address(token,b,cc,&s)?.unwrap_or((None,0));
                 if s.port!=0 { return Err(EINVAL) }
-                if address.is_some_and(|a|!loopback(a) || !self.net_up(s.net)) { return Err(EADDRNOTAVAIL) }
+                if address.is_some_and(|a|!topology::local(s.net,a)) { return Err(EADDRNOTAVAIL) }
                 if (1..1024).contains(&port) && self.tables[c.t].creds.fs.0!=0 { return Err(EACCES) }
                 inet().bind(i,address,port)?;
                 inet().list[i].bound=Some((address,inet().list[i].port));
@@ -690,7 +725,7 @@ impl Vfs {
                 if b!=1 { net.list[i].shut_rd=true; }
                 if b!=0 && !s.shut_wr {
                     net.list[i].shut_wr=true;
-                    if !s.udp { net.stack.tcp_mut(i).close(); net.marks.add(i); }
+                    if !s.udp { net.end(i); net.marks.add(i); }
                 }
                 net.list[i].generation=net.list[i].generation.wrapping_add(1);
                 self.ipc.changed=true;
@@ -727,19 +762,22 @@ impl Vfs {
             }
         }
         let Some((address,port))=read_address(c.token,c.args[1],c.args[2],&s)? else {
-            if s.udp { net.list[i].peer=None; }
+            if s.udp { net.list[i].peer=None; net.list[i].address=s.bound.and_then(|b|b.0); }
             return Ok(0)
         };
         // Any address means this host.
         let any=if s.six && s.address.is_none_or(|a|!four(a)) {IpAddress::v6(0,0,0,0,0,0,0,1)} else {IpAddress::v4(127,0,0,1)};
         let address=address.unwrap_or(any);
-        if !loopback(address) || !self.net_up(s.net) || s.address.is_some_and(|a|four(a)!=four(address)) { return Err(ENETUNREACH) }
+        if s.address.is_some_and(|a|four(a)!=four(address)) { return Err(ENETUNREACH) }
+        let source=topology::source(s.net,address)?;
         if port==0 { return Err(if s.udp {EINVAL} else {ECONNREFUSED}) }
         let to=IpEndpoint::new(address,port);
-        let here=s.address.unwrap_or(if four(address) {IpAddress::v4(127,0,0,1)} else {IpAddress::v6(0,0,0,0,0,0,0,1)});
+        let here=s.address.unwrap_or(source);
+        if loopback(here) && !topology::local(s.net,address) { return Err(EINVAL) }
         if s.port==0 { net.bind(i,None,0)?; }
         if s.udp {
             net.list[i].peer=Some(to);
+            net.list[i].address=Some(here);
             return Ok(0)
         }
         let local=net.list[i].port;
@@ -872,18 +910,25 @@ impl Vfs {
             None=>s.peer.ok_or(EDESTADDRREQ)?,
         };
         if to.port==0 { return Err(EINVAL) }
-        if !loopback(to.addr) || !self.net_up(s.net) || s.address.is_some_and(|a|four(a)!=four(to.addr)) { return Err(ENETUNREACH) }
+        if s.address.is_some_and(|a|four(a)!=four(to.addr)) { return Err(ENETUNREACH) }
+        let source=topology::source(s.net,to.addr)?;
         if iovs.total>DATAGRAM { return Err(EMSGSIZE) }
         let out=&mut net::staging()[..iovs.total];
         iovs.gather(token,0,out)?;
         if s.port==0 { net.bind(i,None,0)?; }
-        let here=s.address.unwrap_or(if four(to.addr) {IpAddress::v4(127,0,0,1)} else {IpAddress::v6(0,0,0,0,0,0,0,1)});
+        let here=s.address.unwrap_or(source);
+        if loopback(here) && !topology::local(s.net,to.addr) { return Err(EINVAL) }
         let from=IpEndpoint::new(here,net.list[i].port);
-        if net.route(s.net,&net::Head{udp:true,syn:false,from,to}).is_none() {
-            // Linux hears of this from ICMP, and tells connected sockets.
-            if s.peer==Some(to) { net.list[i].error=ECONNREFUSED; self.ipc.changed=true; }
+        // Linux hears of these from ICMP, and tells connected sockets.
+        let lost=match topology::travel(s.net,to.addr) {
+            Ok(at)=>net.route(at,&net::Head{udp:true,syn:false,from,to}).is_none().then_some(ECONNREFUSED),
+            Err(_)=>Some(EHOSTUNREACH),
+        };
+        if let Some(e)=lost {
+            if s.peer==Some(to) { net.list[i].error=e; self.ipc.changed=true; }
             return Ok(iovs.total as i64)
         }
+        let to=smoltcp::socket::udp::UdpMetadata{local_address:Some(here),..to.into()};
         if net.stack.udp_mut(i).send_slice(out,to).is_err() { return Err(BLOCK) }
         net.marks.add(i);
         self.pump();

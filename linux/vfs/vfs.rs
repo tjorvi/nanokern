@@ -213,6 +213,7 @@ const EMPTY_ROOT:Location=Location{fs:Backend::Disk,ino:0};
 #[path = "unix.rs"] mod unix;            // Unix sockets without the service
 #[path = "net.rs"] mod net;              // The TCP/IP stack, smoltcp over loopback
 #[path = "inet.rs"] mod inet;            // Internet sockets without the service
+#[path = "topology.rs"] mod topology;    // Which namespace a packet goes to
 #[path = "networks.rs"] mod networks;    // Network namespaces and netlink sockets
 use {mount::*, inotify::*};
 

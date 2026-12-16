@@ -2,6 +2,7 @@
 # runs in a child, which keeps its changes to itself.
 import ctypes
 import errno
+import fcntl
 import functools
 import os
 import select
@@ -210,7 +211,7 @@ def permission():
 
 
 def devices():
-    """Links and addresses are kept, though only a loopback carries data."""
+    """Links of every kind, and what becomes of them with their namespace."""
     first = os.open("/proc/self/ns/net", os.O_RDONLY)
     unshare(NET)
     netlink = Netlink()
@@ -225,11 +226,220 @@ def devices():
     for k in range(40):
         netlink.ask(NEWLINK, ACK | CREATE, bytes(16) + attribute(3, b"d%d\0" % k) + attribute(18, attribute(1, b"dummy\0")))
     assert len(netlink.links()) == 42
+    second = os.open("/proc/self/ns/net", os.O_RDONLY)
     setns(first)
+    netlink.socket.close()
     netlink = Netlink()
     assert "there" in netlink.links()
-    netlink.ask(17, ACK, bytes(16) + attribute(3, b"there\0"))
+    # Nobody is left in the other one, and then nothing refers to it.
+    os.close(second)
     assert "there" not in netlink.links()
+
+
+class Place:
+    """A network namespace to make links and sockets in."""
+
+    def __init__(self, new=True):
+        if new:
+            unshare(NET)
+        self.fd = os.open("/proc/self/ns/net", os.O_RDONLY)
+        self.netlink = Netlink()
+        self.netlink.set(1, True)
+
+    def ask(self, *args): return self.netlink.ask(*args)
+    def index(self, name): return self.netlink.links()[name][0]
+    def up(self, name, up=True): self.netlink.set(self.index(name), up)
+
+    def add(self, name, kind, data=b""):
+        self.ask(NEWLINK, ACK | CREATE | EXCL, bytes(16) + attribute(3, name.encode() + b"\0")
+                 + attribute(18, attribute(1, kind.encode()) + data))
+
+    def veth(self, name, peer, place):
+        self.add(name, "veth", attribute(2, attribute(1, bytes(16) + attribute(3, peer.encode() + b"\0")
+                                                      + attribute(28, struct.pack("<i", place.fd)))))
+
+    def master(self, name, bridge):
+        self.ask(NEWLINK, ACK, struct.pack("<4xi8x", self.index(name)) + attribute(10, struct.pack("<I", self.index(bridge))))
+
+    def address(self, name, address, prefix):
+        family, raw = packed(address)
+        self.ask(NEWADDR, ACK | CREATE | EXCL, struct.pack("<BBBBi", family, prefix, 0, 0, self.index(name)) + attribute(2, raw))
+
+    def route(self, gateway, to=None, prefix=0):
+        family, raw = packed(gateway)
+        self.ask(24, ACK | CREATE, struct.pack("<8BI", family, prefix, 0, 0, 254, 3, 0, 1, 0)
+                 + (attribute(1, packed(to)[1]) if to else b"") + attribute(5, raw))
+
+    def socket(self, family=socket.AF_INET, kind=socket.SOCK_STREAM):
+        setns(self.fd)
+        made = socket.socket(family, kind)
+        made.settimeout(5)
+        return made
+
+    def listen(self, address, port=80):
+        made = self.socket(packed(address)[0])
+        made.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        made.bind((address, port))
+        made.listen()
+        return made
+
+
+def packed(address):
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    return family, socket.inet_pton(family, address)
+
+
+def talk(server, place, address, port=80):
+    """Connects, and sends more than the buffers hold each way. Returns the
+    ends' names for each other."""
+    client = place.socket(server.family)
+    client.connect((address, port))
+    taken, peer = server.accept()
+    taken.settimeout(5)
+    assert peer == client.getsockname() and taken.getsockname() == client.getpeername()
+    data = os.urandom(300000)
+    for a, b in ((client, taken), (taken, client)):
+        sender = threading.Thread(target=lambda: (a.sendall(data), a.shutdown(socket.SHUT_WR)))
+        sender.start()
+        got = b""
+        while part := b.recv(65536):
+            got += part
+        sender.join()
+        assert got == data
+    return peer[0], client.getpeername()[0]
+
+
+def pair():
+    """Two namespaces with a wire between them."""
+    a, b = Place(), Place()
+    a.veth("eth0", "eth0", b)
+    for place, last in ((a, 1), (b, 2)):
+        place.address("eth0", f"10.0.0.{last}", 24)
+        place.address("eth0", f"fd00::{last}", 64)
+    fails(errno.ENETUNREACH, a.socket().connect, ("10.0.0.2", 80))
+    a.up("eth0")
+    fails(errno.EHOSTUNREACH, a.socket().connect, ("10.0.0.2", 80))
+    b.up("eth0")
+    fails(errno.ECONNREFUSED, a.socket().connect, ("10.0.0.2", 80))
+    fails(errno.EHOSTUNREACH, a.socket().connect, ("10.0.0.3", 80))
+    fails(errno.ENETUNREACH, a.socket().connect, ("10.0.1.2", 80))
+    fails(errno.EADDRNOTAVAIL, a.socket().bind, ("10.0.0.2", 80))
+    far, near = b.listen("0.0.0.0"), a.listen("0.0.0.0")
+    assert talk(far, a, "10.0.0.2") == ("10.0.0.1", "10.0.0.2")
+    assert talk(near, a, "10.0.0.1") == ("10.0.0.1", "10.0.0.1")
+    assert talk(near, a, "127.0.0.1") == ("127.0.0.1", "127.0.0.1")
+    six = b.listen("::", 81)
+    assert talk(six, a, "fd00::2", 81) == ("fd00::1", "fd00::2")
+    # The loopback is nobody else's business.
+    private = a.socket()
+    private.bind(("127.0.0.1", 0))
+    fails(errno.EINVAL, private.connect, ("10.0.0.2", 80))
+    inner = b.listen("127.0.0.1", 82)
+    fails(errno.ECONNREFUSED, a.socket().connect, ("10.0.0.2", 82))
+    # Datagrams, and the address a socket takes when it is connected.
+    server, client = b.socket(kind=socket.SOCK_DGRAM), a.socket(kind=socket.SOCK_DGRAM)
+    server.bind(("0.0.0.0", 53))
+    client.sendto(b"one", ("10.0.0.2", 53))
+    data, peer = server.recvfrom(9)
+    assert data == b"one" and peer[0] == "10.0.0.1"
+    server.sendto(b"two", peer)
+    assert client.recvfrom(9) == (b"two", ("10.0.0.2", 53))
+    client.connect(("10.0.0.2", 53))
+    assert client.getsockname() == peer
+    client.connect(("10.0.0.2", 54))
+    client.send(b"lost")
+    fails(errno.ECONNREFUSED, client.send, b"lost")
+    # Pulled out, with a connection left over on each side.
+    client = a.socket()
+    client.connect(("10.0.0.2", 80))
+    taken = far.accept()[0]
+    b.up("eth0", False)
+    client.close()
+    taken.close()
+    b.up("eth0")
+    assert talk(far, a, "10.0.0.2")[0] == "10.0.0.1"
+
+
+def bridges():
+    """As a node does it: pods on bridges, which the node routes between."""
+    node = Place()
+    pods = []
+    for net in 1, 2:
+        node.add(f"cni{net}", "bridge")
+        node.up(f"cni{net}")
+        node.address(f"cni{net}", f"10.{net}.0.1", 24)
+        for k in 2, 3:
+            pod = Place()
+            pod.veth("eth0", f"veth{net}{k}", node)
+            node.master(f"veth{net}{k}", f"cni{net}")
+            node.up(f"veth{net}{k}")
+            pod.address("eth0", f"10.{net}.0.{k}", 24)
+            pod.up("eth0")
+            pod.route(f"10.{net}.0.1")
+            pod.server = pod.listen("0.0.0.0")
+            pods.append(pod)
+    a, b, c, d = pods
+    server = node.listen("0.0.0.0")
+    assert talk(b.server, a, "10.1.0.3") == ("10.1.0.2", "10.1.0.3")
+    assert talk(d.server, c, "10.2.0.3") == ("10.2.0.2", "10.2.0.3")
+    assert talk(b.server, node, "10.1.0.3")[0] == "10.1.0.1"
+    assert talk(c.server, node, "10.2.0.2")[0] == "10.2.0.1"
+    assert talk(server, a, "10.1.0.1")[0] == "10.1.0.2"
+    # The node's other address is its own too, with nothing to forward.
+    assert talk(server, a, "10.2.0.1")[0] == "10.1.0.2"
+    fails(errno.EHOSTUNREACH, a.socket().connect, ("10.2.0.2", 80))
+    setns(node.fd)
+    assert open("/proc/sys/net/ipv4/ip_forward").read() == "0\n"
+    open("/proc/sys/net/ipv4/ip_forward", "w").write("1")
+    assert open("/proc/sys/net/ipv4/conf/all/forwarding").read() == "1\n"
+    assert talk(d.server, a, "10.2.0.3") == ("10.1.0.2", "10.2.0.3")
+    # Past the node there is nothing.
+    fails(errno.EHOSTUNREACH, a.socket().connect, ("8.8.8.8", 53))
+    node.up("cni2", False)
+    fails(errno.EHOSTUNREACH, a.socket().connect, ("10.2.0.3", 80))
+    fails(errno.EHOSTUNREACH, c.socket().connect, ("10.2.0.3", 80))
+
+
+def ioctls():
+    """Interfaces as the C library looks them up, on sockets of any kind."""
+    place = Place()
+    place.add("cni0", "bridge")
+    index = place.index("cni0")
+    for family, kind in ((socket.AF_INET, socket.SOCK_DGRAM), (socket.AF_INET, socket.SOCK_STREAM),
+                         (socket.AF_UNIX, socket.SOCK_DGRAM)):
+        with place.socket(family, kind) as s:
+            record = fcntl.ioctl(s, 0x8933, struct.pack("16s24x", b"cni0"))  # SIOCGIFINDEX
+            assert struct.unpack_from("<i", record, 16)[0] == index
+            record = fcntl.ioctl(s, 0x8910, struct.pack("<16xi20x", index))  # SIOCGIFNAME
+            assert record[:5] == b"cni0\0"
+            fails(errno.ENODEV, fcntl.ioctl, s, 0x8933, struct.pack("16s24x", b"none"))
+    assert socket.if_nametoindex("cni0") == index and socket.if_indextoname(index) == "cni0"
+    with place.socket() as s:
+        fcntl.ioctl(s, 0x8923, struct.pack("16s16s8x", b"cni0", b"cni1"))  # SIOCSIFNAME
+        assert place.index("cni1") == index
+        fcntl.ioctl(s, 0x8914, struct.pack("<16sH22x", b"cni1", 1))  # SIOCSIFFLAGS, up
+        flags = struct.unpack_from("<H", fcntl.ioctl(s, 0x8913, struct.pack("16s24x", b"cni1")), 16)[0]
+        assert flags & 1
+
+
+def replaced():
+    """Pods that come and go leave nothing behind."""
+    node = Place()
+    node.add("cni0", "bridge")
+    node.up("cni0")
+    node.address("cni0", "10.1.0.1", 16)
+    server = node.listen("10.1.0.1")
+
+    def pod():
+        pod = Place()
+        pod.veth("eth0", "veth", node)
+        node.master("veth", "cni0")
+        node.up("veth")
+        pod.address("eth0", "10.1.0.2", 16)
+        pod.up("eth0")
+        assert talk(server, pod, "10.1.0.1")[0] == "10.1.0.2"
+    for _ in range(30): run(pod)
+    assert list(node.netlink.links()) == ["lo", "cni0"]
 
 
 def sockets():
@@ -259,6 +469,6 @@ def many():
     for _ in range(300): run(lambda: Netlink().set(1, True), NET)
 
 
-for check in (separate, threads, execs, names, permission, devices, sockets, many):
+for check in (separate, threads, execs, names, permission, devices, pair, bridges, ioctls, replaced, sockets, many):
     if len(sys.argv) < 2 or check.__name__ in sys.argv[1:]: run(check)
 print("network checks passed")
