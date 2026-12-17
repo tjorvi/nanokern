@@ -215,6 +215,16 @@ if !noLinuxService && (guestDisk?.target == "/" || guestTmp?.target == "/") {
     fail("a guest volume at / requires --no-linux-service")
 }
 
+// A VM that stopped short leaves its disk's last changes to be replayed, which
+// needs writing. Read-only, the volume would not mount, and its files would
+// seem to be missing. diskfs/image.h: a magic, then the database's, WAL's and
+// journal's lengths.
+if let guestDisk, guestDisk.readOnly, let image = FileHandle(forReadingAtPath: guestDisk.source),
+   let header = try? image.read(upToCount: 32), header.count == 32, header.prefix(8) == Data("NANODSK1".utf8),
+   header[16..<32].contains(where: { $0 != 0 }) {
+    fail("\(guestDisk.source) has changes to replay: mount it read-write once first")
+}
+
 let privateDriver = blockSpec?.driver == "" && guestDisk == nil
 if privateDriver && (guestDisk != nil || guestTmp != nil) { fail("choose one filesystem worker") }
 // The guest VFS owns descriptors, mounts and namespaces for Linux apps.
@@ -353,10 +363,23 @@ let block = blockSpec.map { spec in
         if asserted { wake.signal() }
     }
 }
-service?.start { asserted in
+// The end of a VM. Its disk gets what the guest has written to it.
+func stop(_ status: Int32) -> Never {
+    if profilePath != nil { writeProfile(ram: ram) }
+    block?.drain()
+    linuxService?.stop()
+    restoreTerminal()
+    exit(status)
+}
+service?.start(interrupt: { asserted in
     runnerLines.setService(asserted)
     if asserted { wake.signal() }
-}
+}, gone: {
+    // It started the VM and waits for it. Without it nobody would, the guest
+    // has no way out, and an audit would end before the VM did.
+    FileHandle.standardError.write(Data("nano: the HTTP provider is gone\n".utf8))
+    stop(1)
+})
 if let linuxService { runnerLines.replies = { linuxService.hasReplies } }
 linuxService?.onReply = {
     runnerLines.refresh()
@@ -430,11 +453,7 @@ while true {
         var byte = UInt8(value & 0xff)
         guard writeKernelLog(&byte, count: 1) else { fail("write to stdout failed") }
     case (0x7000_0001, 1):
-        if profilePath != nil { writeProfile(ram: ram) }
-        block?.drain()
-        linuxService?.stop()
-        restoreTerminal()
-        exit(Int32(value & 0xff))
+        stop(Int32(value & 0xff))
     case (0x7000_0004, 4):
         let count = Int(UInt32(truncatingIfNeeded: value))
         guard count <= logCapacity else { fail("guest log length exceeds buffer") }

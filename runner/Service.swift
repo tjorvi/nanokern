@@ -39,8 +39,8 @@ final class ServiceSlot: @unchecked Sendable {
         source = DispatchSource.makeReadSource(fileDescriptor: events, queue: DispatchQueue(label: "nano.service", qos: .userInteractive))
     }
 
-    // Once the VM exists.
-    func start(interrupt: @escaping (Bool) -> Void) {
+    // Once the VM exists. `gone` runs once if the provider goes first.
+    func start(interrupt: @escaping (Bool) -> Void, gone: @escaping () -> Void) {
         check(hv_vm_map(memory, Self.windowBase, pages * pageSize, UInt64(HV_MEMORY_READ | HV_MEMORY_WRITE)), "map service window")
         self.interrupt = interrupt
         source.setEventHandler { [self] in
@@ -51,6 +51,7 @@ final class ServiceSlot: @unchecked Sendable {
                 // The provider is gone, and with it every exchange.
                 nano_store_release(memory + Self.goneOffset, 1)
                 source.cancel()
+                gone()
             }
             raise(true)
         }

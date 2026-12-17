@@ -211,11 +211,13 @@ extern "C" fn user_main() -> usize {
     assert!(user::launch(b"ringer") == FAULT);
     assert!(user::user_log(unsafe { core::slice::from_raw_parts(0x6000_4000 as *const u8, 8) }) != 0);
 
-    // The provider's death, with every slot but one busy.
+    // The provider's death, with every slot but one busy, ends the VM. Should
+    // it not, a guest that saw it go says so.
     for slot in 1..SLOTS {
         while !http.begin(slot, &mut jobs[slot].half, &[b"GET", b"https://fake/hang"]).unwrap() { http.wait().unwrap(); }
         http.announce(slot);
     }
+    user::user_log(b"http passed\n");
     while !http.begin(0, &mut jobs[0].half, &[b"GET", b"https://fake/die"]).unwrap() { http.wait().unwrap(); }
     http.announce(0);
     while http.wait().is_ok() {}
@@ -223,5 +225,6 @@ extern "C" fn user_main() -> usize {
         assert!(http.window.read(slot, &mut jobs[slot].half, &mut [0; 8]) == Err(Error::Gone));
         assert!(http.begin(slot, &mut jobs[slot].half, &[b"GET", b"https://fake/echo"]) == Err(Error::Gone));
     }
-    user::user_log(b"http passed\n")
+    user::sleep_ms(5000);
+    user::user_log(b"the VM outlived its provider\n")
 }

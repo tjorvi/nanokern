@@ -272,6 +272,7 @@ they flush the device. Pages freed by the running transaction stay unused
 until it commits, so after a crash no file holds another's newer data. A VM
 that stops any other way, including a fault in the initial process, loses
 at most the running transaction; the next writable mount replays the WAL.
+Until then the runner refuses to mount the disk read-only.
 After a failed commit the volume's writes and syncs return -EIO.
 
 inotify instances are VFS descriptors. Watches on guest files name an inode
@@ -320,8 +321,11 @@ printable ASCII, and values with CR, LF or NUL.
 A side that changed a slot sets its bit and, if the other side sleeps, rings. The
 guest rings by writing to 0x60000000, which the runner turns into a byte on the
 socket. A byte from the provider raises interrupt 35 until the guest writes to
-0x60000004; `svc #16` waits for it. A lost connection sets the word for a gone
-provider and raises the interrupt, and every exchange fails. A response cut
+0x60000004; `svc #16` waits for it. A lost connection means the provider is
+gone, and the VM ends with status 1 as if its last process had, its disk
+written. Nobody would be left to wait for the VM, and the guest would have no
+way out. The provider ends only after the VM, so this happens only when it
+fails or is killed. A response cut
 short is always a reset, never an end.
 
 ### Borderguard as the provider
