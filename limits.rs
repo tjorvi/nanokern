@@ -178,6 +178,13 @@ pub mod files {
     // XATTR_SIZE_MAX). Stored in SQLite and transferred through the VFS's
     // 128 KiB scratch buffer (no extra static RAM). Time: one SQLite lookup
     // per call. -ERANGE for oversized names, -E2BIG for oversized values.
+    // SQL statements each volume's connection compiles once and keeps
+    // (diskfs/sqlite.c, STATEMENTS: change both). The VFS has about 55, all
+    // fixed text. RAM: 16 bytes a slot, and each kept statement a few KiB of
+    // SQLite's heap (`use_heap`). Time: one compile per statement per mount
+    // instead of one per run. Past it, an operation needing a statement not
+    // yet kept fails with -EIO.
+    pub const STATEMENTS: usize = 128;
     pub const XATTR_NAME: usize = 255;
     pub const XATTR_VALUE: usize = 65536;
     // A page for each thread with a call that Python or the supervisor

@@ -58,6 +58,51 @@ typedef struct {
 } Database;
 static Database mounts[2];
 
+// Every statement the VFS runs is a string literal, so its address names
+// it. A connection compiles each one the first time and keeps it, reset and
+// unbound between runs (limits.rs, files::STATEMENTS: mirror it there).
+// Past that many, a new statement fails and so does its operation (-EIO).
+#define STATEMENTS 128
+static const char *kept_sql[2][STATEMENTS];
+static sqlite3_stmt *kept[2][STATEMENTS];
+// Where the file server counts compiles and runs; nowhere until it says.
+static uint64_t uncounted[2];
+static uint64_t *prepared = &uncounted[0], *runs = &uncounted[1];
+void count_statements(uint64_t *compiles, uint64_t *uses) { prepared = compiles; runs = uses; }
+
+static sqlite3_stmt *statement(const char *sql) {
+    // By the connection in use, so a statement never runs on another.
+    int index = db && db == mounts[1].conn;
+    int i = (int)(((uintptr_t)sql >> 3) % STATEMENTS);
+    const char **keys = kept_sql[index];
+    for (int n = 0; n < STATEMENTS; n++, i = (i + 1) % STATEMENTS) {
+        if (keys[i] == sql) { ++*runs; return kept[index][i]; }
+        if (keys[i]) continue;
+        sqlite3_stmt *s = NULL;
+        if (sqlite3_prepare_v3(db, sql, -1, SQLITE_PREPARE_PERSISTENT, &s, NULL) || !s) return NULL;
+        keys[i] = sql;
+        kept[index][i] = s;
+        ++*prepared;
+        ++*runs;
+        return s;
+    }
+    return NULL;
+}
+
+// Ready a kept statement for its next run, releasing what it holds.
+static void done(sqlite3_stmt *s) {
+    sqlite3_reset(s);
+    sqlite3_clear_bindings(s);
+}
+
+static void forget_statements(int index) {
+    for (int i = 0; i < STATEMENTS; i++) {
+        sqlite3_finalize(kept[index][i]);
+        kept[index][i] = NULL;
+        kept_sql[index][i] = NULL;
+    }
+}
+
 void select_db(int index) {
     Database m = mounts[index];
     db = m.conn; child = m.lookup; info = m.info; extent = m.extent;
@@ -109,6 +154,7 @@ int mount_tmp(void) {
         "CREATE TABLE freeing(dev_page INTEGER PRIMARY KEY);";
     if (!sqlite3_exec(db, schema, NULL, NULL, NULL) && prepare_mount(1)) return 1;
 fail:
+    forget_statements(1);
     sqlite3_finalize(child);
     sqlite3_finalize(info);
     sqlite3_finalize(extent);
@@ -176,8 +222,14 @@ int64_t dev_page(int64_t ino, int64_t page) {
     return scalar(extent, ino, sqlite3_bind_int64(extent, 2, page));
 }
 
+// One statement, run to completion.
 static int exec_sql(const char *sql) {
-    return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
+    sqlite3_stmt *s = statement(sql);
+    if (!s) return 0;
+    int rc;
+    while ((rc = sqlite3_step(s)) == SQLITE_ROW) {}
+    done(s);
+    return rc == SQLITE_DONE;
 }
 
 // A writable volume keeps one running transaction. Each operation is a
@@ -196,31 +248,29 @@ int batching(void) { return writable && !ephemeral; }
 // Reserve the lowest recycled page or extend the high water mark. All
 // allocator changes and the inode update commit in the same transaction.
 int64_t allocate_page(int64_t ino, int64_t index) {
-    sqlite3_stmt *s = NULL;
-    const char *pick = "SELECT coalesce((SELECT min(dev_page) FROM free_pages),"
-                       "(SELECT value FROM meta WHERE key='next_page'))";
-    if (sqlite3_prepare_v2(db, pick, -1, &s, NULL)) return -1;
+    sqlite3_stmt *s = statement("SELECT coalesce((SELECT min(dev_page) FROM free_pages),"
+                                "(SELECT value FROM meta WHERE key='next_page'))");
+    if (!s) return -1;
     int64_t page = sqlite3_step(s) == SQLITE_ROW ? sqlite3_column_int64(s, 0) : -1;
-    sqlite3_finalize(s);
+    done(s);
     if (page < 0 || page > INT64_MAX / (2 * SUPER)) return -1;
     if (!exec_sql("DELETE FROM free_pages WHERE dev_page=(SELECT min(dev_page) FROM free_pages)"))
         return -1;
     if (!sqlite3_changes(db) && (!exec_sql("UPDATE meta SET value=value+1 WHERE key='next_page'")
                                 || !sqlite3_changes(db))) return -1;
-    if (sqlite3_prepare_v2(db, "INSERT INTO extents VALUES (?,?,?)", -1, &s, NULL)) return -1;
+    if (!(s = statement("INSERT INTO extents VALUES (?,?,?)"))) return -1;
     int ok = !sqlite3_bind_int64(s, 1, ino) && !sqlite3_bind_int64(s, 2, index)
           && !sqlite3_bind_int64(s, 3, page) && sqlite3_step(s) == SQLITE_DONE;
-    sqlite3_finalize(s);
+    done(s);
     return ok ? page : -1;
 }
 
 int extend_file(int64_t ino, int64_t end, int64_t now) {
-    sqlite3_stmt *s = NULL;
-    const char *sql = "UPDATE inodes SET size=max(size,?2),mtime_ns=?3,ctime_ns=?3 WHERE ino=?1";
-    if (sqlite3_prepare_v2(db, sql, -1, &s, NULL)) return 0;
+    sqlite3_stmt *s = statement("UPDATE inodes SET size=max(size,?2),mtime_ns=?3,ctime_ns=?3 WHERE ino=?1");
+    if (!s) return 0;
     int ok = !sqlite3_bind_int64(s, 1, ino) && !sqlite3_bind_int64(s, 2, end)
           && !sqlite3_bind_int64(s, 3, now) && sqlite3_step(s) == SQLITE_DONE && sqlite3_changes(db);
-    sqlite3_finalize(s);
+    done(s);
     return ok;
 }
 
@@ -234,10 +284,12 @@ int sync_db_image(void) {
 }
 
 int unmount_db(void) {
+    int synced = sync_db_image();
+    forget_statements(0);
     sqlite3_finalize(child);
     sqlite3_finalize(info);
     sqlite3_finalize(extent);
-    return sync_db_image() && sqlite3_close(db) == SQLITE_OK;
+    return synced && sqlite3_close(db) == SQLITE_OK;
 }
 
 #include "namespace.h"

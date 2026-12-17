@@ -176,6 +176,7 @@ unsafe extern "C" {
     fn mount_tmp() -> i32;
     fn select_db(index: i32);
     fn use_heap(base: *mut u8, size: i32);
+    fn count_statements(compiles: *mut u64, runs: *mut u64);
 }
 
 #[repr(u8)]
@@ -453,6 +454,11 @@ pub fn run()->! {
         &mut *ptr
     };
     unsafe { use_heap(HEAP as *mut u8,HEAP_SIZE as i32); }
+    // How often SQL is compiled against how often it runs (diskfs/sqlite.c).
+    use abi::metrics::{Counter,EVENTS};
+    if let (Some(c),Some(r))=(Counter::new(b"sqlite.compiles",EVENTS),Counter::new(b"sqlite.runs",EVENTS)) {
+        unsafe { count_statements(c.0,r.0); }
+    }
     let ready=fs.mount();
     send_host(if ready {0} else {-5});
     let mut msg=abi::receive();

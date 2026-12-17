@@ -4,15 +4,15 @@ typedef int64_t I64;
 
 static int change(const char *sql, I64 a, I64 b, I64 c, I64 d,
                   const void *bytes, int len) {
-    sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(db, sql, -1, &s, NULL)) return 0;
+    sqlite3_stmt *s = statement(sql);
+    if (!s) return 0;
     I64 args[] = {a,b,c,d};
     int ok = 1, count = sqlite3_bind_parameter_count(s);
     for (int i = 1; i <= count && i <= 4; ++i)
         ok &= !sqlite3_bind_int64(s, i, args[i-1]);
     if (count == 5) ok &= !sqlite3_bind_blob(s, 5, bytes, len, SQLITE_STATIC);
     ok = ok && sqlite3_step(s) == SQLITE_DONE;
-    sqlite3_finalize(s);
+    done(s);
     return ok;
 }
 
@@ -24,8 +24,8 @@ static int change(const char *sql, I64 a, I64 b, I64 c, I64 d,
 // transaction is gone.
 int commit_changes(void) {
     if (sqlite3_get_autocommit(db)) return 1;
-    if (exec_sql("INSERT INTO free_pages SELECT dev_page FROM freeing; DELETE FROM freeing")
-        && exec_sql("COMMIT")) return 1;
+    if (exec_sql("INSERT INTO free_pages SELECT dev_page FROM freeing")
+        && exec_sql("DELETE FROM freeing") && exec_sql("COMMIT")) return 1;
     if (!sqlite3_get_autocommit(db)) exec_sql("ROLLBACK");
     return 0;
 }
@@ -33,10 +33,9 @@ int commit_changes(void) {
 // Ten inode fields and the number of allocated pages, followed by the
 // symlink target. Return the target length, or a negative errno.
 int inode_info(I64 ino, I64 *out) {
-    sqlite3_stmt *s = NULL;
-    const char *sql = "SELECT ino,mode,uid,gid,nlink,size,atime_ns,mtime_ns,ctime_ns,birthtime_ns,"
-        "(SELECT count(*) FROM extents WHERE ino=?1),target FROM inodes WHERE ino=?1";
-    if (sqlite3_prepare_v2(db, sql, -1, &s, NULL)) return -5;
+    sqlite3_stmt *s = statement("SELECT ino,mode,uid,gid,nlink,size,atime_ns,mtime_ns,ctime_ns,birthtime_ns,"
+        "(SELECT count(*) FROM extents WHERE ino=?1),target FROM inodes WHERE ino=?1");
+    if (!s) return -5;
     int result = -5;
     if (!sqlite3_bind_int64(s, 1, ino)) {
         int rc = sqlite3_step(s);
@@ -51,16 +50,15 @@ int inode_info(I64 ino, I64 *out) {
             }
         }
     }
-    sqlite3_finalize(s);
+    done(s);
     return result;
 }
 
 // Keyset pagination. Never split a directory entry across replies.
 int directory(I64 parent, unsigned char *buf, int capacity, int keylen) {
-    sqlite3_stmt *s = NULL;
-    const char *sql = "SELECT d.ino,i.mode,d.name FROM dirents d JOIN inodes i ON d.ino=i.ino"
-                      " WHERE d.parent=? AND d.name>? ORDER BY d.name";
-    if (sqlite3_prepare_v2(db, sql, -1, &s, NULL)) return -5;
+    sqlite3_stmt *s = statement("SELECT d.ino,i.mode,d.name FROM dirents d JOIN inodes i ON d.ino=i.ino"
+                                " WHERE d.parent=? AND d.name>? ORDER BY d.name");
+    if (!s) return -5;
     int used = 0;
     if (sqlite3_bind_int64(s, 1, parent) || sqlite3_bind_blob(s, 2, buf, keylen, SQLITE_TRANSIENT))
         used = -5;
@@ -79,7 +77,7 @@ int directory(I64 parent, unsigned char *buf, int capacity, int keylen) {
         memcpy(buf + used + 10, name, n);
         used += 10 + n;
     }
-    sqlite3_finalize(s);
+    done(s);
     return used;
 }
 
@@ -166,29 +164,22 @@ int drop_tmp(I64 root) {
 }
 
 I64 tmp_used(I64 root) {
-    sqlite3_stmt *s = NULL;
-    const char *sql = "SELECT count(*) FROM inodes JOIN extents USING(ino) WHERE volume=?";
-    if (sqlite3_prepare_v2(db,sql,-1,&s,NULL)) return -1;
-    I64 n = scalar(s,root,SQLITE_OK);
-    sqlite3_finalize(s);
-    return n;
+    sqlite3_stmt *s = statement("SELECT count(*) FROM inodes JOIN extents USING(ino) WHERE volume=?");
+    return s ? scalar(s,root,SQLITE_OK) : -1;
 }
 
 I64 used_pages(void) {
-    sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(db,"SELECT count(*) FROM extents",-1,&s,NULL)) return -5;
+    sqlite3_stmt *s = statement("SELECT count(*) FROM extents");
+    if (!s) return -5;
     I64 n = sqlite3_step(s) == SQLITE_ROW ? sqlite3_column_int64(s,0) : -5;
-    sqlite3_finalize(s);
+    done(s);
     return n;
 }
 
 // The link count, -1 for no such inode or -2 for an error.
 I64 link_count(I64 ino) {
-    sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(db,"SELECT nlink FROM inodes WHERE ino=?",-1,&s,NULL)) return -2;
-    I64 links = scalar(s, ino, SQLITE_OK);
-    sqlite3_finalize(s);
-    return links;
+    sqlite3_stmt *s = statement("SELECT nlink FROM inodes WHERE ino=?");
+    return s ? scalar(s, ino, SQLITE_OK) : -2;
 }
 
 // The caller has checked for cycles and incompatible targets. If a target
@@ -207,30 +198,30 @@ int move_entry(I64 from, I64 to, I64 ino, int dir, const unsigned char *names,
 // which case get returns -ENODATA (-61) and list returns 0.
 int xattr_set(I64 ino, const void *name, int nlen, const void *val, int vlen, int flags, I64 now) {
     if (flags) {
-        sqlite3_stmt *q = NULL;
-        if (sqlite3_prepare_v2(db, "SELECT 1 FROM xattrs WHERE ino=?1 AND name=?2", -1, &q, NULL)) return -5;
+        sqlite3_stmt *q = statement("SELECT 1 FROM xattrs WHERE ino=?1 AND name=?2");
+        if (!q) return -5;
         int rc = SQLITE_ERROR;
         if (!sqlite3_bind_int64(q, 1, ino) && !sqlite3_bind_blob(q, 2, name, nlen, SQLITE_STATIC))
             rc = sqlite3_step(q);
-        sqlite3_finalize(q);
+        done(q);
         if (rc != SQLITE_ROW && rc != SQLITE_DONE) return -5;
         if ((flags & 1) && rc == SQLITE_ROW) return -17;  // XATTR_CREATE -> EEXIST
         if ((flags & 2) && rc == SQLITE_DONE) return -61; // XATTR_REPLACE -> ENODATA
     }
-    sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO xattrs(ino,name,value) VALUES(?1,?2,?3)", -1, &s, NULL)) return -5;
+    sqlite3_stmt *s = statement("INSERT OR REPLACE INTO xattrs(ino,name,value) VALUES(?1,?2,?3)");
+    if (!s) return -5;
     int ok = !sqlite3_bind_int64(s, 1, ino)
         && !sqlite3_bind_blob(s, 2, name, nlen, SQLITE_STATIC)
         && !sqlite3_bind_blob(s, 3, val, vlen, SQLITE_STATIC)
         && sqlite3_step(s) == SQLITE_DONE;
-    sqlite3_finalize(s);
+    done(s);
     if (!ok) return -5;
     return update("UPDATE inodes SET ctime_ns=?2 WHERE ino=?1", ino, now, 0, 0) ? 0 : -5;
 }
 
 int xattr_get(I64 ino, const void *name, int nlen, void *out, int cap) {
-    sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(db, "SELECT value FROM xattrs WHERE ino=?1 AND name=?2", -1, &s, NULL)) return -61;
+    sqlite3_stmt *s = statement("SELECT value FROM xattrs WHERE ino=?1 AND name=?2");
+    if (!s) return -61;
     int result = -5;
     if (!sqlite3_bind_int64(s, 1, ino) && !sqlite3_bind_blob(s, 2, name, nlen, SQLITE_STATIC)) {
         int rc = sqlite3_step(s);
@@ -246,13 +237,13 @@ int xattr_get(I64 ino, const void *name, int nlen, void *out, int cap) {
             }
         }
     }
-    sqlite3_finalize(s);
+    done(s);
     return result;
 }
 
 int xattr_list(I64 ino, unsigned char *out, int cap) {
-    sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(db, "SELECT name FROM xattrs WHERE ino=?1 ORDER BY name", -1, &s, NULL)) return 0;
+    sqlite3_stmt *s = statement("SELECT name FROM xattrs WHERE ino=?1 ORDER BY name");
+    if (!s) return 0;
     int total = 0;
     if (sqlite3_bind_int64(s, 1, ino)) total = -5;
     while (total >= 0) {
@@ -269,17 +260,17 @@ int xattr_list(I64 ino, unsigned char *out, int cap) {
         }
         total += n + 1;
     }
-    sqlite3_finalize(s);
+    done(s);
     return total;
 }
 
 int xattr_remove(I64 ino, const void *name, int nlen, I64 now) {
-    sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(db, "DELETE FROM xattrs WHERE ino=?1 AND name=?2", -1, &s, NULL)) return -5;
+    sqlite3_stmt *s = statement("DELETE FROM xattrs WHERE ino=?1 AND name=?2");
+    if (!s) return -5;
     int ok = !sqlite3_bind_int64(s, 1, ino)
         && !sqlite3_bind_blob(s, 2, name, nlen, SQLITE_STATIC)
         && sqlite3_step(s) == SQLITE_DONE;
-    sqlite3_finalize(s);
+    done(s);
     if (!ok) return -5;
     if (!sqlite3_changes(db)) return -61; // ENODATA
     return update("UPDATE inodes SET ctime_ns=?2 WHERE ino=?1", ino, now, 0, 0) ? 0 : -5;
