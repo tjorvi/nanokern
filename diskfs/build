@@ -30,8 +30,11 @@ mise exec rust@1.98.1 -- rustc --edition=2024 --target=aarch64-unknown-none-soft
 # The Linux VFS file server links the same storage library, and smoltcp,
 # which Cargo fetches and checks against linux/vfs/Cargo.lock.
 objects="$PWD/$out"
+# Cargo tracks the Rust sources, not these objects: name their contents in
+# the flags it does track, so a change to the C alone still relinks.
+linked=$(cat "$objects/runtime.o" "$objects/vfs.o" "$objects/sqlite.o" diskfs/worker.ld | shasum | cut -c1-16)
 mise exec rust@1.98.1 -- cargo rustc --quiet --locked --release --manifest-path linux/vfs/Cargo.toml \
     --target aarch64-unknown-none-softfloat --target-dir "$out/cargo" -- \
-    -C link-arg="-T$PWD/diskfs/worker.ld" \
+    -C metadata="$linked" -C link-arg="-T$PWD/diskfs/worker.ld" \
     -C link-arg="$objects/runtime.o" -C link-arg="$objects/vfs.o" -C link-arg="$objects/sqlite.o"
 cp "$out/cargo/aarch64-unknown-none-softfloat/release/files" "$out/files.nano"

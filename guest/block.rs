@@ -3,21 +3,68 @@
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 #[path = "metrics.rs"]
-mod metrics;
+pub(crate) mod metrics;
 
 // Each request's round trip as the driver sees it, by operation, and the
 // bytes moved. Made on first use.
-static mut NUMBERS: [usize; 5] = [0; 5]; // read, write, flush times; bytes read, written
+// read, write, flush times; bytes read, written; partial writes that read, that did not
+static mut NUMBERS: [usize; 7] = [0; 7];
 const ABSENT: usize = 1;
 
 #[cold]
-fn numbers() -> &'static mut [usize; 5] {
+fn numbers() -> &'static mut [usize; 7] {
     let n = unsafe { &mut *(&raw mut NUMBERS) };
-    use metrics::{Counter, Histogram, BYTES, TICKS};
+    use metrics::{Counter, Histogram, BYTES, EVENTS, TICKS};
     let h = |name| Histogram::new(name, TICKS).map_or(ABSENT, |h| h.0 as usize);
-    let c = |name| Counter::new(name, BYTES).map_or(ABSENT, |c| c.0 as usize);
-    *n = [h(b"block.read"), h(b"block.write"), h(b"block.flush"), c(b"block.bytes-read"), c(b"block.bytes-written")];
+    let c = |name, unit| Counter::new(name, unit).map_or(ABSENT, |c| c.0 as usize);
+    *n = [h(b"block.read"), h(b"block.write"), h(b"block.flush"), c(b"block.bytes-read", BYTES),
+          c(b"block.bytes-written", BYTES), c(b"block.partial-read", EVENTS), c(b"block.partial-kept", EVENTS)];
     n
+}
+
+// A write that covers part of a sector, whether it had to read it first.
+fn count_partial(read: bool) {
+    let numbers = unsafe { &mut *(&raw mut NUMBERS) };
+    let numbers = if numbers[0] == 0 { self::numbers() } else { numbers };
+    let at = if read { 5 } else { 6 };
+    if numbers[at] != ABSENT { metrics::Counter(numbers[at] as *mut u64).add(1); }
+}
+
+// Sectors that recent writes covered only in part, as written. The next
+// write that covers part of one takes its other bytes from here instead of
+// reading it: SQLite appends its log as a 24-byte header and then a page, and
+// records each new length in the image's first sector, all off sector
+// boundaries. This driver is the disk's only writer and every write updates
+// these, so they stay current (limits.rs, files::PARTIAL_SECTORS).
+const SECTOR: usize = 512;
+const KEPT: usize = 16;
+static mut PARTIAL: [(u64, [u8; SECTOR]); KEPT] = [(0, [0; SECTOR]); KEPT]; // sector + 1, 0 when free
+static mut NEXT: usize = 0;
+
+fn partial() -> &'static mut [(u64, [u8; SECTOR]); KEPT] { unsafe { &mut *(&raw mut PARTIAL) } }
+
+// Copies a kept sector to `to`, if there is one.
+fn recall(sector: u64, to: *mut u8) -> bool {
+    let Some(kept) = partial().iter().find(|k| k.0 == sector + 1) else { return false };
+    unsafe { to.copy_from_nonoverlapping(kept.1.as_ptr(), SECTOR); }
+    true
+}
+
+fn keep(sector: u64, from: *const u8) {
+    let kept = partial();
+    let at = kept.iter().position(|k| k.0 == sector + 1).unwrap_or_else(|| unsafe {
+        NEXT = (NEXT + 1) % KEPT;
+        NEXT
+    });
+    kept[at].0 = sector + 1;
+    unsafe { from.copy_to_nonoverlapping(kept[at].1.as_mut_ptr(), SECTOR); }
+}
+
+// A write replaced these sectors.
+fn forget(first: u64, last: u64) {
+    for k in partial().iter_mut() {
+        if (first + 1..=last + 1).contains(&k.0) { k.0 = 0; }
+    }
 }
 
 fn count(op: u32, n: usize, ticks: u64) {
@@ -146,12 +193,39 @@ impl Disk {
         self.write_with(offset, data.len(), |buf| buf.copy_from_slice(data))
     }
 
+    // A write after which nothing in its last sector matters, such as an
+    // append: that sector's other bytes become zeros instead of being read.
+    pub fn write_last(&mut self, offset: u64, data: &[u8]) -> Option<()> {
+        self.write_some(offset, data.len(), true, |buf| buf.copy_from_slice(data))
+    }
+
     pub fn write_with(&mut self, offset: u64, n: usize, fill: impl FnOnce(&mut [u8])) -> Option<()> {
+        self.write_some(offset, n, false, fill)
+    }
+
+    fn write_some(&mut self, offset: u64, n: usize, ends: bool, fill: impl FnOnce(&mut [u8])) -> Option<()> {
         if !self.writable { return None }
         let (start, len) = self.range(offset, n)?;
-        if len != n { self.submit(0, offset, len)?; }
+        let (first, last) = (offset / SECTOR as u64, offset / SECTOR as u64 + (len / SECTOR) as u64 - 1);
+        let (head, tail) = (start != 0, (start + n) % SECTOR != 0);
+        if head || tail {
+            let buffer = DATA as *mut u8;
+            let end = unsafe { buffer.add(len - SECTOR) };
+            // The head's sector, kept whole, also gives a tail in the same one.
+            let mut kept = !head || recall(first, buffer);
+            if kept && tail && !(head && first == last) && !recall(last, end) {
+                if ends { unsafe { end.write_bytes(0, SECTOR) } } else { kept = false }
+            }
+            count_partial(!kept);
+            if !kept { self.submit(0, offset, len)?; }
+        }
         fill(unsafe { core::slice::from_raw_parts_mut((DATA + start) as *mut u8, n) });
-        self.submit(1, offset, len)
+        // Forget what this write replaces before it can fail halfway.
+        forget(first, last);
+        self.submit(1, offset, len)?;
+        if head { keep(first, DATA as *const u8); }
+        if tail { keep(last, (DATA + len - SECTOR) as *const u8); }
+        Some(())
     }
 
     pub fn flush(&mut self) -> Option<()> { self.submit(4, 0, 0) }

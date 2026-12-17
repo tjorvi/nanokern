@@ -5,6 +5,7 @@
 
 extern int storage_read(uint64_t offset, void *dst, int n);
 extern int storage_write(uint64_t offset, const void *src, int n);
+extern int storage_write_end(uint64_t offset, const void *src, int n);
 extern int storage_flush(void);
 static int writable;
 
@@ -19,10 +20,16 @@ static int write_all(int fd, const char *buf, int n, uint64_t off) {
     if (!writable) return SQLITE_READONLY;
     return storage_write(off, buf, n) ? SQLITE_OK : SQLITE_IOERR_WRITE;
 }
+static int write_end(int fd, const char *buf, int n, uint64_t off) {
+    if (!writable) return SQLITE_READONLY;
+    return storage_write_end(off, buf, n) ? SQLITE_OK : SQLITE_IOERR_WRITE;
+}
 static int sync_image(int fd) { return storage_flush() ? SQLITE_OK : SQLITE_IOERR_FSYNC; }
 static int discard_range(int fd, uint64_t off, uint64_t len) { return 0; }
 static int capabilities(sqlite3_file *file) { return writable ? 0 : SQLITE_IOCAP_IMMUTABLE; }
 
+// One image, and the block driver's writes cost a round trip each.
+#define DEFER_LENGTHS
 #include "vfs.h"
 
 // The same namespace implementation can back an ephemeral mount. Its
@@ -165,6 +172,7 @@ fail:
 
 int mount_db(int rw) {
     writable = rw;
+    lengths_known = lengths_unsaved = 0; // Read them from this mount's image.
     ImageHeader header;
     if (storage_read(0, &header, sizeof header) != sizeof header ||
         memcmp(header.magic, "NANODSK1", 8) || !header.length[DB] ||
@@ -173,6 +181,9 @@ int mount_db(int rw) {
         sqlite3_open_v2("volume", &db, rw ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY, NULL)) return 0;
     if (rw && sqlite3_exec(db, "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;"
                                 "PRAGMA synchronous=FULL;"
+                                // Restart the log at its start after a checkpoint, so
+                                // that its frames append (see write_end in vfs.h).
+                                "PRAGMA journal_size_limit=0;"
                                 // Pages freed by the running transaction wait here
                                 // until it commits. See commit_changes.
                                 "CREATE TEMP TABLE freeing(dev_page INTEGER PRIMARY KEY);"
@@ -280,7 +291,7 @@ int commit_changes(void);
 int sync_db_image(void) {
     return ephemeral || !writable || (storage_flush() && commit_changes() &&
         sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL) == SQLITE_OK &&
-        storage_flush());
+        release() == SQLITE_OK && save_lengths(0) == SQLITE_OK && storage_flush());
 }
 
 int unmount_db(void) {

@@ -40,6 +40,9 @@ static int discard_range(int fd, uint64_t off, uint64_t n) {
 static int sync_image(int fd) { return fsync(fd) ? SQLITE_IOERR_FSYNC : SQLITE_OK; }
 static int capabilities(sqlite3_file *file) { return 0; }
 
+// Files on the host write any byte range as it is.
+static int write_end(int fd, const char *buf, int n, uint64_t off) { return write_all(fd, buf, n, off); }
+
 #include "vfs.h"
 
 int sqlite3_extension_init(sqlite3 *db, char **error, const sqlite3_api_routines *api) {

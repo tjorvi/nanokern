@@ -52,19 +52,53 @@ pub(crate) unsafe extern "C" fn storage_read(offset: u64, dst: *mut u8, n: i32) 
     n
 }
 
-pub(crate) fn write_at(offset: u64, data: &[u8]) -> Option<()> {
+pub(crate) fn write_at(offset: u64, data: &[u8]) -> Option<()> { write_some(offset, data, false) }
+
+// Writes to the device by where they land in the image (diskfs/image.h): its
+// header, SQLite's database, its log, its rollback journal, file data. Each
+// a count of requests and of bytes, made on first use.
+static mut WRITES: [usize; 10] = [0; 10];
+const NAMES: [&[u8]; 10] = [b"disk.writes.header", b"disk.writes.db", b"disk.writes.log", b"disk.writes.journal",
+    b"disk.writes.data", b"disk.bytes.header", b"disk.bytes.db", b"disk.bytes.log", b"disk.bytes.journal", b"disk.bytes.data"];
+
+fn count_write(offset: u64, n: usize) {
+    use super::block::metrics::{Counter, BYTES, EVENTS};
+    const SUPER: u64 = 16384;
+    const STRIPE: u64 = 262144;
+    let counters = unsafe { &mut *(&raw mut WRITES) };
+    if counters[0] == 0 {
+        for (i, name) in NAMES.iter().enumerate() {
+            counters[i] = Counter::new(name, if i < 5 { EVENTS } else { BYTES }).map_or(1, |c| c.0 as usize);
+        }
+    }
+    let at = if offset < SUPER { 0 } else { (((offset - SUPER) / STRIPE) % 16).min(3) as usize + 1 };
+    for (i, add) in [(at, 1), (at + 5, n as u64)] {
+        if counters[i] != 1 { Counter(counters[i] as *mut u64).add(add); }
+    }
+}
+
+// `last`: nothing after these bytes is kept (see write_end in diskfs/vfs.h).
+fn write_some(offset: u64, data: &[u8], last: bool) -> Option<()> {
     if unsafe { RAM_LIMIT } != 0 {
         unsafe { ram(offset, data.len())?.copy_from_nonoverlapping(data.as_ptr(), data.len()) }
         return Some(())
     }
     unsafe { UNFLUSHED = true; }
-    unsafe { (*(&raw mut DEVICE)).as_mut()? }.write(offset, data)
+    count_write(offset, data.len());
+    let disk = unsafe { (*(&raw mut DEVICE)).as_mut()? };
+    if last { disk.write_last(offset, data) } else { disk.write(offset, data) }
 }
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn storage_write(offset: u64, src: *const u8, n: i32) -> i32 {
     let data = unsafe { core::slice::from_raw_parts(src, n as usize) };
-    write_at(offset, data).is_some() as i32
+    write_some(offset, data, false).is_some() as i32
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn storage_write_end(offset: u64, src: *const u8, n: i32) -> i32 {
+    let data = unsafe { core::slice::from_raw_parts(src, n as usize) };
+    write_some(offset, data, true).is_some() as i32
 }
 
 #[unsafe(no_mangle)]

@@ -178,6 +178,13 @@ pub mod files {
     // XATTR_SIZE_MAX). Stored in SQLite and transferred through the VFS's
     // 128 KiB scratch buffer (no extra static RAM). Time: one SQLite lookup
     // per call. -ERANGE for oversized names, -E2BIG for oversized values.
+    // Sectors the block driver keeps after a write covered them only in
+    // part (guest/block.rs, KEPT: change both), so the next such write need
+    // not read them first. RAM: 520 bytes each in every program with the
+    // driver. Time: a lookup of each partial edge per write. SQLite's log
+    // and the image header need two or three; past it the oldest goes, and
+    // a write that needs it reads it again, as without any.
+    pub const PARTIAL_SECTORS: usize = 16;
     // SQL statements each volume's connection compiles once and keeps
     // (diskfs/sqlite.c, STATEMENTS: change both). The VFS has about 55, all
     // fixed text. RAM: 16 bytes a slot, and each kept statement a few KiB of
