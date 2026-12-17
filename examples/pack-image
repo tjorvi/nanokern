@@ -1,0 +1,18 @@
+#!/bin/sh
+# pack-image TAG FILE: packs a local Docker image as a volume for a VM behind
+# linux/gateway. It is sparse, with room for 16 GB. Needs ./diskfs/build.
+set -eu
+[ $# = 2 ] || { echo "usage: $0 TAG FILE" >&2; exit 2; }
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+container=$(docker create --platform linux/arm64 "$1")
+trap 'docker rm "$container" >/dev/null; rm -rf "$tmp"' EXIT
+mkdir "$tmp/root"
+docker export "$container" | tar -xf - -C "$tmp/root" --exclude 'dev/*' --exclude 'proc/*' --exclude 'sys/*' \
+    --exclude 'usr/share/doc/*' --exclude 'usr/share/man/*' --exclude .dockerenv
+chmod -R u+rw "$tmp/root"
+# The gateway's address (linux/gateway/main.rs).
+echo 'nameserver 127.0.0.80' > "$tmp/root/etc/resolv.conf"
+printf '127.0.0.1 localhost\n::1 localhost\n' > "$tmp/root/etc/hosts"
+rm -f "$2"
+./diskfs/pack "$2" --size 16G "$tmp/root:/" linux/service:/linux/service diskfs/image.py:/diskfs/image.py

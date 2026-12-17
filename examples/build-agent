@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 build=${BUILD_DIR:-build}
-mkdir -p "$build/images"
+mkdir -p "$build"
 docker build --platform linux/arm64 -t nano-agent - <<'DOCKERFILE'
 FROM node:24-trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git procps python3 ripgrep && rm -rf /var/lib/apt/lists/*
@@ -14,15 +14,4 @@ RUN npm install -g pnpm @anthropic-ai/claude-code && rm -rf /root/.npm
 RUN echo '{"hasCompletedOnboarding":true,"numStartups":1,"bypassPermissionsModeAccepted":true}' > /root/.claude.json
 RUN mkdir -p /work
 DOCKERFILE
-tmp=$(mktemp -d)
-container=$(docker create --platform linux/arm64 nano-agent)
-trap 'docker rm "$container" >/dev/null; rm -rf "$tmp"' EXIT
-mkdir "$tmp/root"
-docker export "$container" | tar -xf - -C "$tmp/root" --exclude 'dev/*' --exclude 'proc/*' --exclude 'sys/*' \
-    --exclude 'usr/share/doc/*' --exclude 'usr/share/man/*' --exclude .dockerenv
-chmod -R u+rw "$tmp/root"
-# The gateway's address (linux/gateway/main.rs).
-echo 'nameserver 127.0.0.80' > "$tmp/root/etc/resolv.conf"
-printf '127.0.0.1 localhost\n::1 localhost\n' > "$tmp/root/etc/hosts"
-rm -f "$build/agent.img"
-./diskfs/pack "$build/agent.img" --size 16G "$tmp/root:/" linux/service:/linux/service diskfs/image.py:/diskfs/image.py
+examples/pack-image nano-agent "$build/agent.img"

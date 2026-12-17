@@ -1,17 +1,32 @@
 #!/bin/sh
-# Save an arm64 Alpine image with FreeCAD and headless Blender. Only Alpine's
-# edge branch packages FreeCAD, so versions move between builds.
+# Collects Alpine with Claude's CLI, FreeCAD and headless Blender, for a VM
+# behind linux/gateway. Needs a running Docker daemon on an arm64 host and
+# ./diskfs/build. Packs a volume at $BUILD_DIR/cad.img. Only Alpine's edge
+# branch packages FreeCAD, so versions move between builds.
+#
+# To have Claude work in it:
+#   cp -c build/cad.img work.img
+#   build/borderguard/release/nano-borderguard --agent claude gateway \
+#     build/nano --no-linux-service --guest-disk work.img:/:rw --guest-tmpfs /tmp \
+#     build/kernel.bin build/gateway -- HOME=/root IS_SANDBOX=1 \
+#     /usr/bin/python3 /linux/service/guest.py /bin/bash -c \
+#     'cd /work && claude -p "Model a table" --dangerously-skip-permissions'
 set -eu
 cd "$(dirname "$0")/.."
 build=${BUILD_DIR:-build}
-mkdir -p "$build/images"
-if [ -e "$build/images/cad.tar" ]; then
-    echo "$build/images/cad.tar already exists. Remove it to build a fresh image." >&2
-    exit 1
-fi
-docker build --platform linux/arm64 -t nano-cad - <<'DOCKERFILE'
+mkdir -p "$build"
+# FreeCAD draws with OpenGL: Xvfb is its screen and Mesa's gallium its GPU.
+# npm 12 does not run the script that fetches Claude's program.
+docker build --platform linux/arm64 -t nano-cad -f - examples/cad <<'DOCKERFILE'
 FROM alpine:edge
-RUN apk add --no-cache bash python3 freecad blender-headless font-dejavu
+RUN apk add --no-cache bash python3 freecad blender-headless font-dejavu \
+    xvfb xvfb-run mesa-dri-gallium \
+    ca-certificates curl git libgcc libstdc++ nodejs npm procps ripgrep
+RUN npm install -g @anthropic-ai/claude-code && \
+    node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs" && claude --version && rm -rf /root/.npm
+# Claude asks to be set up without this. It holds no credential.
+RUN echo '{"hasCompletedOnboarding":true,"numStartups":1,"bypassPermissionsModeAccepted":true}' > /root/.claude.json
+COPY freecad-python freecad-python.py /usr/local/bin/
+COPY CLAUDE.md /work/
 DOCKERFILE
-docker save nano-cad -o "$build/images/cad.tar.part"
-mv "$build/images/cad.tar.part" "$build/images/cad.tar"
+examples/pack-image nano-cad "$build/cad.img"

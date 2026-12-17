@@ -46,6 +46,10 @@ if [ -x build/borderguard/release/nano-borderguard ]; then
     fi
 fi
 
+if [ -f "$build_dir/cad.img" ]; then
+    ./tests/cad > "$tmp/cad-stdout" || { cat "$tmp/cad-stdout"; exit 1; }
+fi
+
 BUILD_DIR="$tmp" ./examples/build-linux-hello
 status=0
 perl -e 'alarm 10; exec @ARGV' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-hello" \

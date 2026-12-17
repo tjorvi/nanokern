@@ -1,0 +1,9 @@
+#!/bin/bash
+# freecad-python FILE: runs a Python script in FreeCAD's GUI, on a virtual
+# display that ends with it. A VM stays up for as long as anything runs in it.
+[ $# = 1 ] || { echo "usage: freecad-python FILE" >&2; exit 2; }
+SCRIPT=$(realpath "$1") LIBGL_ALWAYS_SOFTWARE=1 QT_QPA_PLATFORM=xcb \
+    xvfb-run -a -s '-screen 0 1400x900x24 -nolisten tcp' \
+    timeout 600 FreeCAD /usr/local/bin/freecad-python.py < /dev/null 2>&1 |
+    grep -vE '^$|setMaximumAnisotropy'
+exit "${PIPESTATUS[0]}"

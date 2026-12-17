@@ -378,6 +378,9 @@ with a root of its own sees none of this yet, and one with a network namespace
 of its own cannot reach the gateway.
 
 `examples/build-agent` packs a volume with Claude's CLI, Node and pnpm.
+`examples/build-cad` packs one with Claude's CLI, FreeCAD and Blender; a program
+there starts with `nano-borderguard`'s `--agent claude` and the options above.
+FreeCAD's GUI draws on a virtual display in the VM, on the CPU.
 `tests/gateway` runs them against stand-ins, and `tests/gateway install
 DIRECTORY` a project's `pnpm install` against the real registry.
 
