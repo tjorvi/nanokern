@@ -2,6 +2,31 @@
 // The catalog grants this process a device page and nine pages of DMA.
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
+#[path = "metrics.rs"]
+mod metrics;
+
+// Each request's round trip as the driver sees it, by operation, and the
+// bytes moved. Made on first use.
+static mut NUMBERS: [usize; 5] = [0; 5]; // read, write, flush times; bytes read, written
+const ABSENT: usize = 1;
+
+#[cold]
+fn numbers() -> &'static mut [usize; 5] {
+    let n = unsafe { &mut *(&raw mut NUMBERS) };
+    use metrics::{Counter, Histogram, BYTES, TICKS};
+    let h = |name| Histogram::new(name, TICKS).map_or(ABSENT, |h| h.0 as usize);
+    let c = |name| Counter::new(name, BYTES).map_or(ABSENT, |c| c.0 as usize);
+    *n = [h(b"block.read"), h(b"block.write"), h(b"block.flush"), c(b"block.bytes-read"), c(b"block.bytes-written")];
+    n
+}
+
+fn count(op: u32, n: usize, ticks: u64) {
+    let numbers = unsafe { &mut *(&raw mut NUMBERS) };
+    let numbers = if numbers[0] == 0 { self::numbers() } else { numbers };
+    let (time, bytes) = match op { 0 => (0, 3), 1 => (1, 4), _ => (2, 0) };
+    if numbers[time] != ABSENT { metrics::Histogram(numbers[time] as *mut u64).record(ticks); }
+    if bytes != 0 && numbers[bytes] != ABSENT { metrics::Counter(numbers[bytes] as *mut u64).add(n as u64); }
+}
 
 const MMIO: usize = 0x3000_0000;
 const DESC: usize = MMIO + 0x4000;
@@ -84,6 +109,7 @@ impl Disk {
             self.index = self.index.wrapping_add(1);
             write_volatile((AVAIL + 2) as *mut u16, self.index);
             barrier();
+            let started = metrics::now();
             put(0x50, 0);
             loop {
                 let result: usize;
@@ -94,6 +120,7 @@ impl Disk {
                 if irq & 2 != 0 { return None }
                 if read_volatile((USED + 2) as *const u16) == self.index { break }
             }
+            count(op, n, metrics::now().wrapping_sub(started));
             barrier();
             let entry = (USED + 4 + 8 * slot) as *const u32;
             let expected = if op == 0 { n as u32 + 1 } else { 1 };

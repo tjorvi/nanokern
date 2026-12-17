@@ -86,7 +86,9 @@ final class BlockDevice: @unchecked Sendable {
             guard value == 0 else { return }
             io.async { [self] in
                 guard ready, status == 15 else { return }
+                let started = DispatchTime.now().uptimeNanoseconds
                 let result = nano_block_drain(&q, fd, sectors, ro ? 1 : 0)
+                RunnerMetrics.record(runnerMetrics.blockHost, DispatchTime.now().uptimeNanoseconds - started)
                 if result < 0 { status |= 64; pending |= 2 }
                 if result > 0 { pending |= 1 }
                 if pending != 0 { interrupt(true) }

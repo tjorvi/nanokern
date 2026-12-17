@@ -259,6 +259,24 @@ pub fn share(root: usize, va: usize, pages: usize, flags: u32, physical: usize) 
     Some(())
 }
 
+// The runner's memory for native programs' metrics (guest/metrics.rs), outside
+// RAM. Each program gets its own pages at METRICS_VA, read and write.
+pub const METRICS: usize = 0x5000_0000;
+pub const METRICS_END: usize = METRICS + crate::limits::metrics::REGIONS * crate::limits::metrics::PAGES * PAGE;
+pub const METRICS_VA: usize = 0x3800_0000;
+
+pub fn share_metrics(root: usize, va: usize, pages: usize, physical: usize) -> Option<()> {
+    if va != METRICS_VA || pages != crate::limits::metrics::PAGES || physical % PAGE != 0
+        || !(METRICS..METRICS_END).contains(&physical) || physical + pages * PAGE > METRICS_END { return None }
+    // Not the process's own pages: nothing frees them.
+    for i in 0..pages {
+        let (l3, index) = slot(root, va + i * PAGE, true)?;
+        if unsafe { table(l3).add(index).read() } != 0 { return None }
+        entry(l3, index, (physical + i * PAGE) | ACCESS | SHARED | USER | PXN | UXN | TABLE);
+    }
+    Some(())
+}
+
 // Backs pages with fresh zeroed private window pages, replacing any owned page.
 pub fn map_window(root: usize, va: usize, pages: usize, flags: u32) -> Option<()> {
     for i in 0..pages {

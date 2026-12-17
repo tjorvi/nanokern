@@ -358,3 +358,22 @@ pub mod gateway {
     // nothing. Time: one poll for each such request this often.
     pub const ATTENTION_MS: u64 = 200;
 }
+
+// Numbers each part of the system keeps about itself, for the runner to read
+// (SPEC.md, Metrics). None of it is ever read by the guest.
+pub mod metrics {
+    // A native program's region, which the runner grants it. Window-like:
+    // the runner's memory, outside guest RAM, committed as it is touched. A
+    // counter takes 48 bytes and a histogram 584, so a region holds about 220
+    // histograms. Past that, new entries are not kept; existing ones carry on.
+    pub const PAGES: usize = 8;
+    // Native programs with a region. The runner refuses a catalog with more.
+    pub const REGIONS: usize = 32;
+    // Thread groups whose time the kernel accounts for one by one. Each takes
+    // a 48-byte counter in the kernel's 64 KiB region (__metrics in
+    // kernel/kernel.ld) and 32 bytes of its lookup table (__accounts), both
+    // set aside whether used or not; a switch costs one probe of that table.
+    // Past it, groups share cpu.other.
+    pub const GROUPS: usize = 1024;
+    const _: () = assert!(256 + (GROUPS + 8) * 48 <= 0x1_0000);
+}

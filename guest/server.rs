@@ -5,6 +5,8 @@ use core::arch::asm;
 mod ipc;
 #[path = "../abi/events.rs"]
 pub mod events;
+#[path = "metrics.rs"]
+pub mod metrics;
 
 pub enum Message {
     Request(Request),
@@ -200,8 +202,90 @@ pub fn log(bytes: &[u8]) {
     }
 }
 
+// Every server's numbers, kept here so that each gets them without code of
+// its own: how long it spent on each message, by call number, from receiving
+// it to asking for the next, and how long it waited for messages.
+mod served {
+    use super::metrics::{Histogram, OWN, TICKS};
+    pub const CALLS: usize = 500; // Linux call numbers; the rest are below.
+    const NAMES: [&[u8]; 9] = [b"serve.check", b"serve.faulted", b"serve.write-fault", b"serve.first-touch",
+        b"serve.device-wait", b"serve.other", b"serve.notice", b"serve.exited", b"serve.revoked"];
+    pub const NOTICE: usize = CALLS + 6;
+    pub const EXITED: usize = CALLS + 7;
+    pub const REVOKED: usize = CALLS + 8;
+    const WAITING: usize = CALLS + NAMES.len();
+    const ABSENT: usize = 1; // Registration failed; don't try again.
+    // Kept at the end of the metrics region, since a server built as one flat
+    // page has no writable memory of its own: each slot's histogram, or zero
+    // before its first use, then when the current message started and its slot
+    // (plus one, so that zero means none).
+    const STARTED: usize = WAITING + 1;
+    const WORDS: usize = STARTED + 2;
+
+    #[inline(always)]
+    fn state() -> Option<&'static mut [u64; WORDS]> {
+        OWN.kept(WORDS * 8).map(|p| unsafe { &mut *p.cast() })
+    }
+
+    pub fn slot(number: usize) -> usize {
+        match number {
+            0..CALLS => number,
+            0x1000..=0x1004 => CALLS + number - 0x1000,
+            _ => CALLS + 5,
+        }
+    }
+
+    #[cold]
+    fn register(slot: usize) -> usize {
+        let mut text = [0u8; 16];
+        let name: &[u8] = if slot < CALLS {
+            text[..6].copy_from_slice(b"serve.");
+            let (mut n, mut digits) = (slot, [0u8; 3]);
+            let mut len = 0;
+            loop { digits[len] = b'0' + (n % 10) as u8; len += 1; n /= 10; if n == 0 { break } }
+            for i in 0..len { text[6 + i] = digits[len - 1 - i]; }
+            &text[..6 + len]
+        } else if slot == WAITING {
+            b"receive"
+        } else {
+            NAMES[slot - CALLS]
+        };
+        Histogram::new(name, TICKS).map_or(ABSENT, |h| h.0 as usize)
+    }
+
+    #[inline(always)]
+    fn record(state: &mut [u64; WORDS], slot: usize, ticks: u64) {
+        let entry = &mut state[slot];
+        if *entry == 0 { *entry = register(slot) as u64; }
+        if *entry != ABSENT as u64 { Histogram(*entry as *mut u64).record(ticks); }
+    }
+
+    // The server is about to wait for a message.
+    #[inline(always)]
+    pub fn finish() -> u64 {
+        let now = super::metrics::now();
+        if let Some(state) = state() {
+            let (started, slot) = (state[STARTED], state[STARTED + 1] as usize);
+            if slot != 0 { record(state, slot - 1, now.wrapping_sub(started)); }
+        }
+        now
+    }
+
+    // A message arrived after waiting since `asked`.
+    #[inline(always)]
+    pub fn start(asked: u64, slot: usize) {
+        let now = super::metrics::now();
+        if let Some(state) = state() {
+            record(state, WAITING, now.wrapping_sub(asked));
+            state[STARTED] = now;
+            state[STARTED + 1] = slot as u64 + 1;
+        }
+    }
+}
+
 fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Message {
     let (id, number, context, tid, group, a, b, c, d, e, f, reserved, event, deadline, handoff);
+    let asked = served::finish();
     unsafe {
         asm!("svc {op}", op = const OP,
              inlateout("x0") token => id, inlateout("x1") result => number,
@@ -210,6 +294,9 @@ fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Messag
              lateout("x9") e, lateout("x10") f, lateout("x11") reserved,
              lateout("x12") event, lateout("x13") deadline, lateout("x14") handoff, options(nostack));
     }
+    served::start(asked, if id != 0 { served::slot(number) } else {
+        match number { ipc::NOTICE => served::NOTICE, ipc::EXITED => served::EXITED, _ => served::REVOKED }
+    });
     if id == 0 {
         return match number {
             ipc::NOTICE => Message::Notice([a, b, c, d]),

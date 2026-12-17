@@ -273,6 +273,14 @@ if !linuxApps.isEmpty {
 }
 
 func appendImage(_ name: Data, _ app: App, kind: UInt32) {
+    var app = app
+    // Every native program, servers included, gets a metrics region.
+    let personality = kind & 0xff
+    if personality != 1 && personality != 4 {
+        let owner = !name.isEmpty ? String(decoding: name, as: UTF8.self)
+            : personality == 2 ? "supervisor" : personality == 3 ? "vfs" : "driver"
+        app.regions.append(metricsRegion(owner: owner))
+    }
     func put<T: FixedWidthInteger>(_ value: T) {
         withUnsafeBytes(of: value.littleEndian) { ram.advanced(by: cursor).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         cursor += MemoryLayout<T>.size
@@ -300,6 +308,7 @@ func appendImage(_ name: Data, _ app: App, kind: UInt32) {
 ram.storeBytes(of: UInt64(cursor - catalogOffset).littleEndian, toByteOffset: catalogOffset, as: UInt64.self)
 check(hv_vm_create(nil), "create VM")
 check(hv_vm_map(ram, ramBase, ramSize, UInt64(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)), "map RAM")
+mapMetrics()
 createInterruptController()
 var cpu: hv_vcpu_t = 0
 var report: UnsafeMutablePointer<hv_vcpu_exit_t>?
@@ -346,6 +355,7 @@ var incomingCount = 0
 
 signal(SIGPIPE, SIG_IGN)
 watchProfileSignal(ram: ram)
+startMetrics(ram: ram)
 // A Linux reply or host datagram raises the runner's interrupt line at once,
 // and the kernel polls for them only then. The line stays up until a poll
 // finds nothing left.
@@ -366,6 +376,7 @@ let block = blockSpec.map { spec in
 // The end of a VM. Its disk gets what the guest has written to it.
 func stop(_ status: Int32) -> Never {
     if profilePath != nil { writeProfile(ram: ram) }
+    writeMetrics(ram: ram)
     block?.drain()
     linuxService?.stop()
     restoreTerminal()
@@ -396,12 +407,13 @@ if let consolePage { startConsole(consolePage) }
 while true {
     check(hv_vcpu_run(cpu), "run CPU")
     let event = report!.pointee
-    if event.reason == HV_EXIT_REASON_CANCELED { continue }
+    if event.reason == HV_EXIT_REASON_CANCELED { runnerMetrics.exitCanceled.pointee += 1; continue }
     guard event.reason != HV_EXIT_REASON_VTIMER_ACTIVATED else { fail("virtual timer exit despite the GIC") }
     guard event.reason == HV_EXIT_REASON_EXCEPTION else { fail("unexpected VM exit: \(event.reason)") }
     let fault = event.exception
     let esr = fault.syndrome
     if esr >> 26 == 1 { // Trapped WFI/WFE hint.
+        runnerMetrics.exitWait.pointee += 1
         let kernelIdle = readRegister(HV_REG_CPSR) & 15 == 5 && esr & 1 == 0
         if kernelIdle && !runnerLines.raised {
             // CNTVCT = mach_absolute_time() - the vCPU's virtual timer offset.
@@ -430,15 +442,18 @@ while true {
         } else if rt != 31 {
             check(hv_vcpu_set_reg(cpu, reg, word ? UInt64(block.read(offset)) : 0), "read device")
         }
+        runnerMetrics.exitDevice.pointee += 1
         check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after MMIO")
         continue
     }
     if let service, esr >> 26 == 0x24, esr & (1 << 24) != 0, esr & (1 << 6) != 0,
        (ServiceSlot.base..<ServiceSlot.windowBase).contains(fault.physical_address) {
         service.write(fault.physical_address - ServiceSlot.base)
+        runnerMetrics.exitDoorbell.pointee += 1
         check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after doorbell")
         continue
     }
+    runnerMetrics.exitOther.pointee += 1
     // Data abort with a valid instruction syndrome for a write.
     guard esr >> 26 == 0x24, esr & (1 << 24) != 0,
           esr & (1 << 6) != 0 else {

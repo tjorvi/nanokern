@@ -14,6 +14,10 @@ pub struct Wait {
     wake: Wake,
 }
 
+impl Wait {
+    pub fn mask(&self) -> usize { self.mask }
+}
+
 impl Scheduler {
     // IRQs are masked through registration and the pending-message check.
     pub fn wait_for(&mut self, base: usize, mask: usize, deadline: usize, wake: Wake) {

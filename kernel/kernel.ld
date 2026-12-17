@@ -12,4 +12,6 @@ SECTIONS {
     __stack_top = 0x40084000;  /* 16 KiB EL1 stack page below the console page */
     __log_buffer = __stack_top;
     __profile = 0x40090000;  /* Call latency histograms the runner reads (kernel/chain/profile.rs) */
+    __metrics = 0x400D8000;  /* 64 KiB of the kernel's metrics (kernel/sched/accounts.rs) */
+    __accounts = 0x400E8000; /* 32 KiB: which counter is each thread group's (the same) */
 }

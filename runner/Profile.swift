@@ -72,7 +72,11 @@ var profileSignal: DispatchSourceSignal?
 func watchProfileSignal(ram: UnsafeMutableRawPointer) {
     signal(SIGUSR1, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .global(qos: .utility))
-    source.setEventHandler { writeProfile(ram: ram) }
+    source.setEventHandler {
+        // With NANO_METRICS the snapshot has the profile too.
+        if metricsPath == nil || profilePath != nil { writeProfile(ram: ram) }
+        writeMetrics(ram: ram)
+    }
     source.resume()
     profileSignal = source
 }

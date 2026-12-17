@@ -21,6 +21,8 @@ use core::ptr::write_volatile;
 #[path = "sched/waits.rs"] mod waits;
 #[path = "sched/messages.rs"] mod messages;
 #[path = "sched/pipes.rs"] mod pipes;
+#[path = "sched/accounts.rs"] mod accounts;
+#[path = "../guest/metrics.rs"] mod metrics;
 #[path = "chain/calls.rs"] mod calls;
 #[path = "chain/profile.rs"] mod profile;
 #[path = "chain/supervisor.rs"] mod supervisor;
@@ -142,6 +144,12 @@ fn load_image(image: Image) -> Option<usize> {
             let flags = read_u32(cursor + 12) as u32;
             let length = read_u32(cursor + 16);
             cursor += 20;
+            // Every native program's metrics region.
+            if flags == 8 && length == 8 && va == memory::METRICS_VA {
+                memory::share_metrics(root, va, pages, read_u64(cursor))?;
+                cursor += length;
+                continue;
+            }
             // An anonymous server can receive a grant of the supervisor's part of
             // the host window.
             if flags == 8 && image.devices & 2 != 0 && length == 8 && va > device::SERVICE {
@@ -254,6 +262,7 @@ struct Process {
     call: usize,     // Call number of the pending request.
     check: bool,     // The supervisor asked to see this thread before it returns to EL0.
     hooks: [usize; calls::HOOK_WORDS], // Per-call data of the personality's handlers.
+    account: usize,  // Its group's time counter (kernel/sched/accounts.rs), or zero until it first runs.
 }
 const _: () = assert!(core::mem::offset_of!(Process, wait_status) == 280);
 const _: () = assert!(core::mem::offset_of!(Process, fp) == 288);
@@ -318,6 +327,7 @@ impl Scheduler {
             Some(next) => next,
             None => {
                 self.pay(0); // Nobody pays for the wait.
+                self.account_idle();
                 while self.idle() {
                     unsafe { idle_until_irq(); }
                     self.charge();
@@ -333,6 +343,7 @@ impl Scheduler {
     // saved the outgoing frame, whether scheduling or handing off directly.
     fn switch_to(&mut self, next: usize, frame: &mut Frame) {
         self.pay(next);
+        self.account_run(next);
         unsafe {
             // EL1 Rust uses the soft-float target, so hardware retains the
             // outgoing process's FP state until we select a different one.
@@ -373,8 +384,9 @@ impl Scheduler {
         let supervised = image.supervised();
         if supervised { [frame.regs[0], frame.regs[1]] = [image.name, image.name_len]; }
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
+        accounts::created(id, &image);
         unsafe {
-            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, slice: ready::slice(), busy: false, given: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, budget: usize::MAX, cpu_ticks: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS] });
+            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, slice: ready::slice(), busy: false, given: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, budget: usize::MAX, cpu_ticks: 0, zombie: false, call: 0, check: supervised, hooks: [0; calls::HOOK_WORDS], account: 0 });
         }
         Some(base)
     }
@@ -598,6 +610,7 @@ impl Scheduler {
             child.id = id;
             child.cpu_ticks = 0;
             child.group = id;
+            child.account = 0;
             child.root = root;
             child.owner = 0;
             child.waiter = 0;
@@ -771,6 +784,7 @@ extern "C" fn kernel() -> ! {
     memory::enable(catalog_end().next_multiple_of(PAGE));
     gic::init();
     profile::init();
+    accounts::init();
     let image = find_image(|_, name| !name.is_empty()).unwrap();
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     assert!(scheduler.create(image, 0, 0).is_some());
