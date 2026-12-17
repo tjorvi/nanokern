@@ -12,7 +12,7 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--no-linux-service] [--guest-disk image:path[:ro|rw]] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --disk image:path[:ro|rw] | --disk-el0 image:path[:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--no-linux-service] [--http app=window,events] [--guest-disk image:path[:ro|rw]] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --disk image:path[:ro|rw] | --disk-el0 image:path[:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
 var interactive = false
@@ -20,6 +20,7 @@ var blockSpec: BlockSpec?
 var guestDisk: MountSpec?
 var guestTmp: MountSpec?
 var noLinuxService = false
+var service: ServiceSlot?
 
 func takeValue(_ flag: String, _ inline: Substring?) -> String {
     if let inline = inline { return String(inline) }
@@ -100,6 +101,9 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     case "--virtio-blk":
         guard blockSpec == nil else { fail("only one device slot") }
         blockSpec = BlockSpec(takeValue(flag, inline))
+    case "--http":
+        guard service == nil else { fail("only one HTTP provider") }
+        service = ServiceSlot(takeValue(flag, inline))
     case "--guest-disk":
         guard blockSpec == nil else { fail("only one device slot") }
         let mount = parseMount("guest-disk", takeValue(flag, inline), alwaysReadOnly: false)
@@ -191,8 +195,16 @@ for (argument, extra) in specs {
     if app.linux && noLinuxService {
         el0Apps.append((ramBase + UInt64(cursor + 12), linuxApps.last!))
     }
+    if let service, label == service.owner {
+        guard !app.linux || noLinuxService else { fail("a Linux owner of the HTTP service needs --no-linux-service") }
+        let grant = withUnsafeBytes(of: ServiceSlot.windowBase.littleEndian) { Data($0) }
+        let window = Region(address: ServiceSlot.windowBase, pages: service.pages, flags: 8, bytes: grant)
+        appendImage(name, App(linux: false, regions: app.regions + [window]), kind: (driver ? 0x300 : 0x200) | (app.linux ? 4 : 0))
+        continue
+    }
     appendImage(name, app, kind: driver ? 0x100 : (app.linux ? (noLinuxService ? 4 : 1) : 0))
 }
+if let service, !names.contains(Data(service.owner.utf8)) { fail("unknown HTTP service owner") }
 // Without the service only the guest VFS's own volumes exist: host
 // directories, images and the older Python mounts all need Python.
 if noLinuxService && (!mounts.isEmpty || (blockSpec != nil && guestDisk == nil)) {
@@ -341,6 +353,10 @@ let block = blockSpec.map { spec in
         if asserted { wake.signal() }
     }
 }
+service?.start { asserted in
+    runnerLines.setService(asserted)
+    if asserted { wake.signal() }
+}
 if let linuxService { runnerLines.replies = { linuxService.hasReplies } }
 linuxService?.onReply = {
     runnerLines.refresh()
@@ -394,6 +410,12 @@ while true {
         check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after MMIO")
         continue
     }
+    if let service, esr >> 26 == 0x24, esr & (1 << 24) != 0, esr & (1 << 6) != 0,
+       (ServiceSlot.base..<ServiceSlot.windowBase).contains(fault.physical_address) {
+        service.write(fault.physical_address - ServiceSlot.base)
+        check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after doorbell")
+        continue
+    }
     // Data abort with a valid instruction syndrome for a write.
     guard esr >> 26 == 0x24, esr & (1 << 24) != 0,
           esr & (1 << 6) != 0 else {
@@ -404,23 +426,23 @@ while true {
     let value = rt == 31 ? 0 : readRegister(hv_reg_t(rawValue: HV_REG_X0.rawValue + rt))
     let width = 1 << Int((esr >> 22) & 3)
     switch (fault.physical_address, width) {
-    case (0x1000_0000, 1):
+    case (0x7000_0000, 1):
         var byte = UInt8(value & 0xff)
         guard writeKernelLog(&byte, count: 1) else { fail("write to stdout failed") }
-    case (0x1000_0001, 1):
+    case (0x7000_0001, 1):
         if profilePath != nil { writeProfile(ram: ram) }
         block?.drain()
         linuxService?.stop()
         restoreTerminal()
         exit(Int32(value & 0xff))
-    case (0x1000_0004, 4):
+    case (0x7000_0004, 4):
         let count = Int(UInt32(truncatingIfNeeded: value))
         guard count <= logCapacity else { fail("guest log length exceeds buffer") }
         let buffer = ram.advanced(by: logOffset)
         guard writeKernelLog(buffer, count: count) else {
             fail("write to stdout failed")
         }
-    case (0x1000_000c, 4):
+    case (0x7000_000c, 4):
         let buffer = ram.advanced(by: logOffset)
         var status = UInt64.max
         if let fd = messageFD, value <= 256 {
@@ -430,7 +452,7 @@ while true {
             else if sent < 0 && [EAGAIN, ENOBUFS, EINTR].contains(errno) { status = 1 }
         }
         buffer.storeBytes(of: status, as: UInt64.self)
-    case (0x1000_0010, 4):
+    case (0x7000_0010, 4):
         let buffer = ram.advanced(by: logOffset)
         buffer.storeBytes(of: UInt64.max, as: UInt64.self)
         if let fd = messageFD {
@@ -448,20 +470,20 @@ while true {
                 }
             }
         }
-    case (0x1000_0014, 4):
+    case (0x7000_0014, 4):
         linuxService?.submit(ram.advanced(by: logOffset))
-    case (0x1000_0018, 4):
+    case (0x7000_0018, 4):
         if let linuxService { linuxService.poll(ram.advanced(by: logOffset)) }
         else { ram.advanced(by: logOffset).storeBytes(of: UInt64(0), as: UInt64.self) }
         runnerLines.refresh()
-    case (0x1000_001c, 4):
+    case (0x7000_001c, 4):
         linuxService?.released(ram.advanced(by: logOffset))
-    case (0x1000_0028, 4):
+    case (0x7000_0028, 4):
         linuxService?.acknowledge(UInt8(truncatingIfNeeded: value))
-    case (0x1000_002c, 4):
+    case (0x7000_002c, 4):
         guard let hostMemory else { fail("discard without host memory") }
         hostMemory.discard(Int(UInt32(truncatingIfNeeded: value)))
-    case (0x1000_0030, 4):
+    case (0x7000_0030, 4):
         guard let linuxService else { fail("fill without a Linux service") }
         linuxService.stage(UInt32(truncatingIfNeeded: value))
     default:

@@ -22,7 +22,7 @@ AREA_TOP = VDSO - STACK_GUARD_GAP  # mmap areas and the program break stay below
 MMAP_BASE = 1 << 36  # Executables load below; mmap without MAP_FIXED stays above.
 BRK_BASE = MMAP_BASE  # The program break grows up from here.
 # Virtual ranges a process cannot map (see SPEC.md).
-RESERVED = [(0x10000000, 0x16000000), (0x40000000, 0x50000000),
+RESERVED = [(0x40000000, 0x50000000), (0x70000000, 0x76000000),
             (0x1_0000_0000, 0x3_0000_0000), (AREA_TOP, STACK_TOP)]
 
 PROT_READ, PROT_WRITE, PROT_EXEC = 1, 2, 4

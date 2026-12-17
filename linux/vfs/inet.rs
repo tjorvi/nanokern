@@ -181,7 +181,10 @@ fn get_end(raw:&[u8])->IpEndpoint {
     IpEndpoint::new(topology::address(raw[..16].try_into().unwrap()),u16::from_le_bytes([raw[16],raw[17]]))
 }
 
-struct Inet { stack:Stack, list:[Socket;SOCKETS], order:u32, port:u16, marks:Marks, changed:bool }
+struct Inet {
+    stack:Stack, list:[Socket;SOCKETS], order:u32, port:u16, marks:Marks, changed:bool,
+    room:bool, // Since pump last looked, a queued connection may have got room
+}
 
 // Sockets to look at, each once.
 struct Marks { set:[bool;SOCKETS], list:[u16;SOCKETS], n:usize }
@@ -206,7 +209,7 @@ static mut NET: Option<Inet> = None;
 
 fn inet()->&'static mut Inet {
     unsafe { (*(&raw mut NET)).get_or_insert_with(||Inet{
-        stack:Stack::new(),list:[UNUSED;SOCKETS],order:0,port:EPHEMERAL.start+(counter()%20000) as u16,marks:Marks::NONE,changed:false}) }
+        stack:Stack::new(),list:[UNUSED;SOCKETS],order:0,port:EPHEMERAL.start+(counter()%20000) as u16,marks:Marks::NONE,changed:false,room:false}) }
 }
 
 pub(super) fn net_at(i:usize)->u32 { inet().list[i].net }
@@ -261,6 +264,7 @@ impl Inet {
     fn free(&mut self,i:usize) {
         if core::mem::take(&mut self.list[i].made) { self.stack.remove(i); }
         self.list[i].used=false;
+        self.room=true;
         if !self.list[i].udp { flows().drop(|f|f.owner==Some(i)); }
         if let Some(l)=self.list[i].parent { self.marks.add(l); }
     }
@@ -440,13 +444,23 @@ impl Inet {
                     self.deliver();
                 } else { self.settle(i); }
             }
-            // An accept or a close may have made room for these.
-            for i in 0..SOCKETS {
-                if self.list[i].used && self.list[i].phase==Phase::Queued
-                    && !self.target(i).is_ok_and(|l|l.is_some_and(|l|self.full(l)))
-                    && self.vacant().is_some() {
-                    if let Err(e)=self.start(i) { self.list[i].error=e; }
-                }
+            // An accept or a close may have made room for one of these. Its
+            // SYN takes that room only when it arrives, and one sent after
+            // it would be lost, so it goes before another starts.
+            // Whether there is takes a while to find out, and is the same for
+            // all that go to one place, unless rules send them apart.
+            let mut no_room=None;
+            let next=if !self.room {None} else {(0..SOCKETS).find(|&i|{
+                let s=&self.list[i];
+                if !s.used || s.phase!=Phase::Queued || no_room==Some((s.net,s.peer)) { return false }
+                let full=self.target(i).is_ok_and(|l|l.is_some_and(|l|self.full(l)));
+                if full && flows().n==0 { no_room=Some((s.net,s.peer)); }
+                !full
+            })};
+            self.room=next.is_some();
+            if let Some(i)=next && self.vacant().is_some() {
+                if let Err(e)=self.start(i) { self.list[i].error=e; }
+                self.marks.add(i);
             }
             if self.marks.n==0 { return core::mem::take(&mut self.changed) }
         }
@@ -546,6 +560,7 @@ impl Inet {
             self.marks.add(i);
         }
         self.list[l].phase=Phase::Open;
+        self.room=true;
     }
 
     fn readiness(&self,i:usize)->u32 {
@@ -829,6 +844,7 @@ impl Vfs {
     // again now, and what waits for nothing can end.
     pub(super) fn inet_rerouted(&mut self) {
         let Some(net)=(unsafe { (*(&raw mut NET)).as_mut() }) else { return };
+        net.room=true;
         for i in 0..SOCKETS {
             let s=&net.list[i];
             if s.used && s.made && !s.udp && !s.address.is_some_and(loopback) { net.marks.add(i); }
@@ -922,6 +938,7 @@ impl Vfs {
                 if s.phase==Phase::Open && net.conflict(i,s.address,net.list[i].port,true) { return Err(EADDRINUSE) }
                 net.list[i].phase=Phase::Listening;
                 net.list[i].backlog=(b as u32 as usize).min(SOMAXCONN);
+                net.room=true;
                 net.marks.add(i);
                 self.pump();
                 Ok(0)
@@ -935,6 +952,7 @@ impl Vfs {
                 return_address(token,b,cc,s.six,Some(peer.addr),peer.port)?;
                 let fd=self.inet_install(c.t,child,how)?;
                 inet().list[child].parent=None;
+                inet().room=true;
                 inet().marks.add(i);
                 self.ipc.changed=true;
                 self.pump(); // The backlog has room for another.

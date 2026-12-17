@@ -78,7 +78,7 @@ pub fn enable(first_free: usize) {
     }
     entry(ROOT, 0, LOW | TABLE);
     // 32 MiB device blocks cover the MMIO registers and the GIC.
-    for block in [0x1000_0000, super::gic::DISTRIBUTOR, super::gic::REDISTRIBUTOR] {
+    for block in [0x7000_0000, super::gic::DISTRIBUTOR, super::gic::REDISTRIBUTOR] {
         entry(LOW, block >> 25, block | ACCESS | 4 | UXN | PXN | VALID);
     }
     entry(LOW, RAM_BASE >> 25, RAM | TABLE);
@@ -214,6 +214,35 @@ pub fn map_device(root: usize, private: bool) -> Option<()> {
         if unsafe { table(l3).add(i).read() } != 0 { return None }
         let attr = if va == BASE { 4 } else { SHARED };
         entry(l3, i, va | ACCESS | USER | PXN | UXN | TABLE | attr);
+    }
+    Some(())
+}
+
+// The second device slot: its registers, then memory shared with a host
+// service from the page after them. Mapped where it is physically.
+pub fn map_service(root: usize, va: usize, pages: usize) -> Option<()> {
+    use super::device::{SERVICE, SERVICE_END};
+    if va != SERVICE + PAGE || pages > (SERVICE_END - va) / PAGE { return None }
+    for i in 0..=pages {
+        let at = SERVICE + i * PAGE;
+        let (l3, index) = slot(root, at, true)?;
+        if unsafe { table(l3).add(index).read() } != 0 { return None }
+        let attr = if i == 0 { 4 } else { SHARED };
+        entry(l3, index, at | ACCESS | USER | PXN | UXN | TABLE | attr);
+    }
+    Some(())
+}
+
+// Gives a launched app's first address space what its catalog record granted.
+// The slot fills one L3 table.
+pub fn pass_service(from: usize, to: usize) -> Option<()> {
+    use super::device::{SERVICE, SERVICE_END};
+    for va in (SERVICE..SERVICE_END).step_by(PAGE) {
+        let Some((l3, index)) = slot(from, va, false) else { return Some(()) };
+        let leaf = unsafe { table(l3).add(index).read() };
+        if leaf == 0 { return Some(()) }
+        let (l3, index) = slot(to, va, true)?;
+        entry(l3, index, leaf);
     }
     Some(())
 }
@@ -354,7 +383,7 @@ pub fn read_user(root: usize, va: usize, length: usize, mut sink: impl FnMut(&[u
         let descriptor = unsafe { table(l3).add(index).read() };
         if descriptor & (VALID | USER) != VALID | USER { return None }
         let page = descriptor & ADDRESS;
-        if (super::device::BASE..super::device::END).contains(&page) { return None }
+        if super::device::contains(page) { return None }
         sink(unsafe { core::slice::from_raw_parts((page + at % PAGE) as *const u8, n) }, at - va)?;
         at += n;
     }
@@ -580,7 +609,7 @@ pub fn translate(va: usize, write: bool) -> Option<usize> {
     }
     if par & 1 != 0 { return None }
     // Device pages have no kernel alias and cannot serve as syscall buffers.
-    if (super::device::BASE..super::device::END).contains(&(par & ADDRESS)) { return None }
+    if super::device::contains(par & ADDRESS) { return None }
     Some((par & ADDRESS) | (va & (PAGE - 1)))
 }
 

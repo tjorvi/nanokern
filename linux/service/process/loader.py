@@ -58,7 +58,7 @@ PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
 
 def reserved(address):
     """Whether EL0 may not map the page at address (see SPEC.md)."""
-    if 0x1000_0000 <= address < 0x1600_0000:
+    if 0x7000_0000 <= address < 0x7600_0000:
         return True
     if 0x4000_0000 <= address < 0x5000_0000:
         return True

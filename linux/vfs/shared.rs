@@ -9,7 +9,7 @@ use super::*;
 use crate::handoff::{self, PageIn};
 
 // Pages mapped at mmap, and the most a fault brings in: an aligned group.
-use crate::limits::memory::{FAULT_PAGES as GROUP, FIRST_ANONYMOUS_PAGES as FIRST_ANONYMOUS, FIRST_FILE_PAGES as FIRST};
+use crate::limits::memory::{LARGE_FILE_PARTS, FAULT_PAGES as GROUP, FIRST_ANONYMOUS_PAGES as FIRST_ANONYMOUS, FIRST_FILE_PAGES as FIRST};
 const MAP: usize = 2; // kernel/chain/supervisor.rs
 const FILL: usize = 7; // kernel/chain/supervisor.rs
 const SHARE: usize = 9; // kernel/chain/supervisor.rs
@@ -166,6 +166,15 @@ impl Vfs {
         if index as u64>=pages { return None }
         let first=(index&!(GROUP-1)).max(index-before);
         let end=((index|(GROUP-1)) as u64+1).min(index as u64+after as u64+1).min(pages) as u32;
+        // A large file is read in larger parts than it is mapped in, or it
+        // would lie in more pieces than an entry has room for.
+        if fs!=Backend::Memory {
+            let part=(pages.div_ceil(LARGE_FILE_PARTS).next_power_of_two() as u32).max(GROUP);
+            if part>GROUP {
+                let from=index&!(part-1);
+                let _=self.cache(fs,ino,from,(pages-from as u64).min(part as u64) as u32);
+            }
+        }
         if self.cache(fs,ino,first,end-first).is_ok() { return Some((first,end-first)) }
         self.cache(fs,ino,index,1).ok().map(|_|(index,1))
     }

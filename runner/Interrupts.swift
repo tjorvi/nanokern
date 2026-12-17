@@ -2,10 +2,11 @@ import Foundation
 import Hypervisor
 
 // Guest physical addresses of the GICv3 (kernel/machine/gic.rs), above the MMIO block.
-let gicDistributor: UInt64 = 0x1200_0000
-let gicRedistributor: UInt64 = 0x1400_0000
-let gicEnd: UInt64 = 0x1600_0000
-let deviceInterrupt: UInt32 = 34
+let gicDistributor: UInt64 = 0x7200_0000
+let gicRedistributor: UInt64 = 0x7400_0000
+let gicEnd: UInt64 = 0x7600_0000
+let deviceInterrupt: UInt32 = 34   // The block device's slot.
+let serviceInterrupt: UInt32 = 35  // The host service's slot.
 let repliesInterrupt: UInt32 = 32   // The kernel polls for Linux replies.
 let messagesInterrupt: UInt32 = 33  // The kernel polls for host datagrams.
 
@@ -24,8 +25,8 @@ func createInterruptController() {
     }
     var base: UInt32 = 0, count: UInt32 = 0
     check(hv_gic_get_spi_interrupt_range(&base, &count), "read GIC shared interrupt range")
-    guard (base..<base + count).contains(deviceInterrupt), base <= repliesInterrupt else {
-        fail("GIC lacks interrupts \(repliesInterrupt) through \(deviceInterrupt)")
+    guard (base..<base + count).contains(serviceInterrupt), base <= repliesInterrupt else {
+        fail("GIC lacks interrupts \(repliesInterrupt) through \(serviceInterrupt)")
     }
     let config = hv_gic_config_create()
     check(hv_gic_config_set_distributor_base(config, gicDistributor), "place GIC distributor")
@@ -47,6 +48,7 @@ final class RunnerLines: @unchecked Sendable {
     private var suspended = false
 
     private var device = false
+    private var service = false
 
     func setDevice(_ asserted: Bool) {
         lock.lock()
@@ -56,10 +58,18 @@ final class RunnerLines: @unchecked Sendable {
         check(hv_gic_set_spi(deviceInterrupt, asserted), "set device interrupt")
     }
 
+    func setService(_ asserted: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if service == asserted { return }
+        service = asserted
+        check(hv_gic_set_spi(serviceInterrupt, asserted), "set service interrupt")
+    }
+
     var raised: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return replyLevel || messages || device
+        return replyLevel || messages || device || service
     }
 
     func refresh() {

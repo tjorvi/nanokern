@@ -156,12 +156,11 @@ impl Scheduler {
     }
 
     pub fn start_endpoint(&mut self, index: usize, image: Image) {
+        let devices = image.devices;
         let base = Self::allocate_process(image, usize::MAX - index, 0, 0).unwrap();
         self.servers[index].base = base;
-        if image.device {
-            assert!(self.device_owner == 0);
-            self.device_owner = base;
-        }
+        assert!(self.devices_free(devices));
+        self.own_devices(base, devices);
         self.enqueue(base);
     }
 

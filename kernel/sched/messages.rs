@@ -8,8 +8,8 @@ use limits::native::MESSAGES as DEPTH;
 const FULL: usize = 1;
 const ERROR: usize = usize::MAX;
 const TIMEOUT: usize = usize::MAX - 1;
-const HOST_SEND: *mut u32 = 0x1000_000c as *mut u32;
-const HOST_POLL: *mut u32 = 0x1000_0010 as *mut u32;
+const HOST_SEND: *mut u32 = 0x7000_000c as *mut u32;
+const HOST_POLL: *mut u32 = 0x7000_0010 as *mut u32;
 
 #[repr(C)]
 struct Message {

@@ -19,10 +19,11 @@ pub static LINUX: Personality = Personality {
 // answers every other call, including the check that starts an app and its
 // faults. It knows what a faulting address maps and the VFS holds the pages
 // of shared mappings, so it can pass a call on to the VFS once more, and the
-// VFS back to it when there is no such page.
+// VFS back to it when there is no such page. SVC #16 is nano's own, for a
+// program that the catalog grants a device.
 pub static LINUX_EL0: Personality = Personality {
-    decode,
-    handlers: &[&profile::Profile, &server::Filter(0), &Yield, &calls::FirstTouch, &calls::CopyOnWrite, &server::Forward(1, Listed(routes::FILES)),
+    decode: |syndrome, frame| if syndrome & 0xffff == 16 { Some((calls::DEVICE_WAIT, [0; 2])) } else { decode(syndrome, frame) },
+    handlers: &[&profile::Profile, &server::Filter(0), &Yield, &calls::DeviceWait, &calls::FirstTouch, &calls::CopyOnWrite, &server::Forward(1, Listed(routes::FILES)),
                 &server::Forward(0, All), &server::Forward(1, All), &server::Forward(0, All)],
     supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94, server_exits: true }),
 };

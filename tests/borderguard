@@ -1,0 +1,43 @@
+#!/bin/sh
+# A VM behind Borderguard. Needs providers/borderguard/build; with "live", also
+# npm's registry.
+set -eu
+cd "$(dirname "$0")/.."
+. ./build-rust.sh
+build_dir=${BUILD_DIR:-build}
+tmp=$(mktemp -d)
+upstream=
+trap '[ -z "$upstream" ] || { kill "$upstream"; wait "$upstream" 2>/dev/null || true; }; rm -rf "$tmp"' EXIT
+provider=build/borderguard/release/nano-borderguard
+cat > "$tmp/npm.egress.bg" <<'END'
+allow files { action npm.registry.tarball.read where { resource.service == "npm" } }
+allow packages { action npm.registry.packument.read where { resource.service == "npm" } }
+END
+if [ "${1:-}" = live ]; then
+    build_elf tests/http.ld --cfg live tests/provider.rs -o "$tmp/app.nano"
+    perl -e 'alarm 60; exec @ARGV or die $!' "$provider" --egress "$tmp/npm.egress.bg" --sessions "$tmp/sessions" \
+        app "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/app.nano"
+    cat "$tmp"/sessions/*/*.result.json
+    exit
+fi
+build_elf tests/http.ld tests/provider.rs -o "$tmp/app.nano"
+python3 tests/borderguard-upstream.py > "$tmp/port" 2> "$tmp/breaches" &
+upstream=$!
+until [ -s "$tmp/port" ]; do sleep 0.05; done
+perl -e 'alarm 120; exec @ARGV or die $!' "$provider" --egress "$tmp/npm.egress.bg" --sessions "$tmp/sessions" \
+    --stand-in "127.0.0.1:$(cat "$tmp/port")" app "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/app.nano" > "$tmp/stdout" 2> "$tmp/stderr" ||
+    { cat "$tmp/stdout" "$tmp/stderr"; exit 1; }
+cat "$tmp/stdout"
+test "$(tail -1 "$tmp/stdout")" = 'provider passed'
+grep breach "$tmp/breaches" && exit 1
+# Every request is on record, with how it ended.
+python3 - "$tmp"/sessions/*/ <<'END'
+import collections, glob, json, sys
+result = json.load(open(glob.glob(sys.argv[1] + "*.result.json")[0]))
+events = [json.loads(line) for line in open(glob.glob(sys.argv[1] + "*.events.jsonl")[0])]
+kinds = collections.Counter(event["event_type"] for event in events)
+assert result["complete"] and result["counts"] == {"allowed": 2101, "denied_expected": 0, "denied_unexpected": 300, "responded": 0}, result
+assert (kinds["upstream_completed"], kinds["upstream_failed"]) == (2001, 100), kinds
+assert [event["sequence"] for event in events] == list(range(1, len(events) + 1))
+END
+echo 'borderguard passed'

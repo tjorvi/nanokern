@@ -37,6 +37,15 @@ perl tests/host-messages.pl "$build_dir/nano" "$build_dir/kernel.bin" \
 printf '%s\n' 'router checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/router-stdout"
 
+./tests/http-service > "$tmp/http-stdout" || { cat "$tmp/http-stdout"; exit 1; }
+# These need a Borderguard checkout, and the second one Docker too.
+if [ -x build/borderguard/release/nano-borderguard ]; then
+    ./tests/borderguard > "$tmp/borderguard-stdout" || { cat "$tmp/borderguard-stdout"; exit 1; }
+    if [ -f "$build_dir/gateway" ] && [ -f "$build_dir/agent.img" ]; then
+        ./tests/gateway > "$tmp/gateway-stdout" || { cat "$tmp/gateway-stdout"; exit 1; }
+    fi
+fi
+
 BUILD_DIR="$tmp" ./examples/build-linux-hello
 status=0
 perl -e 'alarm 10; exec @ARGV' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/linux-hello" \

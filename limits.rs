@@ -139,6 +139,12 @@ pub mod memory {
     pub const FIRST_FILE_PAGES: u64 = 64;
     pub const FIRST_ANONYMOUS_PAGES: u64 = 256;
     pub const FAULT_PAGES: u32 = 16;
+    // A mapped file is read from its volume in at most about this many parts,
+    // of FAULT_PAGES or more, so that one touched all over stays within
+    // FILE_EXTENTS. That begins to matter at 64 MiB; a program of 256 MiB
+    // is read 1 MiB at a time. Window: more of the cache for pages that may
+    // never be used. No runtime refusal.
+    pub const LARGE_FILE_PARTS: u64 = 256;
     // Private memory asked for in pieces of up to this many pages (16 KiB
     // each) comes at once; more comes page by page when first touched, at 3 µs
     // a page. Memory: what a program asks for and never touches is free.
@@ -307,4 +313,48 @@ pub mod net {
     // smoltcp gives it would allow. Costs nothing but the time of a loop in
     // the routes. The packet is lost.
     pub const HOPS: usize = 64;
+}
+
+// The HTTP service (http/window.rs). Its window is memory of its own, outside
+// the guest's RAM and the host memory window, and macOS commits its pages
+// when they are first touched.
+pub mod http {
+    // Exchanges in progress: a request and its response, not a connection.
+    // At most 64, the bits of a word. pnpm asks for up to 64 at a time.
+    // Window: REQUEST_BYTES and RESPONSE_BYTES each. A host thread each
+    // while in use. The next one waits for a slot.
+    pub const SLOTS: usize = 64;
+    // How far a sender gets ahead of the receiver. Powers of two. A sender
+    // that fills one waits.
+    pub const REQUEST_BYTES: usize = 64 * 1024;
+    pub const RESPONSE_BYTES: usize = 128 * 1024;
+    // A request's or a response's method, URL or status, and headers. Host
+    // memory while it is read. It has to fit in a ring. The exchange is reset.
+    pub const HEAD_BYTES: usize = 32 * 1024;
+    // Headers in one of them. The exchange is reset.
+    pub const HEADERS: usize = 256;
+}
+
+// The translator between Linux programs and the HTTP service
+// (linux/gateway), a Linux program itself. Past HEAD_BYTES and HEADERS above
+// it answers 431.
+pub mod gateway {
+    // Connections at a time, idle ones too. A thread and a descriptor each,
+    // and two of net::SOCKETS, so at most half of those. The next one waits
+    // to be accepted.
+    pub const CONNECTIONS: usize = 480;
+    // Their threads' stacks, of which only what they touch takes memory: 60 KB
+    // or so with TLS. Running out ends the gateway, and so the VM.
+    pub const STACK_BYTES: usize = 256 * 1024;
+    // Read from or written to a connection at once. Memory: twice this for
+    // each connection.
+    pub const COPY_BYTES: usize = 32 * 1024;
+    // A connection with no request for this long is closed.
+    pub const IDLE_SECONDS: u64 = 600;
+    // Names with a certificate at hand. 2 KB each. Making one takes about
+    // 0.1 ms, and past this many all are made anew.
+    pub const CERTIFICATES: usize = 1024;
+    // How soon a client that hung up is noticed while its server says
+    // nothing. Time: one poll for each such request this often.
+    pub const ATTENTION_MS: u64 = 200;
 }

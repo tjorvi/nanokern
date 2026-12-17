@@ -5,8 +5,8 @@
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 
-pub const DISTRIBUTOR: usize = 0x1200_0000;
-pub const REDISTRIBUTOR: usize = 0x1400_0000; // The first vCPU's; each takes 128 KiB of 32 MiB.
+pub const DISTRIBUTOR: usize = 0x7200_0000;
+pub const REDISTRIBUTOR: usize = 0x7400_0000; // The first vCPU's; each takes 128 KiB of 32 MiB.
 pub const TIMER: usize = 27; // EL1 virtual timer.
 pub const REPLIES: usize = 32; // Linux service replies are waiting.
 pub const MESSAGES: usize = 33; // Host datagrams arrived since the last host poll.
@@ -20,11 +20,11 @@ pub fn init() {
     write(DISTRIBUTOR, 1 << 4 | 1 << 1 | 1);
     while read(DISTRIBUTOR) & 1 << 31 != 0 {}
     // The runner's lines: group 1, routed to the vCPU with affinity 0.
-    for id in [REPLIES, MESSAGES, DEVICE] {
+    for id in [REPLIES, MESSAGES, DEVICES, DEVICES + 1] {
         let (word, bit) = (id / 32 * 4, 1 << (id % 32));
         write(DISTRIBUTOR + 0x80 + word, read(DISTRIBUTOR + 0x80 + word) | bit);
         unsafe { write_volatile((DISTRIBUTOR + 0x6000 + id * 8) as *mut u64, 0); }
-        if id != DEVICE { write(DISTRIBUTOR + 0x100 + word, bit); }
+        if id < DEVICES { write(DISTRIBUTOR + 0x100 + word, bit); }
     }
     // Wake the redistributor, then enable the timer in group 1.
     write(REDISTRIBUTOR + 0x14, read(REDISTRIBUTOR + 0x14) & !2);
@@ -52,11 +52,12 @@ pub fn complete(id: usize) {
     unsafe { asm!("msr S3_0_C12_C12_1, {}", in(reg) id, options(nostack)); }
 }
 
-pub const DEVICE: usize = 34;
+pub const DEVICES: usize = 34; // The first device slot's; the second's follows.
 
-pub fn device_enabled(enabled: bool) {
+pub fn device_enabled(index: usize, enabled: bool) {
+    let id = DEVICES + index;
     let offset = if enabled { 0x100 } else { 0x180 };
-    write(DISTRIBUTOR + offset + DEVICE / 32 * 4, 1 << (DEVICE % 32));
+    write(DISTRIBUTOR + offset + id / 32 * 4, 1 << (id % 32));
     if !enabled {
         while read(DISTRIBUTOR) & 1 << 31 != 0 {}
     }

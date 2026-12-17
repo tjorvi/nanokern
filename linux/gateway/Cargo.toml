@@ -1,0 +1,23 @@
+# The way out for Linux programs: their connections become requests to the
+# HTTP service. ./build makes a static program for Linux.
+[package]
+name = "nano-gateway"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "gateway"
+path = "main.rs"
+
+[dependencies]
+httparse = "1.10"
+libc = "0.2"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "unwind"
+overflow-checks = true

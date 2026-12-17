@@ -1,0 +1,17 @@
+#!/bin/sh
+# Save an arm64 Alpine image with FreeCAD and headless Blender. Only Alpine's
+# edge branch packages FreeCAD, so versions move between builds.
+set -eu
+cd "$(dirname "$0")/.."
+build=${BUILD_DIR:-build}
+mkdir -p "$build/images"
+if [ -e "$build/images/cad.tar" ]; then
+    echo "$build/images/cad.tar already exists. Remove it to build a fresh image." >&2
+    exit 1
+fi
+docker build --platform linux/arm64 -t nano-cad - <<'DOCKERFILE'
+FROM alpine:edge
+RUN apk add --no-cache bash python3 freecad blender-headless font-dejavu
+DOCKERFILE
+docker save nano-cad -o "$build/images/cad.tar.part"
+mv "$build/images/cad.tar.part" "$build/images/cad.tar"

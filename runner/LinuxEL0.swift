@@ -35,8 +35,9 @@ func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, a
     let words = window.assumingMemoryBound(to: UInt64.self)
     words[0] = UInt64(apps.count)
     func strings(_ list: [String]) -> (UInt64, UInt64) { place(Data(list.map { $0 + "\0" }.joined().utf8)) }
-    let environment = el0Environment + (interactive ? ["TERM=xterm"] : [])
     for (i, entry) in apps.enumerated() {
+        // The owner of the HTTP service learns that it is.
+        let environment = el0Environment + (interactive ? ["TERM=xterm"] : []) + (entry.app.name == service?.owner ? ["NANO_HTTP=1"] : [])
         let file: Data
         if entry.app.guest {
             file = Data(entry.app.path.utf8)

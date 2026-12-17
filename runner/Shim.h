@@ -39,6 +39,11 @@ static inline int nano_send_fds(int socket, const int *fds, int count) {
     memcpy(CMSG_DATA(header), fds, sizeof(int) * count);
     return sendmsg(socket, &message, 0) == 1 ? 0 : -1;
 }
+// Publishes a word to the guest after everything written before it.
+static inline void nano_store_release(void *at, uint32_t value) {
+    __atomic_store_n((uint32_t *)at, value, __ATOMIC_RELEASE);
+}
+
 #include "VirtQueue.h"
 #include <poll.h>
 #include <sys/ioctl.h>

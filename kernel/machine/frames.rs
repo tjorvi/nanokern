@@ -24,7 +24,7 @@ pub const USABLE: usize = (COUNTS - HOST_MEMORY) / PAGE;
 const _: () = assert!(COUNTS % PAGE == 0);
 
 // Sent with the number of page indices at DISCARDS.
-const DISCARD: *mut u32 = 0x1000_002c as *mut u32;
+const DISCARD: *mut u32 = 0x7000_002c as *mut u32;
 
 static mut FRESH: usize = 0;   // Pages below this have been handed out at least once.
 static mut FREE: usize = 0;    // Entries on the free stack.

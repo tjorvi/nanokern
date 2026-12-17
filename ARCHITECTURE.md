@@ -22,7 +22,7 @@ Where nano is heading, and the principles that decide where code belongs. [SPEC.
 
 | Layer | Responsibility |
 | --- | --- |
-| Host | The runner allocates backing memory. Host Python provides external networking and host mounts, including access policy for those mounts. |
+| Host | The runner allocates backing memory. Optional programs provide services the guest can plug in: HTTP, files or raw networking. None is there by default (see [Services from the host](#services-from-the-host)). |
 | EL1 microkernel | Message passing, scheduling, address spaces, traps, time and other general services for agents and applications running in the microVM. |
 | EL0 Rust | The Linux core, including the supervisor, ELF loader, memory management and guest VFS. The VFS handles guest path resolution, open and creation semantics. |
 | EL0 Python | The rest of the Linux personality. Most of the existing host Python service moves here, reusing its handlers and state inside the guest. |
@@ -31,7 +31,7 @@ Where nano is heading, and the principles that decide where code belongs. [SPEC.
 
 **We deliberately delegate backing memory allocation to the host runner.** The Linux personality decides which virtual ranges a process can use, their permissions, and which mappings share memory. The runner supplies the backing memory on demand and returns unused memory to macOS. EL1 installs and protects mappings and keeps its own page pool for kernel bookkeeping, page tables, and native apps. This division lets Linux workloads grow beyond the guest RAM pool. Moving Linux memory policy to Rust at EL0 preserves the runner's role as allocator.
 
-**Guest Python is the fallback for a bound process tree.** The Rust supervisor and VFS bootstrap CPython without a host service. A guest Python parent (`linux/service/guest.py`) then binds a child and its descendants with BIND_SERVICE. The Rust supervisor forwards unmatched calls to the shared dispatcher in `linux/service/main.py`. New portable handlers belong in `dispatch`. Declare their argument counts and bounded memory transfers in `linux/supervisor/delegate.rs`. Calls that require runtime-specific operations go to `guest_backend` or `host_backend`. The guest backend uses the Rust VFS. Unsupported calls return ENOSYS. The original host mode remains available while handlers still depend on runner operations and host descriptors.
+**Guest Python is the fallback for a bound process tree.** The Rust supervisor and VFS bootstrap CPython without a host service. A guest Python parent (`linux/service/guest.py`) then binds a child and its descendants with BIND_SERVICE. The Rust supervisor forwards unmatched calls to the shared dispatcher in `linux/service/main.py`. New portable handlers belong in `dispatch`. Declare their argument counts and bounded memory transfers in `linux/supervisor/delegate.rs`. Calls that require runtime-specific operations go to `guest_backend` or `host_backend`. The guest backend uses the Rust VFS. Unsupported calls return ENOSYS. **There will be no Linux service on the host.** The mode with `--no-linux-service` is to become the only one. Build nothing new on the host mode; it goes once its remaining uses (host mounts, images and the tests on them) have moved.
 
 **Requests and lifecycle.** Ordered fork, thread, exec and exit notices let Python track inherited state and discard work for replaced images. The Rust module `linux/supervisor/delegate.rs` holds the blocked callers and mediates replies. Python can defer a reply and wait for another request or a deadline. A signal can interrupt a sleep or child wait while its token is still live, so Python can finish output copies before Rust builds the signal frame. Revocation instead discards the work. The VFS keeps descriptor tables and readiness queues. It forwards a completed wait without giving up the request that woke it. Python decides the restart policy on interruption. Python owns timers and selects waitable children. Rust retains the live signal and process records needed for delivery, adoption and unbound callers, and commits changes when Python replies. This lets handlers run inside the VM while their interpreter still depends only on Rust. Host mounts and host networking stay outside this path.
 
@@ -43,13 +43,15 @@ The tree is split by system, and each system by subsystem. A directory names who
 
 | System | Directory | Runs as | Subsystems |
 | --- | --- | --- | --- |
-| Kernel core | `kernel/` | EL1 | `machine/` (GIC, device slot, page tables), `sched/` (ready queues, selective waits, messages, pipes), `chain/` (the call chain, profiler, supervisor and EL0 server endpoints), `personality/` (native and Linux trap decoding) |
+| Kernel core | `kernel/` | EL1 | `machine/` (GIC, device slots, page tables), `sched/` (ready queues, selective waits, messages, pipes), `chain/` (the call chain, profiler, supervisor and EL0 server endpoints), `personality/` (native and Linux trap decoding) |
 | Server ABI | `abi/` | EL1 and EL0 | `ipc.rs` and `events.rs`: the call numbers and wait kinds the kernel and EL0 servers share. It depends on nothing. |
 | Limits | `limits.rs` | EL1 and EL0 | Every chosen size and count, with its costs. The kernel uses only `limits::native`; the other groups are Linux's. `linux/service/limits.py` is the Python service's. |
 | Native runtime | `guest/` | EL0 | `user.rs` (native app calls), `server.rs` (the EL0 server side of `abi/`), `block.rs` (virtio-blk driver) |
 | Linux personality | `linux/` | EL0 and host | `routes.rs` (which calls each EL0 endpoint owns), `supervisor/` (the Rust EL0 server: getpid, sleep, private futexes, and with `--no-linux-service` an ELF loader, execve and file mmap from guest volumes, threads, fork and wait4, signals and process groups, and minimal calls), `vfs/` (the EL0 file server), `vdso/`, `service/` (the Python dispatcher and its host and guest entry points) |
 | Storage | `diskfs/` | EL0 and host | the DiskFS image format, its SQLite glue, the private disk worker, and the host's SQLite VFS |
-| Runner | `runner/` | macOS | the Hypervisor.framework VM, host memory, interrupts, the block device and the Linux service channel |
+| HTTP service | `http/` | EL0 and macOS | `window.rs` (the shared window, both sides), `lib.rs` (what a provider uses), `fake.rs` (a provider for tests). `guest/http.rs` is the owner's side. |
+| Providers | `providers/` | macOS | `borderguard/`: Borderguard as the provider of the HTTP service. Built apart from the rest, by its own `build`. |
+| Runner | `runner/` | macOS | the Hypervisor.framework VM, host memory, interrupts, the block device, a host service's window and the Linux service channel |
 
 The Python service is organised the same way: `main.py` keeps the runner protocol, the thread and group records and dispatch, and each package owns one area: `abi.py`, `mm/`, `process/` (loading, signals, timers, futexes, lifecycle, credentials, seccomp, namespaces), `fs/`, `net/`, `ipc/` and `dev/`. A subsystem that needs the service's records reads them through its `service` reference, which `main.py` sets.
 
@@ -116,6 +118,37 @@ In order:
 
 6. **Run the rest of the personality in guest Python.** Port the remaining host handlers, including job control and synthetic filesystems. Expose host mounts and external networking through narrow backend interfaces.
 7. **Optimize measured hot paths.** Move performance-critical guest Python modules into EL0 Rust over time.
+
+### Services from the host
+
+**By default nothing leaves the VM.** The guest has no way out until a program on the Mac provides a service. nanokern defines the kinds of service and the runner connects a provider to the process that owns it. No kind is more built in than another:
+
+| Service | What crosses | A provider |
+| --- | --- | --- |
+| HTTP | requests and responses | Borderguard |
+| Files *(planned)* | filesystem operations below one directory | a chosen host directory |
+| Raw network *(when something needs it)* | packets | host networking |
+
+Raw networking beside a filtering HTTP provider is a way around the filter, so the runner should refuse the two together unless told otherwise.
+
+**HTTP is a service, not a socket.** A request is a method, a URL, headers and a body; a response is a status, headers and a body. Native programs use it directly. Linux programs know nothing of it: a translator in the VM accepts their connections, ends their TLS with a certificate authority made for that VM, and passes on the requests. The authority's key is worth nothing outside the VM that trusts it. The translator (`linux/gateway/`) is an ordinary Linux process, with no more authority than the guest it serves, so taking it over gains nothing.
+
+A provider judges the request it receives and sends that same request itself, so a guest that lies about a request only gets a different request judged. Real credentials exist only in the provider. The guest has placeholders.
+
+**One shared window, and events without data.** The service's owner and the provider map the same memory (`http/window.rs`). Each active exchange has a slot of its own with a ring of bytes each way. Slots share nothing, so a slow reader holds up only itself and no exchange can use another's room. A full ring is the flow control, and a request that finds no free slot waits in the guest. The ends of a body are explicit: one that was cut short never looks complete. Nothing is retried behind the program's back.
+
+An event says only that something changed, and is sent only if the other side said it was going to sleep. The runner turns the guest's doorbell into a byte on a socket pair, and a byte from the provider into an interrupt. It never looks at the data. The socket pair closes when either side dies, which ends every exchange.
+
+**The window is hostile to both sides.** The provider holds secrets and the guest can write to the window at any time. Each side keeps its own positions privately, checks every count it reads, and copies a request out before judging it. The window holds nothing but HTTP.
+
+**Borderguard decides, records and holds tokens. nanokern moves the requests.** Borderguard's policy engine is a Rust library. Its gate, audit log and token handling are a second one, `borderguard-host`, in Borderguard's own tree beside their conformance tests. The provider in `providers/borderguard/` joins those to the HTTP service, and does little else. nanokern builds and runs without it, and anyone can write another provider.
+
+In order:
+
+1. *(Done)* The window, the runner's part and a fake provider, with stress tests.
+2. *(Done)* `borderguard-host` and its provider.
+3. *(Done)* The translator, with which Claude's CLI and `pnpm install` of a large project run unchanged.
+4. The file service, and then the removal of the host mode.
 
 ### Pluggable filesystems
 

@@ -1,0 +1,72 @@
+#!/bin/sh
+# Linux programs whose only way out is linux/gateway and Borderguard. Needs
+# ./boot, diskfs/build, linux/gateway/build, providers/borderguard/build and
+# examples/build-agent. With "install DIRECTORY", does that project's pnpm
+# install from the real registry instead.
+set -eu
+cd "$(dirname "$0")/.."
+build_dir=${BUILD_DIR:-build}
+image=$build_dir/agent.img
+tmp=$(mktemp -d)
+upstream=
+trap '[ -z "$upstream" ] || { kill "$upstream"; wait "$upstream" 2>/dev/null || true; }; rm -rf "$tmp"' EXIT
+cp -c "$image" "$tmp/vm.img"
+cat > "$tmp/npm.egress.bg" <<'END2'
+allow files { action npm.registry.tarball.read where { resource.service == "npm" } }
+allow packages { action npm.registry.packument.read where { resource.service == "npm" } }
+END2
+
+# vm SECONDS SCRIPT PROVIDER-OPTION...
+vm() {
+    seconds=$1 script=$2
+    shift 2
+    perl -e 'alarm shift; exec @ARGV or die $!' "$seconds" build/borderguard/release/nano-borderguard "$@" --sessions "$tmp/sessions" \
+        gateway "$build_dir/nano" --no-linux-service --guest-disk "$tmp/vm.img:/:rw" --guest-tmpfs /tmp "$build_dir/kernel.bin" "$build_dir/gateway" -- \
+        HOME=/root IS_SANDBOX=1 /usr/bin/python3 /linux/service/guest.py /bin/bash -c "$script"
+}
+
+if [ "${1:-}" = install ]; then
+    mkdir "$tmp/project"
+    for file in package.json pnpm-lock.yaml pnpm-workspace.yaml; do [ ! -f "$2/$file" ] || cp "$2/$file" "$tmp/project"; done
+    ./diskfs/pack "$tmp/vm.img" "$tmp/project:/work/project"
+    vm 600 'cd /work/project && pnpm install --frozen-lockfile --ignore-scripts' --egress "$tmp/npm.egress.bg"
+    exit
+fi
+
+python3 tests/borderguard-upstream.py > "$tmp/port" 2> "$tmp/breaches" &
+upstream=$!
+until [ -s "$tmp/port" ]; do sleep 0.05; done
+mkdir -p "$tmp/agents/claude"
+echo '{"access_token":"stand-in-access","refresh_token":"stand-in-refresh","expires_at":4102444800000}' > "$tmp/agents/claude/auth.json"
+chmod 600 "$tmp/agents/claude/auth.json"
+export BORDERGUARD_AGENTS_DIR="$tmp/agents"
+
+cat > "$tmp/script" <<'END2'
+set -u
+file=https://registry.npmjs.org/file/-
+check() { [ "$2" = "$3" ] && echo "ok $1" || echo "FAILED $1: $2, not $3"; }
+size() { env -i PATH="$PATH" curl -s "$1" | wc -c; }
+code() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
+check 'curl, which has no variables' "$(size $file/1000000.tgz)" 1000000
+check 'python, which has none either' "$(env -i PATH="$PATH" python3 -c "import urllib.request as u; print(len(u.urlopen('$file/1000000.tgz').read()))")" 1000000
+check 'node' "$(node -e "fetch('$file/1000000.tgz').then(r=>r.arrayBuffer()).then(b=>console.log(b.byteLength))")" 1000000
+check 'many at once' "$(node -e "Promise.all(Array.from({length:300},(_,i)=>fetch('$file/'+(i*1000+1)+'.tgz').then(r=>r.arrayBuffer()).then(b=>b.byteLength===i*1000+1))).then(a=>console.log(a.filter(Boolean).length))")" 300
+check 'a cut reply is an error' "$(curl -s -o /dev/null https://registry.npmjs.org/cut/-/1000000.tgz || echo error)" error
+check 'another host is denied' "$(code https://example.com/)" 475
+check 'plain http is denied' "$(code http://registry.npmjs.org/file/-/1.tgz)" 475
+check 'an address goes nowhere' "$(curl -s -m 5 -o /dev/null http://93.184.215.14/ || echo error)" error
+check '/certs cannot be written' "$( (echo x > /certs/ca.pem) 2> /dev/null || echo refused)" refused
+check 'the placeholder' "$(env | grep -c 'CLAUDE_CODE_OAUTH_TOKEN=.*Placeholder')" 1
+check 'no real token' "$(grep -rsl stand-in-access /root /work /etc /certs /proc/self/environ /proc/1/environ | wc -l)" 0
+cd /work && answer=$(claude -p 'what is six times seven' --dangerously-skip-permissions 2>&1)
+case "$answer" in
+*mapping_validation_failed*) echo "skipped Claude: Borderguard does not know this version's requests" ;;
+*) check 'Claude runs a command' "$answer $(cat made-by-claude)" 'it printed 42 42' ;;
+esac
+echo done
+END2
+vm 120 "$(cat "$tmp/script")" --egress "$tmp/npm.egress.bg" --agent claude --stand-in "127.0.0.1:$(cat "$tmp/port")" > "$tmp/stdout" 2> "$tmp/stderr" ||
+    { cat "$tmp/stdout" "$tmp/stderr"; exit 1; }
+cat "$tmp/stdout"
+if grep FAILED "$tmp/stdout" || grep breach "$tmp/breaches" || [ "$(tail -1 "$tmp/stdout")" != done ]; then cat "$tmp/stderr"; exit 1; fi
+echo 'gateway passed'

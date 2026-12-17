@@ -5,13 +5,13 @@
 use super::*;
 use calls::lifecycle;
 
-const SUBMIT: *mut u32 = 0x1000_0014 as *mut u32;
-const POLL: *mut u32 = 0x1000_0018 as *mut u32;
-const RELEASED: *mut u32 = 0x1000_001c as *mut u32;
-const ACK: *mut u32 = 0x1000_0028 as *mut u32;
+const SUBMIT: *mut u32 = 0x7000_0014 as *mut u32;
+const POLL: *mut u32 = 0x7000_0018 as *mut u32;
+const RELEASED: *mut u32 = 0x7000_001c as *mut u32;
+const ACK: *mut u32 = 0x7000_0028 as *mut u32;
 // Asks the runner for a piece of a FILL operation's bytes in the staging
 // area: the operation's index in the completion, then the piece's index.
-const STAGE: *mut u32 = 0x1000_0030 as *mut u32;
+const STAGE: *mut u32 = 0x7000_0030 as *mut u32;
 const STAGE_BYTES: usize = frames::STAGING_PAGES * PAGE;
 const COPYOUT: usize = usize::MAX - 1;
 const OPS: usize = 3; // Completion word index of the operation count.

@@ -36,6 +36,8 @@ pub const FAULTED: usize = 0x1001; // A synchronous exception, with ESR and FAR 
 pub const WRITE_FAULT: usize = 0x1002; // A fault resolved at EL1 by copying a page.
 pub const FIRST_TOUCH: usize = 0x1003; // A fault resolved at EL1 by backing a reserved page.
 
+pub const DEVICE_WAIT: usize = 0x1004; // A wait for a device the process was granted.
+
 // The call numbers a supervisor's completions act on: clone learns the
 // new thread's ID before it exists, and exit and exit_group end the caller
 // or its whole thread group once applied.
@@ -132,6 +134,16 @@ pub fn complete(caller: usize, number: usize) {
     let handlers = personality(unsafe { &*process(caller) }).handlers;
     let end = unsafe { (*process(caller)).hooks[CONTINUATION] };
     handlers[..end].iter().rev().for_each(|h| h.exit(caller, number));
+}
+
+// SVC #16 in a supervised process with a device of its own.
+pub struct DeviceWait;
+impl Handler for DeviceWait {
+    fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
+        if call.number != DEVICE_WAIT { return Verdict::Next }
+        scheduler.wait_device(frame);
+        Verdict::Done
+    }
 }
 
 // The first access to a reserved page: a translation fault from EL0 for data

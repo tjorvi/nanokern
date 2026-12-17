@@ -6,6 +6,7 @@ import http.client
 import http.server
 import os
 import select
+import selectors
 import signal
 import socket
 import struct
@@ -455,7 +456,28 @@ async def loops():
         await asyncio.gather(*(client(k, server.sockets[0].getsockname()[1]) for k in range(20)))
 
 
-for test in (streams, bulk, half_closed, one_way, errors, backlog, datagrams, addressed, six, inherited, events, many, exhausted, web):
+# Far more at once than the backlog holds, of which one accept lets in one.
+def crowd():
+    server = listener(backlog=4)
+    waiting = selectors.DefaultSelector()
+    clients = [socket.socket() for _ in range(60)]
+    for client in clients:
+        client.setblocking(False)
+        assert client.connect_ex(server.getsockname()) in (0, errno.EINPROGRESS)
+        waiting.register(client, selectors.EVENT_WRITE)
+    taken = []
+    while waiting.get_map():
+        server.settimeout(5)
+        if len(taken) < len(clients):
+            taken.append(server.accept()[0])
+        for key, _ in waiting.select(0 if len(taken) < len(clients) else 5):
+            assert key.fileobj.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+            waiting.unregister(key.fileobj)
+    for each in clients + taken + [server]:
+        each.close()
+
+
+for test in (streams, bulk, half_closed, one_way, errors, backlog, crowd, datagrams, addressed, six, inherited, events, many, exhausted, web):
     test()
 asyncio.run(loops())
 if os.path.exists("/proc/net/tcp"):
