@@ -80,7 +80,8 @@ Current v1 implements **exclusive single-VM mode** (mapped RW into `files.nano`)
 | DiskFS (baseline) | 38.69 s | 19.97 s | 595,229 | 59 µs |
 | DiskFS (4 MiB DMA + atomic SQL, `8c85b76`) | 28.95 s | 10.44 s | 121,820 | 46 µs |
 | NanoFS v1 initial (`45e8720`) | 23.84 s | 5.76 s | 0 | 15 µs |
-| **NanoFS + zero-copy + ASIDs + lazy FP (`638e15c`)** | **15.12 s** *(16.17 s incl. boot/`bash`)* | **3.10 s** *(vfs 2.66 + sup 0.24 + gw 0.14)* | **0** | **5.4 µs** |
+| NanoFS + zero-copy + ASIDs + lazy FP (`638e15c`) | 15.12 s *(16.17 s incl. boot/`bash`)* | 3.10 s *(vfs 2.66 + sup 0.24 + gw 0.14)* | 0 | 5.4 µs |
+| **+ `AT_HWCAP` (`linux/supervisor/load.rs`, 1 vCPU)** | **11.56 s** *(12.50 s w/ full TLS termination; `Done in 12.1s`)* | **2.99 s** *(vfs 2.60 + sup 0.26 + gw 0.14)* | **0** | **5.4 µs** |
 
 ### Pure filesystem microbenchmark (10k × 4 KiB files + 100 MiB seq I/O, 1 CPU)
 

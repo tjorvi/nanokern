@@ -332,8 +332,9 @@ pub fn stack(ops: &mut Ops, strings: &Strings, argc: usize, envc: usize, program
     let random = base - 16;
     unsafe { (at(random) as *mut [usize; 2]).write(random_bytes); }
     let execfn = pointers.get(execfn).copied().unwrap_or(0);
+    const HWCAP: usize = 0xB3F7FB; // Same ARMv8 features as linux/service/process/loader.py
     let auxv = [3, program.phdr, 4, 56, 5, program.phnum, 6, PAGE, 7, loader, 9, program.entry,
-                11, 0, 12, 0, 13, 0, 14, 0, 17, 100, 23, 0, 25, random, 31, execfn, 33, VDSO, 0, 0];
+                11, 0, 12, 0, 13, 0, 14, 0, 16, HWCAP, 17, 100, 23, 0, 25, random, 31, execfn, 33, VDSO, 0, 0];
     let words = 1 + argc + 1 + envc + 1 + auxv.len();
     let sp = (random - words * 8) & !15;
     let low = (sp - below * 8) & !15;
