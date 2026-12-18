@@ -201,6 +201,7 @@ impl Vfs {
         let idx=(3..if self.alone {DESCRIPTIONS} else {FDS+3}).find(|&i|self.files[i].refs==0).ok_or(ENFILE)?;
         self.serial=self.serial.wrapping_add(1);
         self.files[idx]=Description{serial:self.serial,..d};
+        if idx>self.max_file { self.max_file=idx; }
         store(fd_path(idx),match d.backend { Backend::Notify=>b"anon_inode:inotify" as &[u8], _=>b"" });
         Ok(idx)
     }
@@ -231,6 +232,9 @@ impl Vfs {
         if i<=2 { return Ok(0) }
         let f=self.files[i];
         self.files[i].refs-=1;
+        if self.files[i].refs==0 && i==self.max_file {
+            while self.max_file>2 && self.files[self.max_file].refs==0 { self.max_file-=1; }
+        }
         if f.refs==1 {
             self.check_detached(f.backend);
             if f.dir!=0 && f.view.is_some() {self.reap=true}

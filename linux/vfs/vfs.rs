@@ -315,6 +315,10 @@ struct Vfs {
     slot_groups:[u32;SLOTS],
     seq:u32,
     entries:[Entry;ENTRIES],
+    entry_used:[bool;ENTRIES],
+    entry_ino:[i64;ENTRIES],
+    max_entry:usize,
+    max_file:usize,
     pages:[u64;LARGE_PAGES/64],
     memory_fs:u16,        // The tmpfs of memfd_create's files
     generation:u32,

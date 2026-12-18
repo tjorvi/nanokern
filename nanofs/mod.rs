@@ -19,7 +19,7 @@ const PTRS_PER_PAGE: usize = PAGE / 8; // 512
 const INLINE_MAX: usize = 40;
 const DIR_HDR: usize = 16; // next_page: u64, used: u16, count: u16, pad: u32
 const ENT_HDR: usize = 14; // ino: u64, hash: u32, name_len: u8, d_type: u8
-const DIR_PROMOTE_PAGES: usize = 2;
+const DIR_PROMOTE_PAGES: usize = 1;
 
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
@@ -174,7 +174,7 @@ impl NanoFs {
         self.page_ptr(page).map(|p| unsafe { &mut *(p as *mut [u64; PTRS_PER_PAGE]) })
     }
 
-    fn alloc_page(&mut self) -> Result<u64, i64> {
+    fn alloc_page(&mut self, zero: bool) -> Result<u64, i64> {
         if self.sb.free_head != 0 {
             let head = self.sb.free_head;
             let words = self.page_u64s_mut(head).ok_or(EIO)?;
@@ -183,19 +183,27 @@ impl NanoFs {
                 let p = words[1 + count as usize];
                 words[1] = count - 1;
                 self.sb.free_count = self.sb.free_count.saturating_sub(1);
-                if let Some(buf) = self.page_mut(p) { buf.fill(0); }
+                if zero { if let Some(buf) = self.page_mut(p) { buf.fill(0); } }
                 return Ok(p);
             }
             self.sb.free_head = words[0];
             self.sb.free_count = self.sb.free_count.saturating_sub(1);
-            if let Some(buf) = self.page_mut(head) { buf.fill(0); }
+            if zero { if let Some(buf) = self.page_mut(head) { buf.fill(0); } }
             return Ok(head);
         }
         let p = self.sb.next_page;
         if p == 0 || p > self.max_data_pages { return Err(-28) } // ENOSPC
         self.sb.next_page = p + 1;
-        if let Some(buf) = self.page_mut(p) { buf.fill(0); }
+        // Fresh pages from a sparse host file are already zero-filled by the OS.
         Ok(p)
+    }
+
+    fn alloc_pages_contiguous(&mut self, count: u64) -> Option<u64> {
+        if count == 0 || self.sb.free_head != 0 { return None }
+        let p = self.sb.next_page;
+        if p == 0 || p.checked_add(count - 1)? > self.max_data_pages { return None }
+        self.sb.next_page = p + count;
+        Some(p)
     }
 
     fn free_page(&mut self, p: u64) {
@@ -296,7 +304,7 @@ impl NanoFs {
             }
             pg = u64::from_le_bytes(data[0..8].try_into().unwrap());
         }
-        let fresh = self.alloc_page()?;
+        let fresh = self.alloc_page(false)?;
         let data = self.page_mut(fresh).ok_or(EIO)?;
         data[0..8].copy_from_slice(&head.to_le_bytes());
         let pos = DIR_HDR;
@@ -308,12 +316,13 @@ impl NanoFs {
         let new_used = (pos + need) as u16;
         data[8..10].copy_from_slice(&new_used.to_le_bytes());
         data[10..12].copy_from_slice(&1u16.to_le_bytes());
+        data[12..16].fill(0);
         Ok((fresh, pages + 1))
     }
 
     fn dir_promote(&mut self, parent: i64) -> Result<(), i64> {
         let old_head = self.inode(parent).ok_or(EIO)?.root_page;
-        let table_pg = self.alloc_page()?;
+        let table_pg = self.alloc_page(true)?;
         let mut pg = old_head;
         while pg != 0 {
             let mut copy = [0u8; PAGE];
@@ -429,7 +438,7 @@ impl NanoFs {
             if s.flags & FLAG_INLINE == 0 { return Ok(()) }
             (s.size as usize, s.inline)
         };
-        let pg = self.alloc_page()?;
+        let pg = self.alloc_page(true)?;
         if size > 0 {
             let take = size.min(INLINE_MAX);
             self.page_mut(pg).ok_or(EIO)?[..take].copy_from_slice(&inline[..take]);
@@ -442,7 +451,7 @@ impl NanoFs {
         Ok(())
     }
 
-    fn file_ensure_page(&mut self, ino: i64, index: u64) -> Result<u64, i64> {
+    fn file_ensure_page(&mut self, ino: i64, index: u64, zero_data: bool) -> Result<u64, i64> {
         if index >= (PTRS_PER_PAGE * PTRS_PER_PAGE) as u64 { return Err(-27) } // EFBIG
         let (is_inline, mut root, mut depth) = {
             let s = self.inode(ino).ok_or(EIO)?;
@@ -457,7 +466,7 @@ impl NanoFs {
         // Promote depth if needed
         let need_depth: u8 = if index == 0 { 0 } else if index < PTRS_PER_PAGE as u64 { 1 } else { 2 };
         while depth < need_depth {
-            let new_root = self.alloc_page()?;
+            let new_root = self.alloc_page(true)?;
             if root != 0 {
                 self.page_u64s_mut(new_root).ok_or(EIO)?[0] = root;
             }
@@ -470,7 +479,7 @@ impl NanoFs {
         match depth {
             0 => {
                 if root == 0 {
-                    let pg = self.alloc_page()?;
+                    let pg = self.alloc_page(zero_data)?;
                     let s = self.inode_mut(ino).ok_or(EIO)?;
                     s.root_page = pg;
                     s.blocks += 1;
@@ -482,7 +491,7 @@ impl NanoFs {
             1 => {
                 let existing = self.page_u64s(root).ok_or(EIO)?[index as usize];
                 if existing != 0 { return Ok(existing) }
-                let pg = self.alloc_page()?;
+                let pg = self.alloc_page(zero_data)?;
                 self.page_u64s_mut(root).ok_or(EIO)?[index as usize] = pg;
                 self.inode_mut(ino).ok_or(EIO)?.blocks += 1;
                 Ok(pg)
@@ -492,12 +501,12 @@ impl NanoFs {
                 let lo = (index % PTRS_PER_PAGE as u64) as usize;
                 let mut l1 = self.page_u64s(root).ok_or(EIO)?[hi];
                 if l1 == 0 {
-                    l1 = self.alloc_page()?;
+                    l1 = self.alloc_page(true)?;
                     self.page_u64s_mut(root).ok_or(EIO)?[hi] = l1;
                 }
                 let existing = self.page_u64s(l1).ok_or(EIO)?[lo];
                 if existing != 0 { return Ok(existing) }
-                let pg = self.alloc_page()?;
+                let pg = self.alloc_page(zero_data)?;
                 self.page_u64s_mut(l1).ok_or(EIO)?[lo] = pg;
                 self.inode_mut(ino).ok_or(EIO)?.blocks += 1;
                 Ok(pg)
@@ -635,7 +644,7 @@ impl NanoFs {
             let within = (offset % PAGE as u64) as usize;
             let count = data.len().min(PAGE - within);
             let (chunk, tail) = data.split_at(count);
-            let pg = self.file_ensure_page(ino, index)?;
+            let pg = self.file_ensure_page(ino, index, !(within == 0 && count == PAGE))?;
             self.page_mut(pg).ok_or(EIO)?[within..within + count].copy_from_slice(chunk);
             offset += count as u64;
             data = tail;
@@ -646,6 +655,176 @@ impl NanoFs {
         s.ctime_ns = now;
         s.generation += 1;
         Ok(total)
+    }
+
+    /// Zero-copy read directly from NanoFS mmap pages via `copy_out(done, slice)`.
+    pub fn read_direct<F>(&mut self, handle: i64, pos: i64, len: usize, mut copy_out: F) -> Reply
+    where
+        F: FnMut(usize, &[u8]) -> Result<(), i64>,
+    {
+        static ZERO_PAGE: [u8; PAGE] = [0u8; PAGE];
+        let f = *self.file(handle)?;
+        let mut offset = match pos {
+            -1 => f.pos,
+            n if n >= 0 => n,
+            _ => return Err(EINVAL),
+        } as u64;
+        let slot = *self.inode(f.ino).ok_or(-2)?;
+        if offset >= slot.size || len == 0 { return Ok(0) }
+        let total = len.min((slot.size - offset) as usize);
+        if slot.flags & FLAG_INLINE != 0 {
+            let start = offset as usize;
+            copy_out(0, &slot.inline[start..start + total])?;
+            if pos < 0 { self.file(handle)?.pos = (offset + total as u64) as i64; }
+            return Ok(total as i64);
+        }
+        let mut done = 0usize;
+        while done < total {
+            let index = offset / PAGE as u64;
+            let within = (offset % PAGE as u64) as usize;
+            let rem = total - done;
+            let pg = self.file_get_page(&slot, index);
+            if pg == 0 {
+                let count = rem.min(PAGE - within);
+                copy_out(done, &ZERO_PAGE[..count])?;
+                offset += count as u64;
+                done += count;
+                continue;
+            }
+            // Coalesce contiguous NanoFS pages into one transfer (up to 256 KiB).
+            let mut run_bytes = rem.min(PAGE - within);
+            let mut run_pages = 1u64;
+            while run_bytes < rem && run_pages < 64 {
+                let next_pg = self.file_get_page(&slot, index + run_pages);
+                if next_pg != pg + run_pages { break }
+                run_pages += 1;
+                run_bytes = (run_bytes + PAGE).min(rem);
+            }
+            let ptr = self.page_ptr(pg).ok_or(EIO)?;
+            let slice = unsafe { core::slice::from_raw_parts(ptr.add(within), run_bytes) };
+            copy_out(done, slice)?;
+            offset += run_bytes as u64;
+            done += run_bytes;
+        }
+        if pos < 0 { self.file(handle)?.pos = offset as i64; }
+        Ok(done as i64)
+    }
+
+    /// Zero-copy write directly into NanoFS mmap pages via `copy_in(done, slice)`.
+    pub fn write_direct<F>(&mut self, handle: i64, pos: i64, now: i64, len: usize, mut copy_in: F) -> Reply
+    where
+        F: FnMut(usize, &mut [u8]) -> Result<(), i64>,
+    {
+        if !self.writable { return Err(-30) }
+        let f = *self.file(handle)?;
+        let mut offset = match pos {
+            -2 => self.inode(f.ino).ok_or(-2)?.size as i64,
+            -1 => f.pos,
+            n if n >= 0 => n,
+            _ => return Err(EINVAL),
+        } as u64;
+        if len == 0 { return Ok(0) }
+        let end = offset.checked_add(len as u64).ok_or(-27)?;
+        // Fast inline path for tiny files <= 40 bytes.
+        {
+            let s = self.inode_mut(f.ino).ok_or(-2)?;
+            if (s.flags & FLAG_INLINE != 0 || s.root_page == 0) && end <= INLINE_MAX as u64 {
+                if s.flags & FLAG_INLINE == 0 {
+                    s.flags |= FLAG_INLINE;
+                    s.inline.fill(0);
+                }
+                copy_in(0, &mut s.inline[offset as usize..end as usize])?;
+                if end > s.size { s.size = end; }
+                s.mtime_ns = now;
+                s.ctime_ns = now;
+                s.generation += 1;
+                if pos < 0 { self.file(handle)?.pos = end as i64; }
+                return Ok(len as i64);
+            }
+        }
+        let mut done = 0usize;
+        while done < len {
+            let index = offset / PAGE as u64;
+            let within = (offset % PAGE as u64) as usize;
+            let rem = len - done;
+            // Fast contiguous multi-page allocation & transfer for page-aligned writes.
+            if within == 0 && rem > PAGE && self.sb.free_head == 0 {
+                let want = rem.div_ceil(PAGE).min(64);
+                let last_index = index + want as u64 - 1;
+                if last_index < (PTRS_PER_PAGE * PTRS_PER_PAGE) as u64 && want >= 2 {
+                    // Promote inline/depth once for the whole run.
+                    let (is_inline, mut root, mut depth) = {
+                        let s = self.inode(f.ino).ok_or(EIO)?;
+                        (s.flags & FLAG_INLINE != 0, s.root_page, s.tree_depth)
+                    };
+                    if is_inline {
+                        self.file_promote_inline(f.ino)?;
+                        let s = self.inode(f.ino).ok_or(EIO)?;
+                        root = s.root_page;
+                        depth = s.tree_depth;
+                    }
+                    let need_depth: u8 = if last_index < PTRS_PER_PAGE as u64 { 1 } else { 2 };
+                    while depth < need_depth {
+                        let new_root = self.alloc_page(true)?;
+                        if root != 0 {
+                            self.page_u64s_mut(new_root).ok_or(EIO)?[0] = root;
+                        }
+                        root = new_root;
+                        depth += 1;
+                        let s = self.inode_mut(f.ino).ok_or(EIO)?;
+                        s.root_page = root;
+                        s.tree_depth = depth;
+                    }
+                    let table_pg = if depth == 1 {
+                        root
+                    } else {
+                        let hi = (index / PTRS_PER_PAGE as u64) as usize;
+                        let mut l1 = self.page_u64s(root).ok_or(EIO)?[hi];
+                        if l1 == 0 {
+                            l1 = self.alloc_page(true)?;
+                            self.page_u64s_mut(root).ok_or(EIO)?[hi] = l1;
+                        }
+                        l1
+                    };
+                    let lo = (index % PTRS_PER_PAGE as u64) as usize;
+                    let max_here = want.min(PTRS_PER_PAGE - lo);
+                    let table = self.page_u64s(table_pg).ok_or(EIO)?;
+                    let mut empty_run = 0usize;
+                    while empty_run < max_here && table[lo + empty_run] == 0 {
+                        empty_run += 1;
+                    }
+                    if empty_run >= 2 {
+                        if let Some(first_pg) = self.alloc_pages_contiguous(empty_run as u64) {
+                            let table_mut = self.page_u64s_mut(table_pg).ok_or(EIO)?;
+                            for k in 0..empty_run {
+                                table_mut[lo + k] = first_pg + k as u64;
+                            }
+                            self.inode_mut(f.ino).ok_or(EIO)?.blocks += empty_run as u64;
+                            let run_bytes = (empty_run * PAGE).min(rem);
+                            let ptr = self.page_ptr(first_pg).ok_or(EIO)?;
+                            let slice = unsafe { core::slice::from_raw_parts_mut(ptr, run_bytes) };
+                            copy_in(done, slice)?;
+                            offset += run_bytes as u64;
+                            done += run_bytes;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let count = rem.min(PAGE - within);
+            let pg = self.file_ensure_page(f.ino, index, !(within == 0 && count == PAGE))?;
+            let dst = &mut self.page_mut(pg).ok_or(EIO)?[within..within + count];
+            copy_in(done, dst)?;
+            offset += count as u64;
+            done += count;
+        }
+        let s = self.inode_mut(f.ino).ok_or(EIO)?;
+        if end > s.size { s.size = end; }
+        s.mtime_ns = now;
+        s.ctime_ns = now;
+        s.generation += 1;
+        if pos < 0 { self.file(handle)?.pos = offset as i64; }
+        Ok(done as i64)
     }
 
     fn resize_file(&mut self, ino: i64, new_size: u64, now: i64) -> Result<i64, i64> {
@@ -790,7 +969,7 @@ impl NanoFs {
                                 slot.flags = FLAG_INLINE;
                                 slot.inline[..target_len].copy_from_slice(target);
                             } else {
-                                let pg = self.alloc_page()?;
+                                let pg = self.alloc_page(false)?;
                                 self.page_mut(pg).ok_or(EIO)?[..target_len].copy_from_slice(target);
                                 slot.root_page = pg;
                                 slot.blocks = 1;

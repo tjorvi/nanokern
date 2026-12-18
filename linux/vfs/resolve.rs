@@ -30,11 +30,13 @@ impl Vfs {
     pub(super) fn resolve_at(&mut self,t:usize,out:&mut [u8;PATH],mut len:usize,mut touched:bool,raw:&[u8],follow:bool)->Result<Resolved,i64> {
         let ns=self.tns[self.fx(t)] as usize;
         let slash=raw.ends_with(b"/");
-        let mut work=[0u8;PATH];
+        let mut work_uninit=core::mem::MaybeUninit::<[u8;PATH]>::uninit();
+        let work=unsafe { &mut *work_uninit.as_mut_ptr() };
         work[..raw.len()].copy_from_slice(raw);
         let (mut pos,mut end)=(0,raw.len());
         let mut trusted=len;
         let mut m=self.mount_of(ns,&out[..len]);
+        let mut leaf_mount=self.guest(m) && !self.mount_related(ns,&out[..len]);
         let bound=self.tables[t].dispatcher!=0;
         let synthetic=|m:Option<usize>| bound && synthetic::mounted(m);
         if self.guest(m) { touched=true; }
@@ -50,9 +52,7 @@ impl Vfs {
             while pos<end && work[pos]!=b'/' { pos+=1 }
             let n=pos-start;
             if n>255 { return Err(ENAMETOOLONG) }
-            let mut name=[0u8;256];
-            name[..n].copy_from_slice(&work[start..pos]);
-            let name=&name[..n];
+            let name=&work[start..pos];
             let last=work[pos..end].iter().all(|&b| b==b'/');
             exact=false;
             // Search precedes even "." and ".." and crossing a mount.
@@ -73,6 +73,7 @@ impl Vfs {
                 trusted=len;
                 node=None;
                 m=self.mount_of(ns,&out[..len]);
+                leaf_mount=self.guest(m) && !self.mount_related(ns,&out[..len]);
                 if self.guest(m) { touched=true; }
                 continue
             }
@@ -82,7 +83,10 @@ impl Vfs {
             if before!=1 { out[len]=b'/'; len+=1; }
             out[len..len+n].copy_from_slice(name);
             len+=n;
-            m=self.mount_of(ns,&out[..len]);
+            if !leaf_mount {
+                m=self.mount_of(ns,&out[..len]);
+                if self.guest(m) && !self.mount_related(ns,&out[..len]) { leaf_mount=true; }
+            }
             if name==b".." || untrusted && (self.guest(m) || m!=prev) {
                 // Python walks the rest from what is known.
                 len=before;
@@ -94,7 +98,7 @@ impl Vfs {
                 handoff=true;
                 break
             }
-            if !last && !untrusted && self.mount_ahead(ns,&out[..len],&work[pos..end]) {
+            if !leaf_mount && !last && !untrusted && self.mount_ahead(ns,&out[..len],&work[pos..end]) {
                 trusted=len;
                 node=None;
                 view=None;
@@ -154,11 +158,12 @@ impl Vfs {
                     let rest=end-pos;
                     if size==0 { return Err(ENOENT) }
                     if size+1+rest>=PATH { return Err(ENAMETOOLONG) }
-                    let mut next=[0u8;PATH];
+                    let mut next_uninit=core::mem::MaybeUninit::<[u8;PATH]>::uninit();
+                    let next=unsafe { &mut *next_uninit.as_mut_ptr() };
                     next[..size].copy_from_slice(&self.buf.0[88..88+size]);
                     next[size]=b'/';
                     next[size+1..size+1+rest].copy_from_slice(&work[pos..end]);
-                    work=next;
+                    work[..size+1+rest].copy_from_slice(&next[..size+1+rest]);
                     (pos,end)=(0,size+1+rest);
                     if work[0]==b'/' {
                         let root=stored(root_path(self.fx(t)));
@@ -166,6 +171,7 @@ impl Vfs {
                         out[..len].copy_from_slice(root);
                         node=None;
                         m=self.mount_of(ns,&out[..len]);
+                        leaf_mount=self.guest(m) && !self.mount_related(ns,&out[..len]);
                     } else {
                         len=before;
                         node=Some(dir);
@@ -237,8 +243,9 @@ impl Vfs {
             res.mode=mode;
             return Ok(res)
         }
-        let mut raw=[0u8;PATH];
-        let len=path(r.token,addr,&mut raw)?;
+        let mut raw_uninit=core::mem::MaybeUninit::<[u8;PATH]>::uninit();
+        let raw=unsafe { &mut *raw_uninit.as_mut_ptr() };
+        let len=path(r.token,addr,raw)?;
         if let Some(res)=self.magic_fd(t,&raw[..len],follow,out) { return res }
         // Opening, running, inspecting or bind-mounting the program.
         if matches!(r.number,40|48|56|79|221|281|291|439) {

@@ -8,7 +8,12 @@ struct Line([u8;SCRIPT]);
 // Each forwarded mapping or exec holds the entry until Python releases it.
 impl Vfs {
     pub(super) fn entry_for(&self,fs:Backend,ino:i64)->Option<usize> {
-        self.entries.iter().position(|e| e.used && e.fs==fs && e.ino==ino)
+        for e in 0..self.max_entry {
+            if self.entry_used[e] && self.entry_ino[e]==ino && self.entries[e].fs==fs {
+                return Some(e);
+            }
+        }
+        None
     }
 
     pub(super) fn page_of(&self,e:usize,index:u32)->Option<u32> {
@@ -80,10 +85,13 @@ impl Vfs {
         let e=match self.entry_for(fs,ino) {
             Some(e)=>e,
             None=>{
-                let e=self.entries.iter().position(|e| !e.used).ok_or(ENOMEM)?;
+                let e=(0..ENTRIES).find(|&e| !self.entry_used[e]).ok_or(ENOMEM)?;
                 let handle=self.call(fs,OPEN,ino,0,0,0)?;
                 self.generation=self.generation.wrapping_add(1);
                 self.entries[e]=Entry{used:true,fs,ino,handle,generation:self.generation,..NO_ENTRY};
+                self.entry_used[e]=true;
+                self.entry_ino[e]=ino;
+                if e+1>self.max_entry { self.max_entry=e+1; }
                 self.forget_object(e);
                 e
             }
@@ -183,6 +191,9 @@ impl Vfs {
         }
         if fs!=Backend::Memory { let _=self.call(fs,CLOSE,handle,0,0,0); }
         self.entries[e]=NO_ENTRY;
+        self.entry_used[e]=false;
+        self.entry_ino[e]=0;
+        while self.max_entry>0 && !self.entry_used[self.max_entry-1] { self.max_entry-=1; }
         self.forget_object(e);
         self.publish(e);
         self.check_detached(fs);

@@ -8,12 +8,13 @@ impl Vfs {
         let [a,b,c,d,e,_]=r.args;
         // Two-path calls resolve their destination too.
         if matches!(n,37|38|276) {
-            let mut out2=[0u8;PATH];
-            let mut dest=self.user_path(t,r,3,c,false,&mut out2)?;
+            let mut out2_uninit=core::mem::MaybeUninit::<[u8;PATH]>::uninit();
+            let out2=unsafe { &mut *out2_uninit.as_mut_ptr() };
+            let mut dest=self.user_path(t,r,3,c,false,out2)?;
             let guest=!res.fs.proxy() || !dest.fs.proxy();
             if guest && res.mount!=dest.mount || res.fs.proxy()!=dest.fs.proxy() { return Err(EXDEV) }
             if res.fs.proxy() {
-                if let Some(step)=self.host_path(t,r,&res,out,arg,Some((&dest,&out2)))? {return Ok(step)}
+                if let Some(step)=self.host_path(t,r,&res,out,arg,Some((&dest,out2)))? {return Ok(step)}
                 let s=self.stage(r)?;
                 if !(res.raw && dest.raw) {
                     self.stage_path(s,0,1,Some(0),&out[..],&res);
@@ -25,7 +26,7 @@ impl Vfs {
                 let (from,to)=(&out[..res.len],&out2[..dest.len]);
                 self.overlay_pair(m,r,&mut res,from,&mut dest,to)?;
                 if matches!(res.fs,Backend::Remote(_)) {
-                    return self.host_path(t,r,&res,out,arg,Some((&dest,&out2)))?.ok_or(EOPNOTSUPP)
+                    return self.host_path(t,r,&res,out,arg,Some((&dest,out2)))?.ok_or(EOPNOTSUPP)
                 }
             }
             if res.ro || dest.ro { return Err(EROFS) }
@@ -268,7 +269,7 @@ impl Vfs {
         self.buf.0[x.len()..x.len()+y.len()].copy_from_slice(y);
         let done=self.call(fs,RENAME,old.parent,dest.parent,x.len() as i64,if node.dir(){-(y.len() as i64)}else{y.len() as i64})?;
         // Open descriptions follow the file to its new name.
-        for i in 3..self.files.len() {
+        for i in 3..=self.max_file {
             let f=self.files[i];
             if f.refs>0 && f.backend==fs && f.ino==node.ino { self.named(i,dest.parent,y); }
         }

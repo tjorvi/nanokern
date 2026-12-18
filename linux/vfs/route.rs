@@ -339,13 +339,14 @@ impl Vfs {
                 if matches!(n,54|88|452) { self.fd_event(i,IN_ATTRIB); }
                 return Ok(Step::Reply(done))
             }
-            let mut out=[0u8;PATH];
-            let res=self.user_path(t,r,arg,dirfd_value,follow,&mut out)?;
+            let mut out_uninit=core::mem::MaybeUninit::<[u8;PATH]>::uninit();
+            let out=unsafe { &mut *out_uninit.as_mut_ptr() };
+            let res=self.user_path(t,r,arg,dirfd_value,follow,out)?;
             if res.fs==Backend::Ipc { return self.ipc_path(t,r,res.mount.unwrap()) }
             if self.tables[t].dispatcher!=0 && res.fs==Backend::Proc && n!=39 {
                 return self.synthetic_path(r,&res,&out[..res.len],follow,res.slash)
             }
-            return self.at_path(t,r,res,&out,arg,dirfd)
+            return self.at_path(t,r,res,out,arg,dirfd)
         }
         match n {
             17=>{

@@ -118,8 +118,22 @@ impl Vfs {
 
     pub(super) fn io(&mut self,f:Description,token:Token,addr:usize,len:usize,pos:i64,write:bool)->Reply{
         if let Some(e)=self.entry_for(f.backend,f.ino) { return self.cached_io(e,f,token,addr,len,pos,write) }
-        let mut done=0;
         let len=len.min(0x7ffff000);
+        if f.backend==Backend::NanoFs {
+            return if write {
+                let now=self.now();
+                self.nanofs.write_direct(f.handle,pos,now,len,|done,dst| {
+                    let p=addr.checked_add(done).ok_or(EFAULT)?;
+                    copy(token,p,dst,false)
+                })
+            } else {
+                self.nanofs.read_direct(f.handle,pos,len,|done,src| {
+                    let p=addr.checked_add(done).ok_or(EFAULT)?;
+                    copy_out(token,p,src)
+                })
+            };
+        }
+        let mut done=0;
         while done<len {
             let size=(len-done).min(block::MAX);
             let off=if pos<0 {pos}else{pos.checked_add(done as i64).ok_or(-22)?};

@@ -71,9 +71,12 @@ impl Vfs {
         // It must fit, but takes pages as they are touched.
         if pages>self.cache_limit() as u64 { return Err(ENOMEM) }
         let s=self.stage(r)?;
-        let e=self.entries.iter().position(|e|!e.used).ok_or(ENOMEM)?;
+        let e=(0..ENTRIES).find(|&e| !self.entry_used[e]).ok_or(ENOMEM)?;
         self.generation=self.generation.wrapping_add(1);
         self.entries[e]=Entry{used:true,fs:Backend::Memory,ino:self.generation as i64,generation:self.generation,..NO_ENTRY};
+        self.entry_used[e]=true;
+        self.entry_ino[e]=self.generation as i64;
+        if e+1>self.max_entry { self.max_entry=e+1; }
         self.forget_object(e);
         let count=pages.min(FIRST_ANONYMOUS) as u32;
         let staged=self.cache(Backend::Memory,self.generation as i64,0,count).and_then(|_|self.stage_object(s,e,0,count,true));
