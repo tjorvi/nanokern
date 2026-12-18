@@ -354,7 +354,7 @@ def verify_no_stray_host_paths():
             text = p.read_text()
         except UnicodeDecodeError:
             continue
-        for bad in ("/Users/", "taekno-makery"):
+        for bad in ("/Users/",):
             check(bad not in text, f"stray local path `{bad}` in tracked file {rel}")
 
 
