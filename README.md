@@ -2,7 +2,16 @@
 
 *Your microVM is not a computer.*
 
-An experimental microkernel, Linux personality (`nanolin`), zero-cache filesystem (`nanofs`), and capability-based host gateway (`nanogate`) built from scratch for microVMs.
+**AI agents** are mostly fine behind zero-friction vendor classifiers — until you want real, deterministic isolation, both as a sandbox to run an agent inside and as a disposable execution vessel it can spawn on demand. If that's you, `nanokern` is an experimental OS stack built from scratch for microVMs: a freestanding microkernel, a Linux personality (`nanolin`), a zero-cache filesystem (`nanofs`), and a capability-based host gateway (`nanogate`) with declarative egress policy (`borderguard`).
+
+<details>
+<summary>Not sure whether you need this? Click here and make up your own mind.</summary>
+
+- **Transparent, deterministic, and yours:** Classifiers are opaque, probabilistic, and vendor-controlled. Here, nothing leaves the VM by default, real API credentials stay on the host, and egress is governed by explicit, inspectable rules you own (`borderguard` — or your own provider) with a full audit log.
+- **Cheap blast radius & instant undo:** Clone a workspace in ~1 ms (`cp -c`), take CoW checkpoints before risky edits, roll back cleanly if an agent goes sideways, or discard the clone.
+- **Without the usual VM tax:** The main reason people skip VMs on macOS is slow host mounts and bloated images; `nanofs` runs a 47,000-file `pnpm install` faster than single-CPU Docker.
+
+</details>
 
 > **Status: Experimental & heavily AI-assisted.**
 > Yes, a lot of this was vibe-coded — steered by systems engineering, profiler measurements, and strict architectural boundaries. It currently targets a single vCPU on Apple Silicon macOS (`Hypervisor.framework`), has plenty of [known gaps](TODO.md), and is not hardened for hostile multi-tenant production. It *does* run real workloads (including `pnpm`, Nix, Claude Code, FreeCAD, and Kubernetes) and beats single-CPU Docker on filesystem-heavy tasks.
