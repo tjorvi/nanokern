@@ -291,6 +291,9 @@ impl Vfs {
             if let Some(step)=self.guest_socket(t,r)? { return Ok(step) }
         }
         if let Some((dirfd,arg,follow))=spec {
+            if n==291 && ((c as u32)&!0x7900!=0 || (c as u32)&0x6000==0x6000 || (d as u32)&0x8000_0000!=0) {
+                return Err(EINVAL)
+            }
             let dirfd_value=dirfd.map_or(AT_FDCWD as usize,|i| r.args[i]);
             let addr=r.args[arg];
             // An empty path with AT_EMPTY_PATH, and futimens, name the
@@ -324,13 +327,6 @@ impl Vfs {
                     if let Some(step)=self.host_fd(r)? {return Ok(step)}
                 }
                 if f.backend.proxy() { return Ok(Step::Proxy(f.backend,None)) }
-                if self.tables[t].dispatcher!=0 && matches!(n,79|291) && !matches!(f.backend,Backend::Ipc|Backend::Notify) {
-                    return self.stage_stat(r,f.backend,f.ino)
-                }
-                if self.tables[t].dispatcher!=0 && matches!(n,79|291) && f.backend==Backend::Ipc {
-                    let info=self.ipc_info(f);
-                    return self.stage_info(r,&info)
-                }
                 if !matches!(f.backend,Backend::Ipc|Backend::Notify) {
                     if matches!(n,54|88|452) { self.check_attr(t,f.backend,f.ino,r)?; }
                     if n==439 { self.check_mode(t,f.backend,f.ino,(c&7) as i64)?; }
@@ -636,6 +632,7 @@ impl Vfs {
         if f.backend==Backend::Ipc {
             return match r.number {
                 79=>self.ipc_stat(f,r.token,c),
+                291=>{ let info=self.ipc_info(f); Self::put_statx(&info,r.token,e) }
                 78=>Err(ENOENT),
                 54|452=>self.ipc_own_at(t,f,r),
                 _=>Err(-22),

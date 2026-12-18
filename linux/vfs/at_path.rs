@@ -201,7 +201,6 @@ impl Vfs {
                 copy(r.token,c,&mut self.buf.0[88..88+size],true)?;
                 Ok(size as i64)
             }
-            79|291 if self.tables[t].dispatcher!=0=>return self.stage_stat(r,fs,exists(&res)?.ino),
             79=>self.stat(fs,exists(&res)?.ino,r.token,c),
             291=>self.statx(fs,exists(&res)?.ino,r.token,e),
             221|281=>return self.exec(t,r,&res,name,arg,dirfd),
@@ -485,51 +484,56 @@ impl Vfs {
         Ok(Step::Proxy(Backend::Host,Some(s)))
     }
 
-    pub(super) fn stat(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply{
-        let length=self.call(fs,INFO,ino,0,0,0)?;
-        let rdev=self.rdev(length);
-        let get=|i|word(&self.buf.0,i) as u64;
+    pub(super) fn put_stat(info:&crate::handoff::Metadata,token:Token,addr:usize)->Reply {
+        let [dev,rdev,block,ino,mode,uid,gid,links,size,atime,mtime,ctime,pages]=*info;
         let mut out=[0u8;128];
         let mut store=|i:usize,n:u64|out[i*8..i*8+8].copy_from_slice(&n.to_le_bytes());
-        store(0,self.dev(fs)); store(1,get(0));
-        store(2,get(1)|(get(4)<<32)); store(3,get(2)|(get(3)<<32));
+        store(0,dev); store(1,ino);
+        store(2,mode|(links<<32)); store(3,uid|(gid<<32));
         store(4,rdev);
         // A device node's target is its number, not its size.
-        store(6,if get(1) as i64&TYPE==CHR {0} else {get(5)});store(7,PAGE);store(8,get(10)*32);
-        for i in 0..3 {
-            store(9+i*2,get(6+i)/1_000_000_000);
-            store(10+i*2,get(6+i)%1_000_000_000);
+        store(6,if mode as i64&TYPE==CHR {0} else {size}); store(7,block); store(8,pages*(block/512));
+        for (i,t) in [(0,atime),(1,mtime),(2,ctime)] {
+            store(9+i*2,t/1_000_000_000);
+            store(10+i*2,t%1_000_000_000);
         }
         put(token,addr,&out)
     }
 
-    pub(super) fn statx(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply{
-        let length=self.call(fs,INFO,ino,0,0,0)?;
-        let rdev=self.rdev(length);
-        let get=|i|word(&self.buf.0,i) as u64;
+    pub(super) fn put_statx(info:&crate::handoff::Metadata,token:Token,addr:usize)->Reply {
+        let [dev,rdev,block,ino,mode,uid,gid,links,size,atime,mtime,ctime,pages]=*info;
         let mut out=[0u8;256];
         let mut put32=|at:usize,n:u32|out[at..at+4].copy_from_slice(&n.to_le_bytes());
         put32(0,0x7ff);
-        put32(4,PAGE as u32);
-        put32(16,get(4) as u32);
-        put32(20,get(2) as u32);
-        put32(24,get(3) as u32);
-        let dev=self.dev(fs);
+        put32(4,block as u32);
+        put32(16,links as u32);
+        put32(20,uid as u32);
+        put32(24,gid as u32);
         put32(128,((rdev>>8)&0xfff) as u32);
         put32(132,((rdev&0xff)|((rdev>>12)&!0xff)) as u32);
         put32(136,((dev>>8)&0xfff) as u32);
         put32(140,((dev&0xff)|((dev>>12)&!0xff)) as u32);
-        out[28..30].copy_from_slice(&(get(1) as u16).to_le_bytes());
-        out[32..40].copy_from_slice(&get(0).to_le_bytes());
-        out[40..48].copy_from_slice(&(if get(1) as i64&TYPE==CHR {0} else {get(5)}).to_le_bytes());
-        out[48..56].copy_from_slice(&(get(10)*32).to_le_bytes());
+        out[28..30].copy_from_slice(&(mode as u16).to_le_bytes());
+        out[32..40].copy_from_slice(&ino.to_le_bytes());
+        out[40..48].copy_from_slice(&(if mode as i64&TYPE==CHR {0} else {size}).to_le_bytes());
+        out[48..56].copy_from_slice(&(pages*(block/512)).to_le_bytes());
         // atime, btime (ctime stands in), ctime, mtime
-        for (at,i) in [(64,6),(80,8),(96,8),(112,7)] {
-            out[at..at+8].copy_from_slice(&(get(i)/1_000_000_000).to_le_bytes());
-            out[at+8..at+12].copy_from_slice(&((get(i)%1_000_000_000) as u32).to_le_bytes());
+        for (at,t) in [(64,atime),(80,ctime),(96,ctime),(112,mtime)] {
+            out[at..at+8].copy_from_slice(&(t/1_000_000_000).to_le_bytes());
+            out[at+8..at+12].copy_from_slice(&((t%1_000_000_000) as u32).to_le_bytes());
         }
         copy_out(token,addr,&out)?;
         Ok(0)
+    }
+
+    pub(super) fn stat(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply{
+        let info=self.metadata(fs,ino)?;
+        Self::put_stat(&info,token,addr)
+    }
+
+    pub(super) fn statx(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply{
+        let info=self.metadata(fs,ino)?;
+        Self::put_statx(&info,token,addr)
     }
 
     pub(super) fn utimes(&mut self,fs:Backend,ino:i64,token:Token,addr:usize)->Reply {

@@ -636,11 +636,6 @@ impl Vfs {
         };
         let mut call=Call{token:r.token,t,tid:r.tid,number:n,args:r.args,deadline:deadline(timeout),wake:0,done:0};
         self.ipc.progress=0;
-        // Python packs these from what the descriptor's inode is.
-        if n==80 && on_ipc && self.tables[t].dispatcher!=0 {
-            let info=self.ipc_info(self.files[self.tables[t].index(a)?]);
-            return Ok(Some(self.stage_info(r,&info)?))
-        }
         if matches!(n,64|66|206|211) && self.socket_index(t,a,NETLINK).is_some() {
             return self.netlink_send(t,r,self.ipc_index(t,a).unwrap()).map(Some)
         }
@@ -1086,8 +1081,8 @@ impl Vfs {
                 Ok(Step::Reply(fd))
             }
             56=>Err(ENXIO),
-            79|291 if self.tables[t].dispatcher!=0=>{ let info=self.ipc_info(f); self.stage_info(r,&info) }
             79=>Ok(Step::Reply(self.ipc_stat(f,r.token,r.args[2])?)),
+            291=>{ let info=self.ipc_info(f); Ok(Step::Reply(Self::put_statx(&info,r.token,r.args[4])?)) }
             48|439=>Ok(Step::Reply(0)),
             53|54|452=>Ok(Step::Reply(self.ipc_own_at(t,f,r)?)),
             221|281=>Err(EACCES),
@@ -1438,11 +1433,8 @@ impl Vfs {
     }
 
     pub(super) fn ipc_stat(&mut self,f:Description,token:Token,address:usize)->Reply {
-        let mut out=[0u8;128];
-        let [dev,rdev,block,ino,mode,uid,gid,links,..]=self.ipc_info(f);
-        for (at,v) in [(0,dev),(8,ino),(32,rdev)] { out[at..at+8].copy_from_slice(&v.to_le_bytes()); }
-        for (at,v) in [(16,mode),(20,links),(24,uid),(28,gid),(56,block)] { out[at..at+4].copy_from_slice(&(v as u32).to_le_bytes()); }
-        put(token,address,&out)
+        let info=self.ipc_info(f);
+        Self::put_stat(&info,token,address)
     }
 
     pub(super) fn ipc_info(&mut self,f:Description)->crate::handoff::Metadata {
