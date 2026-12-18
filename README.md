@@ -9,19 +9,17 @@ An experimental microkernel, Linux personality (`nanolin`), zero-cache filesyste
 
 ---
 
-## Why build a kernel in 2026?
+## Why a microVM-dedicated kernel?
 
-Two reasons:
+General-purpose OS kernels assume a standalone bare-metal computer: arbitrary hardware, untrusted multi-user persistence, and 10-year uptimes. A microVM is neither standalone nor a generic computer — it's **a workload** (one that happens to be able to run a full Linux or custom environment, like a container) and **a cog in a larger system** that surrounds it:
 
-1. **Kernels are easier to build than ever before — especially if they only have to run inside a microVM.**
-   Drop bare-metal hardware support, ACPI, PCI, USB, GPUs, and 35 years of legacy drivers, and the entire EL1 microkernel fits in under 512 KiB of freestanding Rust. With modern tooling and AI assistance, a single person can explore a clean-slate OS design in weeks instead of years.
-2. **A microVM-dedicated kernel can make completely different design choices than Linux.**
-   General-purpose OS kernels assume bare metal, arbitrary hardware, untrusted multi-user persistence, and 10-year uptimes. A microVM kernel knows it lives inside a capable host OS and typically runs short-lived, isolated workloads. Once you stop treating a microVM as "a tiny emulated computer" and start treating it as its own thing, a bunch of interesting options open up:
-   - Delegate memory management and page caching to the host OS instead of fighting it with balloon drivers and double-caching.
-   - Rethink the filesystem around sparse host files, `mmap`, task-scoped durability, checkpoints, and multi-VM sharing.
-   - Compose free-standing overlays across different storage backends directly in the VFS mount table.
-   - Replace raw virtual NICs with structured, capability-based host services by default (while keeping lower-level networking opt-in).
-   - Observe the guest from outside with zero VM exits.
+| Property | Bare-metal computer | MicroVM | What that lets the OS do |
+| --- | --- | --- | --- |
+| **Lifetime** | Long-lived; must survive power loss at any millisecond | Short-lived; often a single disposable task on a cheap clone | Task-scoped durability (commit-or-abandon), work-fast / compact-offline FS, instant CoW checkpoints & rollback |
+| **What's underneath** | Raw RAM and raw disks | A capable host OS with virtual memory and a unified page cache | Host-delegated memory (`MADV_FREE`), zero guest page cache (`mmap`-backed `nanofs`), zero-exit telemetry from outside (`nanostat`) |
+| **Hardware** | Thousands of devices (ACPI, PCI, USB, GPUs) | Minimal virtual CPU + shared memory rings | Tiny EL1 microkernel, no driver zoo, page size matching the host |
+| **Boundary** | Standalone machine on a LAN with raw NICs | Isolated sandbox whose every I/O path is mediated by the host | Zero host access by default, structured capability services (`nanogate` + host-held credentials), host-declared free-standing overlays |
+| **Multiplicity** | One standalone box | Many ephemeral VMs running side by side on one host | Coherent multi-VM + host workspace sharing (`--nanofs-shared`, zero-copy RPC, cross-VM `inotify`, live NFSv3) |
 
 Currently runs on **Apple Silicon macOS** (`Hypervisor.framework`), with a **Linux KVM** runner as a natural next step — the core architecture (`mmap`-backed storage, host-delegated memory, shared-memory services, and zero-exit metrics) carries over directly.
 
@@ -46,7 +44,7 @@ Despite being an experimental microkernel with zero Linux code in EL1, unmodifie
 │  runner (VMM + lazy memory) · nanofs-coord (multi-VM + NFSv3)           │
 │  nanostat (live telemetry)  · borderguard / BYO nanogate provider       │
 ├────────────────────────────── VM boundary ──────────────────────────────┤
-│ EL1 — nanokern (< 512 KiB freestanding Rust, zero Linux semantics)      │
+│ EL1 — nanokern (freestanding Rust, zero Linux semantics)                │
 │  scheduling · page tables · ASIDs · lazy FP · GICv3 · IPC · call chains │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ EL0 — nanolin (Linux personality)                                       │
@@ -150,11 +148,20 @@ See [src/nanofs/DESIGN.md](src/nanofs/DESIGN.md) for the full on-disk layout and
 
 ## Use cases
 
-`nanokern` is a general microVM OS experiment, and its tradeoffs shine in a few concrete places:
+`nanokern` is a general microVM OS experiment, born of, inspired by, and built for a world full of AI agents — and its tradeoffs shine in a few concrete places:
 
-- **Sandboxed AI coding agents:** Fast `cp -c` workspace clones, zero-trust egress via `nanogate` + `borderguard` (real API tokens stay on the host, layered org/human/agent policies), CoW checkpoints for instant rollback of bad edits, and `--nanofs-shared` for multi-agent collaboration on the same repo.
-- **Fast, isolated dev & CI environments:** Sub-second boot, faster-than-Docker package installs, Nix builds, and direct OCI layer export from `nanofs` checkpoints.
+- **Encapsulating AI agents:** A microVM is the ideal vessel to run an untrusted or autonomous agent safely — zero host access by default, structured HTTP egress via `nanogate` + `borderguard` (real API tokens stay on the host, with layered `org` / `human` / `agent` policies), and instant CoW checkpoints to roll back bad edits.
+- **Execution vessels *used by* a bigger agent:** A microVM is equally good as a disposable tool an orchestrating agent spawns on demand — ~1 ms `cp -c` workspace clones, free-standing overlays, faster-than-Docker package installs, and `--nanofs-shared` so parallel worker VMs (and the host) collaborate coherently on the same repo.
+- **Fast, isolated dev & CI environments:** Sub-second boot, Nix builds, and direct OCI layer export from `nanofs` checkpoints.
 - **OS & microkernel experimentation:** A small, readable codebase where every chosen limit and its memory/time cost is documented in [`src/nanokern/limits.rs`](src/nanokern/limits.rs), and where you can prototype new Linux syscalls or experimental extensions in `src/nanolin/ext/` before porting hot paths to Rust.
+
+---
+
+## You can build your own kernel now
+
+A separate point worth making on its own: **writing a kernel is no longer a multi-year bare-metal rite of passage.**
+
+Once you only have to target a microVM — no ACPI, no PCI zoo, no GPUs, no 35 years of legacy hardware drivers — the surface area collapses. Whether you're a teenager experimenting on a laptop or a megacorp with a specific workload that general-purpose Linux fights against, building a kernel tailored to your workload is now genuinely within reach. `nanokern` is just one exploration of what that design space looks like.
 
 ---
 
