@@ -419,4 +419,14 @@ pub mod nanofs {
     // the ring overflow counter so files.nano raises IN_Q_OVERFLOW.
     pub const EVT_RING_SLOTS: usize = 16;
     pub const EVT_REC_SIZE: usize = 320;
+    // In-image checkpoints stored inline in the unused tail (bytes 256..4096)
+    // of the 4 KiB ping-pong superblock page (zero extra RAM/disk). 30 entries
+    // x 128 bytes (id, trigger, UTC timestamp, watermarks, undo head, 86-byte
+    // metadata label). Past 30, oldest entry is dropped (or compact first).
+    pub const MAX_CHECKPOINTS: usize = 30;
+    pub const CKPT_META_MAX: usize = 86;
+    // Saved 128-byte InodeSlots per 4 KiB CoW undo page (128-byte header +
+    // 31 * 128 = 4096). Allocated only when FLAG_COW is enabled and a
+    // pre-checkpoint inode is mutated for the first time since the checkpoint.
+    pub const UNDO_PER_PAGE: usize = 31;
 }

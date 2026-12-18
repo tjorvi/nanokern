@@ -1,0 +1,64 @@
+#!/bin/sh
+# End-to-end test for NanoFS in-image checkpoints, opt-in CoW rollback,
+# OCI layer extraction/application, and offline compaction.
+set -eu
+cd "$(dirname "$0")/.."
+build_dir=${BUILD_DIR:-build}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+BUILD_DIR="$tmp" ./examples/build-linux linux-nanofs-ckpt
+python3 nanofs/pack.py create "$tmp/ckpt.nfs" 1 "$tmp/linux-nanofs-ckpt:/bin/ckpt-test"
+
+# 1. Enable opt-in CoW rollback + auto VM start/stop checkpoints.
+"$build_dir/nanofs-tool" config "$tmp/ckpt.nfs" --cow=on --auto-ckpt=on
+
+# 2. Boot VM: auto vm_start (ckpt 1), guest setxattr checkpoint (ckpt 2), mutations, auto vm_stop (ckpt 3).
+out=$("$build_dir/nano" --no-linux-service --nanofs "$tmp/ckpt.nfs:/:rw" \
+    --nanofs-checkpoint=base-setup "$build_dir/kernel.bin" /bin/ckpt-test -- run)
+echo "$out"
+[ "$out" = "ckpt run passed" ]
+
+"$build_dir/nanofs-tool" list "$tmp/ckpt.nfs"
+
+# 3. Extract OCI layer from checkpoint 2 -> current state and verify tar contents + whiteouts.
+"$build_dir/nanofs-tool" layer "$tmp/ckpt.nfs" 2 "$tmp/layer.tar"
+python3 - "$tmp/layer.tar" <<'PY'
+import sys, tarfile
+with tarfile.open(sys.argv[1], "r:") as tf:
+    names = set(tf.getnames())
+    print("layer entries:", sorted(names))
+    assert "app/modify.txt" in names
+    assert "app/big.bin" in names
+    assert "app/new.txt" in names
+    assert "app/.wh.delete_me.txt" in names
+    assert "app/olddir/.wh..wh..opq" in names
+    assert "app/olddir/fresh.txt" in names
+    assert "app/keep.txt" not in names, "untouched file should not be in layer"
+    assert "app/.wh.tmp.tmp" not in names, "ephemeral temp file should not produce whiteout"
+    assert tf.extractfile("app/modify.txt").read() == b"after-v2"
+print("OCI layer verification passed")
+PY
+
+# 4. Roll back to checkpoint 2 (CoW undo-log replay) and verify bit-for-bit v1 restore!
+"$build_dir/nanofs-tool" rollback "$tmp/ckpt.nfs" 2
+"$build_dir/nanofs-tool" config "$tmp/ckpt.nfs" --auto-ckpt=off
+out=$("$build_dir/nano" --no-linux-service --nanofs "$tmp/ckpt.nfs:/:ro" \
+    "$build_dir/kernel.bin" /bin/ckpt-test -- verify-v1)
+echo "$out"
+[ "$out" = "verify-v1 passed" ]
+
+# 5. Apply the extracted OCI layer back onto the rolled-back image and verify exact v2 state!
+"$build_dir/nanofs-tool" apply "$tmp/ckpt.nfs" "$tmp/layer.tar" --label reapplied
+out=$("$build_dir/nano" --no-linux-service --nanofs "$tmp/ckpt.nfs:/:ro" \
+    "$build_dir/kernel.bin" /bin/ckpt-test -- verify-v2)
+echo "$out"
+[ "$out" = "verify-v2 passed" ]
+
+# 6. Compact offline and verify all live v2 files remain intact.
+"$build_dir/nanofs-tool" compact "$tmp/ckpt.nfs"
+out=$("$build_dir/nano" --no-linux-service --nanofs "$tmp/ckpt.nfs:/:ro" \
+    "$build_dir/kernel.bin" /bin/ckpt-test -- verify-v2)
+echo "$out"
+[ "$out" = "verify-v2 passed" ]
+echo "nanofs-ckpt passed (auto/guest checkpoints + CoW rollback + OCI layer/apply + compact)"

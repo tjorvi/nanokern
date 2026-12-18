@@ -13,7 +13,9 @@ use crate::volume::{
     RESIZE, Reply, SEEK, SYNC, USED, WRITE, XATTR_GET, XATTR_LIST, XATTR_REMOVE, XATTR_SET,
 };
 
-use crate::limits::nanofs::{DIR_PROMOTE_PAGES, DIRECT_IO_PAGES, INLINE_MAX};
+use crate::limits::nanofs::{
+    CKPT_META_MAX, DIR_PROMOTE_PAGES, DIRECT_IO_PAGES, INLINE_MAX, MAX_CHECKPOINTS, UNDO_PER_PAGE,
+};
 
 pub const MAGIC: [u8; 8] = *b"NANOFS01";
 pub const PAGE: usize = 4096;
@@ -28,6 +30,16 @@ const S_IFLNK: u32 = 0o120000;
 const S_IFIFO: u32 = 0o010000;
 
 const FLAG_INLINE: u8 = 1;
+pub const SB_FLAG_COW: u32 = 1;
+pub const SB_FLAG_AUTO_CKPT: u32 = 2;
+pub const CKPT_TRIGGER_MANUAL: u16 = 0;
+pub const CKPT_TRIGGER_VM_START: u16 = 1;
+pub const CKPT_TRIGGER_VM_STOP: u16 = 2;
+pub const CKPT_TRIGGER_GUEST: u16 = 3;
+pub const CKPT_TRIGGER_APPLY: u16 = 4;
+const CHECKPOINT_OP: i64 = 20;
+const TOMB_BIT: u64 = 1u64 << 63;
+const CKPT_TABLE_OFF: usize = 256;
 const RPC_BELL: usize = 0x3000_0000;
 const RPC_EVT_ACK: usize = 0x3000_0004;
 const RPC_WINDOW: usize = 0x3000_4000; // BlockDevice.base + 16 KiB
@@ -53,7 +65,31 @@ pub struct Superblock {
     pub free_count: u64,
     pub root_ino: u64,
     pub epoch: u64,
+    pub checkpoint_id: u32,
+    pub ckpt_count: u32,
+    pub ckpt_next_ino: u64,
+    pub ckpt_next_page: u64,
+    pub undo_head: u64,
+    pub undo_used: u32,
+    pub _sb_pad: u32,
 }
+const _: () = assert!(core::mem::size_of::<Superblock>() <= CKPT_TABLE_OFF);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CheckpointEntry {
+    pub id: u32,
+    pub trigger: u16,
+    pub flags: u16,
+    pub timestamp_ns: i64,
+    pub next_ino: u64,
+    pub next_page: u64,
+    pub undo_head: u64,
+    pub meta_len: u16,
+    pub meta: [u8; CKPT_META_MAX],
+}
+const _: () = assert!(core::mem::size_of::<CheckpointEntry>() == 128);
+const _: () = assert!(CKPT_TABLE_OFF + MAX_CHECKPOINTS * core::mem::size_of::<CheckpointEntry>() <= PAGE);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -70,7 +106,8 @@ pub struct InodeSlot {
     pub root_page: u64,
     pub tree_depth: u8,
     pub flags: u8,
-    pub _pad: [u8; 6],
+    pub _pad0: [u8; 2],
+    pub mod_ckpt: u32,
     pub blocks: u64,
     pub generation: u64,
     pub inline: [u8; INLINE_MAX],
@@ -217,13 +254,139 @@ impl NanoFs {
             let _ = self.rpc(SYNC, 0, 0, 0, 0, 0, (0, 0), &[]);
             return;
         }
+        let old_slot = (self.sb.generation & 1) as usize;
         self.sb.generation = self.sb.generation.wrapping_add(1);
         let slot = (self.sb.generation & 1) as usize;
         unsafe {
+            // Preserve the checkpoint table when ping-ponging superblock pages.
+            core::ptr::copy_nonoverlapping(
+                (self.base + old_slot * PAGE + CKPT_TABLE_OFF) as *const u8,
+                (self.base + slot * PAGE + CKPT_TABLE_OFF) as *mut u8,
+                PAGE - CKPT_TABLE_OFF,
+            );
             asm!("dmb ish", options(nostack, preserves_flags));
             write_volatile((self.base + slot * PAGE) as *mut Superblock, self.sb);
             asm!("dmb ish", options(nostack, preserves_flags));
         }
+    }
+
+    pub fn live_checkpoint_id(&self) -> u32 {
+        if !self.mounted { return 0 }
+        if !self.shared { return self.sb.checkpoint_id }
+        let sb0 = unsafe { read_volatile(self.base as *const Superblock) };
+        let sb1 = unsafe { read_volatile((self.base + PAGE) as *const Superblock) };
+        if sb1.magic == MAGIC && sb1.generation > sb0.generation { sb1.checkpoint_id } else { sb0.checkpoint_id }
+    }
+
+    pub fn take_checkpoint(&mut self, trigger: u16, now: i64, meta: &[u8]) -> Result<u32, i64> {
+        if !self.mounted || !self.writable { return Err(-30) }
+        let mlen = meta.len().min(CKPT_META_MAX);
+        if self.shared {
+            let id = self.rpc(CHECKPOINT_OP, trigger as i64, 0, 0, 0, now, (0, 0), &meta[..mlen])?;
+            return Ok(id as u32);
+        }
+        let old_slot = (self.sb.generation & 1) as usize;
+        let mut table = [CheckpointEntry {
+            id: 0, trigger: 0, flags: 0, timestamp_ns: 0,
+            next_ino: 0, next_page: 0, undo_head: 0, meta_len: 0, meta: [0; CKPT_META_MAX],
+        }; MAX_CHECKPOINTS];
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (self.base + old_slot * PAGE + CKPT_TABLE_OFF) as *const CheckpointEntry,
+                table.as_mut_ptr(),
+                MAX_CHECKPOINTS,
+            );
+        }
+        let new_id = self.sb.checkpoint_id.wrapping_add(1).max(1);
+        let mut entry = CheckpointEntry {
+            id: new_id,
+            trigger,
+            flags: if self.sb.flags & SB_FLAG_COW != 0 { 1 } else { 0 },
+            timestamp_ns: now,
+            next_ino: self.sb.next_ino,
+            next_page: self.sb.next_page,
+            undo_head: self.sb.undo_head,
+            meta_len: mlen as u16,
+            meta: [0; CKPT_META_MAX],
+        };
+        if mlen > 0 { entry.meta[..mlen].copy_from_slice(&meta[..mlen]); }
+        let count = (self.sb.ckpt_count as usize).min(MAX_CHECKPOINTS);
+        if count < MAX_CHECKPOINTS {
+            table[count] = entry;
+            self.sb.ckpt_count = (count + 1) as u32;
+        } else {
+            table.copy_within(1..MAX_CHECKPOINTS, 0);
+            table[MAX_CHECKPOINTS - 1] = entry;
+        }
+        self.sb.checkpoint_id = new_id;
+        self.sb.ckpt_next_ino = self.sb.next_ino;
+        self.sb.ckpt_next_page = self.sb.next_page;
+        self.sb.undo_head = 0;
+        self.sb.undo_used = 0;
+        if self.sb.flags & SB_FLAG_COW != 0 {
+            self.sb.free_head = 0;
+            self.sb.free_count = 0;
+        }
+        self.sb.generation = self.sb.generation.wrapping_add(1);
+        let slot = (self.sb.generation & 1) as usize;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                table.as_ptr(),
+                (self.base + slot * PAGE + CKPT_TABLE_OFF) as *mut CheckpointEntry,
+                MAX_CHECKPOINTS,
+            );
+            asm!("dmb ish", options(nostack, preserves_flags));
+            write_volatile((self.base + slot * PAGE) as *mut Superblock, self.sb);
+            asm!("dmb ish", options(nostack, preserves_flags));
+        }
+        Ok(new_id)
+    }
+
+    #[inline]
+    fn active_ckpt(&self) -> u32 { self.sb.checkpoint_id.wrapping_add(1) }
+
+    fn cow_inode(&mut self, ino: i64) -> Result<(), i64> {
+        let old = *self.inode(ino).ok_or(-2)?;
+        let active = self.active_ckpt();
+        if self.sb.flags & SB_FLAG_COW != 0
+            && (ino as u64) < self.sb.ckpt_next_ino
+            && old.mod_ckpt <= self.sb.checkpoint_id
+        {
+            if self.sb.undo_head == 0 || (self.sb.undo_used as usize) >= UNDO_PER_PAGE {
+                let pg = self.alloc_page(true)?;
+                let prev = self.sb.undo_head;
+                let data = self.page_mut(pg).ok_or(EIO)?;
+                data[0..8].copy_from_slice(&prev.to_le_bytes());
+                data[8..12].copy_from_slice(&0u32.to_le_bytes());
+                self.sb.undo_head = pg;
+                self.sb.undo_used = 0;
+            }
+            let idx = self.sb.undo_used as usize;
+            let new_used = self.sb.undo_used + 1;
+            let upg = self.sb.undo_head;
+            let data = self.page_mut(upg).ok_or(EIO)?;
+            unsafe {
+                let dst = data.as_mut_ptr().add(128 + idx * 128) as *mut InodeSlot;
+                *dst = old;
+            }
+            data[8..12].copy_from_slice(&new_used.to_le_bytes());
+            self.sb.undo_used = new_used;
+        }
+        if let Some(s) = self.inode_mut(ino) {
+            s.mod_ckpt = active;
+        }
+        Ok(())
+    }
+
+    fn cow_page(&mut self, pg: u64) -> Result<u64, i64> {
+        if self.sb.flags & SB_FLAG_COW == 0 || pg == 0 || pg >= self.sb.ckpt_next_page {
+            return Ok(pg);
+        }
+        let fresh = self.alloc_page(false)?;
+        let src = self.page_ptr(pg).ok_or(EIO)?;
+        let dst = self.page_ptr(fresh).ok_or(EIO)?;
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, PAGE); }
+        Ok(fresh)
     }
 
     #[inline]
@@ -305,6 +468,7 @@ impl NanoFs {
 
     fn free_page(&mut self, p: u64) {
         if p == 0 || p > self.max_data_pages { return }
+        if self.sb.flags & SB_FLAG_COW != 0 && p < self.sb.ckpt_next_page { return }
         if self.sb.free_head != 0 {
             if let Some(words) = self.page_u64s_mut(self.sb.free_head) {
                 let count = words[1] as usize;
@@ -352,7 +516,7 @@ impl NanoFs {
                 let step = (ENT_HDR + nlen + 7) & !7;
                 if pos + step > used { break }
                 let ino = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
-                if ino != 0 && nlen == name.len() {
+                if (ino as i64) > 0 && nlen == name.len() {
                     let eh = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
                     if eh == h && &data[pos + ENT_HDR..pos + ENT_HDR + nlen] == name {
                         return Some((pg, pos, ino as i64, data[pos + 13]));
@@ -385,6 +549,11 @@ impl NanoFs {
         let mut pages = 0usize;
         while pg != 0 {
             pages += 1;
+            if self.sb.flags & SB_FLAG_COW != 0 && pg < self.sb.ckpt_next_page {
+                let next = u64::from_le_bytes(self.page(pg).ok_or(EIO)?[0..8].try_into().unwrap());
+                pg = next;
+                continue;
+            }
             let data = self.page_mut(pg).ok_or(EIO)?;
             let used = u16::from_le_bytes(data[8..10].try_into().unwrap()) as usize;
             let used = if used < DIR_HDR { DIR_HDR } else { used };
@@ -453,9 +622,10 @@ impl NanoFs {
     }
 
     fn dir_insert(&mut self, parent: i64, name: &[u8], ino: u64, mode: u32) -> Result<(), i64> {
+        self.cow_inode(parent)?;
         let h = hash_name(name);
         let dt = ((mode >> 12) & 15) as u8;
-        let (root, depth) = {
+        let (mut root, depth) = {
             let s = self.inode(parent).ok_or(-2)?;
             (s.root_page, s.tree_depth)
         };
@@ -468,6 +638,11 @@ impl NanoFs {
                 self.dir_promote(parent)?;
             }
         } else {
+            let new_root = self.cow_page(root)?;
+            if new_root != root {
+                root = new_root;
+                self.inode_mut(parent).ok_or(EIO)?.root_page = root;
+            }
             let b = (h as usize) & (PTRS_PER_PAGE - 1);
             let bhead = self.page_u64s(root).ok_or(EIO)?[b];
             let (new_head, _) = self.dir_chain_insert(bhead, ino, h, dt, name)?;
@@ -477,9 +652,70 @@ impl NanoFs {
         Ok(())
     }
 
-    fn dir_erase(&mut self, parent: i64, pg: u64, pos: usize) -> Result<(), i64> {
+    fn cow_dir_chain(&mut self, head: u64, target: u64) -> Result<(u64, u64), i64> {
+        if self.sb.flags & SB_FLAG_COW == 0 || target >= self.sb.ckpt_next_page {
+            return Ok((head, target));
+        }
+        if head == target {
+            let fresh = self.cow_page(target)?;
+            return Ok((fresh, fresh));
+        }
+        // CoW nodes from head down to target so links never mutate pre-checkpoint pages.
+        let mut chain = [0u64; 64];
+        let mut n = 0usize;
+        let mut cur = head;
+        while cur != 0 && n < chain.len() {
+            chain[n] = cur;
+            n += 1;
+            if cur == target { break }
+            cur = u64::from_le_bytes(self.page(cur).ok_or(EIO)?[0..8].try_into().unwrap());
+        }
+        if n == 0 || chain[n - 1] != target { return Err(EIO) }
+        let mut child_new = self.cow_page(target)?;
+        let new_target = child_new;
+        for i in (0..n - 1).rev() {
+            let p_new = self.cow_page(chain[i])?;
+            self.page_mut(p_new).ok_or(EIO)?[0..8].copy_from_slice(&child_new.to_le_bytes());
+            child_new = p_new;
+        }
+        Ok((child_new, new_target))
+    }
+
+    fn dir_erase(&mut self, parent: i64, mut pg: u64, pos: usize) -> Result<(), i64> {
+        self.cow_inode(parent)?;
+        if self.sb.flags & SB_FLAG_COW != 0 && pg < self.sb.ckpt_next_page {
+            let (mut root, depth) = {
+                let s = self.inode(parent).ok_or(EIO)?;
+                (s.root_page, s.tree_depth)
+            };
+            if depth == 0 {
+                let (new_head, new_pg) = self.cow_dir_chain(root, pg)?;
+                self.inode_mut(parent).ok_or(EIO)?.root_page = new_head;
+                pg = new_pg;
+            } else {
+                let h = u32::from_le_bytes(self.page(pg).ok_or(EIO)?[pos + 8..pos + 12].try_into().unwrap());
+                let new_root = self.cow_page(root)?;
+                if new_root != root {
+                    root = new_root;
+                    self.inode_mut(parent).ok_or(EIO)?.root_page = root;
+                }
+                let b = (h as usize) & (PTRS_PER_PAGE - 1);
+                let bhead = self.page_u64s(root).ok_or(EIO)?[b];
+                let (new_head, new_pg) = self.cow_dir_chain(bhead, pg)?;
+                self.page_u64s_mut(root).ok_or(EIO)?[b] = new_head;
+                pg = new_pg;
+            }
+        }
+        let ckpt_id = self.sb.checkpoint_id;
+        let ckpt_next_ino = self.sb.ckpt_next_ino;
         let data = self.page_mut(pg).ok_or(EIO)?;
-        data[pos..pos + 8].fill(0);
+        let del_ino = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        let marker: u64 = if ckpt_id > 0 && del_ino < ckpt_next_ino {
+            TOMB_BIT | (ckpt_id.wrapping_add(1) as u64)
+        } else {
+            0
+        };
+        data[pos..pos + 8].copy_from_slice(&marker.to_le_bytes());
         let cnt = u16::from_le_bytes(data[10..12].try_into().unwrap()).saturating_sub(1);
         data[10..12].copy_from_slice(&cnt.to_le_bytes());
         let s = self.inode_mut(parent).ok_or(EIO)?;
@@ -583,27 +819,53 @@ impl NanoFs {
                     s.blocks += 1;
                     Ok(pg)
                 } else {
-                    Ok(root)
+                    let pg = self.cow_page(root)?;
+                    if pg != root { self.inode_mut(ino).ok_or(EIO)?.root_page = pg; }
+                    Ok(pg)
                 }
             }
             1 => {
+                let new_root = self.cow_page(root)?;
+                if new_root != root {
+                    root = new_root;
+                    self.inode_mut(ino).ok_or(EIO)?.root_page = root;
+                }
                 let existing = self.page_u64s(root).ok_or(EIO)?[index as usize];
-                if existing != 0 { return Ok(existing) }
+                if existing != 0 {
+                    let pg = self.cow_page(existing)?;
+                    if pg != existing { self.page_u64s_mut(root).ok_or(EIO)?[index as usize] = pg; }
+                    return Ok(pg);
+                }
                 let pg = self.alloc_page(zero_data)?;
                 self.page_u64s_mut(root).ok_or(EIO)?[index as usize] = pg;
                 self.inode_mut(ino).ok_or(EIO)?.blocks += 1;
                 Ok(pg)
             }
             2 => {
+                let new_root = self.cow_page(root)?;
+                if new_root != root {
+                    root = new_root;
+                    self.inode_mut(ino).ok_or(EIO)?.root_page = root;
+                }
                 let hi = (index / PTRS_PER_PAGE as u64) as usize;
                 let lo = (index % PTRS_PER_PAGE as u64) as usize;
                 let mut l1 = self.page_u64s(root).ok_or(EIO)?[hi];
                 if l1 == 0 {
                     l1 = self.alloc_page(true)?;
                     self.page_u64s_mut(root).ok_or(EIO)?[hi] = l1;
+                } else {
+                    let new_l1 = self.cow_page(l1)?;
+                    if new_l1 != l1 {
+                        l1 = new_l1;
+                        self.page_u64s_mut(root).ok_or(EIO)?[hi] = l1;
+                    }
                 }
                 let existing = self.page_u64s(l1).ok_or(EIO)?[lo];
-                if existing != 0 { return Ok(existing) }
+                if existing != 0 {
+                    let pg = self.cow_page(existing)?;
+                    if pg != existing { self.page_u64s_mut(l1).ok_or(EIO)?[lo] = pg; }
+                    return Ok(pg);
+                }
                 let pg = self.alloc_page(zero_data)?;
                 self.page_u64s_mut(l1).ok_or(EIO)?[lo] = pg;
                 self.inode_mut(ino).ok_or(EIO)?.blocks += 1;
@@ -613,57 +875,74 @@ impl NanoFs {
         }
     }
 
-    fn free_file_pages(&mut self, root: u64, depth: u8, from_index: u64) -> u64 {
-        if root == 0 { return 0 }
+    fn free_file_pages(&mut self, root: u64, depth: u8, from_index: u64) -> (u64, u64) {
+        if root == 0 { return (0, 0) }
         let mut freed = 0u64;
+        let mut new_root = root;
         match depth {
             0 => {
                 if from_index == 0 {
                     self.free_page(root);
                     freed = 1;
+                    new_root = 0;
                 }
             }
             1 => {
+                let mut r = root;
+                if from_index > 0 && self.sb.flags & SB_FLAG_COW != 0 && r < self.sb.ckpt_next_page {
+                    if let Ok(nr) = self.cow_page(r) { r = nr; new_root = nr; }
+                }
                 for i in (from_index as usize)..PTRS_PER_PAGE {
-                    let pg = self.page_u64s(root).map_or(0, |t| t[i]);
+                    let pg = self.page_u64s(r).map_or(0, |t| t[i]);
                     if pg != 0 {
-                        if let Some(t) = self.page_u64s_mut(root) { t[i] = 0; }
+                        if from_index > 0 { if let Some(t) = self.page_u64s_mut(r) { t[i] = 0; } }
                         self.free_page(pg);
                         freed += 1;
                     }
                 }
-                if from_index == 0 { self.free_page(root); }
+                if from_index == 0 { self.free_page(r); new_root = 0; }
             }
             2 => {
                 let start_hi = (from_index / PTRS_PER_PAGE as u64) as usize;
                 let start_lo = (from_index % PTRS_PER_PAGE as u64) as usize;
+                let mut r = root;
+                if from_index > 0 && self.sb.flags & SB_FLAG_COW != 0 && r < self.sb.ckpt_next_page {
+                    if let Ok(nr) = self.cow_page(r) { r = nr; new_root = nr; }
+                }
                 for hi in start_hi..PTRS_PER_PAGE {
-                    let l1 = self.page_u64s(root).map_or(0, |t| t[hi]);
+                    let mut l1 = self.page_u64s(r).map_or(0, |t| t[hi]);
                     if l1 == 0 { continue }
                     let lo0 = if hi == start_hi { start_lo } else { 0 };
+                    if from_index > 0 && lo0 > 0 && self.sb.flags & SB_FLAG_COW != 0 && l1 < self.sb.ckpt_next_page {
+                        if let Ok(nl1) = self.cow_page(l1) {
+                            l1 = nl1;
+                            if let Some(t) = self.page_u64s_mut(r) { t[hi] = l1; }
+                        }
+                    }
                     for lo in lo0..PTRS_PER_PAGE {
                         let pg = self.page_u64s(l1).map_or(0, |t| t[lo]);
                         if pg != 0 {
-                            if let Some(t) = self.page_u64s_mut(l1) { t[lo] = 0; }
+                            if from_index > 0 && lo0 > 0 { if let Some(t) = self.page_u64s_mut(l1) { t[lo] = 0; } }
                             self.free_page(pg);
                             freed += 1;
                         }
                     }
                     if lo0 == 0 {
-                        if let Some(t) = self.page_u64s_mut(root) { t[hi] = 0; }
+                        if from_index > 0 { if let Some(t) = self.page_u64s_mut(r) { t[hi] = 0; } }
                         self.free_page(l1);
                     }
                 }
-                if from_index == 0 { self.free_page(root); }
+                if from_index == 0 { self.free_page(r); new_root = 0; }
             }
             _ => {}
         }
-        freed
+        (freed, new_root)
     }
 
     fn reclaim_inode(&mut self, ino: i64) {
         let Some(slot) = self.inode(ino).copied() else { return };
         if slot.nlink != 0 || self.pinned(ino) { return }
+        let _ = self.cow_inode(ino);
         if slot.flags & FLAG_INLINE == 0 && slot.root_page != 0 {
             if slot.mode & S_IFMT == S_IFDIR {
                 self.free_dir_pages(slot.root_page, slot.tree_depth);
@@ -707,6 +986,7 @@ impl NanoFs {
         }
         let dir = (mode & S_IFMT) == S_IFDIR;
         let (ino, imode) = if source != 0 {
+            self.cow_inode(source)?;
             let s = self.inode_mut(source).ok_or(-2)?;
             if s.mode & S_IFMT == S_IFDIR { return Err(-1) }
             s.nlink += 1;
@@ -732,7 +1012,8 @@ impl NanoFs {
                 root_page: 0,
                 tree_depth: 0,
                 flags: 0,
-                _pad: [0; 6],
+                _pad0: [0; 2],
+                mod_ckpt: self.active_ckpt(),
                 blocks: 0,
                 generation: 1,
                 inline: [0; INLINE_MAX],
@@ -797,6 +1078,7 @@ impl NanoFs {
         let total = data.len();
         if total == 0 { return Ok(0) }
         let end = offset.checked_add(total as u64).ok_or(-27)?;
+        self.cow_inode(ino)?;
         // Fast inline path for tiny files <= 40 bytes
         {
             let s = self.inode_mut(ino).ok_or(-2)?;
@@ -925,6 +1207,7 @@ impl NanoFs {
         } as u64;
         if len == 0 { return Ok(0) }
         let end = offset.checked_add(len as u64).ok_or(-27)?;
+        self.cow_inode(f.ino)?;
         // Fast inline path for tiny files <= 40 bytes.
         {
             let s = self.inode_mut(f.ino).ok_or(-2)?;
@@ -948,7 +1231,9 @@ impl NanoFs {
             let within = (offset % PAGE as u64) as usize;
             let rem = len - done;
             // Fast contiguous multi-page allocation & transfer for page-aligned writes.
-            if within == 0 && rem > PAGE && self.sb.free_head == 0 {
+            if within == 0 && rem > PAGE && self.sb.free_head == 0
+                && (self.sb.flags & SB_FLAG_COW == 0 || (f.ino as u64) >= self.sb.ckpt_next_ino)
+            {
                 let want = rem.div_ceil(PAGE).min(DIRECT_IO_PAGES);
                 let last_index = index + want as u64 - 1;
                 if last_index < (PTRS_PER_PAGE * PTRS_PER_PAGE) as u64 && want >= 2 {
@@ -1028,6 +1313,7 @@ impl NanoFs {
     }
 
     fn resize_file(&mut self, ino: i64, new_size: u64, now: i64) -> Result<i64, i64> {
+        self.cow_inode(ino)?;
         let old = *self.inode(ino).ok_or(-2)?;
         if old.flags & FLAG_INLINE != 0 {
             if new_size <= INLINE_MAX as u64 {
@@ -1042,20 +1328,22 @@ impl NanoFs {
         }
         if new_size < old.size {
             let first_drop = new_size.div_ceil(PAGE as u64);
+            if new_size % PAGE as u64 != 0 {
+                let existing = self.file_get_page(self.inode(ino).ok_or(EIO)?, new_size / PAGE as u64);
+                if existing != 0 {
+                    let pg = self.file_ensure_page(ino, new_size / PAGE as u64, true)?;
+                    self.page_mut(pg).ok_or(EIO)?[(new_size % PAGE as u64) as usize..].fill(0);
+                }
+            }
             let (root, depth) = {
                 let s = self.inode(ino).ok_or(EIO)?;
                 (s.root_page, s.tree_depth)
             };
-            if new_size % PAGE as u64 != 0 {
-                let pg = self.file_get_page(self.inode(ino).ok_or(EIO)?, new_size / PAGE as u64);
-                if pg != 0 {
-                    self.page_mut(pg).ok_or(EIO)?[(new_size % PAGE as u64) as usize..].fill(0);
-                }
-            }
-            let freed = self.free_file_pages(root, depth, first_drop);
+            let (freed, new_root) = self.free_file_pages(root, depth, first_drop);
             let s = self.inode_mut(ino).ok_or(EIO)?;
             s.blocks = s.blocks.saturating_sub(freed);
-            if first_drop == 0 { s.root_page = 0; s.tree_depth = 0; }
+            s.root_page = new_root;
+            if first_drop == 0 { s.tree_depth = 0; }
         }
         let s = self.inode_mut(ino).ok_or(EIO)?;
         s.size = new_size;
@@ -1092,7 +1380,7 @@ impl NanoFs {
                     let step = (ENT_HDR + nlen + 7) & !7;
                     if pos + step > end { break }
                     let ino = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
-                    if ino != 0 {
+                    if (ino as i64) > 0 {
                         let name = &data[pos + ENT_HDR..pos + ENT_HDR + nlen];
                         if skipping {
                             if nlen == key_len && name == &key[..key_len] { skipping = false; }
@@ -1142,6 +1430,7 @@ impl NanoFs {
                     if target_len > 4096 { return Err(EINVAL) }
                     let dir = (b as u32 & S_IFMT) == S_IFDIR;
                     let (ino, mode) = if source != 0 {
+                        self.cow_inode(source)?;
                         let s = self.inode_mut(source).ok_or(-2)?;
                         if s.mode & S_IFMT == S_IFDIR { return Err(-1) }
                         s.nlink += 1;
@@ -1163,7 +1452,8 @@ impl NanoFs {
                             root_page: 0,
                             tree_depth: 0,
                             flags: 0,
-                            _pad: [0; 6],
+                            _pad0: [0; 2],
+                            mod_ckpt: self.active_ckpt(),
                             blocks: 0,
                             generation: 1,
                             inline: [0; INLINE_MAX],
@@ -1199,6 +1489,7 @@ impl NanoFs {
                     if dir { p.nlink = p.nlink.saturating_sub(1); }
                     p.mtime_ns = now;
                     p.ctime_ns = now;
+                    let _ = self.cow_inode(ino);
                     if let Some(s) = self.inode_mut(ino) {
                         s.nlink = s.nlink.saturating_sub(if dir { 2 } else { 1 });
                         s.ctime_ns = now;
@@ -1306,6 +1597,7 @@ impl NanoFs {
             ATTR => {
                 if !self.writable { return Err(-30) }
                 if self.shared { return self.rpc(ATTR, id, a, b, c, now, owner, &[]) }
+                self.cow_inode(id)?;
                 let s = self.inode_mut(id).ok_or(-2)?;
                 match a {
                     0 => { s.mode = (s.mode & S_IFMT) | (b as u32 & 0o7777); s.ctime_ns = now; }
@@ -1341,6 +1633,7 @@ impl NanoFs {
                     self.dir_erase(a, rpg, rpos)?;
                     let dst_p = self.inode_mut(a).ok_or(EIO)?;
                     if dir { dst_p.nlink = dst_p.nlink.saturating_sub(1); }
+                    let _ = self.cow_inode(rino);
                     if let Some(rs) = self.inode_mut(rino) {
                         rs.nlink = rs.nlink.saturating_sub(if dir { 2 } else { 1 });
                         rs.ctime_ns = now;
@@ -1364,12 +1657,49 @@ impl NanoFs {
                     p2.mtime_ns = now;
                     p2.ctime_ns = now;
                 }
+                let _ = self.cow_inode(ino);
                 if let Some(s) = self.inode_mut(ino) { s.ctime_ns = now; }
                 Ok(0)
             }
-            XATTR_GET => Err(-61), // ENODATA
+            XATTR_GET => {
+                let nlen = (a as usize).min(buf.len());
+                if &buf[..nlen] == b"user.nanofs.checkpoint" {
+                    let mut num = self.live_checkpoint_id();
+                    let mut tmp = [0u8; 16];
+                    let mut k = 0usize;
+                    if num == 0 {
+                        tmp[0] = b'0';
+                        k = 1;
+                    } else {
+                        while num > 0 {
+                            tmp[k] = b'0' + (num % 10) as u8;
+                            num /= 10;
+                            k += 1;
+                        }
+                        tmp[..k].reverse();
+                    }
+                    let cap = b as usize;
+                    if cap == 0 { return Ok(k as i64) }
+                    if cap < k { return Err(-34) } // ERANGE
+                    buf[..k].copy_from_slice(&tmp[..k]);
+                    return Ok(k as i64);
+                }
+                Err(-61) // ENODATA
+            }
             XATTR_LIST => Ok(0),
-            XATTR_SET | XATTR_REMOVE => Err(-95), // EOPNOTSUPP
+            XATTR_SET => {
+                let nlen = (a as usize).min(buf.len());
+                let vlen = (b as usize).min(buf.len().saturating_sub(nlen));
+                if &buf[..nlen] == b"user.nanofs.checkpoint" {
+                    let mut label = [0u8; CKPT_META_MAX];
+                    let take = vlen.min(CKPT_META_MAX);
+                    label[..take].copy_from_slice(&buf[nlen..nlen + take]);
+                    self.take_checkpoint(CKPT_TRIGGER_GUEST, now, &label[..take])?;
+                    return Ok(0);
+                }
+                Err(-95) // EOPNOTSUPP
+            }
+            XATTR_REMOVE => Err(-95),
             _ => Err(EINVAL),
         }
     }

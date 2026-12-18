@@ -21,6 +21,9 @@ var guestDisk: MountSpec?
 var guestTmp: MountSpec?
 var nanofsSpec: MountSpec?
 var nanofsCoord: String?
+var nanofsAutoCkpt = false
+var nanofsCkptLabel: String?
+var nanofsCow = false
 var noLinuxService = false
 var service: ServiceSlot?
 
@@ -127,6 +130,11 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
         }
         nanofsSpec = MountSpec(op: "nanofs", source: String(parts[0]), target: String(parts[1]), readOnly: false)
         nanofsCoord = String(parts[2])
+    case "--nanofs-checkpoint":
+        nanofsAutoCkpt = true
+        if let inline { nanofsCkptLabel = String(inline) }
+    case "--nanofs-cow":
+        nanofsCow = true
     case "--disk-el0":
         guard blockSpec == nil else { fail("only one device slot") }
         let mount = parseMount("disk-el0", takeValue(flag, inline), alwaysReadOnly: false)
@@ -391,15 +399,24 @@ let block = blockSpec.map { spec in
         if asserted { wake.signal() }
     }
 }
-nanofsImage?.map()
-nanofsImage?.startEvents { asserted in
-    runnerLines.setDevice(asserted)
-    if asserted { wake.signal() }
+if let nf = nanofsImage {
+    if nanofsCow { nf.enableCowFlag() }
+    if nanofsAutoCkpt || nf.hasAutoCheckpointFlag {
+        nf.takeCheckpoint(trigger: 1, label: nanofsCkptLabel ?? "vm-start")
+    }
+    nf.map()
+    nf.startEvents { asserted in
+        runnerLines.setDevice(asserted)
+        if asserted { wake.signal() }
+    }
 }
 // The end of a VM. Its disk gets what the guest has written to it.
 func stop(_ status: Int32) -> Never {
     if profilePath != nil { writeProfile(ram: ram) }
     writeMetrics(ram: ram)
+    if let nf = nanofsImage, nanofsAutoCkpt || nf.hasAutoCheckpointFlag {
+        nf.takeCheckpoint(trigger: 2, label: "exit=\(status)")
+    }
     block?.drain()
     linuxService?.stop()
     restoreTerminal()

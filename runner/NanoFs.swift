@@ -25,6 +25,7 @@ final class NanoFsImage {
     let size: Int
     let readOnly: Bool
     let isShared: Bool
+    let coordSocketPath: String?
     let memory: UnsafeMutableRawPointer
     let coordFd: Int32
     let rpcShmFd: Int32
@@ -35,6 +36,7 @@ final class NanoFsImage {
 
     init(_ spec: MountSpec, coordSocket: String? = nil) {
         isShared = coordSocket != nil
+        coordSocketPath = coordSocket
         readOnly = !isShared && spec.readOnly
         let openFlags = (readOnly ? O_RDONLY : O_RDWR) | O_CLOEXEC
         fd = open(spec.source, openFlags)
@@ -196,6 +198,118 @@ final class NanoFsImage {
 
     func ackEvents() {
         evtInterrupt?(false)
+    }
+
+    private func activeSuperblockOffset() -> Int {
+        let g0 = memory.load(fromByteOffset: 16, as: UInt64.self)
+        let g1 = memory.load(fromByteOffset: 4096 + 16, as: UInt64.self)
+        let m1 = memory.load(fromByteOffset: 4096, as: UInt64.self)
+        let m0 = memory.load(fromByteOffset: 0, as: UInt64.self)
+        return (m1 == m0 && g1 > g0) ? 4096 : 0
+    }
+
+    var hasAutoCheckpointFlag: Bool {
+        let off = activeSuperblockOffset()
+        let flags = memory.load(fromByteOffset: off + 12, as: UInt32.self)
+        return (flags & 2) != 0
+    }
+
+    func enableCowFlag() {
+        guard !readOnly, !isShared else { return }
+        let off = activeSuperblockOffset()
+        let flags = memory.load(fromByteOffset: off + 12, as: UInt32.self)
+        memory.storeBytes(of: flags | 1, toByteOffset: off + 12, as: UInt32.self)
+    }
+
+    func takeCheckpoint(trigger: UInt16, label: String) {
+        guard !readOnly else { return }
+        let metaBytes = Array(label.utf8.prefix(86))
+        if isShared, let sockPath = coordSocketPath {
+            let s = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard s >= 0 else { return }
+            defer { close(s) }
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let bytes = Array(sockPath.utf8)
+            guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return }
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                ptr.withMemoryRebound(to: UInt8.self, capacity: bytes.count + 1) { dst in
+                    for (i, b) in bytes.enumerated() { dst[i] = b }
+                    dst[bytes.count] = 0
+                }
+            }
+            let rc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    connect(s, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard rc == 0 else { return }
+            var pkt = [UInt8]()
+            pkt.append(UInt8(ascii: "C"))
+            pkt.append(UInt8(trigger & 0xff))
+            pkt.append(UInt8((trigger >> 8) & 0xff))
+            let mlen = UInt16(metaBytes.count)
+            pkt.append(UInt8(mlen & 0xff))
+            pkt.append(UInt8((mlen >> 8) & 0xff))
+            pkt.append(contentsOf: metaBytes)
+            _ = pkt.withUnsafeBytes { buf in Darwin.write(s, buf.baseAddress!, buf.count) }
+            var rep: UInt32 = 0
+            _ = Darwin.read(s, &rep, 4)
+            return
+        }
+        // Exclusive RW mode: update ping-pong superblock + inline 30-entry checkpoint table directly.
+        let oldOff = activeSuperblockOffset()
+        let gen = memory.load(fromByteOffset: oldOff + 16, as: UInt64.self) &+ 1
+        let newOff = Int(gen & 1) * 4096
+        memcpy(memory.advanced(by: newOff), memory.advanced(by: oldOff), 4096)
+
+        let flags = memory.load(fromByteOffset: newOff + 12, as: UInt32.self)
+        let nextIno = memory.load(fromByteOffset: newOff + 56, as: UInt64.self)
+        let nextPage = memory.load(fromByteOffset: newOff + 64, as: UInt64.self)
+        let curId = memory.load(fromByteOffset: newOff + 104, as: UInt32.self)
+        let count = min(Int(memory.load(fromByteOffset: newOff + 108, as: UInt32.self)), 30)
+        let undoHead = memory.load(fromByteOffset: newOff + 128, as: UInt64.self)
+        let newId = (curId &+ 1 == 0) ? 1 : (curId &+ 1)
+
+        var ts = timespec()
+        clock_gettime(CLOCK_REALTIME, &ts)
+        let nowNs = Int64(ts.tv_sec) * 1_000_000_000 + Int64(ts.tv_nsec)
+
+        let slotIdx: Int
+        if count < 30 {
+            slotIdx = count
+            memory.storeBytes(of: UInt32(count + 1), toByteOffset: newOff + 108, as: UInt32.self)
+        } else {
+            memmove(memory.advanced(by: newOff + 256), memory.advanced(by: newOff + 256 + 128), 29 * 128)
+            slotIdx = 29
+        }
+        let eOff = newOff + 256 + slotIdx * 128
+        memset(memory.advanced(by: eOff), 0, 128)
+        memory.storeBytes(of: newId, toByteOffset: eOff + 0, as: UInt32.self)
+        memory.storeBytes(of: trigger, toByteOffset: eOff + 4, as: UInt16.self)
+        memory.storeBytes(of: UInt16((flags & 1) != 0 ? 1 : 0), toByteOffset: eOff + 6, as: UInt16.self)
+        memory.storeBytes(of: nowNs, toByteOffset: eOff + 8, as: Int64.self)
+        memory.storeBytes(of: nextIno, toByteOffset: eOff + 16, as: UInt64.self)
+        memory.storeBytes(of: nextPage, toByteOffset: eOff + 24, as: UInt64.self)
+        memory.storeBytes(of: undoHead, toByteOffset: eOff + 32, as: UInt64.self)
+        memory.storeBytes(of: UInt16(metaBytes.count), toByteOffset: eOff + 40, as: UInt16.self)
+        if !metaBytes.isEmpty {
+            metaBytes.withUnsafeBytes { src in
+                _ = memcpy(memory.advanced(by: eOff + 42), src.baseAddress!, metaBytes.count)
+            }
+        }
+        memory.storeBytes(of: newId, toByteOffset: newOff + 104, as: UInt32.self)
+        memory.storeBytes(of: nextIno, toByteOffset: newOff + 112, as: UInt64.self)
+        memory.storeBytes(of: nextPage, toByteOffset: newOff + 120, as: UInt64.self)
+        memory.storeBytes(of: UInt64(0), toByteOffset: newOff + 128, as: UInt64.self)
+        memory.storeBytes(of: UInt32(0), toByteOffset: newOff + 136, as: UInt32.self)
+        if (flags & 1) != 0 {
+            memory.storeBytes(of: UInt64(0), toByteOffset: newOff + 72, as: UInt64.self)
+            memory.storeBytes(of: UInt64(0), toByteOffset: newOff + 80, as: UInt64.self)
+        }
+        OSMemoryBarrier()
+        memory.storeBytes(of: gen, toByteOffset: newOff + 16, as: UInt64.self)
+        OSMemoryBarrier()
     }
 
     deinit {

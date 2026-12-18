@@ -9,6 +9,10 @@ publish = false
 name = "nanofs-coord"
 path = "main.rs"
 
+[[bin]]
+name = "nanofs-tool"
+path = "tool.rs"
+
 [profile.release]
 debug = 1
 overflow-checks = true

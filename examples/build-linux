@@ -22,7 +22,7 @@ case "$name" in
         mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -dynamic -Os -s \
             tests/linux-el0-dynamic.c -L"$build" -lnano-dynamic -o "$build/$name"
         exit ;;
-    linux-snprintf|linux-vdso|linux-server|linux-threads|linux-files|linux-processes|linux-delivery|linux-events|linux-net|linux-shm|linux-locks|linux-pty|linux-tmpfs|linux-diskfs|linux-nanofs|linux-nanofs-shared|linux-syscalls|linux-ns|linux-sleepbench|linux-el0-files|linux-el0-root|linux-el0-exec|linux-el0-ipc|linux-el0-fork|linux-el0-signals|linux-el0-shared|linux-reuse|guest-io)
+    linux-snprintf|linux-vdso|linux-server|linux-threads|linux-files|linux-processes|linux-delivery|linux-events|linux-net|linux-shm|linux-locks|linux-pty|linux-tmpfs|linux-diskfs|linux-nanofs|linux-nanofs-shared|linux-nanofs-ckpt|linux-syscalls|linux-ns|linux-sleepbench|linux-el0-files|linux-el0-root|linux-el0-exec|linux-el0-ipc|linux-el0-fork|linux-el0-signals|linux-el0-shared|linux-reuse|guest-io)
         # Zig bundles musl. Keep its default static layout and load addresses.
         source=examples/$name.c
         if [ "$name" != linux-snprintf ] && [ "$name" != linux-sleepbench ]; then source=tests/$name.c; fi
