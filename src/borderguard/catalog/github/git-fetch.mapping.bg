@@ -1,0 +1,40 @@
+// Git smart-HTTP, the read side, on github.com. Described from recorded `git fetch --depth 1 origin <sha>`
+// traffic (git 2.47.3, protocol v2).
+//
+// Only the reference advertisement is mapped here: `GET /{owner}/{repo}/info/refs?service=git-upload-pack`,
+// which lists what a repository has. It reads and changes nothing. `service=git-receive-pack` (push) is not
+// accepted, so the query value is pinned. A fetch's `POST /{owner}/{repo}/git-upload-pack` is NOT mapped: its
+// body is a binary pkt-line stream (`command=fetch`, `want <sha>`, ...), and a mapping can only declare a JSON
+// object or no body (see `README.md`). Mapping it would need a body shape the language does
+// not have, so it stays unreachable rather than being accepted unexamined.
+//
+// The repository name is a plain capture, so a `.git` suffix (`/owner/repo.git/info/refs`) lands in
+// `resource.repository` as `repo.git`. A policy that names `repo` does not allow it.
+
+// Which references a repository advertises (`GET /earendil-works/gondolin/info/refs?service=git-upload-pack`).
+mapping github-git-upload-pack-advertise-v1 {
+  method "GET"
+  scheme "https"
+  authority "github.com"
+  path "/{owner}/{repository}/info/refs"
+  query {
+    required "service" "git-upload-pack";
+  }
+
+  headers {
+    optional "git-protocol" "version=2";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "pragma";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit git.repository.advertisements.read {
+    resource.service = "github-git";
+    resource.owner = path.owner;
+    resource.repository = path.repository;
+  }
+}

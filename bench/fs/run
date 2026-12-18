@@ -1,0 +1,24 @@
+#!/bin/sh
+# Pure filesystem microbenchmark: nanokern + nanofs (1 vCPU), optionally compared
+# against Docker (--cpus=1) running the exact same static AArch64 binary.
+set -eu
+cd "$(dirname "$0")/../.."
+build_dir=${BUILD_DIR:-build}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -O2 -static \
+    -Wl,-z,max-page-size=16384 bench/fs/fsbench.c -o "$tmp/fsbench"
+
+python3 src/nanofs/pack.py create "$tmp/bench.nfs" 1 "$tmp/fsbench:/bin/fsbench"
+
+echo "=== nanokern + nanofs (1 vCPU) ==="
+"$build_dir/nano" --no-linux-service --nanofs "$tmp/bench.nfs:/:rw" \
+    "$build_dir/kernel.bin" /bin/fsbench -- /bench
+
+if [ "${1:-}" = "--docker" ]; then
+    echo ""
+    echo "=== Docker (--cpus=1, ext4/overlay2) ==="
+    docker run --rm --cpus=1 --platform linux/arm64 \
+        -v "$tmp/fsbench:/bin/fsbench:ro" alpine:3.22 /bin/fsbench /tmp/bench
+fi

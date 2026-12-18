@@ -1,0 +1,21 @@
+# What a provider of nano's HTTP service uses on the host. No dependencies.
+[package]
+name = "nano-http"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "fake"
+path = "fake.rs"
+
+[[test]]
+name = "window"
+path = "../../tests/http-window.rs"
+
+[profile.release]
+debug = 1
+overflow-checks = true

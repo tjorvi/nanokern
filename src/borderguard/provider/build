@@ -1,0 +1,5 @@
+#!/bin/sh
+# Builds build/borderguard/release/nano-borderguard from src/borderguard/.
+set -eu
+cd "$(dirname "$0")/.."
+CARGO_TARGET_DIR="$PWD/../../build/borderguard" mise exec rust@1.98.1 -- cargo build --release -p nano-borderguard "$@"

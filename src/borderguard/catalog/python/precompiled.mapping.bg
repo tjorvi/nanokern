@@ -1,0 +1,26 @@
+// Python, as mise installs it from a precompiled build (`MISE_PYTHON_COMPILE=false`). Described from recorded
+// `mise install python` traffic (mise 2026.9.3, linux-arm64). The builds themselves are GitHub releases, mapped
+// in `../github/`; what is here is what mise asks around them.
+
+// The list of PyPy versions (`GET https://downloads.python.org/pypy/versions.json`). mise asks while it lists
+// the versions of Python, and carries on with CPython alone when it cannot have it, so nothing needs it. Mapped so
+// that a policy can refuse it on purpose.
+mapping python-pypy-versions-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "downloads.python.org"
+  path "/pypy/versions.json"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit python.pypy.versions.read {
+    resource.service = "python";
+  }
+}

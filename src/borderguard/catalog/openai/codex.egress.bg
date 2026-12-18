@@ -1,0 +1,169 @@
+// The egress Codex needs, enabled by `borderguard --agents codex`.
+//
+// Shipped, reviewable policy over named actions — not a generated grant. Each
+// rule names an operation a strict mapping describes, so enabling Codex widens
+// access to exactly these operations and nothing else. The session's
+// configuration snapshot records the combined policy, so what a run enabled is
+// always recoverable from the audit.
+//
+// Opening the conversation channel is an operation in its own right. It does not
+// authorize what travels on it: every message is evaluated separately as a
+// `WSSEND` request against the same authority and path, and is denied unless a
+// mapping and rule cover it too.
+
+// The WebSocket conversation channel is refused, and Border Guard says so itself
+// rather than letting the handshake through.
+//
+// This used to be an `allow`, which only worked by accident: Cloudflare happened to
+// answer the forwarded handshake with 503, and Codex falls back to HTTPS on a
+// transport failure. When upstream stopped rejecting it, the tunnel opened, the
+// first turn hit `mapping_unmatched` (no mapping described a `WSSEND` message), and
+// Codex hung. Depending on someone else to refuse what we permitted was never a
+// policy; it was luck.
+//
+// The refusal is no longer for want of a mapping. `codex-session-message.mapping.bg`
+// describes the frames, and a run with both allowed completed a turn cleanly — and
+// took ~37s to first token against ~1.3s over HTTPS, in two deterministic stalls
+// (15.0s, matching Codex's `websocket_connect_timeout_ms`, then 20.4s from tunnel
+// open to first frame). The policy engine was measured at 8ms on the real frame, so
+// the cost is in the upgrade and tunnel data path, not here. Until that is
+// understood, the mapped-but-refused tunnel is the honest posture: we know what
+// travels on it, and we still do not carry it.
+//
+// `501 Not Implemented` is the answer — unlike a 5xx "try later" it should not invite
+// the retry loop. A denial reason code would not do: Codex does not recognise the
+// `470`-`480` range and retries the upgrade instead of falling back, which is the
+// whole reason `respond` exists.
+respond codex-session-refused {
+    action openai.codex.session.open
+    explanation "Border Guard does not carry this tunnel; Codex falls back to HTTPS, which is mapped."
+    status 501
+    content-type "text/plain"
+    body "Border Guard does not carry WebSocket tunnels. Use the HTTPS transport."
+    where {
+        resource.service == "codex" and
+        attributes.transport == "websocket"
+    }
+}
+
+// The model turn over HTTPS — the transport Codex falls back to when the
+// WebSocket upgrade fails, and the one whose contents a mapping can actually
+// describe. Allowing a turn does not allow a web search: that is a separate
+// endpoint (`/backend-api/codex/alpha/search`) which no mapping covers, so it
+// stays denied.
+allow codex-turn-create {
+    action openai.codex.turn.create
+    where {
+        resource.service == "codex" and
+        attributes.input_kinds excludes "web_search_call"
+    }
+}
+
+// Model discovery. A read Codex retries noisily when refused, and it reveals
+// nothing, so it is allowed rather than merely tolerated.
+allow codex-models-list {
+    action openai.codex.models.list
+    where {
+        resource.service == "codex"
+    }
+}
+
+// Everything below is refused *on purpose*. Declaring the refusals turns them
+// from findings that demand investigation into recorded, explained decisions —
+// the difference between "something was denied and you should look into it" and
+// "this is the configuration working". None of it is needed for Codex to run.
+
+expect-denial codex-plugins-denied {
+    action openai.codex.plugins.browse
+    explanation "The sandbox does not use ChatGPT plugins; plugin discovery is refused."
+    where {
+        resource.service == "codex"
+    }
+}
+
+// ChatGPT's hosted MCP gateway (`plugin-runtime`), which Codex opens on every run.
+//
+// Worth knowing what this refuses, because the request looks like one more piece of
+// startup chatter and is not. Discovery against a real account on 2026-09-10 returned
+// **140 server-side tools**: 90 `github.*` (including `create_commit`, `delete_file`,
+// `merge_pull_request`), 37 `sites.*` for ChatGPT Sites — GA since 2026-07-09, hosting
+// on Cloudflare Workers — and 4 `plugin_management.*`. Among them:
+//
+//   sites.read_database_table_rows    rows from a deployed site's live D1 database
+//   sites.get_environment_variables   production runtime secrets
+//   sites.generate_siwc_bypass_token  a bearer token bypassing a site's sign-in gate
+//   sites.update_site_access          who may visit a site
+//   plugin_management.update_app_permissions   the permissions governing these apps
+//
+// Two properties make this different from an ordinary denied route. These execute on
+// OpenAI's infrastructure with its own credentials, so Border Guard can gate the
+// `tools/call` request but can never see or constrain its effect — one allowed POST
+// here is a commit, a deploy, or a database read somewhere else entirely. And they are
+// scoped to the account and workspace, not to the folder a run was launched in.
+//
+// Nothing is wrong with the product; it is ambient authority attached to every Codex
+// session, which is the thing this sandbox exists to withhold. Note also that a tool
+// returning secrets or customer data puts them in the model's context — a path the
+// surrogate-credential invariant does not cover, because the guest never holds them.
+//
+// Allowing a useful subset later means mapping the JSON-RPC surface: project `method`,
+// and `params.name` from `tools/call`, so a rule can name individual tools instead of
+// deciding all 140 at once. Until then this is refused whole.
+expect-denial codex-mcp-denied {
+    action openai.codex.mcp.call
+    explanation "The sandbox does not reach ChatGPT-hosted MCP servers: 140 server-side tools whose effects Border Guard cannot see."
+    where {
+        resource.service == "codex"
+    }
+}
+
+expect-denial codex-account-settings-denied {
+    action openai.codex.account.settings.read
+    explanation "Account settings are not part of what the sandbox needs."
+    where {
+        resource.service == "codex"
+    }
+}
+
+expect-denial codex-telemetry-denied {
+    action openai.codex.telemetry.send
+    explanation "Product analytics are not forwarded from the sandbox."
+    where {
+        resource.service == "codex"
+    }
+}
+
+// Codex checking whether a newer Codex exists, and fetching its startup banner.
+// Both are public, unauthenticated, and about the client rather than the work.
+//
+// Refused: an agent in a sandbox does not update itself, and the sandbox's guest
+// image is what decides which Codex runs. Named rather than merely unmapped, so an
+// idle session's periodic poll reads as a decision instead of a surprise.
+expect-denial codex-update-check-denied {
+    action openai.codex.update.check
+    explanation "The sandbox does not self-update; the guest image fixes the Codex version."
+    where {
+        resource.service == "codex"
+    }
+}
+
+// Which account and workspace the session routes to. Allowed: a read that sends nothing
+// about the work, and Codex fails the whole turn ("workspace routing discovery failed")
+// when it is refused.
+allow codex-account-check {
+    action openai.codex.account.check
+    where {
+        resource.service == "codex"
+    }
+}
+
+// Plan usage and reset credits — what `/usage` reports. Allowed: it is a read of
+// the account's own quota standing, sends nothing about the work, and is how a
+// long-running session can say why it is being throttled. Withholding it makes
+// Codex misreport limits without making anything safer.
+allow codex-usage-read {
+    action openai.codex.usage.read
+    where {
+        resource.service == "codex"
+    }
+}

@@ -4,10 +4,10 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "linux/service"))
+sys.path.insert(0, os.path.join(ROOT, "src/nanolin/ext"))
 import limits
 
-with open(os.path.join(ROOT, "limits.rs")) as f:
+with open(os.path.join(ROOT, "src/nanokern/limits.rs")) as f:
     rust = {}
     for name, value in re.findall(r"pub const (\w+): \w+ = ([\d_ *<]+);", f.read()):
         rust.setdefault(name, []).append(eval(value))

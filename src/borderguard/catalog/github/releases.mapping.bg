@@ -1,0 +1,200 @@
+// GitHub REST API, release reads. Described from recorded `mise install` traffic (mise 2026.9.3), which asks
+// which releases a tool has and for the release behind one tag, to find the asset to download.
+//
+// Reads only. A request may carry an `authorization` header, which is the placeholder the guest was given: the
+// real token is swapped in on the way out, only on the API host (see `--credentials github`). Without it the
+// API allows 60 requests an hour, which a few installs use up. No writes, no release assets (those are downloaded from `github.com`, not the
+// API), and no repository data beyond what installing a release needs: the repository's own description and the
+// attestations of a release asset's digest.
+
+// A repository's releases, newest first (`GET /repos/rust-lang/rust/releases?per_page=100`). Paginated.
+mapping github-list-releases-v1 {
+  method "GET"
+  scheme "https"
+  authority "api.github.com"
+  path "/repos/{owner}/{repo}/releases"
+  query {
+    optional "per_page";
+    optional "page";
+  }
+
+  headers {
+    credential "authorization";
+    optional "x-github-api-version" "2022-11-28";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.release.list {
+    resource.service = "github-releases";
+    resource.owner = path.owner;
+    resource.repo = path.repo;
+  }
+}
+
+// The release behind one tag (`GET /repos/pnpm/pnpm/releases/tags/v12.3.4`).
+mapping github-read-release-by-tag-v1 {
+  method "GET"
+  scheme "https"
+  authority "api.github.com"
+  path "/repos/{owner}/{repo}/releases/tags/{tag}"
+  query none
+
+  headers {
+    credential "authorization";
+    optional "x-github-api-version" "2022-11-28";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.release.read {
+    resource.service = "github-releases";
+    resource.owner = path.owner;
+    resource.repo = path.repo;
+    resource.tag = path.tag;
+  }
+}
+
+// Does a release have this asset? mise asks with a HEAD on the public download URL
+// (`HEAD /casey/just/releases/download/1.42.4/just-1.42.4-aarch64-unknown-linux-musl.tar.gz`) before it
+// downloads. A HEAD returns headers only, so nothing of the asset leaves GitHub.
+mapping github-probe-release-asset-v1 {
+  method "HEAD"
+  scheme "https"
+  authority "github.com"
+  path "/{owner}/{repo}/releases/download/{tag}/{asset:release-asset-name}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.release_asset.probe {
+    resource.service = "github-releases";
+    resource.owner = path.owner;
+    resource.repo = path.repo;
+    resource.tag = path.tag;
+    resource.asset = path.asset;
+  }
+}
+
+// The asset itself, by its public download URL (`GET /casey/just/releases/download/1.42.4/just-….tar.gz`).
+// GitHub answers with a redirect to a signed download URL (see `release-assets.mapping.bg`).
+mapping github-download-release-asset-by-name-v1 {
+  method "GET"
+  scheme "https"
+  authority "github.com"
+  path "/{owner}/{repo}/releases/download/{tag}/{asset:release-asset-name}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.release_asset.download_by_name {
+    resource.service = "github-releases";
+    resource.owner = path.owner;
+    resource.repo = path.repo;
+    resource.tag = path.tag;
+    resource.asset = path.asset;
+  }
+}
+
+// The asset itself, by id, through the API (`GET /repos/pnpm/pnpm/releases/assets/544431953`). The `accept`
+// value selects the bytes and not the asset's JSON description, so it is pinned and not just accepted.
+// GitHub answers with a redirect to a signed download URL, which is a request of its own.
+mapping github-download-release-asset-v1 {
+  method "GET"
+  scheme "https"
+  authority "api.github.com"
+  path "/repos/{owner}/{repo}/releases/assets/{asset_id}"
+  query none
+
+  headers {
+    credential "authorization";
+    optional "x-github-api-version" "2022-11-28";
+    required "accept" "application/octet-stream";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.release_asset.download {
+    resource.service = "github-releases";
+    resource.owner = path.owner;
+    resource.repo = path.repo;
+    resource.asset_id = path.asset_id;
+  }
+}
+
+// The repository itself (`GET /repos/astral-sh/uv`, no query). mise reads it while it verifies a release, and
+// uses nothing but its existence and settings; the answer is public data for a public repository.
+mapping github-read-repository-v1 {
+  method "GET"
+  scheme "https"
+  authority "api.github.com"
+  path "/repos/{owner}/{repo}"
+  query none
+
+  headers {
+    credential "authorization";
+    optional "x-github-api-version" "2022-11-28";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.repository.read {
+    resource.service = "github-releases";
+    resource.owner = path.owner;
+    resource.repo = path.repo;
+  }
+}
+
+// The artifact attestations GitHub holds for one digest in one repository
+// (`GET /repos/astral-sh/uv/attestations/sha256:<hex>?per_page=30`). mise asks, with the digest of a release
+// asset it downloaded, for the signed statement of where the asset was built, and verifies it before installing.
+// The digest is `sha256:` and 64 lowercase hex digits, with the `:` written literally.
+mapping github-read-attestations-v1 {
+  method "GET"
+  scheme "https"
+  authority "api.github.com"
+  path "/repos/{owner}/{repo}/attestations/{digest:sha256-digest}"
+  query {
+    optional "per_page" "30";
+  }
+
+  headers {
+    credential "authorization";
+    optional "x-github-api-version" "2022-11-28";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.attestation.read {
+    resource.service = "github-releases";
+    resource.owner = path.owner;
+    resource.repo = path.repo;
+    resource.digest = path.digest;
+  }
+}

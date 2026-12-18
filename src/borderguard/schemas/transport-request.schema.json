@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://borderguard.local/schemas/transport-request-v1.json",
+  "title": "Border Guard transport request",
+  "description": "The strict, transport-neutral representation of one buffered outbound HTTP request that every integration builds and hands to the engine for evaluation. Mirrors borderguard_engine::TransportRequest.",
+  "type": "object",
+  "required": ["scheme", "authority", "method", "path", "query", "headers", "body"],
+  "properties": {
+    "scheme": {"type": "string", "enum": ["http", "https"]},
+    "authority": {"type": "string", "minLength": 1},
+    "method": {"type": "string", "minLength": 1},
+    "path": {"type": "string"},
+    "query": {"type": "string"},
+    "headers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "value"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "value": {"type": "string"}
+        },
+        "additionalProperties": false
+      }
+    },
+    "body": {"type": "string"},
+    "principal": {"type": ["string", "null"]}
+  },
+  "additionalProperties": false
+}

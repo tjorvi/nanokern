@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "rustup.script.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "rustup.init.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "target", "type": "string", "required": true},
+        {"name": "file", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "rustup.release.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "file", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "rust.dist.component.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "date", "type": "string", "required": true},
+        {"name": "file", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "rust.dist.manifest.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "file", "type": "string", "required": true}
+      ],
+      "attributes": []
+    }
+  ]
+}

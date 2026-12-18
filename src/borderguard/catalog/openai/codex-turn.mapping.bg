@@ -1,0 +1,149 @@
+// Codex CLI's model turn over HTTPS — the transport it falls back to when the
+// WebSocket upgrade fails. Verified against a recorded `codex_exec 0.153.4` turn
+// (`POST /backend-api/codex/responses`, ~68 KiB of zstd-compressed JSON).
+//
+// A private, undocumented API described from observed traffic, so it will drift.
+// That is the intended trade: a changed request becomes a visible denial rather
+// than something forwarded unexamined.
+//
+// What is deliberately *not* authorized on:
+//
+//   Message text, tool descriptions, and tool `parameters` JSON Schema are
+//   `accepted` — declared present, never inspected. Prose cannot be enumerated,
+//   and V1 controls operations rather than information content. The numbers in
+//   this body (`create_time`, JSON-Schema `minItems`) live only inside those
+//   regions, which is why no numeric scalar type is needed.
+//
+// Note on Codex's web search: it is *not* a tool in this body. It is a separate
+// endpoint (`POST /backend-api/codex/alpha/search`) which no mapping covers, so
+// it is denied by default. Allowing a turn does not allow a web search.
+mapping openai-codex-turn-create-v1 {
+  method "POST"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/codex/responses"
+  query none
+
+  headers {
+    required "content-type" "application/json";
+    // Turn bodies arrive zstd-compressed; Border Guard decodes a declared
+    // encoding to authorize the JSON upstream will see, and forwards the
+    // original bytes.
+    optional "content-encoding" "zstd";
+    required "accept" "text/event-stream";
+
+    credential "authorization";
+    credential "cookie";
+
+    metadata "chatgpt-account-id";
+    metadata "originator";
+    metadata "user-agent";
+    metadata "version";
+    metadata "session-id";
+    metadata "thread-id";
+    metadata "x-client-request-id";
+    metadata "x-codex-beta-features";
+    metadata "x-codex-routing-hint";
+    metadata "x-codex-turn-state";
+    metadata "x-codex-turn-metadata";
+    metadata "x-codex-window-id";
+    metadata "x-openai-internal-codex-responses-lite";
+
+    framing "content-length";
+    framing "transfer-encoding";
+  }
+
+  body {
+    required model string;
+    required stream boolean;
+    required store boolean;
+    required parallel_tool_calls boolean;
+    required prompt_cache_key string;
+    required tool_choice string;
+    required include list of string;
+
+    required reasoning object {
+      required effort string;
+      required context string;
+    };
+    required text object {
+      required verbosity string;
+      // Structured output: a strict JSON Schema for the model's reply, sent when
+      // Codex wants a shaped answer rather than prose — thread-title generation
+      // is the one that appears on an idle session. `accepted` for the same
+      // reason as a tool's `parameters`: it is a schema, not a field anything
+      // should authorize on, and enumerating it would break on every new shape.
+      optional format accepted;
+    };
+    // Session and installation identifiers only; nothing here is authorized on.
+    required client_metadata accepted;
+
+    // Heterogeneous: `type: "message"` and `type: "additional_tools"` elements
+    // share one array. Declared as the superset with per-shape fields optional,
+    // since the DSL matches every element against a single shape. Strictness is
+    // preserved where it matters — an *undeclared* field in any element is still
+    // refused.
+    required input list of object {
+      required type string;
+      optional id string;
+      optional role string;
+
+      optional content list of object {
+        required type string;
+        optional text accepted;
+      };
+
+      // Tool namespaces, each holding the concrete tools it exposes. Two array
+      // levels deep, hence the repeated shape.
+      optional tools list of object {
+        required type string;
+        required name string;
+        optional description accepted;
+        optional format accepted;
+        optional parameters accepted;
+        optional strict boolean;
+        optional tools list of object {
+          required type string;
+          required name string;
+          optional description accepted;
+          optional format accepted;
+          optional parameters accepted;
+          optional strict boolean;
+        };
+      };
+
+      // A follow-up turn replays the conversation so far, so `input` also carries what
+      // the model said and did earlier: assistant messages (`phase`), reasoning items,
+      // and tool calls with their results. They are history, not new requests, and are
+      // `accepted` like message text: declared present, never inspected.
+      optional phase string;
+      optional status string;
+      optional call_id string;
+      optional name string;
+      optional input accepted;
+      optional arguments accepted;
+      optional output accepted;
+      optional summary accepted;
+      optional encrypted_content accepted;
+
+      optional internal_chat_message_metadata_passthrough accepted;
+    };
+  }
+
+  emit openai.codex.turn.create {
+    resource.service = "codex";
+    resource.model = body.model;
+    attributes.stream = body.stream;
+    attributes.store = body.store;
+    attributes.tool_choice = body.tool_choice;
+    // The kinds of thing this turn carries (`message`, `additional_tools`), so a
+    // rule can constrain what a turn may contain without reading its prose.
+    //
+    // Tool *names* are not projected: they live two array levels down
+    // (`input[*].tools[*].tools[*].name`) and a projection crosses only one
+    // array. Not needed for Codex — its web search is a separate endpoint, not an
+    // in-band tool — but a provider that declares tools in the body would need
+    // nested projection before its tool set could be constrained.
+    attributes.input_kinds = body.input[*].type;
+  }
+}

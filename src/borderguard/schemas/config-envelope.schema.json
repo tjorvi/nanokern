@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://borderguard.local/schemas/config-envelope-v1.json",
+  "title": "Border Guard configuration envelope",
+  "description": "The versioned startup configuration an integration passes to the engine's one-time configure call. Mirrors borderguard_engine::ConfigurationInput. The engine still performs its own span-tracked validation of the schema/mapping/egress-policy text; this only fixes the envelope shape. The configure call's response is configuration-result.schema.json.",
+  "type": "object",
+  "required": ["schema_version", "configuration"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "configuration": {
+      "type": "object",
+      "required": ["action_schemas", "mappings", "policy"],
+      "properties": {
+        "action_schemas": {
+          "type": "object",
+          "required": ["sources"],
+          "properties": {
+            "sources": {
+              "type": "array",
+              "minItems": 1,
+              "items": {"$ref": "#/$defs/source"}
+            }
+          },
+          "additionalProperties": false
+        },
+        "mappings": {
+          "type": "object",
+          "required": ["sources"],
+          "properties": {
+            "sources": {
+              "type": "array",
+              "minItems": 1,
+              "items": {"$ref": "#/$defs/source"}
+            }
+          },
+          "additionalProperties": false
+        },
+        "policy": {
+          "description": "The egress policy: one source, or several whose rules are unioned. Rule names must be unique across all of them; every diagnostic names the file it comes from.",
+          "oneOf": [
+            {"$ref": "#/$defs/source"},
+            {
+              "type": "object",
+              "required": ["sources"],
+              "properties": {
+                "sources": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {"$ref": "#/$defs/source"}
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "source": {
+      "type": "object",
+      "required": ["file", "text"],
+      "properties": {
+        "file": {"type": "string", "minLength": 1},
+        "text": {"type": "string"}
+      },
+      "additionalProperties": false
+    }
+  }
+}

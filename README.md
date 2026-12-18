@@ -1,6 +1,166 @@
-# nano
+# nanokern
 
-A freestanding Rust kernel and a Swift VM runner for Apple silicon. Run on macOS with Xcode command-line tools and mise.
+*Your microVM is not a computer.*
+
+An experimental microkernel, Linux personality (`nanolin`), zero-cache filesystem (`nanofs`), and capability-based host gateway (`nanogate`) built from scratch for microVMs.
+
+> **Status: Experimental & heavily AI-assisted.**
+> Yes, a lot of this was vibe-coded — steered by systems engineering, profiler measurements, and strict architectural boundaries. It currently targets a single vCPU on Apple Silicon macOS (`Hypervisor.framework`), has plenty of [known gaps](TODO.md), and is not hardened for hostile multi-tenant production. It *does* run real workloads (including `pnpm`, Nix, Claude Code, FreeCAD, and Kubernetes) and beats single-CPU Docker on filesystem-heavy tasks.
+
+---
+
+## Why build a kernel in 2026?
+
+Two reasons:
+
+1. **Kernels are easier to build than ever before — especially if they only have to run inside a microVM.**
+   Drop bare-metal hardware support, ACPI, PCI, USB, GPUs, and 35 years of legacy drivers, and the entire EL1 microkernel fits in under 512 KiB of freestanding Rust. With modern tooling and AI assistance, a single person can explore a clean-slate OS design in weeks instead of years.
+2. **A microVM-dedicated kernel can make completely different design choices than Linux.**
+   General-purpose OS kernels assume bare metal, arbitrary hardware, untrusted multi-user persistence, and 10-year uptimes. A microVM kernel knows it lives inside a capable host OS and typically runs short-lived, isolated workloads. Once you stop treating a microVM as "a tiny emulated computer" and start treating it as its own thing, a bunch of interesting options open up:
+   - Delegate memory management and page caching to the host OS instead of fighting it with balloon drivers and double-caching.
+   - Rethink the filesystem around sparse host files, `mmap`, task-scoped durability, checkpoints, and multi-VM sharing.
+   - Compose free-standing overlays across different storage backends directly in the VFS mount table.
+   - Replace raw virtual NICs with structured, capability-based host services by default (while keeping lower-level networking opt-in).
+   - Observe the guest from outside with zero VM exits.
+
+Currently runs on **Apple Silicon macOS** (`Hypervisor.framework`), with a **Linux KVM** runner as a natural next step — the core architecture (`mmap`-backed storage, host-delegated memory, shared-memory services, and zero-exit metrics) carries over directly.
+
+---
+
+## What actually runs on it today
+
+Despite being an experimental microkernel with zero Linux code in EL1, unmodified AArch64 Linux binaries run on `nanokern` + `nanolin`:
+
+- **Real dev & agent workflows:** `pnpm install` (47,000 files / 962 MiB — **faster than single-CPU Docker**), Node.js, Claude Code CLI, Python (including `asyncio` & `multiprocessing`), Go, GCC, Vim, `tmux`, interactive Bash with job control.
+- **Full distros & package builds:** Alpine 3.22 (musl), Ubuntu 24.04 (glibc), and Nix (`nix-build` / `nix run`).
+- **GUI & heavy tools:** FreeCAD and Blender rendering on a virtual display.
+- **Containers & Kubernetes:** Full Linux namespaces, cgroups v2, seccomp, veth/bridge CNI networking, `runc`, `containerd`, `etcd`, and a Kubernetes 1.31 control plane + `kubelet` running pods with CoreDNS.
+
+---
+
+## Architecture
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Host (macOS / future Linux KVM)                                         │
+│  runner (VMM + lazy memory) · nanofs-coord (multi-VM + NFSv3)           │
+│  nanostat (live telemetry)  · borderguard / BYO nanogate provider       │
+├────────────────────────────── VM boundary ──────────────────────────────┤
+│ EL1 — nanokern (< 512 KiB freestanding Rust, zero Linux semantics)      │
+│  scheduling · page tables · ASIDs · lazy FP · GICv3 · IPC · call chains │
+├─────────────────────────────────────────────────────────────────────────┤
+│ EL0 — nanolin (Linux personality)                                       │
+│  core/ (Rust supervisor, VFS, vDSO, smoltcp) · nanogate TLS gateway     │
+│  ext/  (Guest Python programmable dispatcher: /proc, netlink, cgroups)  │
+├─────────────────────────────────────────────────────────────────────────┤
+│ EL0 — Unmodified AArch64 Linux binaries (or native nanokern apps)       │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+| Component | Directory | Role |
+| --- | --- | --- |
+| **`nanokern`** | `src/nanokern/`, `src/runner/` | Linux-agnostic EL1 microkernel, ABI, `limits.rs`, native EL0 runtime, and VMM runner (`src/runner/macos/`). |
+| **`nanolin`** | `src/nanolin/core/`, `src/nanolin/ext/` | Linux personality: compiled EL0 Rust core (supervisor, VFS, vDSO) + programmable Python extension/dispatcher layer. |
+| **`nanofs`** | `src/nanofs/` | Zero-cache, `mmap`-backed microVM filesystem with checkpoints, OCI layer export, multi-VM sharing, and NFSv3. |
+| **`nanogate`** | `src/nanogate/` | Capability-based host service boundary (structured HTTP over shared-memory rings + guest TLS gateway). |
+| **`borderguard`** | `src/borderguard/` | Pluggable `nanogate` egress provider: declarative policy engine (with multi-authority named policies), host-held credentials, and audit logging. |
+| **`nanostat`** | `src/nanostat/` | Zero-exit external observability reading guest & host counters/histograms directly from RAM. |
+
+---
+
+## Different options for a microVM kernel
+
+### 1. Host-delegated memory management
+Traditional VMs carve out a fixed guest RAM pool, run a full guest page allocator, and then bolt on balloon drivers and virtio-mem to negotiate memory back to the host.
+
+`nanokern` flips this around: `nanolin` decides virtual address space policy (`mmap`, `mprotect`, copy-on-write, demand-fill), while the host runner backs a large guest physical window lazily from macOS. When pages are unmapped or a process exits, EL1 batches freed page indices into a discard list and the runner immediately returns them to the host via `MADV_FREE`. No ballooning, no double accounting, and Linux workloads can grow well beyond the small EL1 RAM pool.
+
+### 2. Linux as a pluggable personality (`nanolin`)
+EL1 has no idea what a Linux syscall is. Every process runs with a composable syscall handler chain (like HTTP middleware: profiler → seccomp → VFS → supervisor).
+- **Hot paths live in `src/nanolin/core/` (Rust + vDSO):** ELF loading, futexes, signals, VFS, a vDSO for `clock_gettime`/`gettimeofday` that never traps, and `smoltcp` container networking where bridges, veth pairs, and `nftables` rules are boiled down into flat namespace-to-namespace tables (zero virtual-wire hops and zero per-packet rule cost).
+- **The programmable layer lives in `src/nanolin/ext/` (Python):** Rarely-called Linux compatibility corners (netlink, cgroups, `/proc`, SysV IPC) and experimental microVM-native extensions run in a guest Python dispatcher — an ordinary Linux process inside the VM that binds its child tree via `BIND_SERVICE`, letting you prototype new syscalls or weird ideas in Python and port to Rust *only* when the profiler proves they matter.
+- **Pragmatic, not dogmatic:** Running `nanolin` in EL0 gives extra isolation for agentic/untrusted workloads and keeps the EL1 kernel tiny, while the chain architecture means hot paths can move into EL1 if profiler numbers ever justify it. Every chosen table size and constant lives in [`src/nanokern/limits.rs`](src/nanokern/limits.rs) with its measured memory/time cost and overflow behavior.
+
+### 3. Capability-based networking (`nanogate` + `borderguard`), with BYO options
+By default, **nothing leaves the VM** — no virtual NIC, no raw sockets, no host filesystem. When a workload needs network access, you choose the boundary:
+- **Structured HTTP (`nanogate`):** Instead of handing an untrusted workload raw packets and trying to firewall them, HTTP itself crosses a shared-memory ring (`src/nanogate/window.rs`) as structured requests and responses. Inside the guest, an unprivileged Linux `gateway` process resolves IPv4 names to `127.0.0.80`, mints an **ephemeral per-VM CA in memory** (its key never touches disk and is worthless outside that VM), mounts `/certs` over distro CA paths without mutating the root volume, and translates HTTPS into structured host exchanges (with criteria-based TLS passthrough when needed) — so unmodified tools (`pnpm`, `curl`, `claude`) work out of the box.
+- **Pluggable providers (`borderguard` or BYO):** `nanogate` is policy-agnostic — you can write your own provider in ~50 lines of Rust, or use **`borderguard`** (included) for declarative semantic egress policies, **layered multi-authority named policies** (`--policy org=... --policy human=... --policy agent=...`, intersected with `denied_by` attribution), audit logging, and **host-held credentials** (real API keys never enter the VM; the guest only sees placeholders).
+- **Lower-level networking (opt-in):** The goal isn't to be draconic. Secure-by-default structured HTTP covers most agent and build workloads, while opt-in raw networking fits right alongside it for workloads that genuinely need arbitrary TCP/UDP/ICMP.
+
+### 4. Composable VFS mounts & free-standing overlays
+In Linux, assembling a custom filesystem view for a microVM usually means an initramfs, `pivot_root`, and fighting `overlayfs` constraints. In `nanolin`, **overlay lookup, directory merging, whiteouts, and copy-up live directly in the VFS mount table** over a backend-agnostic interface.
+
+That gives you a flexible, host-declared "microVM fstab": you can place **free-standing overlays** anywhere in the guest tree, mixing completely different storage backends — for example, a read-only OCI image or `nanofs` base layered under a `tmpfs` scratch upper, a host directory mount at `/workspace`, and explicit `--hole` masks to hide paths — all composed cleanly from startup flags (and matching Linux `mount` semantics at runtime) without any container-runtime gymnastics inside the guest.
+
+### 5. Zero-exit observability (`nanostat`)
+Because the host already sees guest RAM, the kernel, VFS, supervisor, and runner write self-describing counters and log-bucket latency histograms into dedicated memory regions. `nanostat` reads them live from outside the VM with **zero VM exits** and **~1.5% overhead** — lining up guest syscall latencies, EL0 server times, and host VM exits in one view without eBPF, `ptrace`, or stopping the VM.
+
+---
+
+## Deep dive: `nanofs` — rethinking the filesystem for microVMs
+
+`nanokern` supports composable mounts — including **host directory mounts** and in-memory `tmpfs` — because different workloads want different tradeoffs. But building a filesystem *specifically* for microVMs turned out to be one of the biggest wins in the whole project.
+
+General-purpose filesystems (ext4, APFS, XFS) are designed for a long-lived bare-metal machine that might lose power at any millisecond and has no host OS underneath it. `nanofs` takes five different options:
+
+1. **One sparse host file, not a host directory mount**
+   Mounting a macOS host directory directly hits a wall: APFS serializes hardlinks (`linkat`) and fires FSEvents, Spotlight, and EndpointSecurity on every file create/rename/close. On a 47,000-file `pnpm install`, a direct synchronous host-dir mount spent **52.5 s** in the VFS (`linkat` averaged 607 µs). Packing the filesystem into a single sparse host file hides all 47,000 files from APFS, clones in ~1 ms with `cp -c`, and lets the guest run metadata operations at memory speed.
+2. **Zero guest page cache — the host cache *is* the page cache**
+   The runner `mmap(MAP_SHARED)`s the sparse image and maps it straight into the EL0 VFS's address space via `hv_vm_map` (32 MiB L2 blocks, costing a single 16 KiB page table in EL1). Pages fault in lazily through macOS's unified buffer cache and are reclaimed automatically under pressure. Reads, `stat`, path walks, `readdir`, and single-VM writes require **zero VM exits** and no `virtio-blk` in the hot path.
+3. **Task-scoped durability (commit-or-abandon)**
+   MicroVMs typically run short-lived tasks (an agent session, a build, a test suite) on cheap clones. Nobody wants a half-finished `node_modules` recovered after a crashed VM — you discard the clone and retry. Skipping mid-run `F_FULLFSYNC` barriers and WAL double-writes lets writes fly in host RAM, flipping the double-buffered superblock once on clean exit.
+4. **Two-phase lifecycle: work-fast, optimize offline**
+   Instead of paying for online B-tree rebalancing, extent coalescing, and tombstone reclamation during live execution, `nanofs` bump-allocates while the VM is running and leaves cleanup (compacting directories, defragmenting extents, deduplicating, punching holes) to an offline pass (`nanofs-tool compact`) between runs.
+5. **MicroVM-native superpowers: checkpoints, OCI layers, and multi-VM sharing**
+   - **Two checkpoint modes:**
+     - *Lightweight (`--cow=off`):* Almost zero overhead; tracks per-inode checkpoint stamps so `nanofs-tool layer` can extract clean **OCI `.tar` layers** directly from any checkpoint diff (and `nanofs-tool apply` applies layers directly) — no `overlayfs` required.
+     - *CoW rollbackable (`--cow=on`):* Preserves old pages and an inode undo log for **instant rollback** to any checkpoint (triggered manually, from inside the guest, on layer apply, or automatically on VM start/stop).
+   - **Coherent multi-VM + macOS host sharing (`--nanofs-shared`):** Untrusted VMs map the image **read-only** for wait-free, zero-exit reads, while writes go over a zero-copy shared-memory RPC ring to a host coordinator (`nanofs-coord`) that linearizes `O_CREAT|O_EXCL` (`.git/index.lock` safe!) and broadcasts instant cross-VM/host `inotify` events via IRQ. A built-in **NFSv3 server** lets macOS host tools mount and edit the exact same live workspace simultaneously.
+
+### Measured results (Apple Silicon, 1 CPU)
+
+**Full `pnpm install --frozen-lockfile` (47,000 files / 962 MiB):**
+
+| Backend | Total local CPU | OS / VFS CPU | Device exits | `linkat` mean |
+| --- | ---: | ---: | ---: | ---: |
+| Docker (`--cpus=1`, ext4/overlay2) | 16.11 s | 4.80 s | — | — |
+| `nanokern` + host-dir mount (APFS) | 71.60 s | 52.51 s | 304,762 | 607 µs |
+| **`nanokern` + `nanofs` (+ TLS gateway)** | **11.56 s** *(12.1 s wall)* | **2.99 s** | **0** | **5.4 µs** |
+
+**Pure filesystem microbenchmark (10k × 4 KiB files + 100 MiB seq I/O, 1 CPU):**
+
+| Operation | Docker (`--cpus=1`) | **`nanokern` + `nanofs`** | Speedup |
+| --- | ---: | ---: | ---: |
+| `mkdir` (128 dirs) | 6.0 ms | **0.8 ms** | **7.5×** |
+| `create + 4K write + close` (10k) | 271.9 ms | **94.7 ms** | **2.9×** |
+| `rename` (10k) | 152.1 ms | **51.3 ms** | **3.0×** |
+| `seq write 100 MiB` | 51.7 ms | **25.8 ms** | **2.0×** |
+| `link` (10k) | 95.6 ms | **50.2 ms** | **1.9×** |
+| `unlink` (20k) | 130.6 ms | **94.7 ms** | **1.4×** |
+| `seq read 100 MiB` | 14.8 ms | **12.7 ms** | **1.2×** |
+| `stat` (10k) | **23.2 ms** | 35.1 ms | 0.66× |
+| `open + 4K read + close` (10k) | **43.2 ms** | 76.6 ms | 0.56× |
+| **Total** | **790.3 ms** | **442.3 ms** | **1.79× faster** |
+
+*(Read-heavy single-syscall loops like `stat` still pay the EL0 VFS hop compared to Linux's in-kernel dcache — which is exactly the kind of tradeoff `nanostat` makes visible.)*
+
+See [src/nanofs/DESIGN.md](src/nanofs/DESIGN.md) for the full on-disk layout and design notes.
+
+---
+
+## Use cases
+
+`nanokern` is a general microVM OS experiment, and its tradeoffs shine in a few concrete places:
+
+- **Sandboxed AI coding agents:** Fast `cp -c` workspace clones, zero-trust egress via `nanogate` + `borderguard` (real API tokens stay on the host, layered org/human/agent policies), CoW checkpoints for instant rollback of bad edits, and `--nanofs-shared` for multi-agent collaboration on the same repo.
+- **Fast, isolated dev & CI environments:** Sub-second boot, faster-than-Docker package installs, Nix builds, and direct OCI layer export from `nanofs` checkpoints.
+- **OS & microkernel experimentation:** A small, readable codebase where every chosen limit and its memory/time cost is documented in [`src/nanokern/limits.rs`](src/nanokern/limits.rs), and where you can prototype new Linux syscalls or experimental extensions in `src/nanolin/ext/` before porting hot paths to Rust.
+
+---
+
+## Quick start
+
+Requires **macOS on Apple Silicon**, Xcode Command Line Tools, and [`mise`](https://mise.jdx.dev/).
 
 ```sh
 mise install rust@1.98.1 uv zig@0.17.0
@@ -8,99 +168,47 @@ mise exec rust@1.98.1 -- rustup target add --toolchain 1.98.1 aarch64-unknown-no
 ./boot
 ```
 
-The EL1 kernel lives in `kernel/`, the macOS VM runner in `runner/`, and the native app syscall wrappers and linker script in `guest/`. Everything Linux lives in `linux/`: the EL0 supervisor and file server, the vDSO, and the Python host service. DiskFS storage lives in `diskfs/`, and the bootable sample programs in `examples/`. [ARCHITECTURE.md](ARCHITECTURE.md#layout) maps each subsystem.
-
-The default parent creates a pipe with `user::pipe()`, then calls `user::spawn_child_with_writer(b"child", writer)`. The child receives the write handle as the first argument to `user_main`, sleeps for 20 ms, writes a greeting, and exits with 42. The parent reads and prints the greeting, sees EOF, closes its end, and collects the child's status.
+`./boot` compiles the EL1 Rust kernel and example apps, builds and signs the Swift `Hypervisor.framework` runner with the hypervisor entitlement, and boots the default native parent/child pipe example:
 
 ```text
 hello from child
 child exited with 42
 ```
 
-Use `user::spawn(b"worker")` when the caller should continue immediately. A 10 ms virtual timer lets runnable processes take turns on the single vCPU, even inside a loop with no system calls. The initial process controls the VM lifetime.
-
-To collect a result later, call `let id = user::spawn_child(b"worker");` and then `user::wait_child(id)`. The parent can do other work in between. The result is available once, even if the child finished before the wait. A process can also call `user::sleep_ms(50)` to block for at least 50 ms.
-
-Apps can also exchange discrete messages. `user::send(pid, bytes)` returns immediately and reports `SendError::WouldBlock` for a full inbox. `user::receive(&mut buf)` waits for a message and returns its sender and bytes. `user::receive_timeout(&mut buf, ms)` gives up with `None` after `ms` milliseconds. Use a 256-byte buffer. `user::pid()` returns your own ID, and `user::HOST` addresses the host. The host can initiate conversations or reply to the sender PID. To connect a host program, pass the runner one end of a Unix datagram socket pair in `NANO_MESSAGE_FD`. The console stays on stdout. [Working host example](tests/host-messages.pl)
-
-Supply your own flat binaries linked with `guest/app.ld` as a list of `name=path` arguments. The first app runs at boot. Any app can launch a catalog entry by name, including itself. A bare path uses the filename without its extension as the name.
-
-```sh
-./boot parent=build/app.bin child=build/child.bin
-build/nano build/kernel.bin init=my-init.bin worker=my-worker.bin helper=my-helper.bin
-```
-
-The boot script builds the example apps and kernel with mise, compiles the runner with Apple's Swift compiler, and signs it with the hypervisor entitlement. Set `BUILD_DIR` to choose a build directory. Run `./tests/processes` on Apple silicon to check nested launches, memory isolation, child fault handling, progress alongside a worker that spins forever, idle wakeup, child completion waits, blocking pipe I/O, host messages, Linux executables at their requested load addresses, Linux file syscalls inside a `NANO_ROOT` tree, Linux `fork`, `execve`, `wait4`, `/proc`, eventfd, epoll, and sockets. [Machine layout and syscall ABI](SPEC.md) · [Known gaps](TODO.md) · [Architecture and direction](ARCHITECTURE.md)
-
-## Python without the host service
-
-After `./boot` and `./diskfs/build`, collect Alpine's Python with a running Docker daemon and pack a fresh image. The first interpreter runs the Linux dispatcher for the second. The example prints `7` using the Python priority handlers. For the child and its descendants, calls left unhandled by the Rust servers go to the shared dispatcher in guest Python. It handles credentials, capabilities, limits, usage, UTS and IPC namespace isolation for single-threaded callers, System V message queues and semaphores, thread names, sleeps, timers, signal actions and masks, child waits, process groups, sessions, file metadata and selected descriptor calls. Rust bootstraps the interpreter, delivers signals and runs the VFS. The VFS reports blocked I/O completions and interruptions to Python. Host mounts and host networking are outside this path.
+### Run an interactive Linux shell (no host Linux service)
 
 ```sh
 ./examples/build-python
-./diskfs/pack build/python-service-volume --size 256M build/python-root:/ \
-    linux/service:/linux/service diskfs/image.py:/diskfs/image.py
-build/nano --no-linux-service --guest-disk build/python-service-volume:/:ro \
-    --guest-tmpfs /tmp build/kernel.bin python3=/usr/bin/python3.12 -- \
-    /linux/service/guest.py /usr/bin/python3.12 -c \
-    'import os; os.setpriority(0, 0, 7); print(os.getpriority(0, 0))'
+./examples/guest-shell
 ```
 
-To run Python directly under Rust, omit `/linux/service/guest.py /usr/bin/python3.12` and supply your own script or `-c` command. See [Linux without the host service](SPEC.md#linux-without-the-host-service) for the calls available in each mode.
+This boots Alpine's Bash, BusyBox, and the EL0 Python dispatcher inside the VM with a writable `tmpfs` at `/tmp`, full Unix98 PTY job control (Ctrl-Z, `bg`, `fg`, Ctrl-C, resize), `/proc`, and loopback TCP/UDP — with zero host network access.
 
-### Interactive Bash without the host service
-
-With the Python root above, run `./examples/guest-shell` in a terminal. It packs a temporary read-only guest disk with Bash, BusyBox commands and the Python dispatcher. The guest mounts a writable tmpfs at `/tmp`. A running Docker daemon is only needed to build the root. An older Python root can also use Bash from `./examples/build-interactive`.
-
-Try `echo hello > /tmp/message` and `cat /tmp/message | tr a-z A-Z`, then run `sleep 60`. Press Ctrl-Z to stop it, run `bg` and `jobs`, then use `fg` and Ctrl-C. Resize the terminal to update the foreground job, or try `cat &` to see Bash stop a background reader. The guest dispatcher handles terminal input and foreground signals. Run `ps`, `free`, `cat /proc/self/status` or `ls -l /dev` to inspect the guest. Try `head -c 64 /dev/urandom | wc -c` and `echo discarded > /dev/null`. `cat /proc/self/maps` shows a process's memory, `echo box > /proc/sys/kernel/hostname` renames the guest, and `echo hi > /dev/kmsg; dmesg` writes to and reads its log. Programs can open terminals of their own, so `python3 -c 'import pty; pty.spawn("/bin/bash")'` runs a nested shell with job control. TCP and UDP work between guest programs on `127.0.0.1` and `::1`: run `python3 -m http.server -b 127.0.0.1 8000 &` in `/tmp`, then `wget -qO- http://localhost:8000/` and `netstat -tln`. Nothing reaches the host or the internet in this mode yet.
-
-## Interactive Alpine shell
-
-After `./boot`, start Docker on arm64 and run these commands from a terminal.
+### Run tests & benchmarks
 
 ```sh
-./examples/build-interactive
-./examples/interactive
+./tests/nanofs
+./tests/nanofs-ckpt
+./tests/nanofs-shared
+./tests/http-service
+./tests/borderguard
+./bench/fs/run
 ```
 
-The first command builds a writable Alpine root in `build/interactive` once. The second starts Bash there. Files persist between runs. Try `vim hello.c`, `gcc hello.c -o hello`, and `./hello`. Use Ctrl-Z to stop a foreground command, `jobs` to inspect it, `fg` to resume it, and Ctrl-C to interrupt it. Try `seq 100 | less` and press `q` to quit. Type `exit` to leave the VM.
+More examples (Nix, Alpine, Ubuntu, Go, Claude Code + `borderguard`, and Kubernetes) live in [`examples/`](examples/), and reproducible benchmarks live in [`bench/`](bench/).
 
-The launcher uses a private pseudo-terminal, forwards window changes and sets the guest's `TERM`. Inside the service, all terminals are self-contained Unix98 PTYs (`/dev/ptmx`, `/dev/pts/N`, and `/dev/tty`, with the interactive console attached to `/dev/pts/0`). It hides syscall traces unless you set `NANO_TRACE=1`. Set `NANO_ROOT` to use an existing Alpine tree or pass a different command, for example `./examples/interactive sh=build/interactive/bin/busybox -- -i`. The ordinary runner keeps its original redirected I/O. With the development root installed, `./tests/processes` also runs `tests/interactive.py` to edit, compile, stop and resume a program through Bash.
+---
 
-## Nix
+## Documentation
 
-After `./boot`, start Docker on arm64 and run:
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Design principles, EL1/EL0 split, syscall chains, host services, and observability.
+- [src/nanofs/DESIGN.md](src/nanofs/DESIGN.md) — Deep dive into `nanofs` layout, benchmarks, checkpoints, and multi-VM sharing.
+- [SPEC.md](SPEC.md) — Machine memory map, catalog format, syscall ABIs, and wire protocols.
+- [src/nanokern/limits.rs](src/nanokern/limits.rs) — Every chosen size and count in the guest, with its cost in memory/time and overflow behavior.
+- [TODO.md](TODO.md) — Known gaps and what's next.
 
-```sh
-./examples/build-nix
-./examples/nix 'nix run nixpkgs#hello'
-```
+---
 
-The first command saves the `nixos/nix` image and mounts a case-sensitive APFS volume at `build/images/nix-cs`, since store paths hold names that differ only in case. The store's changes go to an overlay there and persist between runs. Builds run in a tmpfs at `/nix/var/nix/builds` (`NIX_BUILD_SIZE`, default `1G`) that disappears on exit. `nix-build`, `nix build`, and `nix run` work as root with build users, fetch from cache.nixos.org, and build with the nixpkgs stdenv. The launcher turns off Nix's sandbox and syscall filter, which need namespaces and seccomp ([Known gaps](TODO.md#nix)). After a reboot, run `./examples/build-nix` again to remount the volume.
+## License
 
-## First Linux executable
-
-```sh
-./examples/build-linux-hello
-./boot build/linux-hello
-```
-
-The same static AArch64 Linux ELF runs as a native guest instruction stream. It writes `hello` to stdout and exits with status 42. The host service traces the calls it receives on stderr. The kernel profiler also counts calls answered in the guest. The runner hands each Linux app's path to the Python service, which checks the file at startup and, when the kernel launches the app, loads its segments at the addresses it requests, in a private address space with its own page tables. Position-independent executables load at 0x400000000, and dynamically linked ones get their `PT_INTERP` loader from `NANO_ROOT` at 0x800000000. The kernel and runner know nothing about ELF. Each Linux process gets its catalog name as `argv[0]`, any arguments given after `--` on the command line, a minimal environment with HOME and PATH, an auxiliary vector with the program headers, entry point, hardware capabilities, and `AT_RANDOM`, and a 128 KiB stack near the top of the 47-bit address space. Pages are 16 KiB, matching the host, so link Linux programs with `-z max-page-size=16384` or larger. Segments that share a 16 KiB page are merged and get both sets of permissions. The Rust EL0 supervisor in `linux/supervisor/` handles `getpid`. The Python host service in `linux/service/` handles filtered calls, `gettid`, files under the directory named by `NANO_ROOT` (in `linux/service/fs/files.py`), `exit`, `exit_group`, copy-on-write `fork` (through `clone`), `execve` of programs and `#!` scripts in that tree, `wait4` (with orphans adopted by PID 1), process groups, `prctl`, `brk`, anonymous and file-backed `mmap`, `munmap`, `mprotect`, `madvise`, and `msync`, with `MAP_SHARED` memory and System V segments shared between processes (in `linux/service/mm/shared.py`), `fcntl` record and OFD locks and `flock` (in `linux/service/fs/locks.py`), `eventfd2` and epoll (in `linux/service/ipc/events.py`), Unix, TCP, and UDP sockets over host ones, with descriptor passing (in `linux/service/net/sockets.py`), and signals: `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, `kill`, `tkill`, `tgkill`, `rt_sigsuspend`, `rt_sigpending`, and `rt_sigreturn`, with handlers on Linux signal frames, SIGCHLD, SIGPIPE, faults as SIGSEGV and friends, blocking calls that a signal interrupts with `EINTR` or restarts, and PID 1 shielded from default actions as Linux shields init. Python reads and writes process memory directly: the runner shares guest RAM and the host memory window with it, and it walks the caller's page tables. Python decides each process's memory areas. The runner backs them with lazily committed host memory, and the kernel installs the page-table entries. Other calls return Linux `-ENOSYS`. See [the syscall and loader contract](SPEC.md#linux-executables).
-
-To exercise a larger freestanding C guest, run `./examples/build-linux linux-checksum` and `./boot build/linux-checksum`. It checks its PID, an unsupported syscall, and an 8 KiB write loop. Edit the Python handlers and rerun the built runner directly with `build/nano build/kernel.bin build/linux-checksum`. Boot uses uv to locate Python and links the interpreter and service beside the runner.
-
-To run a musl C program at its toolchain's default load address, run `mise install zig@0.17.0`, `./examples/build-linux linux-snprintf`, and `./boot build/linux-snprintf`. It formats with `snprintf` and writes the result.
-
-To build the Go probe, run `mise install go@1.25.5` and `./examples/build-go-hello`. This produces a stripped, statically linked Linux/arm64 executable with the standard Go runtime. Its load segments start at 0x10000 and span about 1.25 MiB. `./boot build/go-hello` runs it to completion: the runtime starts its threads with `clone`, parks them on futexes, and prints `hello from Go` to stderr. `tests/linux-mmap.c`, `tests/linux-signals.c`, `tests/linux-threads.c` (musl pthreads), `tests/linux-files.c`, `tests/linux-processes.c`, `tests/linux-delivery.c`, `tests/linux-events.c`, `tests/linux-net.c`, `tests/linux-shm.c`, and `tests/linux-locks.c` exercise these calls directly. With Docker, `./examples/build-alpine` collects Alpine's musl loader and dynamically linked BusyBox into `build/alpine` and builds `tests/linux-dynamic.c` against a shared library from `tests/libnano-dynamic.c`; run them with `NANO_ROOT=build/alpine build/nano build/kernel.bin build/alpine/bin/dynamic`. `tests/processes` runs them when `build/alpine` exists.
-
-To give Linux programs a filesystem, point `NANO_ROOT` at a host directory. The guest sees it as `/` and cannot leave it through `..` or symlinks. Standard input, output, and error are the runner's, for example `NANO_ROOT=/tmp/nano-root build/nano build/kernel.bin app -- arg1 arg2 < input.txt`. `tests/processes` runs `tests/linux-files.c` this way, against a small tree with symlinks that try to escape.
-
-To build BusyBox 1.37.0 as a static, fixed-address executable, start Docker on an arm64 host (for example with `colima start`) and run `./examples/build-busybox`. It downloads and checks the source inside an Alpine container and writes `build/busybox`. The catalog name picks the applet: `NANO_ROOT=/tmp/nano-root build/nano build/kernel.bin ls=build/busybox -- -la /`. File tools, `tar`, `gzip`, `find`, `sed`, `sort`, and checksums work. For a shell that runs external commands and pipelines, put BusyBox in the root with links for the applets, which the shell finds on its default `PATH`:
-
-```sh
-mkdir -p /tmp/nano-root/bin && cp build/busybox /tmp/nano-root/bin/
-for applet in sh ls sort tr wc; do ln -sf busybox /tmp/nano-root/bin/$applet; done
-NANO_ROOT=/tmp/nano-root build/nano build/kernel.bin sh=build/busybox -- -c 'ls /bin | sort -r | wc -l'
-```
-
-`busybox --install -s /bin`, run in the guest, makes every applet's link instead. Background jobs, `wait`, `trap`, and `kill` work. For terminal job control use the interactive launcher above. The service generates a read-only `/proc`, so `ps`, `top`, `free`, `uptime`, and `df` work. `tests/processes` runs BusyBox checks when `build/busybox` exists.
+Licensed under the [Apache License, Version 2.0](LICENSE).

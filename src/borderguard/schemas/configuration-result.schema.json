@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://borderguard.local/schemas/configuration-result-v1.json",
+  "title": "Border Guard configuration result",
+  "description": "What the engine returns from its one-time configure call. Mirrors borderguard_engine::ConfigurationOutput. On success it reports the authority set derived from the configured rules; an integration uses that as the connect-time host allowlist. On failure it carries granular diagnostics the envelope's single reason code would otherwise collapse.",
+  "type": "object",
+  "required": ["schema_version", "configured", "reason_code", "authorities", "diagnostics"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "configured": {"type": "boolean"},
+    "reason_code": {"type": "string", "minLength": 1},
+    "authorities": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "description": "Distinct authorities the guest may need to reach: for every action named by an `allow` or `expect-denial` rule, the authority of each mapping that emits it. Sorted, deduplicated. Empty unless `configured` is true."
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": {
+          "code": {"type": "string", "minLength": 1},
+          "message": {"type": "string"},
+          "location": {
+            "type": "object",
+            "required": ["file", "line", "column"],
+            "properties": {
+              "file": {"type": "string"},
+              "line": {"type": "integer", "minimum": 1},
+              "column": {"type": "integer", "minimum": 1}
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

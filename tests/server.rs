@@ -3,9 +3,9 @@
 #![no_std]
 #![no_main]
 
-#[path = "../guest/server.rs"]
+#[path = "../src/nanokern/guest/server.rs"]
 pub mod abi;
-#[path = "../linux/routes.rs"]
+#[path = "../src/nanokern/abi/routes.rs"]
 pub mod routes;
 
 #[unsafe(no_mangle)]

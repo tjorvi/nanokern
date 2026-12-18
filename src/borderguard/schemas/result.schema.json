@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://borderguard.local/schemas/result-v1.json",
+  "title": "Border Guard final session result",
+  "type": "object",
+  "required": [
+    "schema_version", "session_id", "complete", "requires_investigation",
+    "counts", "finding_counts", "audit_log", "manifest"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "session_id": {"type": "string", "minLength": 1},
+    "complete": {"type": "boolean"},
+    "requires_investigation": {"type": "boolean"},
+    "counts": {
+      "type": "object",
+      "required": ["allowed", "responded", "denied_expected", "denied_unexpected"],
+      "properties": {
+        "allowed": {"type": "integer", "minimum": 0},
+        "responded": {"type": "integer", "minimum": 0},
+        "denied_expected": {"type": "integer", "minimum": 0},
+        "denied_unexpected": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+    "finding_counts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+    "audit_log": {"type": "string"},
+    "manifest": {"type": "string"},
+    "findings": {"type": "string"}
+  },
+  "additionalProperties": false
+}

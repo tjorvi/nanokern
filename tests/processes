@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-. ./build-rust.sh
+. ./tools/build-rust.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for role in parent child probe spinner; do
-    build_image guest/app.ld --cfg "$role" tests/process.rs -o "$tmp/$role.bin"
+    build_image src/nanokern/guest/app.ld --cfg "$role" tests/process.rs -o "$tmp/$role.bin"
 done
 # Bound the hang if the guest cannot interrupt the infinite spinner.
 perl -e 'alarm 60; exec @ARGV or die $!' ./boot "parent=$tmp/parent.bin" "child=$tmp/child.bin" "probe=$tmp/probe.bin" "spinner=$tmp/spinner.bin" > "$tmp/stdout"
@@ -13,7 +13,7 @@ printf '%s\n' 'spinner running' 'process checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/stdout"
 
 for role in waits sleeper; do
-    build_image guest/app.ld --cfg "$role" tests/waits.rs -o "$tmp/$role.bin"
+    build_image src/nanokern/guest/app.ld --cfg "$role" tests/waits.rs -o "$tmp/$role.bin"
 done
 build_dir=${BUILD_DIR:-build}
 perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
@@ -22,7 +22,7 @@ printf '%s\n' 'before sleep' 'after sleep' 'wait checks passed' > "$tmp/expected
 diff -u "$tmp/expected" "$tmp/waits-stdout"
 
 for role in parent writer; do
-    build_image guest/app.ld --cfg "$role" tests/pipes.rs -o "$tmp/pipe-$role.bin"
+    build_image src/nanokern/guest/app.ld --cfg "$role" tests/pipes.rs -o "$tmp/pipe-$role.bin"
 done
 perl -e 'alarm 10; exec @ARGV or die $!' "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/pipe-parent.bin" "writer=$tmp/pipe-writer.bin" "$tmp/probe.bin" > "$tmp/pipe-stdout"
@@ -30,7 +30,7 @@ printf '%s\n' 'pipe checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/pipe-stdout"
 
 for role in router peer; do
-    build_image guest/app.ld --cfg "$role" tests/messages.rs -o "$tmp/$role.bin"
+    build_image src/nanokern/guest/app.ld --cfg "$role" tests/messages.rs -o "$tmp/$role.bin"
 done
 perl tests/host-messages.pl "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/router.bin" "$tmp/peer.bin" > "$tmp/router-stdout"
@@ -41,12 +41,12 @@ diff -u "$tmp/expected" "$tmp/router-stdout"
 # These need a Borderguard checkout, and the second one Docker too.
 if [ -x build/borderguard/release/nano-borderguard ]; then
     ./tests/borderguard > "$tmp/borderguard-stdout" || { cat "$tmp/borderguard-stdout"; exit 1; }
-    if [ -f "$build_dir/gateway" ] && [ -f "$build_dir/agent.img" ]; then
+    if [ -f "$build_dir/gateway" ] && [ -f "$build_dir/agent.nfs" ]; then
         ./tests/gateway > "$tmp/gateway-stdout" || { cat "$tmp/gateway-stdout"; exit 1; }
     fi
 fi
 
-if [ -f "$build_dir/cad.img" ]; then
+if [ -f "$build_dir/cad.nfs" ]; then
     ./tests/cad > "$tmp/cad-stdout" || { cat "$tmp/cad-stdout"; exit 1; }
 fi
 
@@ -57,7 +57,7 @@ perl -e 'alarm 10; exec @ARGV' "$build_dir/nano" "$build_dir/kernel.bin" "$tmp/l
 test "$status" = 42
 printf '%s\n' 'hello' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/linux-stdout"
-build_image guest/app.ld tests/linux-parent.rs -o "$tmp/linux-parent.bin"
+build_image src/nanokern/guest/app.ld tests/linux-parent.rs -o "$tmp/linux-parent.bin"
 perl tests/linux-pending.pl "$build_dir/nano" "$build_dir/kernel.bin" \
     "$tmp/linux-parent.bin" "hello=$tmp/linux-hello"
 
@@ -97,9 +97,9 @@ diff -u "$tmp/expected" "$tmp/linux-pie-el0"
 # With no service the guest VFS still serves its own volumes: a DiskFS
 # image that keeps its files between runs, and a tmpfs.
 BUILD_DIR="$tmp" ./examples/build-linux linux-el0-files
-PYTHONPATH=linux/service python3 -c "import os, sys; from fs import diskfs; diskfs.DiskFS(sys.argv[1]).close(); os.truncate(sys.argv[1], 64 << 20)" "$tmp/el0-volume"
+python3 src/nanofs/pack.py create "$tmp/el0-volume" 1
 for mode in write read; do
-    perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/el0-volume:/data:rw" \
+    perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/el0-volume:/data:rw" \
         --guest-tmpfs /ram "$build_dir/kernel.bin" "$tmp/linux-el0-files" -- "$mode" > "$tmp/el0-files-$mode" 2>&1
 done
 printf '%s\n' '/data passed' '/ram passed' 'paths passed' | diff -u - "$tmp/el0-files-write"
@@ -115,9 +115,9 @@ kernel=$(cd "$build_dir" && pwd)/kernel.bin
 (cd "$tmp" && perl -e 'alarm 15; exec @ARGV' "$nano" --no-linux-service --guest-tmpfs / \
     "$kernel" linux-el0-root -- write > el0-root-tmpfs 2>&1)
 printf '%s\n' 'root passed' | diff -u - "$tmp/el0-root-tmpfs"
-./diskfs/pack "$tmp/root-volume" --size 64M "$tmp/linux-el0-root:/bin/root-test"
+python3 src/nanofs/pack.py create "$tmp/root-volume" 1 "$tmp/linux-el0-root:/bin/root-test"
 for mode in write:rw read:ro; do
-    perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/root-volume:/:${mode#*:}" \
+    perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/root-volume:/:${mode#*:}" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" /bin/root-test -- "${mode%:*}" tmp > "$tmp/el0-root-${mode%:*}" 2>&1
 done
 printf '%s\n' 'root passed' | diff -u - "$tmp/el0-root-write"
@@ -126,12 +126,12 @@ printf '%s\n' 'persisted' | diff -u - "$tmp/el0-root-read"
 # Programs can live on the guest root: the runner starts one by its guest
 # path, and it execs others there, which the VFS stages for the EL0 server.
 BUILD_DIR="$tmp" ./examples/build-linux linux-el0-exec
-./diskfs/pack "$tmp/exec-volume" --size 64M "$tmp/linux-el0-exec:/usr/bin/exec-test" "$tmp/linux-pie:/usr/bin/pie"
-perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/exec-volume:/:ro" \
+python3 src/nanofs/pack.py create "$tmp/exec-volume" 1 "$tmp/linux-el0-exec:/usr/bin/exec-test" "$tmp/linux-pie:/usr/bin/pie"
+perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/exec-volume:/:ro" \
     --guest-tmpfs /tmp "$build_dir/kernel.bin" /usr/bin/exec-test > "$tmp/el0-exec" 2>&1
 printf '%s\n' 'exec passed' 'snprintf 42 nano 0xff 3.142' | diff -u - "$tmp/el0-exec"
 status=0
-perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/exec-volume:/:ro" \
+perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/exec-volume:/:ro" \
     "$build_dir/kernel.bin" /usr/bin/missing > "$tmp/el0-missing" 2>&1 || status=$?
 test "$status" = 127
 printf '%s\n' 'nano: cannot execute /usr/bin/missing' | diff -u - "$tmp/el0-missing"
@@ -142,19 +142,17 @@ printf '%s\n' 'nano: cannot execute /usr/bin/missing' | diff -u - "$tmp/el0-miss
 # needs only the loader, which is musl's libc too.
 if [ -f "$build_dir/alpine/lib/ld-musl-aarch64.so.1" ]; then
     BUILD_DIR="$tmp" ./examples/build-linux linux-el0-dynamic
-    ./diskfs/pack "$tmp/dynamic-volume" --size 64M "$build_dir/alpine/lib/ld-musl-aarch64.so.1:/lib/ld-musl-aarch64.so.1" \
+    python3 src/nanofs/pack.py create "$tmp/dynamic-volume" 1 "$build_dir/alpine/lib/ld-musl-aarch64.so.1:/lib/ld-musl-aarch64.so.1" \
         "$tmp/libnano-dynamic.so:/lib/libnano-dynamic.so" "$tmp/linux-el0-dynamic:/bin/dynamic" \
         "$build_dir/alpine/bin/busybox:/bin/busybox"
-    # The same volume and tmpfs with the host service, which loads programs itself.
-    for volumes in "--no-linux-service --guest-disk $tmp/dynamic-volume:/:ro --guest-tmpfs /tmp" \
-                   "--disk-el0 $tmp/dynamic-volume:/:ro --tmpfs /tmp"; do
+    for volumes in "--no-linux-service --nanofs $tmp/dynamic-volume:/:ro --guest-tmpfs /tmp"; do
         for app in /bin/dynamic "echo=/bin/busybox -- from busybox"; do
             # shellcheck disable=SC2086 # Both lists split into words.
             perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" $volumes "$build_dir/kernel.bin" $app \
                 >> "$tmp/el0-dynamic" 2>/dev/null
         done
     done
-    printf '%s\n' 'dynamic checks passed' 'from busybox' 'dynamic checks passed' 'from busybox' |
+    printf '%s\n' 'dynamic checks passed' 'from busybox' |
         diff -u - "$tmp/el0-dynamic"
 fi
 
@@ -169,8 +167,8 @@ printf '%s\n' 'ipc checks passed' | diff -u - "$tmp/el0-ipc"
 # address space, the VFS the descriptor table, and the server keeps exit
 # statuses. The test execs itself, so it runs from a guest volume.
 BUILD_DIR="$tmp" ./examples/build-linux linux-el0-fork
-./diskfs/pack "$tmp/fork-volume" --size 64M "$tmp/linux-el0-fork:/bin/fork"
-perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/fork-volume:/:ro" \
+python3 src/nanofs/pack.py create "$tmp/fork-volume" 1 "$tmp/linux-el0-fork:/bin/fork"
+perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/fork-volume:/:ro" \
     "$build_dir/kernel.bin" /bin/fork > "$tmp/el0-fork"
 # The child that faults on purpose is reported on the console first.
 tail -n 1 "$tmp/el0-fork" > "$tmp/el0-fork-last"
@@ -180,16 +178,16 @@ printf '%s\n' 'fork checks passed' | diff -u - "$tmp/el0-fork-last" || { cat "$t
 # signals, builds handler frames, and ends blocked calls, here and in the
 # guest VFS. Runs from a guest volume for its pipes.
 BUILD_DIR="$tmp" ./examples/build-linux linux-el0-signals
-./diskfs/pack "$tmp/signals-volume" --size 64M "$tmp/linux-el0-signals:/bin/signals"
-perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/signals-volume:/:ro" \
+python3 src/nanofs/pack.py create "$tmp/signals-volume" 1 "$tmp/linux-el0-signals:/bin/signals"
+perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/signals-volume:/:ro" \
     "$build_dir/kernel.bin" /bin/signals > "$tmp/el0-signals"
 printf '%s\n' 'signal checks passed' | diff -u - "$tmp/el0-signals"
 
 # Shared memory: anonymous, of files on a tmpfs and on a disk volume, and
 # memfd files.
 BUILD_DIR="$tmp" ./examples/build-linux linux-el0-shared
-./diskfs/pack "$tmp/shared-volume" --size 256M "$tmp/linux-el0-shared:/bin/shared" tests/linux-el0-shared.c:/data/source
-perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/shared-volume:/" \
+python3 src/nanofs/pack.py create "$tmp/shared-volume" 1 "$tmp/linux-el0-shared:/bin/shared" tests/linux-el0-shared.c:/data/source
+perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/shared-volume:/" \
     --guest-tmpfs /tmp "$build_dir/kernel.bin" shared=/bin/shared -- /tmp /data > "$tmp/shared"
 printf '%s\n' 'shared memory checks passed' | diff -u - "$tmp/shared"
 
@@ -199,19 +197,19 @@ printf '%s\n' 'shared memory checks passed' | diff -u - "$tmp/shared"
 if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     BUILD_DIR="$tmp" ./examples/build-linux linux-pty
     printf '127.0.0.1 localhost\n::1 localhost\n' > "$tmp/hosts"
-    ./diskfs/pack "$tmp/python-volume" --size 256M "$build_dir/python-root:/" tests/python-el0.py:/test.py \
-        linux/service:/linux/service diskfs/image.py:/diskfs/image.py tests/python-service.py:/service-test.py \
+    python3 src/nanofs/pack.py create "$tmp/python-volume" 1 "$build_dir/python-root:/" tests/python-el0.py:/test.py \
+        src/nanolin/ext:/linux/service tests/python-service.py:/service-test.py \
         tests/python-delegate.py:/delegate-test.py tests/python-nodes.py:/nodes-test.py "$tmp/linux-pty:/linux-pty" \
         tests/python-inet.py:/inet-test.py tests/python-unix.py:/unix-test.py tests/python-busy.py:/busy-test.py \
         tests/python-namespaces.py:/namespaces-test.py tests/python-networks.py:/networks-test.py tests/python-cgroups.py:/cgroups-test.py \
         tests/python-seccomp.py:/seccomp-test.py \
         tests/python-scripts.py:/scripts-test.py tests/python-events.py:/events-test.py tests/python-memory.py:/memory-test.py "$tmp/hosts:/etc/hosts"
-    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
     tail -n 1 "$tmp/el0-python" > "$tmp/el0-python-last"
     printf '%s\n' 'python checks passed' | diff -u - "$tmp/el0-python-last" || { cat "$tmp/el0-python"; exit 1; }
 
-    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /delegate-test.py > "$tmp/delegate"
     printf '%s\n' 'delegate checks passed' | diff -u - "$tmp/delegate"
 
@@ -220,7 +218,7 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     # ones, each by itself and under the dispatcher.
     for name in inet unix events busy; do
         for dispatcher in "" "/linux/service/guest.py /usr/bin/python3.12"; do
-            perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+            perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/python-volume:/:ro" \
                 --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
                 $dispatcher /$name-test.py > "$tmp/$name"
             printf '%s\n' "$name checks passed" | diff -u - "$tmp/$name"
@@ -230,7 +228,7 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     # Namespaces, networks, cgroups, seccomp, scripts' names and how much memory is in use,
     # which only the dispatcher has.
     for name in namespaces networks cgroups seccomp scripts memory; do
-        perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+        perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/python-volume:/:ro" \
             --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
             /linux/service/guest.py /usr/bin/python3.12 -W ignore /$name-test.py > "$tmp/$name"
         # The memory test has four children fault, which the runner reports.
@@ -243,7 +241,7 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
 
     # Exercise the same asyncio, subprocess and signal workload through
     # the guest dispatcher. Both paths should give identical results.
-    perl -e 'alarm 45; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+    perl -e 'alarm 45; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
         /linux/service/guest.py /usr/bin/python3.12 /test.py > "$tmp/delegated-python"
     diff -u "$tmp/el0-python" "$tmp/delegated-python"
@@ -251,7 +249,7 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     # The dispatcher itself runs under guest Python, serving a second
     # interpreter. Check that the launcher returns its child's status.
     status=0
-    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
         /linux/service/guest.py /usr/bin/python3.12 -W ignore /service-test.py > "$tmp/guest-service" || status=$?
     test "$status" = 17
@@ -259,11 +257,11 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
 
     # Memory maps, writable /proc, /proc/net, /dev/kmsg and PTYs in the
     # guest, then the same PTY program the host service runs below.
-    perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+    perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
         /linux/service/guest.py /usr/bin/python3.12 -W ignore /nodes-test.py > "$tmp/guest-nodes"
     printf '%s passed\n' memory_maps writable network kernel_log terminals sessions | diff -u - "$tmp/guest-nodes"
-    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --guest-disk "$tmp/python-volume:/:ro" \
+    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-linux-service --nanofs "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
         /linux/service/guest.py /linux-pty > "$tmp/guest-pty"
     printf '%s\n' 'pty checks passed' | diff -u - "$tmp/guest-pty"
@@ -318,8 +316,8 @@ diff -u "$tmp/expected" "$tmp/vdso-out"
 
 # Exercise a private server with its own image, without changing the build.
 BUILD_DIR="$tmp" ./examples/build-linux linux-server
-build_image guest/app.ld tests/server.rs -o "$tmp/linux.bin"
-for file in nano nano-python linux_service.py vdso.so disk-el0; do
+build_image src/nanokern/guest/app.ld tests/server.rs -o "$tmp/linux.bin"
+for file in nano nano-python linux_service.py vdso.so files.nano; do
     ln -s "$(cd "$build_dir" && pwd)/$file" "$tmp/$file"
 done
 NANO_TRACE=1 perl -e 'alarm 10; exec @ARGV or die $!' "$tmp/nano" "$build_dir/kernel.bin" "$tmp/linux-server" \
@@ -505,16 +503,6 @@ perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --mount "$tmp:/run-te
 printf '%s\n' 'tmpfs checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/tmpfs-out"
 
-BUILD_DIR="$tmp" ./examples/build-linux linux-diskfs
-perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --mount "$tmp:/run-test:ro" --disk "$tmp/diskvol:/data" "$build_dir/kernel.bin" /run-test/linux-diskfs -- write \
-    > "$tmp/diskfs-write-out" 2> "$tmp/diskfs-write-trace"
-printf '%s\n' 'diskfs write phase passed' > "$tmp/expected"
-diff -u "$tmp/expected" "$tmp/diskfs-write-out"
-perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --mount "$tmp:/run-test:ro" --disk "$tmp/diskvol:/data:ro" "$build_dir/kernel.bin" /run-test/linux-diskfs -- verify \
-    > "$tmp/diskfs-verify-out" 2> "$tmp/diskfs-verify-trace"
-printf '%s\n' 'diskfs verify phase passed' > "$tmp/expected"
-diff -u "$tmp/expected" "$tmp/diskfs-verify-out"
-
 BUILD_DIR="$tmp" ./examples/build-linux linux-syscalls
 perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --mount "$tmp:/run-test:ro" --tmpfs /tmp:size=4M "$build_dir/kernel.bin" /run-test/linux-syscalls \
     > "$tmp/syscalls-out" 2> "$tmp/syscalls-trace"
@@ -528,9 +516,9 @@ perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --mount "$tmp:/run-te
 printf '%s\n' 'namespace checks passed' > "$tmp/expected"
 diff -u "$tmp/expected" "$tmp/ns-out"
 
+"$build_dir/nano-python" tests/test_architecture.py
 "$build_dir/nano-python" tests/test_limits.py
 "$build_dir/nano-python" tests/test_overlay.py
-"$build_dir/nano-python" tests/disk-image.py
 "$build_dir/nano-python" tests/test_vnet.py
 "$build_dir/nano-python" tests/test_nfnetlink.py
 "$build_dir/nano-python" tests/test_nftables.py

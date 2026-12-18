@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "openai.codex.models.list",
+      "resource": [
+        {"name": "service", "type": "string", "required": true}
+      ],
+      "attributes": [
+        {"name": "client_version", "type": "string", "required": true}
+      ]
+    },
+    {
+      "name": "openai.codex.telemetry.send",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "channel", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "openai.codex.plugins.browse",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "collection", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "openai.codex.account.settings.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "openai.codex.account.check",
+      "resource": [
+        {"name": "service", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "openai.codex.update.check",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "channel", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "openai.codex.usage.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "channel", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "openai.codex.mcp.call",
+      "resource": [
+        {"name": "service", "type": "string", "required": true}
+      ],
+      "attributes": [
+        {"name": "method", "type": "string", "required": true},
+        {"name": "tool", "type": "string", "required": false}
+      ]
+    }
+  ]
+}

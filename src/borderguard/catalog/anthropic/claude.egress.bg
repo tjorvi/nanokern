@@ -1,0 +1,90 @@
+// The egress Claude Code needs, enabled by `borderguard --agents claude`.
+//
+// Shipped, reviewable rules over named actions — not a generated grant. Enabling
+// the agent widens access to exactly these operations.
+
+// A model turn, on the condition that it does not enable the sandbox's own web
+// access.
+//
+// This is the rule the whole exercise was for. `WebSearch` and `WebFetch` are
+// server-side tools: Anthropic's infrastructure performs the fetch and returns the
+// content inside the response, so the request looks identical to any other turn at
+// the transport level and reaches a host the policy must allow anyway. No
+// authority-scoped grant could ever have distinguished them — that is exactly how
+// a sandboxed agent read arbitrary web pages while every direct request it made was
+// correctly blocked.
+//
+// Declared tools are the seam that makes it decidable: the mapping projects
+// `tools[*].name`, and a turn asking for either tool is refused. Tools may also be
+// deferred and declared in a later turn; each request is authorized separately, so
+// a later turn is refused on the same terms.
+//
+// Adding a tool to this list is how you refuse it. Removing one is a deliberate
+// decision to let the sandbox reach the network through the model.
+allow claude-turn-without-web-access {
+    action anthropic.messages.create
+    where {
+        resource.service == "claude" and
+        attributes.tool_names excludes "WebSearch" and
+        attributes.tool_names excludes "WebFetch"
+    }
+}
+
+// The pre-flight token count Claude Code makes before showing a large file or
+// diff to the model: same tool-declaration seam as a real turn, refused on the
+// same terms so a count-tokens call made with `WebSearch` or `WebFetch` declared
+// is refused exactly as the turn that would follow it would be.
+allow claude-count-tokens-without-web-access {
+    action anthropic.messages.count_tokens
+    where {
+        resource.service == "claude" and
+        attributes.tool_names excludes "WebSearch" and
+        attributes.tool_names excludes "WebFetch"
+    }
+}
+
+// Claude Code's own configuration reads and its reachability probe. Harmless, and
+// refusing them only produces retries.
+allow claude-code-settings {
+    action anthropic.claude_code.settings.read
+    where {
+        resource.service == "claude"
+    }
+}
+
+allow claude-connectivity-check {
+    action anthropic.connectivity.check
+    where {
+        resource.service == "claude"
+    }
+}
+
+// The plugin marketplace: the release pointer on `downloads.claude.ai`, then a
+// git fetch of `anthropics/claude-plugins-official` from GitHub.
+//
+// Refused, on the same grounds as Codex's plugin discovery. What a plugin brings
+// into the guest is executable extension code, and an agent that picks up
+// capabilities from a marketplace mid-run is the opposite of a sandbox whose
+// reach is decided in advance and written down. Nothing about Claude Code needs
+// it.
+//
+// Named rather than left unmapped so the refusal is a decision in the audit and
+// not an unexplained denial that flips a clean run to `requires_investigation`.
+expect-denial claude-code-plugins-denied {
+    action anthropic.claude_code.plugins.fetch
+    explanation "The sandbox does not install Claude Code plugins; the marketplace is refused."
+    where {
+        resource.service == "claude"
+    }
+}
+
+// The git half of the marketplace: the ref advertisement of the plugin repository.
+expect-denial claude-code-plugins-git-denied {
+    action git.repository.advertisements.read
+    explanation "The sandbox does not install Claude Code plugins; the marketplace is refused."
+    where {
+        resource.service == "github-git" and
+        resource.owner == "anthropics" and
+        resource.repository == "claude-plugins-official.git"
+    }
+}

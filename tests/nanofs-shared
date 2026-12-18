@@ -9,7 +9,7 @@ coord_pid=
 trap '[ -z "$coord_pid" ] || { kill "$coord_pid" 2>/dev/null || true; wait "$coord_pid" 2>/dev/null || true; }; rm -rf "$tmp"' EXIT
 
 BUILD_DIR="$tmp" ./examples/build-linux linux-nanofs-shared
-python3 nanofs/pack.py create "$tmp/shared.nfs" 1 "$tmp/linux-nanofs-shared:/bin/shared-test"
+python3 src/nanofs/pack.py create "$tmp/shared.nfs" 1 "$tmp/linux-nanofs-shared:/bin/shared-test"
 
 "$build_dir/nanofs-coord-bin" "$tmp/shared.nfs" "$tmp/coord.sock" &
 coord_pid=$!

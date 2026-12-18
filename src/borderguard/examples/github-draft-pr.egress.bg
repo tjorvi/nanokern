@@ -1,0 +1,18 @@
+allow draft-pr {
+  action github.pull_request.create
+  where {
+    resource.owner == "A" and
+    resource.repo == "B" and
+    attributes.draft == true
+  }
+}
+
+expect-denial non-draft {
+  action github.pull_request.create
+  explanation "Non-draft pull requests are intentionally not allowed"
+  where {
+    resource.owner == "A" and
+    resource.repo == "B" and
+    attributes.draft == false
+  }
+}

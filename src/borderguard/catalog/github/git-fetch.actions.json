@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "git.repository.advertisements.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner", "type": "string", "required": true},
+        {"name": "repository", "type": "string", "required": true}
+      ],
+      "attributes": []
+    }
+  ]
+}

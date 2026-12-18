@@ -8,7 +8,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 BUILD_DIR="$tmp" ./examples/build-linux linux-nanofs-ckpt
-python3 nanofs/pack.py create "$tmp/ckpt.nfs" 1 "$tmp/linux-nanofs-ckpt:/bin/ckpt-test"
+python3 src/nanofs/pack.py create "$tmp/ckpt.nfs" 1 "$tmp/linux-nanofs-ckpt:/bin/ckpt-test"
 
 # 1. Enable opt-in CoW rollback + auto VM start/stop checkpoints.
 "$build_dir/nanofs-tool" config "$tmp/ckpt.nfs" --cow=on --auto-ckpt=on

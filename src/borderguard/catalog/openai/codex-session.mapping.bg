@@ -1,0 +1,58 @@
+// Codex CLI's model-conversation channel: the WebSocket handshake against
+// ChatGPT's backend, as sent by codex-tui 0.153.x with
+// `openai-beta: responses_websockets`.
+//
+// Mapped so the handshake is a named operation a policy can decide about. The
+// shipped policy refuses it with a `respond` rule rather than forwarding it; see
+// `codex.egress.bg` for why. Should it ever be allowed, the tunnel is still not
+// unevaluated: every message is authorized separately as a `WSSEND` request
+// against this same authority and path, so allowing the handshake grants the
+// *connection*, never its contents.
+//
+// A private, undocumented API: verified against recorded traffic rather than a
+// published contract, so it will drift. Strictness is the point — a changed
+// handshake becomes a visible denial instead of silently forwarding something
+// nobody described.
+mapping openai-codex-session-open-v1 {
+  method "GET"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/codex/responses"
+  query none
+
+  headers {
+    // The handshake proper. `sec-websocket-key` is random per connection, so its
+    // presence is required but its value cannot be constrained.
+    required "upgrade" "websocket";
+    required "connection";
+    required "sec-websocket-key";
+    required "sec-websocket-version" "13";
+    // Border Guard rewrites this to no-context-takeover terms before the
+    // handshake is forwarded, so each message stays independently decodable.
+    optional "sec-websocket-extensions";
+    optional "openai-beta";
+
+    credential "authorization";
+    credential "cookie";
+
+    metadata "chatgpt-account-id";
+    metadata "originator";
+    metadata "user-agent";
+    metadata "version";
+    metadata "session-id";
+    metadata "thread-id";
+    metadata "x-client-request-id";
+    metadata "x-codex-beta-features";
+    metadata "x-codex-routing-hint";
+    metadata "x-codex-turn-metadata";
+    metadata "x-codex-window-id";
+  }
+
+  // A WebSocket handshake carries no body; RFC 6455 forbids one.
+  body none
+
+  emit openai.codex.session.open {
+    resource.service = "codex";
+    attributes.transport = "websocket";
+  }
+}

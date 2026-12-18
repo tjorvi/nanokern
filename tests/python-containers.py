@@ -8,7 +8,7 @@
 # it tries those too, and masquerading if there is an iptables (nft, 1.8.11):
 #
 #   ./diskfs/pack containers.img --size 2G build/python-root:/ \
-#       linux/service:/linux/service diskfs/image.py:/diskfs/image.py hosts:/etc/hosts \
+#       src/nanolin/ext:/linux/service diskfs/image.py:/diskfs/image.py hosts:/etc/hosts \
 #       runc:/usr/bin/runc containerd:/usr/bin/containerd ctr:/usr/bin/ctr \
 #       containerd-shim-runc-v2:/usr/bin/containerd-shim-runc-v2 \
 #       tests/python-containers.py:/test.py

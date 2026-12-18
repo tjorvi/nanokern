@@ -1,16 +1,16 @@
 #!/bin/sh
-# Metrics read from outside: a program writes files on a DiskFS volume with
-# NANO_METRICS set, and the snapshot it leaves must hold every region, with
-# the kernel's accounts adding up to the time the guest ran (SPEC.md, Metrics).
+# Metrics read from outside: a program writes files on a NanoFS volume and
+# guest tmpfs with NANO_METRICS set, and the snapshot it leaves must hold every
+# region, with the kernel's accounts adding up to the time the guest ran.
 set -eu
 cd "$(dirname "$0")/.."
 build_dir=${BUILD_DIR:-build}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 BUILD_DIR="$tmp" ./examples/build-linux linux-el0-files
-PYTHONPATH=linux/service python3 -c "import os, sys; from fs import diskfs; diskfs.DiskFS(sys.argv[1]).close(); os.truncate(sys.argv[1], 64 << 20)" "$tmp/volume"
+python3 src/nanofs/pack.py create "$tmp/volume.nfs" 1
 NANO_METRICS="$tmp/metrics.jsonl" perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service \
-    --guest-disk "$tmp/volume:/data:rw" --guest-tmpfs /ram "$build_dir/kernel.bin" "$tmp/linux-el0-files" -- write > "$tmp/stdout" 2>&1
+    --nanofs "$tmp/volume.nfs:/data:rw" --guest-tmpfs /ram "$build_dir/kernel.bin" "$tmp/linux-el0-files" -- write > "$tmp/stdout" 2>&1
 printf '%s\n' '/data passed' '/ram passed' 'paths passed' | diff -u - "$tmp/stdout"
 python3 - "$tmp/metrics.jsonl" <<'EOF'
 import json, sys
@@ -30,10 +30,8 @@ assert any(name.endswith(".linux-el0-files") and e["value"] > 0 for name, e in k
 
 vfs = entries("vfs")
 assert vfs["serve.56"]["count"] > 0, sorted(vfs)          # openat
-assert vfs["block.write"]["count"] > 0 and vfs["block.bytes-written"]["value"] > 0, sorted(vfs)
-assert entries("runner")["block.host"]["count"] > 0
 assert entries("kernel.calls")["openat"]["count"] > 0
 EOF
-./nanostat "$tmp/metrics.jsonl" > "$tmp/report"
+./src/nanostat/nanostat "$tmp/metrics.jsonl" > "$tmp/report"
 grep -q '^where the time went' "$tmp/report" && grep -q 'serve.openat' "$tmp/report" || { cat "$tmp/report"; exit 1; }
 echo 'metrics passed'

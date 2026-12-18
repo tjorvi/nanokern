@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "mise.versions.tool.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "file", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "mise.versions.precompiled.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "file", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "mise.versions.release.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner", "type": "string", "required": true},
+        {"name": "repo", "type": "string", "required": true},
+        {"name": "tag", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "mise.versions.attestation.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner", "type": "string", "required": true},
+        {"name": "repo", "type": "string", "required": true},
+        {"name": "digest", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "mise.versions.install.report",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "tool", "type": "string", "required": true}
+      ],
+      "attributes": [
+        {"name": "full", "type": "string", "required": true},
+        {"name": "version", "type": "string", "required": true},
+        {"name": "os", "type": "string", "required": true},
+        {"name": "arch", "type": "string", "required": true}
+      ]
+    }
+  ]
+}

@@ -3,14 +3,14 @@
 #![no_std]
 #![no_main]
 #[allow(dead_code)]
-#[path = "../guest/user.rs"]
+#[path = "../src/nanokern/guest/user.rs"]
 mod user;
-#[path = "../limits.rs"]
+#[path = "../src/nanokern/limits.rs"]
 mod limits;
 #[allow(dead_code)]
-#[path = "../http/window.rs"]
+#[path = "../src/nanogate/window.rs"]
 mod window;
-#[path = "../guest/http.rs"]
+#[path = "../src/nanokern/guest/http.rs"]
 mod http;
 use core::fmt::Write;
 use http::Http;

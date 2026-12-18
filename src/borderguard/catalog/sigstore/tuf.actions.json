@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "sigstore.tuf.target.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "file", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "sigstore.tuf.metadata.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "file", "type": "string", "required": true}
+      ],
+      "attributes": []
+    }
+  ]
+}

@@ -1,9 +1,9 @@
 #!/bin/sh
-# A VM behind Borderguard. Needs providers/borderguard/build; with "live", also
+# A VM behind Borderguard. Needs src/borderguard/provider/build; with "live", also
 # npm's registry.
 set -eu
 cd "$(dirname "$0")/.."
-. ./build-rust.sh
+. ./tools/build-rust.sh
 build_dir=${BUILD_DIR:-build}
 tmp=$(mktemp -d)
 upstream=

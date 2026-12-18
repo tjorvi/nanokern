@@ -3,7 +3,7 @@
 # as it needs etcd and etcdctl (Linux, arm64) and takes 90 seconds:
 #
 #   ./diskfs/pack etcd.img --size 2G build/python-root:/ \
-#       linux/service:/linux/service diskfs/image.py:/diskfs/image.py \
+#       src/nanolin/ext:/linux/service diskfs/image.py:/diskfs/image.py \
 #       etcd:/etcd etcdctl:/etcdctl tests/python-etcd.py:/test.py hosts:/etc/hosts
 #   build/nano --no-linux-service --guest-disk etcd.img:/ --guest-tmpfs /tmp \
 #       build/kernel.bin python3=/usr/bin/python3.12 -- \

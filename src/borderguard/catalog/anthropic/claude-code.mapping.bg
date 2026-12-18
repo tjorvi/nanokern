@@ -1,0 +1,365 @@
+// Claude Code against the Anthropic Messages API. Described from recorded
+// `claude -p` traffic (claude-sonnet-5, `beta=true`).
+//
+// The reason this mapping matters more than Codex's: Claude Code declares its
+// tools **in the request body**, as a flat `tools` array. So the tool set is
+// policy-visible — `body.tools[*].name` projects it into a `string list`, and a
+// rule can refuse a turn that enables a tool the sandbox should not have. Codex
+// asks for web search at a separate endpoint, so there the control was route-level;
+// here it is in-band, which is what the projection and `excludes` operators exist
+// for.
+//
+// Tools can also arrive later: the recorded body carries a
+// `DeferredToolPlaceholder` with `defer_loading`, so a tool absent from the first
+// turn may be declared in a subsequent one. That is covered, because every request
+// is authorized separately — a later turn declaring a refused tool is refused then.
+// A message can define a tool too, but only with a feature that `anthropic-beta`
+// has to name, and that header's list below leaves it out.
+
+mapping anthropic-messages-create-v1 {
+  method "POST"
+  scheme "https"
+  authority "api.anthropic.com"
+  path "/v1/messages"
+  query {
+    required "beta" "true";
+  }
+
+  headers {
+    required "content-type" "application/json";
+    // API version pins how the service interprets the request, so it is
+    // constrained rather than merely accepted.
+    required "anthropic-version" "2023-06-01";
+    // Features of the API that change what a body means, so each is named here
+    // and a new one is refused until somebody has looked at it. Recorded from
+    // Claude Code 2.1.351.
+    //
+    // `inline-tools-2026-09-15` must stay out: with it a message's content, which
+    // this mapping does not inspect, can define a tool, web search included, and
+    // the policy's `tool_names` would not see it. With
+    // `mid-conversation-tool-changes` a message can only name a tool that `tools`
+    // declares. `mcp-client-*` would likewise have Anthropic call other servers.
+    optional "anthropic-beta" list of
+      "claude-code-20250219",
+      "oauth-2025-04-20",
+      "context-1m-2025-08-07",
+      "interleaved-thinking-2025-05-14",
+      "redact-thinking-2026-02-12",
+      "context-management-2025-06-27",
+      "prompt-caching-scope-2026-01-05",
+      "per-turn-control-2026-07-01",
+      "mid-conversation-tool-changes-2026-07-01",
+      "tool-provenance-2026-10-26",
+      "thinking-token-count-2026-05-13",
+      "advanced-tool-use-2025-11-20",
+      "mid-conversation-system-clear-at-2026-08-21",
+      "claude-code-side-query-2026-09-29",
+      "effort-2025-11-24",
+      "structured-outputs-2025-12-15",
+      "thinking-binding-controls-2026-08-01",
+      "thinking-display-updates-2026-08-18",
+      "extended-cache-ttl-2025-04-11",
+      "cache-diagnosis-2026-04-07",
+      "token-counting-2024-11-01";
+    optional "anthropic-dangerous-direct-browser-access";
+
+    credential "authorization";
+    credential "cookie";
+
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+    metadata "x-app";
+    metadata "x-claude-code-session-id";
+    metadata "x-claude-code-prompt-id";
+    metadata "x-claude-code-request-class";
+    metadata "x-claude-1p-request-class";
+    // Names of tools in use, as JSON. A copy for the service's own accounting:
+    // the body's `tools` is what declares them, and what the policy reads.
+    metadata "x-claude-code-sandy-plover";
+    metadata "x-claude-code-prev-tool-durations";
+    metadata "x-client-request-id";
+    // The Stainless SDK's generated telemetry headers. Declared individually
+    // rather than wildcarded: a new one appearing is a visible denial, which is
+    // how a client version change gets noticed.
+    metadata "x-stainless-arch";
+    metadata "x-stainless-lang";
+    metadata "x-stainless-os";
+    metadata "x-stainless-package-version";
+    metadata "x-stainless-retry-count";
+    metadata "x-stainless-runtime";
+    metadata "x-stainless-runtime-version";
+    metadata "x-stainless-timeout";
+
+    framing "content-length";
+    framing "transfer-encoding";
+  }
+
+  body {
+    required model string;
+    required stream boolean;
+    // A JSON number, which the DSL has no scalar type for. `accepted` rather than
+    // declared: constraining a token budget would need a numeric type *and*
+    // comparison operators, which is a separate design.
+    required max_tokens accepted;
+
+    // Prompt content — never authorized on. V1 controls operations, not
+    // information flow, and prose cannot be enumerated.
+    required messages list of object {
+      required role string;
+      required content accepted;
+      // Claude Code's per-turn generation settings; like top-level output_config,
+      // these do not change the tools the policy authorizes.
+      optional output_config accepted;
+    };
+    required system list of object {
+      required type string;
+      optional text accepted;
+      optional cache_control accepted;
+    };
+
+    // The point of this mapping. `name` is declared so it can be projected;
+    // the schema and description are the tool's own business.
+    required tools list of object {
+      required name string;
+      optional description accepted;
+      optional input_schema accepted;
+      optional defer_loading boolean;
+    };
+
+    optional metadata accepted;
+    optional output_config accepted;
+    optional thinking accepted;
+    optional context_management accepted;
+    optional diagnostics accepted;
+  }
+
+  emit anthropic.messages.create {
+    resource.service = "claude";
+    resource.model = body.model;
+    attributes.stream = body.stream;
+    attributes.tool_names = body.tools[*].name;
+  }
+}
+
+// Claude Code's pre-flight token count: before showing a large file or diff to
+// the model, it asks the Messages API how many tokens the content would cost,
+// in one user-turn request that gets back only a count. Observed body is just
+// `{model, messages, tools}` — no `stream`, `max_tokens` or `system`, which this
+// endpoint does not take.
+//
+// Allowed on the same terms as a real turn, and for the same reason: it sends
+// the model nothing it would not already receive in the turn that follows, so
+// refusing it buys no containment and only adds noise. `tools` was empty in
+// every request observed, but the mapping still projects `tools[*].name` and
+// the policy still excludes `WebSearch` / `WebFetch`, mirroring the messages-turn
+// rule in case a count-tokens call is ever made with tools declared.
+mapping anthropic-messages-count-tokens-v1 {
+  method "POST"
+  scheme "https"
+  authority "api.anthropic.com"
+  path "/v1/messages/count_tokens"
+  query {
+    required "beta" "true";
+  }
+
+  headers {
+    required "content-type" "application/json";
+    required "anthropic-version" "2023-06-01";
+    // The same list as for a turn, for the same reason.
+    optional "anthropic-beta" list of
+      "claude-code-20250219",
+      "oauth-2025-04-20",
+      "context-1m-2025-08-07",
+      "interleaved-thinking-2025-05-14",
+      "redact-thinking-2026-02-12",
+      "context-management-2025-06-27",
+      "prompt-caching-scope-2026-01-05",
+      "per-turn-control-2026-07-01",
+      "mid-conversation-tool-changes-2026-07-01",
+      "tool-provenance-2026-10-26",
+      "thinking-token-count-2026-05-13",
+      "advanced-tool-use-2025-11-20",
+      "mid-conversation-system-clear-at-2026-08-21",
+      "claude-code-side-query-2026-09-29",
+      "effort-2025-11-24",
+      "structured-outputs-2025-12-15",
+      "thinking-binding-controls-2026-08-01",
+      "thinking-display-updates-2026-08-18",
+      "extended-cache-ttl-2025-04-11",
+      "cache-diagnosis-2026-04-07",
+      "token-counting-2024-11-01";
+    optional "anthropic-dangerous-direct-browser-access";
+
+    credential "authorization";
+    credential "cookie";
+
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+    metadata "x-app";
+    metadata "x-claude-code-session-id";
+    metadata "x-claude-code-prompt-id";
+    metadata "x-claude-code-request-class";
+    metadata "x-claude-1p-request-class";
+    metadata "x-claude-code-prev-tool-durations";
+    metadata "x-client-request-id";
+    metadata "x-stainless-arch";
+    metadata "x-stainless-lang";
+    metadata "x-stainless-os";
+    metadata "x-stainless-package-version";
+    metadata "x-stainless-retry-count";
+    metadata "x-stainless-runtime";
+    metadata "x-stainless-runtime-version";
+    metadata "x-stainless-timeout";
+
+    framing "content-length";
+    framing "transfer-encoding";
+  }
+
+  body {
+    required model string;
+
+    required messages list of object {
+      required role string;
+      required content accepted;
+      optional output_config accepted;
+    };
+
+    required tools list of object {
+      required name string;
+      optional description accepted;
+      optional input_schema accepted;
+      optional defer_loading boolean;
+    };
+  }
+
+  emit anthropic.messages.count_tokens {
+    resource.service = "claude";
+    resource.model = body.model;
+    attributes.tool_names = body.tools[*].name;
+  }
+}
+
+// Claude Code's own configuration reads. Harmless, and it retries noisily when
+// they are refused, so they are described in order to be allowed deliberately.
+mapping anthropic-claude-code-settings-v1 {
+  method "GET"
+  scheme "https"
+  authority "api.anthropic.com"
+  path "/api/claude_code/settings"
+  query none
+
+  headers {
+    optional "anthropic-beta" "oauth-2025-04-20";
+    credential "authorization";
+    credential "cookie";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "cache-control";
+    // A conditional GET: Claude Code caches these documents and revalidates by
+    // ETag, so this is present on every request after the first. Observed only
+    // once a session had run long enough to have a cached copy — a first-request
+    // mapping never sees it, and its absence refused twelve reads in one run.
+    metadata "if-none-match";
+    metadata "pragma";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit anthropic.claude_code.settings.read {
+    resource.service = "claude";
+    resource.document = "settings";
+  }
+}
+
+mapping anthropic-claude-code-policy-limits-v1 {
+  method "GET"
+  scheme "https"
+  authority "api.anthropic.com"
+  path "/api/claude_code/policy_limits"
+  query none
+
+  headers {
+    optional "anthropic-beta" "oauth-2025-04-20";
+    metadata "anthropic-client-capabilities";
+    credential "authorization";
+    credential "cookie";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "cache-control";
+    // A conditional GET: Claude Code caches these documents and revalidates by
+    // ETag, so this is present on every request after the first. Observed only
+    // once a session had run long enough to have a cached copy — a first-request
+    // mapping never sees it, and its absence refused twelve reads in one run.
+    metadata "if-none-match";
+    metadata "pragma";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit anthropic.claude_code.settings.read {
+    resource.service = "claude";
+    resource.document = "policy_limits";
+  }
+}
+
+// An unauthenticated reachability probe — note there is no credential header on
+// this one, which is why it is a separate operation rather than folded in above.
+mapping anthropic-hello-v1 {
+  method "HEAD"
+  scheme "https"
+  authority "api.anthropic.com"
+  path "/api/hello"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit anthropic.connectivity.check {
+    resource.service = "claude";
+  }
+}
+
+// Claude Code's plugin marketplace: the release pointer, then a git fetch of the
+// official plugin repository.
+//
+// Two routes because it is two protocols. The first asks `downloads.claude.ai`
+// which release is current; the second is `git` itself, speaking the smart-HTTP
+// protocol to GitHub to discover refs before cloning. Recorded from a real run
+// rather than guessed — the git request carries the protocol-v2 header and the
+// `service` query that make it a fetch rather than a push.
+//
+// Described so the refusal is a named decision. Neither is needed for Claude Code
+// to work, and what they would bring into the guest is executable extension code.
+mapping anthropic-claude-code-plugins-release-v1 {
+  method "GET"
+  scheme "https"
+  authority "downloads.claude.ai"
+  path "/claude-code-releases/plugins/claude-plugins-official/latest"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit anthropic.claude_code.plugins.fetch {
+    resource.service = "claude";
+    resource.channel = "release";
+  }
+}
+
+// The git half is no longer mapped here: `catalog/github/git-fetch.mapping.bg` describes the ref
+// advertisement of any repository, and a second mapping for one repository would overlap it. The
+// marketplace's refusal is kept as an expect-denial on that action (see `claude.egress.bg`).

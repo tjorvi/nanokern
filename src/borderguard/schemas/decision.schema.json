@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://borderguard.local/schemas/decision-v1.json",
+  "title": "Border Guard evaluation decision",
+  "description": "The result of evaluating one transport request. Produced by the engine (borderguard_engine::EvaluationOutput) or synthesised by an integration when the engine could not be consulted; the shape is identical either way.",
+  "type": "object",
+  "required": [
+    "schema_version", "outcome", "reason_code",
+    "matching_allow_ids", "matching_expected_denial_ids", "diagnostics"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "outcome": {
+      "type": "string",
+      "enum": ["allowed", "responded", "denied_expected", "denied_unexpected"]
+    },
+    "reason_code": {"type": "string", "minLength": 1},
+    "matching_allow_ids": {"type": "array", "items": {"type": "string"}},
+    "matching_expected_denial_ids": {"type": "array", "items": {"type": "string"}},
+    "matching_respond_ids": {"type": "array", "items": {"type": "string"}},
+    "reply": {
+      "type": "object",
+      "description": "Present only on a `responded` outcome: the reply Border Guard sent instead of forwarding.",
+      "required": ["status", "content_type", "body"],
+      "properties": {
+        "status": {"type": "integer", "minimum": 200, "maximum": 599},
+        "content_type": {"type": "string", "minLength": 1},
+        "body": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
+    "operation": {
+      "type": "object",
+      "description": "What the request was understood to be. Absent when classification never happened — an unmapped route, an undecodable or oversized request — which is itself the signal that nothing was understood. Present otherwise, so a decision can be read next to the operation it decided: one route can carry a whole tool surface, and the transport line alone cannot tell those apart.",
+      "required": ["action", "resource", "attributes"],
+      "properties": {
+        "action": {"type": "string", "minLength": 1},
+        "resource": {"type": "object"},
+        "attributes": {"type": "object"}
+      },
+      "additionalProperties": false
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": {
+          "code": {"type": "string", "minLength": 1},
+          "message": {"type": "string"},
+          "location": {
+            "type": "object",
+            "required": ["file", "line", "column"],
+            "properties": {
+              "file": {"type": "string"},
+              "line": {"type": "integer", "minimum": 1},
+              "column": {"type": "integer", "minimum": 1}
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

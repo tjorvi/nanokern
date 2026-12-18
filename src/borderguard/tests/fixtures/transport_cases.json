@@ -1,0 +1,532 @@
+[
+  {
+    "name": "allowed draft for A/B",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [
+        {"name": "host", "value": "api.github.com"},
+        {"name": "content-type", "value": "application/json"},
+        {"name": "accept", "value": "application/vnd.github+json"},
+        {"name": "x-github-api-version", "value": "2026-03-10"},
+        {"name": "authorization", "value": "Bearer fixture-secret"}
+      ],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "allowed",
+    "reason_code": "allow_matched"
+  },
+  {
+    "name": "allowed draft for A/B with every accepted optional field and header",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [
+        {"name": "host", "value": "api.github.com"},
+        {"name": "content-type", "value": "application/json"},
+        {"name": "accept", "value": "application/vnd.github+json"},
+        {"name": "x-github-api-version", "value": "2026-03-10"},
+        {"name": "user-agent", "value": "sandbox-agent/1.0"},
+        {"name": "authorization", "value": "Bearer fixture-secret"}
+      ],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"head_repo\":\"fork\",\"base\":\"main\",\"body\":\"desc\",\"maintainer_can_modify\":true,\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "allowed",
+    "reason_code": "allow_matched"
+  },
+  {
+    "name": "expected non-draft denial for A/B",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [
+        {"name": "host", "value": "api.github.com"},
+        {"name": "content-type", "value": "application/json"},
+        {"name": "authorization", "value": "Bearer fixture-secret"}
+      ],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":false}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_expected",
+    "reason_code": "expected_denial_matched"
+  },
+  {
+    "name": "unexpected wrong-repository denial",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/elsewhere/pulls",
+      "query": "",
+      "headers": [
+        {"name": "content-type", "value": "application/json"}
+      ],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "no_allow_rule_matched"
+  },
+  {
+    "name": "unexpected wrong-owner denial with a draft request",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/X/B/pulls",
+      "query": "",
+      "headers": [
+        {"name": "content-type", "value": "application/json"}
+      ],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "no_allow_rule_matched"
+  },
+  {
+    "name": "non-draft request for the wrong repo is unexpected, not an expected denial",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/C/pulls",
+      "query": "",
+      "headers": [
+        {"name": "content-type", "value": "application/json"}
+      ],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":false}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "no_allow_rule_matched"
+  },
+  {
+    "name": "GET on the pulls route is unmatched",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "GET",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_unmatched"
+  },
+  {
+    "name": "lowercase post method is unmatched",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "post",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_unmatched"
+  },
+  {
+    "name": "merge route is unmatched",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "PUT",
+      "path": "/repos/A/B/pulls/1/merge",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_unmatched"
+  },
+  {
+    "name": "pull-request update route is unmatched",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "PATCH",
+      "path": "/repos/A/B/pulls/1",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":false}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_unmatched"
+  },
+  {
+    "name": "graphql route is unmatched",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/graphql",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"query\":\"mutation { }\"}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_unmatched"
+  },
+  {
+    "name": "trailing slash on the pulls route is unmatched",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls/",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_unmatched"
+  },
+  {
+    "name": "extra path segment after pulls is unmatched",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls/extra",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_unmatched"
+  },
+  {
+    "name": "percent-encoded owner segment is unmatched",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/%41/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_unmatched"
+  },
+  {
+    "name": "a different authority is unmatched",
+    "request": {
+      "scheme": "https",
+      "authority": "api.example.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [
+        {"name": "host", "value": "api.example.com"},
+        {"name": "content-type", "value": "application/json"}
+      ],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_unmatched"
+  },
+  {
+    "name": "unknown query parameter fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "state=open",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "repeated query parameter fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "draft=true&draft=true",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "http scheme fails closed",
+    "request": {
+      "scheme": "http",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "unknown JSON field fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true,\"merge\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "missing required draft field fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\"}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "wrong-typed draft fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":\"true\"}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "explicit null draft fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":null}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "duplicate JSON key fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true,\"draft\":false}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "malformed JSON body fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":tru",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "non-object JSON body fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "[\"title\",\"head\",\"base\",\"draft\"]",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "deeply nested JSON body fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "unknown header fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [
+        {"name": "content-type", "value": "application/json"},
+        {"name": "x-inject", "value": "1"}
+      ],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "missing required content-type fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "host", "value": "api.github.com"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "wrong content-type value fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "text/plain"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "repeated header fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [
+        {"name": "content-type", "value": "application/json"},
+        {"name": "content-type", "value": "application/json"}
+      ],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "uppercase header name fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [{"name": "Content-Type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "host header disagreeing with the authority fails closed",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos/A/B/pulls",
+      "query": "",
+      "headers": [
+        {"name": "host", "value": "evil.example"},
+        {"name": "content-type", "value": "application/json"}
+      ],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_validation_failed"
+  },
+  {
+    "name": "empty owner capture is unmatched",
+    "request": {
+      "scheme": "https",
+      "authority": "api.github.com",
+      "method": "POST",
+      "path": "/repos//B/pulls",
+      "query": "",
+      "headers": [{"name": "content-type", "value": "application/json"}],
+      "body": "{\"title\":\"Example\",\"head\":\"feature\",\"base\":\"main\",\"draft\":true}",
+      "principal": "sandbox-1"
+    },
+    "outcome": "denied_unexpected",
+    "reason_code": "mapping_unmatched"
+  }
+]

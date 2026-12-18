@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "nodejs.dist.index.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "nodejs.dist.file.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "version", "type": "string", "required": true},
+        {"name": "file", "type": "string", "required": true}
+      ],
+      "attributes": []
+    }
+  ]
+}

@@ -1,16 +1,16 @@
 #!/bin/sh
-# Linux programs whose only way out is linux/gateway and Borderguard. Needs
-# ./boot, diskfs/build, linux/gateway/build, providers/borderguard/build and
+# Linux programs whose only way out is nanogate/gateway and Borderguard. Needs
+# ./boot, src/nanogate/gateway/build, src/borderguard/provider/build and
 # examples/build-agent. With "install DIRECTORY", does that project's pnpm
 # install from the real registry instead.
 set -eu
 cd "$(dirname "$0")/.."
 build_dir=${BUILD_DIR:-build}
-image=$build_dir/agent.img
+image=$build_dir/agent.nfs
 tmp=$(mktemp -d)
 upstream=
 trap '[ -z "$upstream" ] || { kill "$upstream"; wait "$upstream" 2>/dev/null || true; }; rm -rf "$tmp"' EXIT
-cp -c "$image" "$tmp/vm.img"
+cp -c "$image" "$tmp/vm.nfs"
 cat > "$tmp/npm.egress.bg" <<'END2'
 allow files { action npm.registry.tarball.read where { resource.service == "npm" } }
 allow packages { action npm.registry.packument.read where { resource.service == "npm" } }
@@ -21,14 +21,14 @@ vm() {
     seconds=$1 script=$2
     shift 2
     perl -e 'alarm shift; exec @ARGV or die $!' "$seconds" build/borderguard/release/nano-borderguard "$@" --sessions "$tmp/sessions" \
-        gateway "$build_dir/nano" --no-linux-service --guest-disk "$tmp/vm.img:/:rw" --guest-tmpfs /tmp "$build_dir/kernel.bin" "$build_dir/gateway" -- \
+        gateway "$build_dir/nano" --no-linux-service --nanofs "$tmp/vm.nfs:/:rw" --guest-tmpfs /tmp "$build_dir/kernel.bin" "$build_dir/gateway" -- \
         HOME=/root IS_SANDBOX=1 /usr/bin/python3 /linux/service/guest.py /bin/bash -c "$script"
 }
 
 if [ "${1:-}" = install ]; then
     mkdir "$tmp/project"
     for file in package.json pnpm-lock.yaml pnpm-workspace.yaml; do [ ! -f "$2/$file" ] || cp "$2/$file" "$tmp/project"; done
-    ./diskfs/pack "$tmp/vm.img" "$tmp/project:/work/project"
+    python3 src/nanofs/pack.py add "$tmp/vm.nfs" "$tmp/project:/work/project"
     vm 600 'cd /work/project && pnpm install --frozen-lockfile --ignore-scripts' --egress "$tmp/npm.egress.bg"
     exit
 fi

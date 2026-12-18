@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "github.release.list",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner", "type": "string", "required": true},
+        {"name": "repo", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "github.release.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner", "type": "string", "required": true},
+        {"name": "repo", "type": "string", "required": true},
+        {"name": "tag", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "github.release_asset.probe",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner", "type": "string", "required": true},
+        {"name": "repo", "type": "string", "required": true},
+        {"name": "tag", "type": "string", "required": true},
+        {"name": "asset", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "github.release_asset.download_by_name",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner", "type": "string", "required": true},
+        {"name": "repo", "type": "string", "required": true},
+        {"name": "tag", "type": "string", "required": true},
+        {"name": "asset", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "github.repository.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner", "type": "string", "required": true},
+        {"name": "repo", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "github.attestation.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner", "type": "string", "required": true},
+        {"name": "repo", "type": "string", "required": true},
+        {"name": "digest", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "github.release_asset.download",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner", "type": "string", "required": true},
+        {"name": "repo", "type": "string", "required": true},
+        {"name": "asset_id", "type": "string", "required": true}
+      ],
+      "attributes": []
+    }
+  ]
+}

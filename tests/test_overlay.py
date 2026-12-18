@@ -10,9 +10,8 @@ import sys
 import tarfile
 import tempfile
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "linux", "service"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src", "nanolin", "ext"))
 
-from fs import diskfs as linux_diskfs
 from fs import files as linux_files
 from fs import vfs as linux_fs
 from fs import image as linux_image
@@ -729,10 +728,6 @@ if __name__ == "__main__":
     test_stacked_overlays_submounts_and_image_overlay()
     test_classic_docker_layout_and_tar()
     test_tmpfs()
-    test_diskfs_walk()
-    test_diskfs_page_reuse()
-    test_diskfs_allocation_failure()
-    test_diskfs()
     test_passthrough_holes()
     test_namespace_containers()
     print("overlay unit tests passed")

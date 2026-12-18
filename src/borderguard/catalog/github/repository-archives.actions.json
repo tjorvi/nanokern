@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "github.repository_archive.download",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner", "type": "string", "required": true},
+        {"name": "repo", "type": "string", "required": true},
+        {"name": "archive", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "github.repository_archive.download.codeload",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner", "type": "string", "required": true},
+        {"name": "repo", "type": "string", "required": true},
+        {"name": "ref", "type": "string", "required": true}
+      ],
+      "attributes": []
+    }
+  ]
+}

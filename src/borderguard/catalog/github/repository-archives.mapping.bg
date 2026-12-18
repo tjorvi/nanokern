@@ -1,0 +1,62 @@
+// A repository's source at one commit or tag, as a gzipped tarball over two plain GETs. This is how a build
+// fetches pinned source without git's network protocol (`POST …/git-upload-pack`, whose body is not mapped). Reads
+// only; nothing here writes, and no other archive format or route is covered.
+//
+// 1. `GET github.com/{owner}/{repo}/archive/{commit}.tar.gz` answers with a redirect.
+// 2. `GET codeload.github.com/{owner}/{repo}/tar.gz/{commit}` is the redirect target, and serves the bytes.
+//
+// Both name the repository, so a rule can allow exactly one repository and, by the `archive` / `ref` value, exactly
+// one commit. (Unlike release assets, whose download host names the repository only by number.)
+//
+// The first path ends in a file name, `{ref}.tar.gz`, and a capture spans a whole path segment, so `archive` holds
+// the ref and its extension together. Only a tarball is requested by name; `.zip` or any other suffix would match
+// the same capture, but the redirect target for it lives under `/zip/` on codeload, which is not mapped, so it
+// cannot be fetched.
+
+// The request that is answered with a redirect (`GET /earendil-works/gondolin/archive/fcbcef16….tar.gz`).
+mapping github-download-repository-archive-v1 {
+  method "GET"
+  scheme "https"
+  authority "github.com"
+  path "/{owner}/{repo}/archive/{archive}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.repository_archive.download {
+    resource.service = "github-archives";
+    resource.owner = path.owner;
+    resource.repo = path.repo;
+    resource.archive = path.archive;
+  }
+}
+
+// The redirect target, which serves the tarball (`GET /earendil-works/gondolin/tar.gz/fcbcef16…`).
+mapping github-fetch-repository-archive-v1 {
+  method "GET"
+  scheme "https"
+  authority "codeload.github.com"
+  path "/{owner}/{repo}/tar.gz/{ref}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.repository_archive.download.codeload {
+    resource.service = "github-codeload";
+    resource.owner = path.owner;
+    resource.repo = path.repo;
+    resource.ref = path.ref;
+  }
+}

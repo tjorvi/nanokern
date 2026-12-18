@@ -1,0 +1,313 @@
+// npm registry (`registry.npmjs.org`), read-only subset. Described from recorded
+// `npm`, `npx` and corepack traffic: package metadata lookups from npm/npx
+// (pacote), and dist-tag resolution plus tarball downloads from corepack
+// fetching the package manager a project pins.
+//
+// No publishing, no search, no `audit`, no login — those are a separate
+// decision.
+//
+// Scoped packages (`@types/node`) are covered alongside unscoped ones. A
+// scoped name arrives on the wire in two different shapes, and no path
+// capture ever spans more than one raw path segment:
+//
+//   - Packument and version/tag requests carry it in ONE segment with the
+//     scope separator percent-encoded (`/@types%2fnode`).
+//     `{package:npm-package}` captures that segment, decodes it, and
+//     `resource.package` holds `@types/node`.
+//   - A tarball URL is the `dist.tarball` the metadata advertises, with a
+//     LITERAL slash: `/@types/node/-/node-22.0.0.tgz`, four segments. That is
+//     its own mapping, made of two ordinary single-segment captures,
+//     `{scope:npm-scope}` and `{name:npm-name}`, and it emits
+//     `resource.scope` (`@types`) and `resource.name` (`node`), not a joined
+//     `package`: the mapping language does not join captures.
+//
+// Typed captures decode once, validate against npm's package-name grammar, and
+// require the one canonical spelling, so a resource never holds the encoded
+// wire form. See `mapping.rs` in `borderguard-engine` for the grammar and the
+// canonicalization rule.
+
+// A package's full packument: every version and dist-tag, as `npm install` and
+// `npm ls` fetch it via pacote. `pacote-req-type` is pinned to `packument`
+// because that is pacote's own, stable label for this request kind; the other
+// pacote/npm headers vary request to request and are merely accepted. pnpm
+// asks the same question without any pacote header (`GET /undici` with
+// `accept: application/vnd.npm.install-v1+json`, `user-agent: pnpm/12.8.1 …`),
+// so the label is optional: when it is there it must say `packument`.
+mapping npm-registry-packument-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "registry.npmjs.org"
+  path "/{package:npm-package}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "sec-fetch-mode";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "npm-auth-type";
+    metadata "npm-command";
+    metadata "pacote-pkg-id";
+    optional "pacote-req-type" "packument";
+    metadata "pacote-version";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit npm.registry.packument.read {
+    resource.service = "npm";
+    resource.package = path.package;
+  }
+}
+
+
+// pnpm probes the same metadata URL with HEAD before reading it. This is the
+// same read operation, subject to the same package-scoped policy.
+mapping npm-registry-packument-probe-v1 {
+  method "HEAD"
+  scheme "https"
+  authority "registry.npmjs.org"
+  path "/{package:npm-package}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "sec-fetch-mode";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "npm-auth-type";
+    metadata "npm-command";
+    metadata "pacote-pkg-id";
+    optional "pacote-req-type" "packument";
+    metadata "pacote-version";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit npm.registry.packument.read {
+    resource.service = "npm";
+    resource.package = path.package;
+  }
+}
+
+// A single version or dist-tag of a package, as corepack resolves it before
+// downloading the package manager it pins (e.g. `GET /pnpm/latest`). No header
+// example for this exact request was captured; the set declared here is carried
+// over from the corepack tarball request below, on the same flow and client.
+mapping npm-registry-version-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "registry.npmjs.org"
+  path "/{package:npm-package}/{version}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "sec-fetch-mode";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit npm.registry.version.read {
+    resource.service = "npm";
+    resource.package = path.package;
+    resource.version = path.version;
+  }
+}
+
+
+// Recorded literal scoped version URLs used by the installed Playwright CLI
+// and pnpm bootstrap. Keep the package literal: a general three-capture route
+// would overlap the existing unscoped tarball route (`/{package}/-/{filename}`).
+// Both emit the existing package identity, so package-scoped policy still works.
+mapping npm-registry-playwright-cli-version-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "registry.npmjs.org"
+  path "/@playwright/cli/{version}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "sec-fetch-mode";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit npm.registry.version.read {
+    resource.service = "npm";
+    resource.package = "@playwright/cli";
+    resource.version = path.version;
+  }
+}
+
+
+mapping npm-registry-pnpm-executable-version-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "registry.npmjs.org"
+  path "/@pnpm/exe.linux-arm64/{version}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "sec-fetch-mode";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit npm.registry.version.read {
+    resource.service = "npm";
+    resource.package = "@pnpm/exe.linux-arm64";
+    resource.version = path.version;
+  }
+}
+
+// The signed provenance of one package version, as pnpm asks for it
+// (`GET /-/npm/v1/attestations/undici@6.28.1`) and carries on without when
+// there is none. The `name@version` pair is ONE path segment, and a capture
+// cannot split a segment, so it is captured whole by `npm-name-at-version`
+// (validated as an npm name, `@`, a semver version) and `resource.spec` holds
+// `undici@6.28.1`. A scoped package's scope is its own literal segment (see the
+// scoped form below). `metadata` for the conditional headers is as in the crates
+// catalog: the language can pin a header's exact value or accept any, not
+// validate a format.
+mapping npm-registry-attestation-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "registry.npmjs.org"
+  path "/-/npm/v1/attestations/{spec:npm-name-at-version}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit npm.registry.attestation.read {
+    resource.service = "npm";
+    resource.spec = path.spec;
+  }
+}
+
+// The same for a scoped package: the scope and `name@version` are two literal
+// segments (`/-/npm/v1/attestations/@types/node@22.20.4`). Emits `resource.scope`
+// and `resource.spec`; like the scoped tarball, a rule that must cover both
+// forms uses `resource.service == "npm"`.
+mapping npm-registry-scoped-attestation-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "registry.npmjs.org"
+  path "/-/npm/v1/attestations/{scope:npm-scope}/{spec:npm-name-at-version}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit npm.registry.attestation.read {
+    resource.service = "npm";
+    resource.scope = path.scope;
+    resource.spec = path.spec;
+  }
+}
+
+// A tarball, as corepack downloads it (e.g. `GET /pnpm/-/pnpm-12.3.4.tgz`).
+mapping npm-registry-tarball-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "registry.npmjs.org"
+  path "/{package}/-/{filename}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "npm-auth-type";
+    metadata "npm-command";
+    metadata "pacote-integrity";
+    metadata "pacote-pkg-id";
+    optional "pacote-req-type" "tarball";
+    metadata "pacote-version";
+    metadata "sec-fetch-mode";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit npm.registry.tarball.read {
+    resource.service = "npm";
+    resource.package = path.package;
+  }
+}
+
+// The same tarball download, for a scoped package: the scope and the name
+// arrive as two literal, unencoded segments (`/@types/node/-/node-22.0.0.tgz`).
+// Same action as the unscoped form, but the resource carries `scope` and `name`
+// instead of `package`: a capture covers one segment and the language cannot
+// join two. A policy rule on `resource.package` therefore never matches a
+// scoped tarball (a missing field never authorizes); name it with
+// `resource.scope` and `resource.name`, or cover both forms with
+// `resource.service == "npm"`.
+mapping npm-registry-scoped-tarball-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "registry.npmjs.org"
+  path "/{scope:npm-scope}/{name:npm-name}/-/{filename}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "npm-auth-type";
+    metadata "npm-command";
+    metadata "pacote-integrity";
+    metadata "pacote-pkg-id";
+    optional "pacote-req-type" "tarball";
+    metadata "pacote-version";
+    metadata "sec-fetch-mode";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit npm.registry.tarball.read {
+    resource.service = "npm";
+    resource.scope = path.scope;
+    resource.name = path.name;
+  }
+}

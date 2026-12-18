@@ -1,0 +1,93 @@
+// Where GitHub sends a release download: `release-assets.githubusercontent.com`. The API and the public download
+// URL (see `releases.mapping.bg`) answer with a redirect to a signed, short-lived URL here, and the client then
+// fetches the file from it. Described from recorded `mise install` traffic (mise 2026.9.3).
+//
+// The signature parameters are the capability to read this one asset for about an hour. They are declared so that
+// any other parameter is refused, and are not emitted: no rule decides on them, and the audit does not need a
+// second copy of a bearer token.
+//
+// The path names the repository by its numeric id and the file by an opaque id, not by owner and name, so a rule
+// cannot restrict which repository's assets are fetched here. That restriction is made where the redirect is
+// issued, on the request to `github.com` or `api.github.com`, which does name the repository.
+
+// A HEAD: the client checks the file is there and how big, before it downloads.
+mapping github-probe-release-asset-blob-v1 {
+  method "HEAD"
+  scheme "https"
+  authority "release-assets.githubusercontent.com"
+  path "/github-production-release-asset/{repo_id}/{blob}"
+  query {
+    optional "sp";
+    optional "sv";
+    optional "sr";
+    optional "spr";
+    optional "se";
+    optional "rscd";
+    optional "rsct";
+    optional "skoid";
+    optional "sktid";
+    optional "skt";
+    optional "ske";
+    optional "sks";
+    optional "skv";
+    optional "response-content-disposition";
+    optional "response-content-type";
+    required "sig";
+    required "jwt";
+  }
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.release_asset.fetch {
+    resource.service = "github-release-assets";
+    resource.repo_id = path.repo_id;
+    resource.blob = path.blob;
+  }
+}
+
+// The download.
+mapping github-fetch-release-asset-blob-v1 {
+  method "GET"
+  scheme "https"
+  authority "release-assets.githubusercontent.com"
+  path "/github-production-release-asset/{repo_id}/{blob}"
+  query {
+    optional "sp";
+    optional "sv";
+    optional "sr";
+    optional "spr";
+    optional "se";
+    optional "rscd";
+    optional "rsct";
+    optional "skoid";
+    optional "sktid";
+    optional "skt";
+    optional "ske";
+    optional "sks";
+    optional "skv";
+    optional "response-content-disposition";
+    optional "response-content-type";
+    required "sig";
+    required "jwt";
+  }
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.release_asset.fetch {
+    resource.service = "github-release-assets";
+    resource.repo_id = path.repo_id;
+    resource.blob = path.blob;
+  }
+}

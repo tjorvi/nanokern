@@ -14,4 +14,4 @@ RUN npm install -g pnpm @anthropic-ai/claude-code && rm -rf /root/.npm
 RUN echo '{"hasCompletedOnboarding":true,"numStartups":1,"bypassPermissionsModeAccepted":true}' > /root/.claude.json
 RUN mkdir -p /work
 DOCKERFILE
-examples/pack-image nano-agent "$build/agent.img"
+examples/pack-image nano-agent "$build/agent.nfs"

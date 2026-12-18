@@ -1,0 +1,40 @@
+// GitHub REST API version 2026-03-10, title-based PR creation subset.
+mapping github-create-pull-request-v1 {
+  method "POST"
+  scheme "https"
+  authority "api.github.com"
+  path "/repos/{owner}/{repo}/pulls"
+  query none
+
+  headers {
+    required "content-type" "application/json";
+    optional "accept" "application/vnd.github+json";
+    optional "x-github-api-version" "2026-03-10";
+    credential "authorization";
+    metadata "user-agent";
+    framing "content-length";
+    framing "transfer-encoding";
+  }
+
+  body {
+    required title string;
+    required head string;
+    optional head_repo string;
+    required base string;
+    optional body string;
+    optional maintainer_can_modify boolean;
+    required draft boolean;
+  }
+
+  emit github.pull_request.create {
+    resource.owner = path.owner;
+    resource.repo = path.repo;
+    attributes.title = body.title;
+    attributes.head = body.head;
+    attributes.head_repo = body.head_repo;
+    attributes.base = body.base;
+    attributes.body = body.body;
+    attributes.maintainer_can_modify = body.maintainer_can_modify;
+    attributes.draft = body.draft;
+  }
+}

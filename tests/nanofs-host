@@ -16,7 +16,7 @@ trap cleanup EXIT
 
 mkdir -p "$tmp/mnt"
 BUILD_DIR="$tmp" ./examples/build-linux linux-nanofs-shared
-python3 nanofs/pack.py create "$tmp/shared.nfs" 1 "$tmp/linux-nanofs-shared:/bin/shared-test"
+python3 src/nanofs/pack.py create "$tmp/shared.nfs" 1 "$tmp/linux-nanofs-shared:/bin/shared-test"
 
 port=20499
 "$build_dir/nanofs-coord-bin" "$tmp/shared.nfs" "$tmp/coord.sock" --nfs "127.0.0.1:$port" &

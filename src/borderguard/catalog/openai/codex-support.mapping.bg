@@ -1,0 +1,474 @@
+// The rest of the surface Codex touches: model discovery, plugin browsing,
+// account settings, MCP, and telemetry. Described from recorded `codex_exec
+// 0.153.4` traffic.
+//
+// Mapped so each becomes a *named operation* an operator can decide about. Codex
+// runs without any of them — model refresh and MCP log errors and degrade — so
+// mapping them is not about making Codex work. It is about the difference between
+// "something was refused and Border Guard cannot tell you what it was" and "this
+// operation was refused on purpose", which is what makes a session result
+// meaningful. See `codex.egress.bg` for which are allowed and which are refused
+// deliberately.
+
+mapping openai-codex-models-list-v1 {
+  method "GET"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/codex/models"
+  query {
+    required "client_version";
+  }
+
+  headers {
+    // `*/*` on these routes: ordinary client metadata, not a selector that
+    // changes how the service interprets the request, so its value is accepted
+    // rather than pinned.
+    metadata "accept";
+    credential "authorization";
+    // Appears only once the session has warmed up, so a mapping written from the
+    // first request of a run will not have seen it.
+    credential "cookie";
+    metadata "chatgpt-account-id";
+    metadata "originator";
+    metadata "user-agent";
+    metadata "version";
+  }
+
+  body none
+
+  emit openai.codex.models.list {
+    resource.service = "codex";
+    attributes.client_version = query.client_version;
+  }
+}
+
+// Plugin discovery, three routes that differ only in collection. Kept as separate
+// mappings rather than one wildcard: a mapping's job is to say exactly which
+// operations exist, and a catch-all would hide a fourth appearing later.
+mapping openai-codex-plugins-list-v1 {
+  method "GET"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/ps/plugins/list"
+  query {
+    required "scope";
+    optional "limit";
+    optional "pageToken";
+  }
+
+  headers {
+    // `*/*` on these routes: ordinary client metadata, not a selector that
+    // changes how the service interprets the request, so its value is accepted
+    // rather than pinned.
+    metadata "accept";
+    credential "authorization";
+    // Appears only once the session has warmed up, so a mapping written from the
+    // first request of a run will not have seen it.
+    credential "cookie";
+    metadata "chatgpt-account-id";
+    metadata "oai-product-sku";
+    metadata "originator";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit openai.codex.plugins.browse {
+    resource.service = "codex";
+    resource.collection = "list";
+  }
+}
+
+mapping openai-codex-plugins-installed-v1 {
+  method "GET"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/ps/plugins/installed"
+  query {
+    optional "limit";
+    optional "includeDownloadUrls";
+    optional "scope";
+  }
+
+  headers {
+    // `*/*` on these routes: ordinary client metadata, not a selector that
+    // changes how the service interprets the request, so its value is accepted
+    // rather than pinned.
+    metadata "accept";
+    credential "authorization";
+    // Appears only once the session has warmed up, so a mapping written from the
+    // first request of a run will not have seen it.
+    credential "cookie";
+    metadata "chatgpt-account-id";
+    metadata "oai-product-sku";
+    metadata "originator";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit openai.codex.plugins.browse {
+    resource.service = "codex";
+    resource.collection = "installed";
+  }
+}
+
+mapping openai-codex-plugins-suggested-v1 {
+  method "GET"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/ps/plugins/suggested/codex"
+  query {
+    required "scope";
+  }
+
+  headers {
+    // `*/*` on these routes: ordinary client metadata, not a selector that
+    // changes how the service interprets the request, so its value is accepted
+    // rather than pinned.
+    metadata "accept";
+    credential "authorization";
+    // Appears only once the session has warmed up, so a mapping written from the
+    // first request of a run will not have seen it.
+    credential "cookie";
+    metadata "chatgpt-account-id";
+    metadata "oai-product-sku";
+    metadata "originator";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit openai.codex.plugins.browse {
+    resource.service = "codex";
+    resource.collection = "suggested";
+  }
+}
+
+mapping openai-codex-plugins-featured-v1 {
+  method "GET"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/plugins/featured"
+  query {
+    required "platform" "codex";
+  }
+
+  headers {
+    // `*/*` on these routes: ordinary client metadata, not a selector that
+    // changes how the service interprets the request, so its value is accepted
+    // rather than pinned.
+    metadata "accept";
+    credential "authorization";
+    // Appears only once the session has warmed up, so a mapping written from the
+    // first request of a run will not have seen it.
+    credential "cookie";
+    metadata "chatgpt-account-id";
+    metadata "originator";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit openai.codex.plugins.browse {
+    resource.service = "codex";
+    resource.collection = "featured";
+  }
+}
+
+mapping openai-codex-account-settings-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/wham/settings/user"
+  query none
+
+  headers {
+    // `*/*` on these routes: ordinary client metadata, not a selector that
+    // changes how the service interprets the request, so its value is accepted
+    // rather than pinned.
+    metadata "accept";
+    credential "authorization";
+    // Appears only once the session has warmed up, so a mapping written from the
+    // first request of a run will not have seen it.
+    credential "cookie";
+    optional "cache-control";
+    metadata "chatgpt-account-id";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit openai.codex.account.settings.read {
+    resource.service = "codex";
+  }
+}
+
+// Codex asking which account and workspace the session belongs to, at the start of a
+// turn ("workspace routing discovery"). Nothing is sent; when it is refused Codex
+// retries and then fails the turn without ever running the prompt.
+mapping openai-codex-account-check-v1 {
+  method "GET"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/wham/accounts/check"
+  query none
+
+  headers {
+    metadata "accept";
+    credential "authorization";
+    metadata "chatgpt-account-id";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit openai.codex.account.check {
+    resource.service = "codex";
+  }
+}
+
+// JSON-RPC to ChatGPT's plugin/MCP endpoint.
+//
+// One route carrying a whole tool surface: discovery in 2026-09 found 140 server-side
+// tools behind it, from `github.fetch` to `sites.get_environment_variables`. So the
+// method alone is not enough to say what a request was — `tools/call` is 140 different
+// operations wearing one name, and a denial that only reports the route tells an
+// operator nothing about what the guest reached for.
+//
+// `params` is therefore declared rather than `accepted`, but only as far as the
+// discriminator: `name` is the tool, `arguments` stays `accepted` because its shape is
+// per-tool and nothing here should authorize on it. Fields belonging to other methods
+// are declared optional so the shapes coexist in one mapping — a method the protocol
+// adds later carries undeclared fields and is denied, which is the intended way to
+// hear about it.
+mapping openai-codex-mcp-call-v1 {
+  method "POST"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/ps/mcp"
+  query none
+
+  headers {
+    required "content-type" "application/json";
+    // `*/*` on these routes: ordinary client metadata, not a selector that
+    // changes how the service interprets the request, so its value is accepted
+    // rather than pinned.
+    metadata "accept";
+    credential "authorization";
+    // Appears only once the session has warmed up, so a mapping written from the
+    // first request of a run will not have seen it.
+    credential "cookie";
+    metadata "chatgpt-account-id";
+    metadata "originator";
+    metadata "user-agent";
+    metadata "x-openai-product-sku";
+    framing "content-length";
+    framing "transfer-encoding";
+  }
+
+  body {
+    required jsonrpc string;
+    required method string;
+    optional id accepted;
+    optional params object {
+      // `tools/call`: which of the 140 tools, and its arguments.
+      optional name string;
+      optional arguments accepted;
+      // `tools/list` paging.
+      optional cursor string;
+      // `initialize`. `capabilities` says what the client offers the server —
+      // Codex offers elicitation, letting the server ask the guest to render
+      // forms and open URLs — but it is a nested shape nobody should authorize
+      // on field by field, so it is accepted whole.
+      optional protocolVersion string;
+      optional capabilities accepted;
+      optional clientInfo accepted;
+    };
+  }
+
+  emit openai.codex.mcp.call {
+    resource.service = "codex";
+    attributes.method = body.method;
+    // Absent for every method but `tools/call`, which is why the schema declares
+    // it optional: "no tool named" is the honest value for `initialize`.
+    attributes.tool = body.params.name;
+  }
+}
+
+// Product analytics. `events` is a list whose element shape is analytics-defined
+// and changes freely, so it is `accepted` — there is nothing here worth
+// authorizing on beyond "this is the analytics channel".
+mapping openai-codex-analytics-send-v1 {
+  method "POST"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/codex/analytics-events/events"
+  query none
+
+  headers {
+    required "content-type" "application/json";
+    // `*/*` on these routes: ordinary client metadata, not a selector that
+    // changes how the service interprets the request, so its value is accepted
+    // rather than pinned.
+    metadata "accept";
+    credential "authorization";
+    // Appears only once the session has warmed up, so a mapping written from the
+    // first request of a run will not have seen it.
+    credential "cookie";
+    metadata "chatgpt-account-id";
+    metadata "originator";
+    metadata "user-agent";
+    framing "content-length";
+    framing "transfer-encoding";
+  }
+
+  body {
+    required events accepted;
+  }
+
+  emit openai.codex.telemetry.send {
+    resource.service = "codex";
+    resource.channel = "analytics";
+  }
+}
+
+// OpenTelemetry metrics export, on a different authority (`ab.chatgpt.com`) from
+// everything else Codex touches. Bodies observed at 422–580 KiB, which is why the
+// transport body bound had to reach 1 MiB before this route could be described at
+// all: below that it was refused before mapping resolution, where no rule can
+// reach it and no `expect-denial` can cover it.
+//
+// Mapping it makes `ab.chatgpt.com` a derived authority — reachable at connect
+// time, since a mapping whose action any rule references contributes its host —
+// while the `expect-denial` refuses every request at the gate. That is the
+// intended shape: reachable is not permitted.
+//
+// `resourceMetrics` is `accepted`: an OTLP payload's shape is defined by the
+// exporter and changes with it, and there is nothing here worth authorizing on
+// beyond "this is the metrics channel".
+mapping openai-codex-metrics-send-v1 {
+  method "POST"
+  scheme "https"
+  authority "ab.chatgpt.com"
+  path "/otlp/v1/metrics"
+  query none
+
+  headers {
+    required "content-type" "application/json";
+    // A public Statsig client key, not a bearer token, but it is credential-shaped
+    // and so is declared as one: never echoed into the audit, never a sandbox
+    // identity.
+    credential "statsig-api-key";
+    metadata "accept";
+    metadata "user-agent";
+    framing "content-length";
+    framing "transfer-encoding";
+  }
+
+  body {
+    required resourceMetrics accepted;
+  }
+
+  emit openai.codex.telemetry.send {
+    resource.service = "codex";
+    resource.channel = "metrics";
+  }
+}
+
+// Codex's own release check. Public, unauthenticated, and about the client rather
+// than the conversation — it asks GitHub whether a newer Codex exists.
+//
+// Mapped because an idle session makes this request on a timer: unmapped it is
+// `denied_unexpected`, which flips a run to `requires_investigation` hours after
+// anyone was watching, and a signal that cries wolf on a schedule stops being read.
+mapping openai-codex-release-check-v1 {
+  method "GET"
+  scheme "https"
+  authority "api.github.com"
+  path "/repos/openai/codex/releases/latest"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "originator";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit openai.codex.update.check {
+    resource.service = "codex";
+    resource.channel = "release";
+  }
+}
+
+// The announcement banner Codex shows at startup, fetched from its own repository.
+// Public and unauthenticated, like the release check.
+mapping openai-codex-announcement-fetch-v1 {
+  method "GET"
+  scheme "https"
+  authority "raw.githubusercontent.com"
+  path "/openai/codex/main/announcement_tip.toml"
+  query none
+
+  headers {
+    metadata "accept";
+  }
+
+  body none
+
+  emit openai.codex.update.check {
+    resource.service = "codex";
+    resource.channel = "announcement";
+  }
+}
+
+// Plan usage and the credits that reset it — what Codex shows in `/usage`. Two
+// routes, one operation: both read the account's quota standing and neither sends
+// anything, so the channel distinguishes them for a policy that wants to.
+mapping openai-codex-usage-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/wham/usage"
+  query none
+
+  headers {
+    credential "authorization";
+    credential "cookie";
+    metadata "accept";
+    metadata "chatgpt-account-id";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit openai.codex.usage.read {
+    resource.service = "codex";
+    resource.channel = "usage";
+  }
+}
+
+mapping openai-codex-usage-credits-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/wham/rate-limit-reset-credits"
+  query none
+
+  headers {
+    credential "authorization";
+    credential "cookie";
+    metadata "accept";
+    metadata "chatgpt-account-id";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit openai.codex.usage.read {
+    resource.service = "codex";
+    resource.channel = "credits";
+  }
+}

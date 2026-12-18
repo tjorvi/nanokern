@@ -1,0 +1,47 @@
+// Node.js release downloads (`nodejs.org/dist`), read-only. Described from recorded `mise install` traffic
+// (mise 2026.9.3): the index of every release, then the archive of the one version a project pins.
+
+// Every Node.js release, as one JSON document (`GET /dist/index.json`).
+mapping nodejs-dist-index-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "nodejs.org"
+  path "/dist/index.json"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit nodejs.dist.index.read {
+    resource.service = "nodejs";
+  }
+}
+
+// One file of one release: the archive mise unpacks (`/dist/v24.12.0/node-v24.12.0-linux-arm64.tar.gz`) or
+// the checksums it verifies it against (`/dist/v24.12.0/SHASUMS256.txt`).
+mapping nodejs-dist-file-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "nodejs.org"
+  path "/dist/{version}/{file}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit nodejs.dist.file.read {
+    resource.service = "nodejs";
+    resource.version = path.version;
+    resource.file = path.file;
+  }
+}

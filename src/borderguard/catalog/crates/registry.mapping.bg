@@ -1,0 +1,103 @@
+// The crates.io registry, read-only, as cargo speaks to it (the sparse index protocol). Described from recorded
+// `cargo fetch` traffic (cargo 1.98.1). No publishing, no search, no login, no yanking: those are a separate
+// decision.
+
+// The registry's own configuration: where crate files are downloaded from (`GET /config.json`).
+mapping crates-index-config-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "index.crates.io"
+  path "/config.json"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "cargo-protocol";
+    metadata "user-agent";
+    metadata "if-none-match";
+    metadata "if-modified-since";
+  }
+
+  body none
+
+  emit crates.index.config.read {
+    resource.service = "crates";
+  }
+}
+
+// One version of one crate, as the archive cargo unpacks (`GET /crates/serde_json/1.0.151/download`), from the
+// download host the index's `config.json` names. The version is a semver version, which may carry build metadata
+// with a `+` (`/crates/wasip2/1.0.4+wasi-0.2.12/download`); the `+` is written literally, and `%2B` is refused.
+mapping crates-download-v1 {
+  method "GET"
+  scheme "https"
+  authority "static.crates.io"
+  path "/crates/{name}/{version:crate-version}/download"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit crates.crate.download {
+    resource.service = "crates";
+    resource.name = path.name;
+    resource.version = path.version;
+  }
+}
+
+// What the index knows of one crate: every version, with its dependencies and checksum. The index shards by the
+// length of the name: `/1/a`, `/2/ab`, `/3/a/abc`, and for longer names `/se/rd/serde`. A crate name is letters,
+// digits, `-` and `_`.
+mapping crates-index-short-crate-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "index.crates.io"
+  path "/{length}/{name}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "cargo-protocol";
+    metadata "user-agent";
+    metadata "if-none-match";
+    metadata "if-modified-since";
+  }
+
+  body none
+
+  emit crates.index.crate.read {
+    resource.service = "crates";
+    resource.name = path.name;
+  }
+}
+
+mapping crates-index-crate-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "index.crates.io"
+  path "/{first}/{second}/{name}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "cargo-protocol";
+    metadata "user-agent";
+    metadata "if-none-match";
+    metadata "if-modified-since";
+  }
+
+  body none
+
+  emit crates.index.crate.read {
+    resource.service = "crates";
+    resource.name = path.name;
+  }
+}

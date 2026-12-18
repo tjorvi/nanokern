@@ -1,0 +1,119 @@
+// The Rust toolchain, as mise installs it. mise has no installer of its own for Rust: it runs rustup, so what is
+// described here is what rustup asks for. Described from recorded `mise install rust` traffic (mise 2026.9.3,
+// linux-arm64). Read-only: nothing here publishes anything or sends the project anywhere.
+
+// rustup's installer script (`GET https://sh.rustup.rs/`). mise runs what it downloads, so this is code that is
+// fetched and executed in the guest: it is a request for a policy to allow deliberately, not by default.
+mapping rustup-script-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "sh.rustup.rs"
+  path "/"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit rustup.script.read {
+    resource.service = "rustup";
+  }
+}
+
+// rustup itself, for one platform (`GET /rustup/dist/aarch64-unknown-linux-gnu/rustup-init`, and its `.sha256`).
+// The script above fetches it with curl and runs it: another program fetched and executed in the guest.
+mapping rustup-init-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "static.rust-lang.org"
+  path "/rustup/dist/{target}/{file}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit rustup.init.read {
+    resource.service = "rustup";
+    resource.target = path.target;
+    resource.file = path.file;
+  }
+}
+
+// Which version of rustup is current (`GET /rustup/release-stable.toml`): rustup's own check for a newer rustup,
+// made while it installs a toolchain, and one it fails the install over when it cannot make.
+mapping rustup-release-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "static.rust-lang.org"
+  path "/rustup/{file}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit rustup.release.read {
+    resource.service = "rustup";
+    resource.file = path.file;
+  }
+}
+
+// One component of a release, an archive of the compiler, cargo, the standard library and so on, filed under the
+// date of the release (`GET /dist/2026-09-03/cargo-1.98.1-aarch64-unknown-linux-gnu.tar.xz`). rustup checks each
+// against the checksum in the manifest.
+mapping rust-dist-component-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "static.rust-lang.org"
+  path "/dist/{date}/{file}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit rust.dist.component.read {
+    resource.service = "rust-dist";
+    resource.date = path.date;
+    resource.file = path.file;
+  }
+}
+
+// A release manifest: the list of components of one Rust release, and their checksums
+// (`GET /dist/channel-rust-1.98.1.toml`, or `channel-rust-nightly.toml`).
+mapping rust-dist-manifest-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "static.rust-lang.org"
+  path "/dist/{file}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit rust.dist.manifest.read {
+    resource.service = "rust-dist";
+    resource.file = path.file;
+  }
+}

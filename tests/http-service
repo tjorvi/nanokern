@@ -2,17 +2,17 @@
 # The HTTP service: the window on its own, then a VM and a fake provider.
 set -eu
 cd "$(dirname "$0")/.."
-. ./build-rust.sh
+. ./tools/build-rust.sh
 build_dir=${BUILD_DIR:-build}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export CARGO_TARGET_DIR="$PWD/build/http"
-mise exec rust@1.98.1 -- cargo test --locked --release -q --manifest-path http/Cargo.toml --test window > "$tmp/window" 2>&1 ||
+mise exec rust@1.98.1 -- cargo test --locked --release -q --manifest-path src/nanogate/Cargo.toml --test window > "$tmp/window" 2>&1 ||
     { cat "$tmp/window"; exit 1; }
-mise exec rust@1.98.1 -- cargo build --locked --release -q --manifest-path http/Cargo.toml
+mise exec rust@1.98.1 -- cargo build --locked --release -q --manifest-path src/nanogate/Cargo.toml
 build_elf tests/http.ld tests/http.rs -o "$tmp/http.nano"
-build_image guest/app.ld tests/http-intruder.rs -o "$tmp/reader.bin"
-build_image guest/app.ld --cfg bell tests/http-intruder.rs -o "$tmp/ringer.bin"
+build_image src/nanokern/guest/app.ld tests/http-intruder.rs -o "$tmp/reader.bin"
+build_image src/nanokern/guest/app.ld --cfg bell tests/http-intruder.rs -o "$tmp/ringer.bin"
 # The provider dies at the end, and the VM with it. Nobody is left to report
 # the VM's status, so wait for it through the pipe and judge by its last words.
 perl -e 'alarm 60; exec @ARGV or die $!' "$CARGO_TARGET_DIR/release/fake" http "$build_dir/nano" "$build_dir/kernel.bin" \

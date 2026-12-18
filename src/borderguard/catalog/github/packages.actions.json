@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "github.packages.npm.packument.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "package", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "github.packages.npm.version.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "package", "type": "string", "required": true},
+        {"name": "version", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "github.packages.npm.attestation.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "scope", "type": "string", "required": false},
+        {"name": "spec", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "github.packages.npm.tarball.download",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "scope", "type": "string", "required": true},
+        {"name": "name", "type": "string", "required": true},
+        {"name": "version", "type": "string", "required": false}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "github.packages.npm.tarball.fetch",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "owner_id", "type": "string", "required": true},
+        {"name": "name", "type": "string", "required": true},
+        {"name": "version", "type": "string", "required": true},
+        {"name": "blob", "type": "string", "required": true}
+      ],
+      "attributes": []
+    }
+  ]
+}

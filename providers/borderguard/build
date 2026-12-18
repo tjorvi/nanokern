@@ -1,8 +1,0 @@
-#!/bin/sh
-# Builds the provider against a checkout of Borderguard. BORDERGUARD names it
-# the first time.
-set -eu
-cd "$(dirname "$0")"
-if [ -n "${BORDERGUARD:-}" ]; then ln -sfn "$(cd "$BORDERGUARD" && pwd)" borderguard; fi
-[ -d borderguard/crates/borderguard-host ] || { echo "set BORDERGUARD to a Borderguard checkout" >&2; exit 1; }
-CARGO_TARGET_DIR="$PWD/../../build/borderguard" mise exec rust@1.98.1 -- cargo build --release "$@"

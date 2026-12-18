@@ -1,0 +1,137 @@
+// mise's version service (`mise-versions.jdx.dev`). mise asks it which versions of a tool exist and for the
+// release data of one version, instead of asking GitHub directly, which would rate-limit it. Described from
+// recorded `mise install` traffic (mise 2026.9.3, linux-arm64).
+//
+// The reads are public data and carry nothing of the project. The report is the odd one out: `mise install`
+// tells the service what it installed. It is mapped so that it can be refused on purpose (see the policy that
+// ships with makery) and is not an unexplained denial.
+
+// The list of versions of one tool, as a TOML file named after the tool (`/data/rust.toml`).
+mapping mise-versions-tool-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "mise-versions.jdx.dev"
+  path "/data/{file}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit mise.versions.tool.read {
+    resource.service = "mise";
+    resource.file = path.file;
+  }
+}
+
+// The list of precompiled builds of a tool for one platform, which mise reads instead of compiling it
+// (`GET /tools/python-precompiled-aarch64-unknown-linux-gnu.gz`).
+mapping mise-versions-precompiled-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "mise-versions.jdx.dev"
+  path "/tools/{file}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit mise.versions.precompiled.read {
+    resource.service = "mise";
+    resource.file = path.file;
+  }
+}
+
+// The release data of one version of a GitHub-hosted tool, mirrored from GitHub's API
+// (`/api/github/repos/pnpm/pnpm/releases/v12.3.4`). mise asks for the tag with and without its `v`.
+mapping mise-versions-release-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "mise-versions.jdx.dev"
+  path "/api/github/repos/{owner}/{repo}/releases/{tag}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit mise.versions.release.read {
+    resource.service = "mise";
+    resource.owner = path.owner;
+    resource.repo = path.repo;
+    resource.tag = path.tag;
+  }
+}
+
+// The artifact attestations of one digest, mirrored from GitHub's API
+// (`/api/github/repos/astral-sh/uv/attestations/sha256:<hex>`). mise asks here first and falls back to GitHub's
+// own API (`../github/releases.mapping.bg`) when this cannot answer. No query and no credential.
+mapping mise-versions-attestation-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "mise-versions.jdx.dev"
+  path "/api/github/repos/{owner}/{repo}/attestations/{digest:sha256-digest}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit mise.versions.attestation.read {
+    resource.service = "mise";
+    resource.owner = path.owner;
+    resource.repo = path.repo;
+    resource.digest = path.digest;
+  }
+}
+
+// mise reporting that it installed a version (`POST /api/tools/uv`), so the service can count installs. Nothing
+// about the project goes in it: the tool, its version, and the platform.
+mapping mise-versions-install-report-v1 {
+  method "POST"
+  scheme "https"
+  authority "mise-versions.jdx.dev"
+  path "/api/tools/{tool}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    required "content-type" "application/json";
+    framing "content-length";
+    metadata "user-agent";
+  }
+
+  body {
+    required full string;
+    required version string;
+    required os string;
+    required arch string;
+  }
+
+  emit mise.versions.install.report {
+    resource.service = "mise";
+    resource.tool = path.tool;
+    attributes.full = body.full;
+    attributes.version = body.version;
+    attributes.os = body.os;
+    attributes.arch = body.arch;
+  }
+}

@@ -1,0 +1,19 @@
+# What a host needs around the engine to let a sandbox's HTTP requests out:
+# the gate, the audit log, credentials and the upstream side. It knows nothing
+# of any particular sandbox.
+[package]
+name = "borderguard-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+borderguard-engine = { path = "../borderguard-engine" }
+flate2 = "1.1"
+regex = "1.12"
+ruzstd = "0.9.1"
+serde.workspace = true
+# The audit keeps the first 64 members of an object, so their order counts.
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2 = "0.10"
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls"] }

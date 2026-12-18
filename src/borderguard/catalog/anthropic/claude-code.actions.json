@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "anthropic.messages.create",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "model", "type": "string", "required": true}
+      ],
+      "attributes": [
+        {"name": "stream", "type": "boolean", "required": true},
+        {"name": "tool_names", "type": "string list", "required": true}
+      ]
+    },
+    {
+      "name": "anthropic.messages.count_tokens",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "model", "type": "string", "required": true}
+      ],
+      "attributes": [
+        {"name": "tool_names", "type": "string list", "required": true}
+      ]
+    },
+    {
+      "name": "anthropic.claude_code.settings.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "document", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "anthropic.claude_code.plugins.fetch",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "channel", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "anthropic.connectivity.check",
+      "resource": [
+        {"name": "service", "type": "string", "required": true}
+      ],
+      "attributes": []
+    }
+  ]
+}

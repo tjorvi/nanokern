@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://borderguard.local/schemas/event-v1.json",
+  "title": "Border Guard audit event",
+  "type": "object",
+  "required": ["schema_version", "session_id", "sequence", "timestamp", "event_type"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "session_id": {"type": "string", "minLength": 1},
+    "sequence": {"type": "integer", "minimum": 1},
+    "timestamp": {"type": "string", "format": "date-time"},
+    "event_type": {
+      "enum": [
+        "session_starting", "session_ready", "session_stopping", "session_stopped",
+        "session_finalizing", "session_failure", "request_decision",
+        "upstream_completed", "upstream_failed"
+      ]
+    },
+    "request_id": {"type": "string"},
+    "principal": {"type": ["string", "null"]},
+    "transport": {"type": "object"},
+    "decision": {"type": "object"},
+    "reason_code": {"type": ["string", "null"]},
+    "status_code": {"type": ["integer", "null"]},
+    "details": {"type": "object"}
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {"properties": {"event_type": {"const": "request_decision"}}},
+      "then": {"required": ["request_id", "principal", "transport", "decision"]}
+    },
+    {
+      "if": {"properties": {"event_type": {"enum": ["upstream_completed", "upstream_failed"]}}},
+      "then": {"required": ["request_id", "status_code", "reason_code"]}
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "enum": [
+              "session_starting", "session_ready", "session_stopping", "session_stopped",
+              "session_finalizing", "session_failure"
+            ]
+          }
+        }
+      },
+      "then": {"required": ["reason_code", "details"]}
+    }
+  ]
+}

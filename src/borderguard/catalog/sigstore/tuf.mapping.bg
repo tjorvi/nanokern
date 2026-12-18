@@ -1,0 +1,50 @@
+// Sigstore's TUF repository (`tuf-repo-cdn.sigstore.dev`). mise verifies a release's attestation offline, against
+// the public-good Sigstore trust root, and fetches that root through TUF: the signed metadata that says which
+// trust root is current, and the trust root itself. Described from recorded `mise install` traffic (mise 2026.9.3).
+//
+// Public, read-only, and the same for everyone: nothing of the project or of the tool being installed is in it.
+
+// One target file, named by its hash as TUF does it: the trust root itself
+// (`GET /targets/6494e21e….trusted_root.json`).
+mapping sigstore-tuf-target-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "tuf-repo-cdn.sigstore.dev"
+  path "/targets/{file}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit sigstore.tuf.target.read {
+    resource.service = "sigstore";
+    resource.file = path.file;
+  }
+}
+
+// One top-level metadata file (`GET /16.root.json`, `/timestamp.json`, `/165.snapshot.json`, `/14.targets.json`).
+mapping sigstore-tuf-metadata-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "tuf-repo-cdn.sigstore.dev"
+  path "/{file}"
+  query none
+
+  headers {
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit sigstore.tuf.metadata.read {
+    resource.service = "sigstore";
+    resource.file = path.file;
+  }
+}

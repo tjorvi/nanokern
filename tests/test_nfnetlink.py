@@ -4,7 +4,7 @@ import os
 import struct
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "linux", "service"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src", "nanolin", "ext"))
 
 from process import namespaces as linux_ns
 from net import nfnetlink as nf

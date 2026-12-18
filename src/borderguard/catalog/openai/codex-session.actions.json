@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "openai.codex.session.open",
+      "resource": [
+        {"name": "service", "type": "string", "required": true}
+      ],
+      "attributes": [
+        {"name": "transport", "type": "string", "required": true}
+      ]
+    },
+    {
+      "name": "openai.codex.session.message",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "model", "type": "string", "required": true}
+      ],
+      "attributes": [
+        {"name": "message_type", "type": "string", "required": true},
+        {"name": "stream", "type": "boolean", "required": true},
+        {"name": "store", "type": "boolean", "required": true},
+        {"name": "tool_choice", "type": "string", "required": true},
+        {"name": "input_kinds", "type": "string list", "required": true}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,129 @@
+// A single client message on Codex's WebSocket conversation channel.
+//
+// Border Guard does not carry a tunnel it cannot read. Once the handshake in
+// `codex-session.mapping.bg` is allowed, every frame the guest sends is
+// re-entered as a `WSSEND` request against the same authority and path and
+// decided on its own. This mapping is what makes such a frame describable;
+// without it a message is `mapping_unmatched` and the tunnel is closed.
+//
+// Only client-to-server frames are evaluated. What the service streams back is
+// not egress and is not gated here, exactly as an HTTPS response body is not.
+//
+// A mapping describes an operation; whether it may happen is a policy's decision.
+// No shipped rule allows this one, which is an ordinary state for the catalog and
+// not a sign the description is stale.
+//
+// Worth knowing why, though, since the refusal is a performance decision rather
+// than an ignorance one: carrying the tunnel worked and completed a turn, but cost
+// ~37s to first token against ~1.3s over HTTPS, in stalls that measurement placed
+// in the upgrade path rather than in policy evaluation (8ms on this very frame).
+// See `codex.egress.bg`. Allowing it again means allowing
+// `openai.codex.session.open` and `openai.codex.session.message` together, and
+// dropping the guest `config.toml` that turns the transport off; nothing about
+// this mapping needs to change.
+//
+// The payload is the HTTPS turn body (`codex-turn.mapping.bg`) with a `type`
+// discriminator added, so the two shapes are kept deliberately identical field
+// for field. A divergence between them is a signal that one transport learned
+// something the other did not, and should be reconciled rather than patched on
+// one side.
+//
+// Recorded from codex 0.153.4 rather than a published contract — a private API
+// that will drift. Strictness is the point: a changed frame becomes a visible
+// denial instead of an unread tunnel.
+mapping openai-codex-session-message-v1 {
+  // Not an HTTP method. No HTTP mapping can match it, and this one matches
+  // nothing that arrived over HTTP.
+  method "WSSEND"
+  scheme "https"
+  authority "chatgpt.com"
+  path "/backend-api/codex/responses"
+  query none
+
+  headers {
+    // Set by the message decoder from the frame's opcode. Pinning text also
+    // excludes binary frames: they carry no shape this mapping can describe, so
+    // they stay unmatched and are refused rather than passed through unread.
+    required "content-type" "text/plain; charset=utf-8";
+  }
+
+  body {
+    // `response.create` is the only frame kind observed. Another kind will not
+    // match this value and will be denied, which is the intended way to learn
+    // that the protocol grew one.
+    required type string;
+
+    required model string;
+    required stream boolean;
+    required store boolean;
+    required parallel_tool_calls boolean;
+    required prompt_cache_key string;
+    required tool_choice string;
+    required include list of string;
+
+    required reasoning object {
+      required effort string;
+      required context string;
+    };
+    required text object {
+      required verbosity string;
+      // Structured output: a strict JSON Schema for the model's reply, sent when
+      // Codex wants a shaped answer rather than prose — thread-title generation
+      // is the one that appears on an idle session. `accepted` for the same
+      // reason as a tool's `parameters`: it is a schema, not a field anything
+      // should authorize on, and enumerating it would break on every new shape.
+      optional format accepted;
+    };
+    // Session and installation identifiers only; nothing here is authorized on.
+    required client_metadata accepted;
+
+    // Heterogeneous: `type: "message"` and `type: "additional_tools"` elements
+    // share one array. Declared as the superset with per-shape fields optional,
+    // since the DSL matches every element against a single shape. Strictness is
+    // preserved where it matters — an *undeclared* field in any element is still
+    // refused.
+    required input list of object {
+      required type string;
+      optional id string;
+      optional role string;
+
+      optional content list of object {
+        required type string;
+        optional text accepted;
+      };
+
+      // Tool namespaces, each holding the concrete tools it exposes. Two array
+      // levels deep, hence the repeated shape.
+      optional tools list of object {
+        required type string;
+        required name string;
+        optional description accepted;
+        optional format accepted;
+        optional parameters accepted;
+        optional strict boolean;
+        optional tools list of object {
+          required type string;
+          required name string;
+          optional description accepted;
+          optional format accepted;
+          optional parameters accepted;
+          optional strict boolean;
+        };
+      };
+
+      optional internal_chat_message_metadata_passthrough accepted;
+    };
+  }
+
+  emit openai.codex.session.message {
+    resource.service = "codex";
+    resource.model = body.model;
+    // Which frame kind this is, so a rule can admit `response.create` without
+    // admitting whatever the protocol adds next.
+    attributes.message_type = body.type;
+    attributes.stream = body.stream;
+    attributes.store = body.store;
+    attributes.tool_choice = body.tool_choice;
+    attributes.input_kinds = body.input[*].type;
+  }
+}

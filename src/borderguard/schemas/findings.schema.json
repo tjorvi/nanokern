@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://borderguard.local/schemas/findings-v1.json",
+  "title": "Border Guard session findings digest",
+  "description": "One entry per distinct problem a session found, grouped for a repair queue, plus the expected denials the session ran into. Written before the final result, so a published result implies this file. Route, target, diagnostics and details are request-derived and untrusted.",
+  "type": "object",
+  "required": ["schema_version", "session_id", "findings", "expected_denials", "dropped"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "session_id": {"type": "string", "minLength": 1},
+    "findings": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/finding"}},
+    "expected_denials": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/expected_denial"}},
+    "dropped": {
+      "description": "Occurrences not recorded because a list reached its entry limit.",
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "fingerprint": {
+      "description": "Stable across sessions for the same problem: dedupe tickets on it.",
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "route": {
+      "description": "The request's method and authority; path only when the engine could not name the operation (a path carries ids).",
+      "type": ["object", "null"],
+      "required": ["method", "authority", "path"],
+      "properties": {
+        "method": {"type": ["string", "null"]},
+        "authority": {"type": ["string", "null"]},
+        "path": {"type": ["string", "null"]}
+      },
+      "additionalProperties": false
+    },
+    "occurrences": {
+      "type": "object",
+      "required": ["count", "first_sequence", "request_ids"],
+      "properties": {
+        "count": {"type": "integer", "minimum": 1},
+        "first_sequence": {"type": "integer", "minimum": 1},
+        "request_ids": {"type": "array", "maxItems": 10, "items": {"type": "string"}}
+      }
+    },
+    "finding": {
+      "allOf": [{"$ref": "#/$defs/occurrences"}],
+      "type": "object",
+      "required": [
+        "fingerprint", "category", "reason_code", "event_type", "action", "route",
+        "target", "diagnostics", "details", "count", "first_sequence", "request_ids"
+      ],
+      "properties": {
+        "fingerprint": {"$ref": "#/$defs/fingerprint"},
+        "category": {
+          "description": "Who acts on it: catalog (a mapping or schema does not describe the request), policy (understood, not granted), unsupported (no policy can grant this kind of traffic), configuration, borderguard (Border Guard or its sandbox failed), upstream (failed in transit), unclassified (a reason code the table does not know).",
+          "enum": ["catalog", "policy", "unsupported", "configuration", "borderguard", "upstream", "unclassified"]
+        },
+        "reason_code": {"type": ["string", "null"]},
+        "event_type": {"type": "string"},
+        "action": {"type": ["string", "null"]},
+        "route": {"$ref": "#/$defs/route"},
+        "target": {"type": ["string", "null"]},
+        "diagnostics": {"type": "array"},
+        "details": {"type": "object"},
+        "count": true,
+        "first_sequence": true,
+        "request_ids": true
+      },
+      "additionalProperties": false
+    },
+    "expected_denial": {
+      "allOf": [{"$ref": "#/$defs/occurrences"}],
+      "type": "object",
+      "required": [
+        "fingerprint", "expected_denial_ids", "explanation", "action", "route",
+        "count", "first_sequence", "request_ids"
+      ],
+      "properties": {
+        "fingerprint": {"$ref": "#/$defs/fingerprint"},
+        "expected_denial_ids": {"type": "array", "items": {"type": "string"}},
+        "explanation": {
+          "description": "The policy's stated reason, as the guest was told it.",
+          "type": ["string", "null"]
+        },
+        "action": {"type": ["string", "null"]},
+        "route": {"$ref": "#/$defs/route"},
+        "count": true,
+        "first_sequence": true,
+        "request_ids": true
+      },
+      "additionalProperties": false
+    }
+  }
+}

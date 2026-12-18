@@ -9,7 +9,7 @@
 #
 #   openssl genrsa -out sa.key 2048 && openssl rsa -in sa.key -pubout -out sa.pub
 #   ./diskfs/pack control.img --size 4G build/python-root:/ \
-#       linux/service:/linux/service diskfs/image.py:/diskfs/image.py hosts:/etc/hosts \
+#       src/nanolin/ext:/linux/service diskfs/image.py:/diskfs/image.py hosts:/etc/hosts \
 #       sa.key:/pki/sa.key sa.pub:/pki/sa.pub etcd:/etcd kubectl:/kubectl \
 #       kube-apiserver:/kube-apiserver kube-scheduler:/kube-scheduler \
 #       kube-controller-manager:/kube-controller-manager \

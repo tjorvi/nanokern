@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "github.release_asset.fetch",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "repo_id", "type": "string", "required": true},
+        {"name": "blob", "type": "string", "required": true}
+      ],
+      "attributes": []
+    }
+  ]
+}

@@ -1,0 +1,359 @@
+// GitHub Packages npm registry (`npm.pkg.github.com`) and its signed blob redirect host
+// (`pkg-npm.githubusercontent.com`), read-only subset.
+//
+// Scoped packages on GitHub Packages require a bearer token with `read:packages` even for
+// reads (`credential "authorization"`, substituted host-side when `--credentials github`
+// is enabled). Tarball downloads from `npm.pkg.github.com/download/@scope/name/version/shasum`
+// answer with a 302 redirect to a short-lived SAS URL on `pkg-npm.githubusercontent.com`.
+
+mapping github-packages-npm-packument-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "npm.pkg.github.com"
+  path "/{package:npm-package}"
+  query none
+
+  headers {
+    credential "authorization";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "sec-fetch-mode";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "npm-auth-type";
+    metadata "npm-command";
+    metadata "pacote-pkg-id";
+    optional "pacote-req-type" "packument";
+    metadata "pacote-version";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.packages.npm.packument.read {
+    resource.service = "github-packages-npm";
+    resource.package = path.package;
+  }
+}
+
+mapping github-packages-npm-packument-probe-v1 {
+  method "HEAD"
+  scheme "https"
+  authority "npm.pkg.github.com"
+  path "/{package:npm-package}"
+  query none
+
+  headers {
+    credential "authorization";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "sec-fetch-mode";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "npm-auth-type";
+    metadata "npm-command";
+    metadata "pacote-pkg-id";
+    optional "pacote-req-type" "packument";
+    metadata "pacote-version";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.packages.npm.packument.read {
+    resource.service = "github-packages-npm";
+    resource.package = path.package;
+  }
+}
+
+mapping github-packages-npm-version-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "npm.pkg.github.com"
+  path "/{package:npm-package}/{version}"
+  query none
+
+  headers {
+    credential "authorization";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "npm-auth-type";
+    metadata "npm-command";
+    metadata "pacote-pkg-id";
+    metadata "pacote-req-type";
+    metadata "pacote-version";
+    metadata "sec-fetch-mode";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.packages.npm.version.read {
+    resource.service = "github-packages-npm";
+    resource.package = path.package;
+    resource.version = path.version;
+  }
+}
+
+mapping github-packages-npm-attestation-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "npm.pkg.github.com"
+  path "/-/npm/v1/attestations/{spec:npm-name-at-version}"
+  query none
+
+  headers {
+    credential "authorization";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.packages.npm.attestation.read {
+    resource.service = "github-packages-npm";
+    resource.spec = path.spec;
+  }
+}
+
+mapping github-packages-npm-scoped-attestation-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "npm.pkg.github.com"
+  path "/-/npm/v1/attestations/{scope:npm-scope}/{spec:npm-name-at-version}"
+  query none
+
+  headers {
+    credential "authorization";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.packages.npm.attestation.read {
+    resource.service = "github-packages-npm";
+    resource.scope = path.scope;
+    resource.spec = path.spec;
+  }
+}
+
+mapping github-packages-npm-tarball-download-v1 {
+  method "GET"
+  scheme "https"
+  authority "npm.pkg.github.com"
+  path "/download/{scope:npm-scope}/{name:npm-name}/{version}/{shasum}"
+  query none
+
+  headers {
+    credential "authorization";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "npm-auth-type";
+    metadata "npm-command";
+    metadata "pacote-integrity";
+    metadata "pacote-pkg-id";
+    optional "pacote-req-type" "tarball";
+    metadata "pacote-version";
+    metadata "sec-fetch-mode";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.packages.npm.tarball.download {
+    resource.service = "github-packages-npm";
+    resource.scope = path.scope;
+    resource.name = path.name;
+    resource.version = path.version;
+  }
+}
+
+mapping github-packages-npm-tarball-probe-v1 {
+  method "HEAD"
+  scheme "https"
+  authority "npm.pkg.github.com"
+  path "/download/{scope:npm-scope}/{name:npm-name}/{version}/{shasum}"
+  query none
+
+  headers {
+    credential "authorization";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "npm-auth-type";
+    metadata "npm-command";
+    metadata "pacote-integrity";
+    metadata "pacote-pkg-id";
+    optional "pacote-req-type" "tarball";
+    metadata "pacote-version";
+    metadata "sec-fetch-mode";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.packages.npm.tarball.download {
+    resource.service = "github-packages-npm";
+    resource.scope = path.scope;
+    resource.name = path.name;
+    resource.version = path.version;
+  }
+}
+
+mapping github-packages-npm-scoped-tarball-read-v1 {
+  method "GET"
+  scheme "https"
+  authority "npm.pkg.github.com"
+  path "/{scope:npm-scope}/{name:npm-name}/-/{filename}"
+  query none
+
+  headers {
+    credential "authorization";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "npm-auth-type";
+    metadata "npm-command";
+    metadata "pacote-integrity";
+    metadata "pacote-pkg-id";
+    optional "pacote-req-type" "tarball";
+    metadata "pacote-version";
+    metadata "sec-fetch-mode";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.packages.npm.tarball.download {
+    resource.service = "github-packages-npm";
+    resource.scope = path.scope;
+    resource.name = path.name;
+  }
+}
+
+mapping github-packages-npm-tarball-blob-probe-v1 {
+  method "HEAD"
+  scheme "https"
+  authority "pkg-npm.githubusercontent.com"
+  path "/npmregistryv2prod/blobs/{owner_id}/{name:npm-name}/{version}/{blob}"
+  query {
+    optional "sp";
+    optional "st";
+    optional "sv";
+    optional "sr";
+    optional "spr";
+    optional "se";
+    optional "rscd";
+    optional "rsct";
+    optional "skoid";
+    optional "sktid";
+    optional "skt";
+    optional "ske";
+    optional "sks";
+    optional "skv";
+    optional "response-content-disposition";
+    optional "response-content-type";
+    required "sig";
+    optional "jwt";
+  }
+
+  headers {
+    credential "authorization";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "npm-auth-type";
+    metadata "npm-command";
+    metadata "pacote-integrity";
+    metadata "pacote-pkg-id";
+    optional "pacote-req-type" "tarball";
+    metadata "pacote-version";
+    metadata "sec-fetch-mode";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.packages.npm.tarball.fetch {
+    resource.service = "github-packages-npm-blobs";
+    resource.owner_id = path.owner_id;
+    resource.name = path.name;
+    resource.version = path.version;
+    resource.blob = path.blob;
+  }
+}
+
+mapping github-packages-npm-tarball-blob-fetch-v1 {
+  method "GET"
+  scheme "https"
+  authority "pkg-npm.githubusercontent.com"
+  path "/npmregistryv2prod/blobs/{owner_id}/{name:npm-name}/{version}/{blob}"
+  query {
+    optional "sp";
+    optional "st";
+    optional "sv";
+    optional "sr";
+    optional "spr";
+    optional "se";
+    optional "rscd";
+    optional "rsct";
+    optional "skoid";
+    optional "sktid";
+    optional "skt";
+    optional "ske";
+    optional "sks";
+    optional "skv";
+    optional "response-content-disposition";
+    optional "response-content-type";
+    required "sig";
+    optional "jwt";
+  }
+
+  headers {
+    credential "authorization";
+    metadata "accept";
+    metadata "accept-encoding";
+    metadata "accept-language";
+    metadata "if-modified-since";
+    metadata "if-none-match";
+    metadata "npm-auth-type";
+    metadata "npm-command";
+    metadata "pacote-integrity";
+    metadata "pacote-pkg-id";
+    optional "pacote-req-type" "tarball";
+    metadata "pacote-version";
+    metadata "sec-fetch-mode";
+    metadata "user-agent";
+  }
+
+  body none
+
+  emit github.packages.npm.tarball.fetch {
+    resource.service = "github-packages-npm-blobs";
+    resource.owner_id = path.owner_id;
+    resource.name = path.name;
+    resource.version = path.version;
+    resource.blob = path.blob;
+  }
+}

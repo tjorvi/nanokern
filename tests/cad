@@ -1,12 +1,12 @@
 #!/bin/sh
 # FreeCAD in a VM with no way out: a solid, and a picture of it from the GUI.
-# Needs ./boot, diskfs/build and examples/build-cad.
+# Needs ./boot and examples/build-cad.
 set -eu
 cd "$(dirname "$0")/.."
 build_dir=${BUILD_DIR:-build}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp -c "$build_dir/cad.img" "$tmp/vm.img"
+cp -c "$build_dir/cad.nfs" "$tmp/vm.nfs"
 cat > "$tmp/plate.py" <<'END2'
 import os
 import FreeCAD, FreeCADGui, Part
@@ -27,9 +27,9 @@ dark = sum(image.pixelColor(x, y).lightness() < 250 for x in range(0, 600, 4) fo
 print("plate", plate.isValid(), len(plate.Faces), round(plate.Volume), "drawn", dark > 1000)
 raise SystemExit(7)
 END2
-./diskfs/pack "$tmp/vm.img" "$tmp/plate.py:/work/plate.py"
+python3 src/nanofs/pack.py add "$tmp/vm.nfs" "$tmp/plate.py:/work/plate.py"
 status=0
-perl -e 'alarm shift; exec @ARGV or die $!' 90 "$build_dir/nano" --no-linux-service --guest-disk "$tmp/vm.img:/:rw" --guest-tmpfs /tmp \
+perl -e 'alarm shift; exec @ARGV or die $!' 90 "$build_dir/nano" --no-linux-service --nanofs "$tmp/vm.nfs:/:rw" --guest-tmpfs /tmp \
     "$build_dir/kernel.bin" /usr/bin/python3 -- /linux/service/guest.py /bin/sh -c \
     'export HOME=/root PATH=/usr/local/bin:/usr/bin:/bin; freecad-python /work/plate.py' > "$tmp/stdout" 2> "$tmp/stderr" || status=$?
 if [ "$status" != 7 ] || ! grep -q '^plate True 31 87434 drawn True' "$tmp/stdout"; then echo "status $status"; cat "$tmp/stdout" "$tmp/stderr"; exit 1; fi

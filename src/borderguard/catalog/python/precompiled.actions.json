@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "python.pypy.versions.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true}
+      ],
+      "attributes": []
+    }
+  ]
+}

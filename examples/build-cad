@@ -29,4 +29,4 @@ RUN echo '{"hasCompletedOnboarding":true,"numStartups":1,"bypassPermissionsModeA
 COPY freecad-python freecad-python.py /usr/local/bin/
 COPY CLAUDE.md /work/
 DOCKERFILE
-examples/pack-image nano-cad "$build/cad.img"
+examples/pack-image nano-cad "$build/cad.nfs"

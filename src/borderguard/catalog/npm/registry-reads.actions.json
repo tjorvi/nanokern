@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "actions": [
+    {
+      "name": "npm.registry.packument.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "package", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "npm.registry.version.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "package", "type": "string", "required": true},
+        {"name": "version", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "npm.registry.attestation.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "scope", "type": "string", "required": false},
+        {"name": "spec", "type": "string", "required": true}
+      ],
+      "attributes": []
+    },
+    {
+      "name": "npm.registry.tarball.read",
+      "resource": [
+        {"name": "service", "type": "string", "required": true},
+        {"name": "package", "type": "string", "required": false},
+        {"name": "scope", "type": "string", "required": false},
+        {"name": "name", "type": "string", "required": false}
+      ],
+      "attributes": []
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://borderguard.local/schemas/manifest-v1.json",
+  "title": "Border Guard session manifest",
+  "type": "object",
+  "required": [
+    "schema_version", "session_id", "created_at", "principal", "engine_version",
+    "tool_versions", "configuration", "audit_log", "persistence"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "session_id": {"type": "string", "minLength": 1},
+    "created_at": {"type": "string", "format": "date-time"},
+    "principal": {"type": ["string", "null"]},
+    "engine_version": {"type": "string", "minLength": 1},
+    "tool_versions": {"type": "object", "additionalProperties": {"type": "string"}},
+    "configuration": {
+      "type": "object",
+      "required": ["snapshot", "hash", "component_hashes"],
+      "properties": {
+        "snapshot": {"type": "string"},
+        "hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "component_hashes": {
+          "type": "object",
+          "additionalProperties": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "audit_log": {"type": "string"},
+    "persistence": {"type": "string"}
+  },
+  "additionalProperties": false
+}
