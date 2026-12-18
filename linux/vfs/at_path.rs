@@ -224,6 +224,11 @@ impl Vfs {
         if res.parent==0 { return Err(EEXIST) }
         let base=last_name(name);
         if base.len()>255 { return Err(ENAMETOOLONG) }
+        if res.fs==Backend::NanoFs {
+            let now=self.now();
+            let owner=self.tables[self.caller.0].creds.fs;
+            return self.nanofs.add_absent(res.parent,base,mode as u32,source,target,now,owner);
+        }
         let inherit_gid=if source==0 {
             match self.ownership(res.fs,res.parent) {
                 Ok((pmode,_,pgid)) if pmode&0o2000!=0 => {

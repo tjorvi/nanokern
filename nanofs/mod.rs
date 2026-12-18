@@ -243,7 +243,7 @@ impl NanoFs {
 
     // --- Directory operations ---
 
-    fn dir_chain_find(&self, mut pg: u64, h: u32, name: &[u8]) -> Option<(u64, usize, i64)> {
+    fn dir_chain_find(&self, mut pg: u64, h: u32, name: &[u8]) -> Option<(u64, usize, i64, u8)> {
         while pg != 0 {
             let data = self.page(pg)?;
             let next = u64::from_le_bytes(data[0..8].try_into().unwrap());
@@ -257,7 +257,7 @@ impl NanoFs {
                 if ino != 0 && nlen == name.len() {
                     let eh = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
                     if eh == h && &data[pos + ENT_HDR..pos + ENT_HDR + nlen] == name {
-                        return Some((pg, pos, ino as i64));
+                        return Some((pg, pos, ino as i64, data[pos + 13]));
                     }
                 }
                 pos += step;
@@ -267,7 +267,7 @@ impl NanoFs {
         None
     }
 
-    fn dir_find(&self, parent: i64, name: &[u8]) -> Result<Option<(u64, usize, i64)>, i64> {
+    fn dir_find(&self, parent: i64, name: &[u8]) -> Result<Option<(u64, usize, i64, u8)>, i64> {
         let slot = self.inode(parent).ok_or(-2)?;
         if slot.mode & S_IFMT != S_IFDIR { return Err(-20) }
         if slot.root_page == 0 { return Ok(None) }
@@ -581,9 +581,74 @@ impl NanoFs {
     pub fn lookup_mode(&self, parent: i64, name: &[u8]) -> Result<(i64, i64), i64> {
         if !(1..=255).contains(&name.len()) { return Err(-36) }
         if name.contains(&0) || name.contains(&b'/') || matches!(name, b"." | b"..") { return Err(EINVAL) }
-        let Some((_, _, ino)) = self.dir_find(parent, name)? else { return Err(-2) };
-        let mode = self.inode(ino).ok_or(EIO)?.mode as i64;
-        Ok((ino, mode))
+        let Some((_, _, ino, dt)) = self.dir_find(parent, name)? else { return Err(-2) };
+        if dt != 0 {
+            Ok((ino, (dt as i64) << 12))
+        } else {
+            let mode = self.inode(ino).ok_or(EIO)?.mode as i64;
+            Ok((ino, mode))
+        }
+    }
+
+    /// Fast create/link when VFS resolve() already confirmed the name does not exist.
+    pub fn add_absent(&mut self, parent: i64, name: &[u8], mut mode: u32, source: i64, target: &[u8], now: i64, mut owner: (u32, u32)) -> Reply {
+        if !self.writable { return Err(-30) }
+        if !(1..=255).contains(&name.len()) { return Err(-36) }
+        if name.contains(&0) || name.contains(&b'/') || matches!(name, b"." | b"..") { return Err(EINVAL) }
+        if target.len() > 4096 { return Err(EINVAL) }
+        let dir = (mode & S_IFMT) == S_IFDIR;
+        let (ino, imode) = if source != 0 {
+            let s = self.inode_mut(source).ok_or(-2)?;
+            if s.mode & S_IFMT == S_IFDIR { return Err(-1) }
+            s.nlink += 1;
+            s.ctime_ns = now;
+            (source as u64, s.mode)
+        } else {
+            let p = self.inode(parent).ok_or(-2)?;
+            if p.mode & 0o2000 != 0 {
+                if dir { mode |= 0o2000; }
+                owner.1 = p.gid;
+            }
+            let ino = self.alloc_inode()?;
+            let mut slot = InodeSlot {
+                ino,
+                mode,
+                nlink: if dir { 2 } else { 1 },
+                uid: owner.0,
+                gid: owner.1,
+                size: target.len() as u64,
+                atime_ns: now,
+                mtime_ns: now,
+                ctime_ns: now,
+                root_page: 0,
+                tree_depth: 0,
+                flags: 0,
+                _pad: [0; 6],
+                blocks: 0,
+                generation: 1,
+                inline: [0; INLINE_MAX],
+            };
+            if !target.is_empty() {
+                if target.len() <= INLINE_MAX {
+                    slot.flags = FLAG_INLINE;
+                    slot.inline[..target.len()].copy_from_slice(target);
+                } else {
+                    let pg = self.alloc_page(false)?;
+                    self.page_mut(pg).ok_or(EIO)?[..target.len()].copy_from_slice(target);
+                    slot.root_page = pg;
+                    slot.blocks = 1;
+                }
+            }
+            let off = self.sb.inode_offset as usize + (ino as usize) * 128;
+            unsafe { *((self.base + off) as *mut InodeSlot) = slot; }
+            (ino, mode)
+        };
+        self.dir_insert(parent, name, ino, imode)?;
+        let p = self.inode_mut(parent).ok_or(EIO)?;
+        if dir { p.nlink += 1; }
+        p.mtime_ns = now;
+        p.ctime_ns = now;
+        Ok(ino as i64)
     }
 
     pub fn inode_mode(&self, ino: i64) -> Result<i64, i64> {
@@ -928,7 +993,7 @@ impl NanoFs {
                 }
                 let found = self.dir_find(id, name)?;
                 if op == LOOKUP {
-                    return found.map(|(_, _, ino)| ino).ok_or(-2);
+                    return found.map(|(_, _, ino, _)| ino).ok_or(-2);
                 }
                 if !self.writable { return Err(-30) }
                 if op == ADD {
@@ -986,7 +1051,7 @@ impl NanoFs {
                     p.ctime_ns = now;
                     Ok(ino as i64)
                 } else {
-                    let Some((pg, pos, ino)) = found else { return Err(-2) };
+                    let Some((pg, pos, ino, _)) = found else { return Err(-2) };
                     let dir = b != 0;
                     if dir && self.inode(ino).ok_or(EIO)?.size > 0 { return Err(-39) }
                     self.dir_erase(id, pg, pos)?;
@@ -1102,13 +1167,13 @@ impl NanoFs {
                 old_name[..olen].copy_from_slice(&buf[..olen]);
                 new_name[..nlen].copy_from_slice(&buf[olen..olen + nlen]);
                 let (old_name, new_name) = (&old_name[..olen], &new_name[..nlen]);
-                let Some((opg, opos, ino)) = self.dir_find(id, old_name)? else { return Err(-2) };
+                let Some((opg, opos, ino, _)) = self.dir_find(id, old_name)? else { return Err(-2) };
                 let replaced = self.dir_find(a, new_name)?;
-                if let Some((_, _, rino)) = replaced {
+                if let Some((_, _, rino, _)) = replaced {
                     if rino == ino { return Ok(0) }
                     if dir && self.inode(rino).ok_or(EIO)?.size > 0 { return Err(-39) }
                 }
-                if let Some((rpg, rpos, rino)) = replaced {
+                if let Some((rpg, rpos, rino, _)) = replaced {
                     self.dir_erase(a, rpg, rpos)?;
                     let dst_p = self.inode_mut(a).ok_or(EIO)?;
                     if dir { dst_p.nlink = dst_p.nlink.saturating_sub(1); }
