@@ -1,0 +1,968 @@
+// NanoFS (NANOFS01): a single-file, mmap-backed microVM filesystem.
+//
+// All metadata (double-buffered superblock, flat InodeSlot table) and fixed
+// 4 KiB pages (file data, radix-tree nodes, directory pages, freelist) live
+// directly in the host-mapped image file. Zero guest RAM cache, zero SQLite,
+// zero virtio-blk. Designed with flat per-inode roots and fixed CoW-friendly
+// pages so multi-VM RO+RCU reads and host-coordinated writes layer on cleanly.
+use core::arch::asm;
+use core::ptr::{read_volatile, write_volatile};
+
+use crate::volume::{
+    ADD, ATTR, CLOSE, EINVAL, EIO, FILES, File, INFO, LIST, LOOKUP, OPEN, READ, REMOVE, RENAME,
+    RESIZE, Reply, SEEK, SYNC, USED, WRITE, XATTR_GET, XATTR_LIST, XATTR_REMOVE, XATTR_SET,
+};
+
+pub const MAGIC: [u8; 8] = *b"NANOFS01";
+pub const PAGE: usize = 4096;
+const PTRS_PER_PAGE: usize = PAGE / 8; // 512
+const INLINE_MAX: usize = 40;
+const DIR_HDR: usize = 16; // next_page: u64, used: u16, count: u16, pad: u32
+const ENT_HDR: usize = 14; // ino: u64, hash: u32, name_len: u8, d_type: u8
+const DIR_PROMOTE_PAGES: usize = 2;
+
+const S_IFMT: u32 = 0o170000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+const S_IFIFO: u32 = 0o010000;
+
+const FLAG_INLINE: u8 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Superblock {
+    pub magic: [u8; 8],
+    pub page_size: u32,
+    pub flags: u32,
+    pub generation: u64,
+    pub total_pages: u64,
+    pub inode_cap: u64,
+    pub inode_offset: u64,
+    pub data_offset: u64,
+    pub next_ino: u64,
+    pub next_page: u64,
+    pub free_head: u64,
+    pub free_count: u64,
+    pub root_ino: u64,
+    pub epoch: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InodeSlot {
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub atime_ns: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub root_page: u64,
+    pub tree_depth: u8,
+    pub flags: u8,
+    pub _pad: [u8; 6],
+    pub blocks: u64,
+    pub generation: u64,
+    pub inline: [u8; INLINE_MAX],
+}
+const _: () = assert!(core::mem::size_of::<InodeSlot>() == 128);
+
+fn hash_name(name: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in name {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+pub struct NanoFs {
+    base: usize,
+    len: usize,
+    pub writable: bool,
+    pub mounted: bool,
+    sb: Superblock,
+    max_data_pages: u64,
+    pub files: [File; FILES],
+}
+
+impl NanoFs {
+    pub fn mount(&mut self, base: usize, len: usize, writable: bool) -> bool {
+        if base == 0 || len < 65536 { return false }
+        let sb0 = unsafe { read_volatile(base as *const Superblock) };
+        let sb1 = unsafe { read_volatile((base + PAGE) as *const Superblock) };
+        let v0 = sb0.magic == MAGIC && sb0.page_size == PAGE as u32;
+        let v1 = sb1.magic == MAGIC && sb1.page_size == PAGE as u32;
+        let sb = match (v0, v1) {
+            (true, true) => if sb1.generation > sb0.generation { sb1 } else { sb0 },
+            (true, false) => sb0,
+            (false, true) => sb1,
+            (false, false) => return false,
+        };
+        if sb.inode_offset as usize + (sb.inode_cap as usize).saturating_mul(128) > sb.data_offset as usize
+            || sb.data_offset as usize >= len
+        {
+            return false;
+        }
+        self.base = base;
+        self.len = len;
+        self.writable = writable;
+        self.sb = sb;
+        self.max_data_pages = (len as u64 - sb.data_offset) / PAGE as u64;
+        self.mounted = true;
+        true
+    }
+
+    pub fn capacity(&self) -> u64 { self.len as u64 }
+
+    pub fn sync_superblock(&mut self) {
+        if !self.mounted || !self.writable { return }
+        self.sb.generation = self.sb.generation.wrapping_add(1);
+        let slot = (self.sb.generation & 1) as usize;
+        unsafe {
+            asm!("dmb ish", options(nostack, preserves_flags));
+            write_volatile((self.base + slot * PAGE) as *mut Superblock, self.sb);
+            asm!("dmb ish", options(nostack, preserves_flags));
+        }
+    }
+
+    #[inline]
+    fn inode_ptr(&self, ino: i64) -> Option<*mut InodeSlot> {
+        if ino <= 0 || ino as u64 >= self.sb.inode_cap { return None }
+        let off = self.sb.inode_offset as usize + (ino as usize) * 128;
+        let p = (self.base + off) as *mut InodeSlot;
+        if unsafe { (*p).ino } != ino as u64 { return None }
+        Some(p)
+    }
+
+    #[inline]
+    fn inode(&self, ino: i64) -> Option<&InodeSlot> {
+        self.inode_ptr(ino).map(|p| unsafe { &*p })
+    }
+
+    #[inline]
+    fn inode_mut(&mut self, ino: i64) -> Option<&mut InodeSlot> {
+        self.inode_ptr(ino).map(|p| unsafe { &mut *p })
+    }
+
+    #[inline]
+    fn page_ptr(&self, page: u64) -> Option<*mut u8> {
+        if page == 0 || page > self.max_data_pages { return None }
+        Some((self.base + self.sb.data_offset as usize + (page as usize - 1) * PAGE) as *mut u8)
+    }
+
+    #[inline]
+    fn page(&self, page: u64) -> Option<&[u8]> {
+        self.page_ptr(page).map(|p| unsafe { core::slice::from_raw_parts(p, PAGE) })
+    }
+
+    #[inline]
+    fn page_mut(&mut self, page: u64) -> Option<&mut [u8]> {
+        self.page_ptr(page).map(|p| unsafe { core::slice::from_raw_parts_mut(p, PAGE) })
+    }
+
+    #[inline]
+    fn page_u64s(&self, page: u64) -> Option<&[u64; PTRS_PER_PAGE]> {
+        self.page_ptr(page).map(|p| unsafe { &*(p as *const [u64; PTRS_PER_PAGE]) })
+    }
+
+    #[inline]
+    fn page_u64s_mut(&mut self, page: u64) -> Option<&mut [u64; PTRS_PER_PAGE]> {
+        self.page_ptr(page).map(|p| unsafe { &mut *(p as *mut [u64; PTRS_PER_PAGE]) })
+    }
+
+    fn alloc_page(&mut self) -> Result<u64, i64> {
+        if self.sb.free_head != 0 {
+            let head = self.sb.free_head;
+            let words = self.page_u64s_mut(head).ok_or(EIO)?;
+            let count = words[1];
+            if count > 0 {
+                let p = words[1 + count as usize];
+                words[1] = count - 1;
+                self.sb.free_count = self.sb.free_count.saturating_sub(1);
+                if let Some(buf) = self.page_mut(p) { buf.fill(0); }
+                return Ok(p);
+            }
+            self.sb.free_head = words[0];
+            self.sb.free_count = self.sb.free_count.saturating_sub(1);
+            if let Some(buf) = self.page_mut(head) { buf.fill(0); }
+            return Ok(head);
+        }
+        let p = self.sb.next_page;
+        if p == 0 || p > self.max_data_pages { return Err(-28) } // ENOSPC
+        self.sb.next_page = p + 1;
+        if let Some(buf) = self.page_mut(p) { buf.fill(0); }
+        Ok(p)
+    }
+
+    fn free_page(&mut self, p: u64) {
+        if p == 0 || p > self.max_data_pages { return }
+        if self.sb.free_head != 0 {
+            if let Some(words) = self.page_u64s_mut(self.sb.free_head) {
+                let count = words[1] as usize;
+                if count < PTRS_PER_PAGE - 2 {
+                    words[2 + count] = p;
+                    words[1] = (count + 1) as u64;
+                    self.sb.free_count += 1;
+                    return;
+                }
+            }
+        }
+        let prev = self.sb.free_head;
+        if let Some(words) = self.page_u64s_mut(p) {
+            words[0] = prev;
+            words[1] = 0;
+            self.sb.free_head = p;
+            self.sb.free_count += 1;
+        }
+    }
+
+    fn alloc_inode(&mut self) -> Result<u64, i64> {
+        let ino = self.sb.next_ino;
+        if ino == 0 || ino >= self.sb.inode_cap { return Err(-28) }
+        self.sb.next_ino = ino + 1;
+        Ok(ino)
+    }
+
+    fn pinned(&self, ino: i64) -> bool { self.files.iter().any(|f| f.ino == ino) }
+
+    fn file(&mut self, handle: i64) -> Result<&mut File, i64> {
+        self.files.get_mut(handle as usize).filter(|f| f.ino > 0).ok_or(-9)
+    }
+
+    // --- Directory operations ---
+
+    fn dir_chain_find(&self, mut pg: u64, h: u32, name: &[u8]) -> Option<(u64, usize, i64)> {
+        while pg != 0 {
+            let data = self.page(pg)?;
+            let next = u64::from_le_bytes(data[0..8].try_into().unwrap());
+            let used = u16::from_le_bytes(data[8..10].try_into().unwrap()) as usize;
+            let mut pos = DIR_HDR;
+            while pos + ENT_HDR <= used {
+                let nlen = data[pos + 12] as usize;
+                let step = (ENT_HDR + nlen + 7) & !7;
+                if pos + step > used { break }
+                let ino = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+                if ino != 0 && nlen == name.len() {
+                    let eh = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
+                    if eh == h && &data[pos + ENT_HDR..pos + ENT_HDR + nlen] == name {
+                        return Some((pg, pos, ino as i64));
+                    }
+                }
+                pos += step;
+            }
+            pg = next;
+        }
+        None
+    }
+
+    fn dir_find(&self, parent: i64, name: &[u8]) -> Result<Option<(u64, usize, i64)>, i64> {
+        let slot = self.inode(parent).ok_or(-2)?;
+        if slot.mode & S_IFMT != S_IFDIR { return Err(-20) }
+        if slot.root_page == 0 { return Ok(None) }
+        let h = hash_name(name);
+        let head = if slot.tree_depth == 0 {
+            slot.root_page
+        } else {
+            let table = self.page_u64s(slot.root_page).ok_or(EIO)?;
+            table[(h as usize) & (PTRS_PER_PAGE - 1)]
+        };
+        Ok(self.dir_chain_find(head, h, name))
+    }
+
+    fn dir_chain_insert(&mut self, head: u64, ino: u64, h: u32, d_type: u8, name: &[u8]) -> Result<(u64, usize), i64> {
+        let need = (ENT_HDR + name.len() + 7) & !7;
+        let mut pg = head;
+        let mut pages = 0usize;
+        while pg != 0 {
+            pages += 1;
+            let data = self.page_mut(pg).ok_or(EIO)?;
+            let used = u16::from_le_bytes(data[8..10].try_into().unwrap()) as usize;
+            let used = if used < DIR_HDR { DIR_HDR } else { used };
+            if used + need <= PAGE {
+                data[used..used + 8].copy_from_slice(&ino.to_le_bytes());
+                data[used + 8..used + 12].copy_from_slice(&h.to_le_bytes());
+                data[used + 12] = name.len() as u8;
+                data[used + 13] = d_type;
+                data[used + ENT_HDR..used + ENT_HDR + name.len()].copy_from_slice(name);
+                let new_used = (used + need) as u16;
+                data[8..10].copy_from_slice(&new_used.to_le_bytes());
+                let cnt = u16::from_le_bytes(data[10..12].try_into().unwrap()) + 1;
+                data[10..12].copy_from_slice(&cnt.to_le_bytes());
+                return Ok((head, pages));
+            }
+            pg = u64::from_le_bytes(data[0..8].try_into().unwrap());
+        }
+        let fresh = self.alloc_page()?;
+        let data = self.page_mut(fresh).ok_or(EIO)?;
+        data[0..8].copy_from_slice(&head.to_le_bytes());
+        let pos = DIR_HDR;
+        data[pos..pos + 8].copy_from_slice(&ino.to_le_bytes());
+        data[pos + 8..pos + 12].copy_from_slice(&h.to_le_bytes());
+        data[pos + 12] = name.len() as u8;
+        data[pos + 13] = d_type;
+        data[pos + ENT_HDR..pos + ENT_HDR + name.len()].copy_from_slice(name);
+        let new_used = (pos + need) as u16;
+        data[8..10].copy_from_slice(&new_used.to_le_bytes());
+        data[10..12].copy_from_slice(&1u16.to_le_bytes());
+        Ok((fresh, pages + 1))
+    }
+
+    fn dir_promote(&mut self, parent: i64) -> Result<(), i64> {
+        let old_head = self.inode(parent).ok_or(EIO)?.root_page;
+        let table_pg = self.alloc_page()?;
+        let mut pg = old_head;
+        while pg != 0 {
+            let mut copy = [0u8; PAGE];
+            copy.copy_from_slice(self.page(pg).ok_or(EIO)?);
+            let next = u64::from_le_bytes(copy[0..8].try_into().unwrap());
+            let used = u16::from_le_bytes(copy[8..10].try_into().unwrap()) as usize;
+            let mut pos = DIR_HDR;
+            while pos + ENT_HDR <= used {
+                let nlen = copy[pos + 12] as usize;
+                let step = (ENT_HDR + nlen + 7) & !7;
+                if pos + step > used { break }
+                let ino = u64::from_le_bytes(copy[pos..pos + 8].try_into().unwrap());
+                if ino != 0 {
+                    let h = u32::from_le_bytes(copy[pos + 8..pos + 12].try_into().unwrap());
+                    let dt = copy[pos + 13];
+                    let b = (h as usize) & (PTRS_PER_PAGE - 1);
+                    let bhead = self.page_u64s(table_pg).ok_or(EIO)?[b];
+                    let (new_head, _) = self.dir_chain_insert(bhead, ino, h, dt, &copy[pos + ENT_HDR..pos + ENT_HDR + nlen])?;
+                    self.page_u64s_mut(table_pg).ok_or(EIO)?[b] = new_head;
+                }
+                pos += step;
+            }
+            self.free_page(pg);
+            pg = next;
+        }
+        let slot = self.inode_mut(parent).ok_or(EIO)?;
+        slot.root_page = table_pg;
+        slot.tree_depth = 1;
+        Ok(())
+    }
+
+    fn dir_insert(&mut self, parent: i64, name: &[u8], ino: u64, mode: u32) -> Result<(), i64> {
+        let h = hash_name(name);
+        let dt = ((mode >> 12) & 15) as u8;
+        let (root, depth) = {
+            let s = self.inode(parent).ok_or(-2)?;
+            (s.root_page, s.tree_depth)
+        };
+        if depth == 0 {
+            let (new_head, pages) = self.dir_chain_insert(root, ino, h, dt, name)?;
+            let s = self.inode_mut(parent).ok_or(EIO)?;
+            s.root_page = new_head;
+            s.size += 1;
+            if pages > DIR_PROMOTE_PAGES {
+                self.dir_promote(parent)?;
+            }
+        } else {
+            let b = (h as usize) & (PTRS_PER_PAGE - 1);
+            let bhead = self.page_u64s(root).ok_or(EIO)?[b];
+            let (new_head, _) = self.dir_chain_insert(bhead, ino, h, dt, name)?;
+            self.page_u64s_mut(root).ok_or(EIO)?[b] = new_head;
+            self.inode_mut(parent).ok_or(EIO)?.size += 1;
+        }
+        Ok(())
+    }
+
+    fn dir_erase(&mut self, parent: i64, pg: u64, pos: usize) -> Result<(), i64> {
+        let data = self.page_mut(pg).ok_or(EIO)?;
+        data[pos..pos + 8].fill(0);
+        let cnt = u16::from_le_bytes(data[10..12].try_into().unwrap()).saturating_sub(1);
+        data[10..12].copy_from_slice(&cnt.to_le_bytes());
+        let s = self.inode_mut(parent).ok_or(EIO)?;
+        s.size = s.size.saturating_sub(1);
+        Ok(())
+    }
+
+    fn free_dir_pages(&mut self, root: u64, depth: u8) {
+        if root == 0 { return }
+        if depth == 0 {
+            let mut pg = root;
+            while pg != 0 {
+                let next = self.page(pg).map_or(0, |d| u64::from_le_bytes(d[0..8].try_into().unwrap()));
+                self.free_page(pg);
+                pg = next;
+            }
+        } else {
+            for i in 0..PTRS_PER_PAGE {
+                let mut pg = self.page_u64s(root).map_or(0, |t| t[i]);
+                while pg != 0 {
+                    let next = self.page(pg).map_or(0, |d| u64::from_le_bytes(d[0..8].try_into().unwrap()));
+                    self.free_page(pg);
+                    pg = next;
+                }
+            }
+            self.free_page(root);
+        }
+    }
+
+    // --- File radix-tree operations ---
+
+    fn file_get_page(&self, slot: &InodeSlot, index: u64) -> u64 {
+        if slot.flags & FLAG_INLINE != 0 || slot.root_page == 0 { return 0 }
+        match slot.tree_depth {
+            0 => if index == 0 { slot.root_page } else { 0 },
+            1 => {
+                if index >= PTRS_PER_PAGE as u64 { return 0 }
+                self.page_u64s(slot.root_page).map_or(0, |t| t[index as usize])
+            }
+            2 => {
+                let hi = (index / PTRS_PER_PAGE as u64) as usize;
+                let lo = (index % PTRS_PER_PAGE as u64) as usize;
+                if hi >= PTRS_PER_PAGE { return 0 }
+                let l1 = self.page_u64s(slot.root_page).map_or(0, |t| t[hi]);
+                if l1 == 0 { 0 } else { self.page_u64s(l1).map_or(0, |t| t[lo]) }
+            }
+            _ => 0,
+        }
+    }
+
+    fn file_promote_inline(&mut self, ino: i64) -> Result<(), i64> {
+        let (size, inline) = {
+            let s = self.inode(ino).ok_or(EIO)?;
+            if s.flags & FLAG_INLINE == 0 { return Ok(()) }
+            (s.size as usize, s.inline)
+        };
+        let pg = self.alloc_page()?;
+        if size > 0 {
+            let take = size.min(INLINE_MAX);
+            self.page_mut(pg).ok_or(EIO)?[..take].copy_from_slice(&inline[..take]);
+        }
+        let s = self.inode_mut(ino).ok_or(EIO)?;
+        s.flags &= !FLAG_INLINE;
+        s.root_page = pg;
+        s.tree_depth = 0;
+        s.blocks = 1;
+        Ok(())
+    }
+
+    fn file_ensure_page(&mut self, ino: i64, index: u64) -> Result<u64, i64> {
+        if index >= (PTRS_PER_PAGE * PTRS_PER_PAGE) as u64 { return Err(-27) } // EFBIG
+        let (is_inline, mut root, mut depth) = {
+            let s = self.inode(ino).ok_or(EIO)?;
+            (s.flags & FLAG_INLINE != 0, s.root_page, s.tree_depth)
+        };
+        if is_inline {
+            self.file_promote_inline(ino)?;
+            let s = self.inode(ino).ok_or(EIO)?;
+            root = s.root_page;
+            depth = s.tree_depth;
+        }
+        // Promote depth if needed
+        let need_depth: u8 = if index == 0 { 0 } else if index < PTRS_PER_PAGE as u64 { 1 } else { 2 };
+        while depth < need_depth {
+            let new_root = self.alloc_page()?;
+            if root != 0 {
+                self.page_u64s_mut(new_root).ok_or(EIO)?[0] = root;
+            }
+            root = new_root;
+            depth += 1;
+            let s = self.inode_mut(ino).ok_or(EIO)?;
+            s.root_page = root;
+            s.tree_depth = depth;
+        }
+        match depth {
+            0 => {
+                if root == 0 {
+                    let pg = self.alloc_page()?;
+                    let s = self.inode_mut(ino).ok_or(EIO)?;
+                    s.root_page = pg;
+                    s.blocks += 1;
+                    Ok(pg)
+                } else {
+                    Ok(root)
+                }
+            }
+            1 => {
+                let existing = self.page_u64s(root).ok_or(EIO)?[index as usize];
+                if existing != 0 { return Ok(existing) }
+                let pg = self.alloc_page()?;
+                self.page_u64s_mut(root).ok_or(EIO)?[index as usize] = pg;
+                self.inode_mut(ino).ok_or(EIO)?.blocks += 1;
+                Ok(pg)
+            }
+            2 => {
+                let hi = (index / PTRS_PER_PAGE as u64) as usize;
+                let lo = (index % PTRS_PER_PAGE as u64) as usize;
+                let mut l1 = self.page_u64s(root).ok_or(EIO)?[hi];
+                if l1 == 0 {
+                    l1 = self.alloc_page()?;
+                    self.page_u64s_mut(root).ok_or(EIO)?[hi] = l1;
+                }
+                let existing = self.page_u64s(l1).ok_or(EIO)?[lo];
+                if existing != 0 { return Ok(existing) }
+                let pg = self.alloc_page()?;
+                self.page_u64s_mut(l1).ok_or(EIO)?[lo] = pg;
+                self.inode_mut(ino).ok_or(EIO)?.blocks += 1;
+                Ok(pg)
+            }
+            _ => Err(EIO),
+        }
+    }
+
+    fn free_file_pages(&mut self, root: u64, depth: u8, from_index: u64) -> u64 {
+        if root == 0 { return 0 }
+        let mut freed = 0u64;
+        match depth {
+            0 => {
+                if from_index == 0 {
+                    self.free_page(root);
+                    freed = 1;
+                }
+            }
+            1 => {
+                for i in (from_index as usize)..PTRS_PER_PAGE {
+                    let pg = self.page_u64s(root).map_or(0, |t| t[i]);
+                    if pg != 0 {
+                        if let Some(t) = self.page_u64s_mut(root) { t[i] = 0; }
+                        self.free_page(pg);
+                        freed += 1;
+                    }
+                }
+                if from_index == 0 { self.free_page(root); }
+            }
+            2 => {
+                let start_hi = (from_index / PTRS_PER_PAGE as u64) as usize;
+                let start_lo = (from_index % PTRS_PER_PAGE as u64) as usize;
+                for hi in start_hi..PTRS_PER_PAGE {
+                    let l1 = self.page_u64s(root).map_or(0, |t| t[hi]);
+                    if l1 == 0 { continue }
+                    let lo0 = if hi == start_hi { start_lo } else { 0 };
+                    for lo in lo0..PTRS_PER_PAGE {
+                        let pg = self.page_u64s(l1).map_or(0, |t| t[lo]);
+                        if pg != 0 {
+                            if let Some(t) = self.page_u64s_mut(l1) { t[lo] = 0; }
+                            self.free_page(pg);
+                            freed += 1;
+                        }
+                    }
+                    if lo0 == 0 {
+                        if let Some(t) = self.page_u64s_mut(root) { t[hi] = 0; }
+                        self.free_page(l1);
+                    }
+                }
+                if from_index == 0 { self.free_page(root); }
+            }
+            _ => {}
+        }
+        freed
+    }
+
+    fn reclaim_inode(&mut self, ino: i64) {
+        let Some(slot) = self.inode(ino).copied() else { return };
+        if slot.nlink != 0 || self.pinned(ino) { return }
+        if slot.flags & FLAG_INLINE == 0 && slot.root_page != 0 {
+            if slot.mode & S_IFMT == S_IFDIR {
+                self.free_dir_pages(slot.root_page, slot.tree_depth);
+            } else {
+                self.free_file_pages(slot.root_page, slot.tree_depth, 0);
+            }
+        }
+        if let Some(s) = self.inode_mut(ino) { s.ino = 0; }
+    }
+
+    // --- Fast direct VFS helpers ---
+
+    pub fn lookup_mode(&self, parent: i64, name: &[u8]) -> Result<(i64, i64), i64> {
+        if !(1..=255).contains(&name.len()) { return Err(-36) }
+        if name.contains(&0) || name.contains(&b'/') || matches!(name, b"." | b"..") { return Err(EINVAL) }
+        let Some((_, _, ino)) = self.dir_find(parent, name)? else { return Err(-2) };
+        let mode = self.inode(ino).ok_or(EIO)?.mode as i64;
+        Ok((ino, mode))
+    }
+
+    pub fn inode_mode(&self, ino: i64) -> Result<i64, i64> {
+        let slot = self.inode(ino).ok_or(-2)?;
+        Ok(slot.mode as i64)
+    }
+
+    fn read_file(&self, ino: i64, mut offset: u64, out: &mut [u8]) -> Result<usize, i64> {
+        let slot = self.inode(ino).ok_or(-2)?;
+        if offset >= slot.size { return Ok(0) }
+        let len = out.len().min((slot.size - offset) as usize);
+        if slot.flags & FLAG_INLINE != 0 {
+            let start = offset as usize;
+            out[..len].copy_from_slice(&slot.inline[start..start + len]);
+            return Ok(len);
+        }
+        let mut rest = &mut out[..len];
+        while !rest.is_empty() {
+            let index = offset / PAGE as u64;
+            let within = (offset % PAGE as u64) as usize;
+            let count = rest.len().min(PAGE - within);
+            let (chunk, tail) = rest.split_at_mut(count);
+            let pg = self.file_get_page(slot, index);
+            if pg == 0 {
+                chunk.fill(0);
+            } else {
+                let src = self.page(pg).ok_or(EIO)?;
+                chunk.copy_from_slice(&src[within..within + count]);
+            }
+            offset += count as u64;
+            rest = tail;
+        }
+        Ok(len)
+    }
+
+    fn write_file(&mut self, ino: i64, mut offset: u64, now: i64, mut data: &[u8]) -> Result<usize, i64> {
+        let total = data.len();
+        if total == 0 { return Ok(0) }
+        let end = offset.checked_add(total as u64).ok_or(-27)?;
+        // Fast inline path for tiny files <= 40 bytes
+        {
+            let s = self.inode_mut(ino).ok_or(-2)?;
+            if (s.flags & FLAG_INLINE != 0 || s.root_page == 0) && end <= INLINE_MAX as u64 {
+                if s.flags & FLAG_INLINE == 0 {
+                    s.flags |= FLAG_INLINE;
+                    s.inline.fill(0);
+                }
+                s.inline[offset as usize..end as usize].copy_from_slice(data);
+                if end > s.size { s.size = end; }
+                s.mtime_ns = now;
+                s.ctime_ns = now;
+                s.generation += 1;
+                return Ok(total);
+            }
+        }
+        while !data.is_empty() {
+            let index = offset / PAGE as u64;
+            let within = (offset % PAGE as u64) as usize;
+            let count = data.len().min(PAGE - within);
+            let (chunk, tail) = data.split_at(count);
+            let pg = self.file_ensure_page(ino, index)?;
+            self.page_mut(pg).ok_or(EIO)?[within..within + count].copy_from_slice(chunk);
+            offset += count as u64;
+            data = tail;
+        }
+        let s = self.inode_mut(ino).ok_or(EIO)?;
+        if end > s.size { s.size = end; }
+        s.mtime_ns = now;
+        s.ctime_ns = now;
+        s.generation += 1;
+        Ok(total)
+    }
+
+    fn resize_file(&mut self, ino: i64, new_size: u64, now: i64) -> Result<i64, i64> {
+        let old = *self.inode(ino).ok_or(-2)?;
+        if old.flags & FLAG_INLINE != 0 {
+            if new_size <= INLINE_MAX as u64 {
+                let s = self.inode_mut(ino).ok_or(EIO)?;
+                if new_size < old.size { s.inline[new_size as usize..old.size as usize].fill(0); }
+                s.size = new_size;
+                s.mtime_ns = now;
+                s.ctime_ns = now;
+                return Ok(0);
+            }
+            self.file_promote_inline(ino)?;
+        }
+        if new_size < old.size {
+            let first_drop = new_size.div_ceil(PAGE as u64);
+            let (root, depth) = {
+                let s = self.inode(ino).ok_or(EIO)?;
+                (s.root_page, s.tree_depth)
+            };
+            if new_size % PAGE as u64 != 0 {
+                let pg = self.file_get_page(self.inode(ino).ok_or(EIO)?, new_size / PAGE as u64);
+                if pg != 0 {
+                    self.page_mut(pg).ok_or(EIO)?[(new_size % PAGE as u64) as usize..].fill(0);
+                }
+            }
+            let freed = self.free_file_pages(root, depth, first_drop);
+            let s = self.inode_mut(ino).ok_or(EIO)?;
+            s.blocks = s.blocks.saturating_sub(freed);
+            if first_drop == 0 { s.root_page = 0; s.tree_depth = 0; }
+        }
+        let s = self.inode_mut(ino).ok_or(EIO)?;
+        s.size = new_size;
+        s.mtime_ns = now;
+        s.ctime_ns = now;
+        s.generation += 1;
+        Ok(0)
+    }
+
+    fn list_dir(&self, parent: i64, buf: &mut [u8], key_len: usize, cap: usize) -> Result<i64, i64> {
+        let slot = self.inode(parent).ok_or(-2)?;
+        if slot.mode & S_IFMT != S_IFDIR { return Err(-20) }
+        if slot.root_page == 0 { return Ok(0) }
+        let mut key = [0u8; 256];
+        if key_len > 0 { key[..key_len].copy_from_slice(&buf[..key_len]); }
+        let mut skipping = key_len > 0;
+        let mut used = 0usize;
+
+        let buckets: usize = if slot.tree_depth == 0 { 1 } else { PTRS_PER_PAGE };
+        for b in 0..buckets {
+            let mut pg = if slot.tree_depth == 0 {
+                slot.root_page
+            } else {
+                self.page_u64s(slot.root_page).ok_or(EIO)?[b]
+            };
+            while pg != 0 {
+                let data = self.page(pg).ok_or(EIO)?;
+                let next = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                let end = u16::from_le_bytes(data[8..10].try_into().unwrap()) as usize;
+                let mut pos = DIR_HDR;
+                while pos + ENT_HDR <= end {
+                    let nlen = data[pos + 12] as usize;
+                    let step = (ENT_HDR + nlen + 7) & !7;
+                    if pos + step > end { break }
+                    let ino = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+                    if ino != 0 {
+                        let name = &data[pos + ENT_HDR..pos + ENT_HDR + nlen];
+                        if skipping {
+                            if nlen == key_len && name == &key[..key_len] { skipping = false; }
+                        } else {
+                            if used + 10 + nlen > cap { return Ok(used as i64) }
+                            buf[used..used + 8].copy_from_slice(&ino.to_le_bytes());
+                            buf[used + 8] = data[pos + 13];
+                            buf[used + 9] = nlen as u8;
+                            buf[used + 10..used + 10 + nlen].copy_from_slice(name);
+                            used += 10 + nlen;
+                        }
+                    }
+                    pos += step;
+                }
+                pg = next;
+            }
+        }
+        Ok(used as i64)
+    }
+
+    // --- Volume::operation-compatible entry point ---
+
+    pub fn request_as(&mut self, [op, id, a, b, c, now]: [i64; 6], buf: &mut [u8], owner: (u32, u32)) -> Reply {
+        if id < 0 || now < 0 { return Err(EINVAL) }
+        match op {
+            LOOKUP | ADD | REMOVE => {
+                if !(1..=255).contains(&a) { return Err(-36) }
+                let nlen = a as usize;
+                let mut name = [0u8; 256];
+                name[..nlen].copy_from_slice(&buf[..nlen]);
+                let name = &name[..nlen];
+                if name.contains(&0) || name.contains(&b'/') || matches!(name, b"." | b"..") {
+                    return Err(EINVAL);
+                }
+                let found = self.dir_find(id, name)?;
+                if op == LOOKUP {
+                    return found.map(|(_, _, ino)| ino).ok_or(-2);
+                }
+                if !self.writable { return Err(-30) }
+                if op == ADD {
+                    if found.is_some() { return Err(-17) }
+                    let (target_len, source) = if b == 0 { (0usize, c) } else { (c as usize, 0) };
+                    if target_len > 4096 { return Err(EINVAL) }
+                    let dir = (b as u32 & S_IFMT) == S_IFDIR;
+                    let (ino, mode) = if source != 0 {
+                        let s = self.inode_mut(source).ok_or(-2)?;
+                        if s.mode & S_IFMT == S_IFDIR { return Err(-1) }
+                        s.nlink += 1;
+                        s.ctime_ns = now;
+                        (source as u64, s.mode)
+                    } else {
+                        let ino = self.alloc_inode()?;
+                        let mode = b as u32;
+                        let mut slot = InodeSlot {
+                            ino,
+                            mode,
+                            nlink: if dir { 2 } else { 1 },
+                            uid: owner.0,
+                            gid: owner.1,
+                            size: target_len as u64,
+                            atime_ns: now,
+                            mtime_ns: now,
+                            ctime_ns: now,
+                            root_page: 0,
+                            tree_depth: 0,
+                            flags: 0,
+                            _pad: [0; 6],
+                            blocks: 0,
+                            generation: 1,
+                            inline: [0; INLINE_MAX],
+                        };
+                        if target_len > 0 {
+                            let target = &buf[nlen..nlen + target_len];
+                            if target_len <= INLINE_MAX {
+                                slot.flags = FLAG_INLINE;
+                                slot.inline[..target_len].copy_from_slice(target);
+                            } else {
+                                let pg = self.alloc_page()?;
+                                self.page_mut(pg).ok_or(EIO)?[..target_len].copy_from_slice(target);
+                                slot.root_page = pg;
+                                slot.blocks = 1;
+                            }
+                        }
+                        let off = self.sb.inode_offset as usize + (ino as usize) * 128;
+                        unsafe { *((self.base + off) as *mut InodeSlot) = slot; }
+                        (ino, mode)
+                    };
+                    self.dir_insert(id, name, ino, mode)?;
+                    let p = self.inode_mut(id).ok_or(EIO)?;
+                    if dir { p.nlink += 1; }
+                    p.mtime_ns = now;
+                    p.ctime_ns = now;
+                    Ok(ino as i64)
+                } else {
+                    let Some((pg, pos, ino)) = found else { return Err(-2) };
+                    let dir = b != 0;
+                    if dir && self.inode(ino).ok_or(EIO)?.size > 0 { return Err(-39) }
+                    self.dir_erase(id, pg, pos)?;
+                    let p = self.inode_mut(id).ok_or(EIO)?;
+                    if dir { p.nlink = p.nlink.saturating_sub(1); }
+                    p.mtime_ns = now;
+                    p.ctime_ns = now;
+                    if let Some(s) = self.inode_mut(ino) {
+                        s.nlink = s.nlink.saturating_sub(if dir { 2 } else { 1 });
+                        s.ctime_ns = now;
+                    }
+                    self.reclaim_inode(ino);
+                    Ok(0)
+                }
+            }
+            INFO => {
+                let s = *self.inode(id).ok_or(-2)?;
+                let words: [i64; 11] = [
+                    s.ino as i64, s.mode as i64, s.uid as i64, s.gid as i64,
+                    s.nlink as i64, s.size as i64, s.atime_ns, s.mtime_ns,
+                    s.ctime_ns, s.ctime_ns, s.blocks.div_ceil(4) as i64,
+                ];
+                for (i, w) in words.iter().enumerate() {
+                    buf[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+                }
+                if s.mode & S_IFMT == S_IFLNK || (s.mode & S_IFMT == 0o020000 && s.size > 0) {
+                    let tlen = (s.size as usize).min(4096);
+                    if s.flags & FLAG_INLINE != 0 {
+                        buf[88..88 + tlen].copy_from_slice(&s.inline[..tlen]);
+                    } else if s.root_page != 0 {
+                        buf[88..88 + tlen].copy_from_slice(&self.page(s.root_page).ok_or(EIO)?[..tlen]);
+                    }
+                    Ok(tlen as i64)
+                } else {
+                    Ok(0)
+                }
+            }
+            LIST if (0..=255).contains(&a) => {
+                let cap = if b > 0 { buf.len().min(b as usize) } else { buf.len() };
+                self.list_dir(id, buf, a as usize, cap)
+            }
+            OPEN => {
+                let slot = self.files.iter().position(|f| f.ino == 0).ok_or(-23)?;
+                let s = self.inode(id).ok_or(-2)?;
+                if !matches!(s.mode & S_IFMT, S_IFREG | S_IFIFO) { return Err(-2) }
+                self.files[slot] = File { ino: id, pos: 0 };
+                Ok(slot as i64)
+            }
+            CLOSE => {
+                let ino = core::mem::take(self.file(id)?).ino;
+                if self.writable { self.reclaim_inode(ino); }
+                Ok(0)
+            }
+            READ | WRITE => {
+                let f = *self.file(id)?;
+                let pos = match a {
+                    -2 if op == WRITE => self.inode(f.ino).ok_or(-2)?.size as i64,
+                    -1 => f.pos,
+                    n => n,
+                };
+                if pos < 0 || !(0..=buf.len() as i64).contains(&b) { return Err(EINVAL) }
+                let n = if op == READ {
+                    self.read_file(f.ino, pos as u64, &mut buf[..b as usize])? as i64
+                } else {
+                    if !self.writable { return Err(-30) }
+                    self.write_file(f.ino, pos as u64, now, &buf[..b as usize])? as i64
+                };
+                if a < 0 { self.file(id)?.pos = pos + n; }
+                Ok(n)
+            }
+            SEEK => {
+                let f = *self.file(id)?;
+                let base = match b {
+                    0 => 0,
+                    1 => f.pos,
+                    2 => self.inode(f.ino).ok_or(-2)?.size as i64,
+                    _ => return Err(EINVAL),
+                };
+                let new_pos = base.checked_add(a).filter(|&n| n >= 0).ok_or(EINVAL)?;
+                self.file(id)?.pos = new_pos;
+                Ok(new_pos)
+            }
+            SYNC => {
+                if a == 0 { self.sync_superblock(); }
+                Ok(0)
+            }
+            USED => Ok((self.sb.next_page.saturating_sub(self.sb.free_count) / 4) as i64),
+            RESIZE => {
+                if !self.writable { return Err(-30) }
+                self.resize_file(id, a as u64, now)
+            }
+            ATTR => {
+                if !self.writable { return Err(-30) }
+                let s = self.inode_mut(id).ok_or(-2)?;
+                match a {
+                    0 => { s.mode = (s.mode & S_IFMT) | (b as u32 & 0o7777); s.ctime_ns = now; }
+                    1 => {
+                        if b as u32 != u32::MAX { s.uid = b as u32; }
+                        if c as u32 != u32::MAX { s.gid = c as u32; }
+                        s.ctime_ns = now;
+                    }
+                    2 => { s.atime_ns = b; s.mtime_ns = c; s.ctime_ns = now; }
+                    _ => return Err(EINVAL),
+                }
+                Ok(0)
+            }
+            RENAME if (1..=255).contains(&b) && (1..=255).contains(&c.abs()) => {
+                if !self.writable { return Err(-30) }
+                let dir = c < 0;
+                let (olen, nlen) = (b as usize, c.abs() as usize);
+                let mut old_name = [0u8; 256];
+                let mut new_name = [0u8; 256];
+                old_name[..olen].copy_from_slice(&buf[..olen]);
+                new_name[..nlen].copy_from_slice(&buf[olen..olen + nlen]);
+                let (old_name, new_name) = (&old_name[..olen], &new_name[..nlen]);
+                let Some((opg, opos, ino)) = self.dir_find(id, old_name)? else { return Err(-2) };
+                let replaced = self.dir_find(a, new_name)?;
+                if let Some((_, _, rino)) = replaced {
+                    if rino == ino { return Ok(0) }
+                    if dir && self.inode(rino).ok_or(EIO)?.size > 0 { return Err(-39) }
+                }
+                if let Some((rpg, rpos, rino)) = replaced {
+                    self.dir_erase(a, rpg, rpos)?;
+                    let dst_p = self.inode_mut(a).ok_or(EIO)?;
+                    if dir { dst_p.nlink = dst_p.nlink.saturating_sub(1); }
+                    if let Some(rs) = self.inode_mut(rino) {
+                        rs.nlink = rs.nlink.saturating_sub(if dir { 2 } else { 1 });
+                        rs.ctime_ns = now;
+                    }
+                    self.reclaim_inode(rino);
+                }
+                let mode = self.inode(ino).ok_or(EIO)?.mode;
+                self.dir_erase(id, opg, opos)?;
+                self.dir_insert(a, new_name, ino as u64, mode)?;
+                if id == a {
+                    let p = self.inode_mut(id).ok_or(EIO)?;
+                    p.mtime_ns = now;
+                    p.ctime_ns = now;
+                } else {
+                    let p1 = self.inode_mut(id).ok_or(EIO)?;
+                    if dir { p1.nlink = p1.nlink.saturating_sub(1); }
+                    p1.mtime_ns = now;
+                    p1.ctime_ns = now;
+                    let p2 = self.inode_mut(a).ok_or(EIO)?;
+                    if dir { p2.nlink += 1; }
+                    p2.mtime_ns = now;
+                    p2.ctime_ns = now;
+                }
+                if let Some(s) = self.inode_mut(ino) { s.ctime_ns = now; }
+                Ok(0)
+            }
+            XATTR_GET => Err(-61), // ENODATA
+            XATTR_LIST => Ok(0),
+            XATTR_SET | XATTR_REMOVE => Err(-95), // EOPNOTSUPP
+            _ => Err(EINVAL),
+        }
+    }
+}

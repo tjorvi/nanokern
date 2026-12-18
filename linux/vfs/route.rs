@@ -30,6 +30,7 @@ impl Vfs {
                     mode => Ok(Node{ino,mode}),
                 }
             }
+            Backend::NanoFs => self.nanofs.inode_mode(ino).map(|mode| Node{ino,mode}),
             _ => {
                 self.call(fs,INFO,ino,0,0,0)?;
                 Ok(Node{ino,mode:word(&self.buf.0,1)})
@@ -39,6 +40,10 @@ impl Vfs {
 
     pub(super) fn lookup_name(&mut self,fs:Backend,parent:i64,name:&[u8])->Result<Node,i64>{
         if let Backend::Remote(id)=fs {return self.host_child(id,parent,name)}
+        if fs==Backend::NanoFs {
+            let (ino,mode)=self.nanofs.lookup_mode(parent,name)?;
+            return Ok(Node{ino,mode})
+        }
         if !(1..=255).contains(&name.len()) { return Err(ENAMETOOLONG) }
         if name.contains(&0) || name.contains(&b'/') || matches!(name, b"." | b"..") { return Err(EINVAL) }
         match fs {
@@ -371,9 +376,14 @@ impl Vfs {
                     227 if c&4!=0=>Some(SYNC_COMMIT),
                     _=>None,
                 };
-                if let Some(mode)=mode.filter(|_|!self.roots[0].is_empty()) {
-                    if let Err(e)=self.sync(Backend::Disk,mode,0) {
-                        if n==81 || n==227 {return Err(e)}
+                if let Some(mode)=mode {
+                    if !self.roots[0].is_empty() {
+                        if let Err(e)=self.sync(Backend::Disk,mode,0) {
+                            if n==81 || n==227 {return Err(e)}
+                        }
+                    }
+                    if self.nanofs.mounted && mode==SYNC_CLEAN {
+                        self.nanofs.sync_superblock();
                     }
                 }
                 if n==93 { self.drop_slot(r.tid); }

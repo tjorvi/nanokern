@@ -46,6 +46,8 @@ const COW_WRITE: usize = 1 << 57;
 // Pages from here up belong to the supervisor, for memory processes share;
 // the private part below is EL1's (frames.rs).
 pub const SHARED_MEMORY: usize = 0x2_8000_0000; // sharedMemoryBase in HostMemory.swift
+pub const NANOFS_BASE: usize = 0x4_0000_0000;   // NanoFsImage.base in NanoFs.swift
+pub const NANOFS_END: usize = 0x8_0000_0000;    // Up to 16 GiB mapped image
 const UXN: usize = 1 << 54;
 // An invalid descriptor that stands for memory reserved and not yet touched:
 // a page in an L3 table, or all 32 MiB of an entry in an L2 table. Its page
@@ -250,6 +252,21 @@ pub fn pass_service(from: usize, to: usize) -> Option<()> {
 // Points pages at consecutive pages of the supervisor's part of the host
 // window, replacing any owned page.
 pub fn share(root: usize, va: usize, pages: usize, flags: u32, physical: usize) -> Option<()> {
+    if (NANOFS_BASE..NANOFS_END).contains(&physical) {
+        let len = pages.checked_mul(PAGE)?;
+        if va % BLOCK != 0 || physical % BLOCK != 0 || len % BLOCK != 0
+            || physical.checked_add(len)? > NANOFS_END { return None }
+        let ro = if flags & WRITE == 0 { READ_ONLY } else { 0 };
+        for off in (0..len).step_by(BLOCK) {
+            let v = va.checked_add(off)?;
+            let p = physical + off;
+            let l1 = (v >> 36) & 2047;
+            let desc = unsafe { table(root).add(l1).read() };
+            let l2 = if private(desc) { desc & ADDRESS } else { descend(root, l1)? };
+            entry(l2, (v >> 25) & 2047, p | ACCESS | SHARED | USER | PXN | UXN | VALID | ro);
+        }
+        return Some(());
+    }
     for i in 0..pages {
         let page = physical.checked_add(i * PAGE)?;
         if !(SHARED_MEMORY..HOST_MEMORY_END).contains(&page) { return None }

@@ -16,6 +16,8 @@ mod block;
 mod storage;
 #[path = "../../diskfs/volume.rs"]
 mod volume;
+#[path = "../../nanofs/mod.rs"]
+mod nanofs;
 use storage::*;
 use volume::*;
 mod vfs;

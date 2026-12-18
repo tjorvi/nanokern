@@ -20,6 +20,11 @@ impl Vfs {
             unsafe { *root=core::slice::from_raw_parts(p,n); p=p.add(n); }
         }
         self.alone=word(&mut p)!=0;
+        let nf_len=word(&mut p) as usize;
+        let nf_root=unsafe { let s=core::slice::from_raw_parts(p,nf_len); p=p.add(nf_len); s };
+        let nf_base=word(&mut p) as usize;
+        let nf_size=word(&mut p) as usize;
+        let nf_ro=word(&mut p)!=0;
         if self.alone {
             unsafe { CACHE=LARGE_CACHE; PATHS=(LARGE_PATHS,LARGE_NAMES); use_heap(LARGE_HEAP as *mut u8,LARGE_HEAP_SIZE as i32); }
             self.log_boot();
@@ -39,12 +44,20 @@ impl Vfs {
             self.tmp[0]=tmpfs::Instance::new(1,size,tmp_rw);
             if unsafe { mount_tmp() }==0 { return false }
         }
+        if !nf_root.is_empty() {
+            if !self.nanofs.mount(nf_base, nf_size, !nf_ro) { return false }
+            self.disk_size = self.nanofs.capacity();
+        }
         self.changing(0);
         for kind in 0..2 {
             let root=self.roots[kind];
             if root.is_empty() { continue }
             let ro=if self.writable(kind_backend(kind as u32)) {0} else {BACKEND_RO|MOUNT_RO};
             if self.add_mount(0,root,kind as u32,1,ro).is_err() { return false }
+        }
+        if !nf_root.is_empty() {
+            let ro=if nf_ro {BACKEND_RO|MOUNT_RO} else {0};
+            if self.add_mount(0,nf_root,5,1,ro).is_err() { return false }
         }
         self.changing(0);
         // A volume at / holds the other one's mount point, as on Linux,
@@ -54,6 +67,9 @@ impl Vfs {
             if self.roots[outer]!=b"/" || inner.is_empty() { continue }
             let fs=kind_backend(outer as u32);
             if self.writable(fs) && self.mount_point(fs,inner).is_err() { return false }
+        }
+        if nf_root==b"/" && !self.roots[1].is_empty() && !nf_ro {
+            if self.mount_point(Backend::NanoFs, self.roots[1]).is_err() { return false }
         }
         true
     }
@@ -83,6 +99,12 @@ impl Vfs {
 
     pub(super) fn call(&mut self, fs:Backend, op:i64, key:i64, a:i64,b:i64,c:i64)->Reply {
         let now=self.now();
+        if fs==Backend::NanoFs {
+            let words=[op,key,a,b,c,now];
+            let owner=if op==ADD && self.alone { self.tables[self.caller.0].creds.fs } else { (0,0) };
+            let n=self.nanofs.request_as(words,&mut self.buf.0,owner)?;
+            return if n<0 { Err(n) } else { Ok(n) }
+        }
         let volume=match fs {
             Backend::Remote(id)=>return self.remote(id,op,key,a,b),
             Backend::Disk => {
@@ -108,6 +130,10 @@ impl Vfs {
     // database, SYNC_COMMIT commits the running transaction, and
     // SYNC_DATA does only what fdatasync on the inode needs.
     pub(super) fn sync(&mut self,fs:Backend,mode:i64,ino:i64)->Reply {
+        if fs==Backend::NanoFs {
+            if mode==SYNC_CLEAN { self.nanofs.sync_superblock(); }
+            return Ok(0)
+        }
         if fs!=Backend::Disk || self.roots[0].is_empty() { return Ok(0) }
         self.call(fs,SYNC,0,mode,ino,0)
     }

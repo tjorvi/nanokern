@@ -19,6 +19,7 @@ var interactive = false
 var blockSpec: BlockSpec?
 var guestDisk: MountSpec?
 var guestTmp: MountSpec?
+var nanofsSpec: MountSpec?
 var noLinuxService = false
 var service: ServiceSlot?
 
@@ -112,6 +113,9 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     case "--guest-tmpfs":
         guard guestTmp == nil else { fail("only one guest tmpfs") }
         guestTmp = parseTmpfs(takeValue(flag, inline))
+    case "--nanofs":
+        guard nanofsSpec == nil else { fail("only one nanofs mount") }
+        nanofsSpec = parseMount("nanofs", takeValue(flag, inline), alwaysReadOnly: false)
     case "--disk-el0":
         guard blockSpec == nil else { fail("only one device slot") }
         let mount = parseMount("disk-el0", takeValue(flag, inline), alwaysReadOnly: false)
@@ -177,7 +181,7 @@ for (argument, extra) in specs {
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
     // With guest mounts, or without the service but with a guest volume at
     // /, an absolute path names a file in the guest.
-    let guestRoot = noLinuxService && (guestDisk?.target == "/" || guestTmp?.target == "/")
+    let guestRoot = noLinuxService && (guestDisk?.target == "/" || guestTmp?.target == "/" || nanofsSpec?.target == "/")
     let guestPath = (!mounts.isEmpty || guestRoot) && rawPath.hasPrefix("/")
     let app: App
     if guestPath {
@@ -229,7 +233,7 @@ let privateDriver = blockSpec?.driver == "" && guestDisk == nil
 if privateDriver && (guestDisk != nil || guestTmp != nil) { fail("choose one filesystem worker") }
 // The guest VFS owns descriptors, mounts and namespaces for Linux apps.
 // The older private --disk-el0 worker keeps them in Python.
-let guestFiles = guestDisk != nil || guestTmp != nil || (initialLinux && !privateDriver)
+let guestFiles = guestDisk != nil || guestTmp != nil || nanofsSpec != nil || (initialLinux && !privateDriver)
 if privateDriver {
     guard initialLinux else { fail("--disk-el0 needs a Linux initial application") }
     let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
@@ -239,9 +243,11 @@ if privateDriver {
     appendImage(Data(), nativeELF(worker), kind: 0x100)
 } else if guestDisk == nil, let blockSpec, !names.contains(Data(blockSpec.driver.utf8)) { fail("unknown block driver") }
 
+let nanofsImage = nanofsSpec.map { NanoFsImage($0) }
 if guestFiles {
     guard initialLinux else { fail("guest mounts require a Linux initial application") }
-    appendImage(Data(), fileServer(disk: guestDisk, tmp: guestTmp, other: mounts),
+    let nf = nanofsSpec.flatMap { spec in nanofsImage.map { (spec, $0.size) } }
+    appendImage(Data(), fileServer(disk: guestDisk, tmp: guestTmp, nanofs: nf, other: mounts),
                 kind: guestDisk == nil ? 3 : 0x103)
 }
 
@@ -373,6 +379,7 @@ let block = blockSpec.map { spec in
         if asserted { wake.signal() }
     }
 }
+nanofsImage?.map()
 // The end of a VM. Its disk gets what the guest has written to it.
 func stop(_ status: Int32) -> Never {
     if profilePath != nil { writeProfile(ram: ram) }

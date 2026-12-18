@@ -67,6 +67,7 @@ impl Vfs {
             Backend::Disk=>self.volumes[0].writable,
             Backend::Remote(_)=>true, // Mount flags carry the access restriction.
             Backend::Tmp(id)=>self.tmp[id as usize].writable,
+            Backend::NanoFs=>self.nanofs.writable,
             _=>false,
         }
     }
@@ -76,6 +77,7 @@ impl Vfs {
             Backend::Disk=>0x7d000001,
             Backend::Remote(id)=>0x7e000000+id as u64,
             Backend::Tmp(id)=>0x7d000002+id as u64,
+            Backend::NanoFs=>0x7d000000,
             _=>0,
         }
     }

@@ -42,7 +42,7 @@ impl Vfs {
         })
     }
 
-    pub(super) fn guest(&self,m:Option<usize>)->bool { m.is_some_and(|m| matches!(rec(m).kind&255,0|1|4)) }
+    pub(super) fn guest(&self,m:Option<usize>)->bool { m.is_some_and(|m| matches!(rec(m).kind&255,0|1|4|5)) }
 
     pub(super) fn backend_of(&self,m:Option<usize>)->Backend {
         let Some(m)=m else {return Backend::Host};

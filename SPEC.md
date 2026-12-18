@@ -30,7 +30,7 @@ One AArch64 vCPU boots in EL1h with interrupts masked. The runner supplies 256 M
 | 0x100000000–0x27FBFBFFF | Host memory window: EL1's private pages for supervised processes (EL1 identity mapping) |
 | 0x27FBFC000–0x27FFFFFFF | Host memory window: EL1's page counts and free stack, its discard list, and the runner's 1 MiB staging area at 0x27FF00000 |
 | 0x280000000–0x2FFFFFFFF | Host memory window: the supervisor's pages for memory processes share, or with `--no-linux-service` the EL0 server's app files (EL1 identity mapping) |
-| 0x400000000 | Linux position-independent executable base (EL0 virtual address) |
+| 0x400000000 | Linux position-independent executable base (EL0 virtual address); in `files.nano`, optional `--nanofs` mapped image (0x400000000–0x7FFFFFFFF, 32 MiB blocks) |
 | 0x800000000 | Linux program interpreter base (EL0 virtual address) |
 | 0x1000000000–0x107FFFFFFF | With `--no-linux-service`, the private EL0 server's view of the first 512 MiB of the supervisor's part of the host memory window (EL0 virtual addresses) |
 | 0x1000000000–0x7FFFFFFDBFFF | Linux mmap area (EL0 virtual addresses) |

@@ -183,7 +183,7 @@ unsafe extern "C" {
 
 #[repr(u8)]
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Backend { Disk, Tmp(u16), Host, Proc, Notify, Remote(u32), Ipc, Memory }
+enum Backend { Disk, Tmp(u16), Host, Proc, Notify, Remote(u32), Ipc, Memory, NanoFs }
 
 // A backend-local object. Inode zero is reserved for unused slots.
 #[derive(Clone,Copy)]
@@ -293,6 +293,7 @@ struct Vfs {
     tables:[Table;GROUPS],
     files:[Description;DESCRIPTIONS],
     volumes:[Volume;2],
+    nanofs:nanofs::NanoFs,
     roots:[&'static [u8];2],
     disk_size:u64,
     tmp:[tmpfs::Instance;MOUNTS],
@@ -423,7 +424,7 @@ fn grec(t:usize)->&'static mut [u64;2] { unsafe { &mut *((GROUP_INFO+t*16) as *m
 fn kind_backend(kind:u32)->Backend {
     match kind & 255 {
         0=>Backend::Disk, 1=>Backend::Tmp((kind>>8) as u16),
-        3=>Backend::Proc, _=>Backend::Host
+        3=>Backend::Proc, 5=>Backend::NanoFs, _=>Backend::Host
     }
 }
 // `path` is `inside` or below it.
