@@ -20,7 +20,7 @@
 
   <!-- Header -->
   <text class="title" x="34" y="44">Filesystem microbenchmark (10k × 4 KiB files + 100 MiB I/O, 1 CPU)</text>
-  <text class="subtitle" x="34" y="63">Milliseconds — lower is better (reproducible via ./bench/fs/run --docker)</text>
+  <text class="subtitle" x="34" y="63">Milliseconds — lower is better (Docker: Colima, Linux 6.8 ext4/overlay2 · ./bench/fs/run --docker)</text>
 
   <!-- Legend -->
   <rect x="536" y="34" width="12" height="12" rx="3" fill="#38bdf8"/>

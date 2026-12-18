@@ -49,7 +49,7 @@
 
   <!-- Row 2: Docker (1 CPU) (16.11s total: 11.31s user + 4.80s sys) -->
   <text class="label" x="34" y="158">Docker (--cpus=1)</text>
-  <text class="sublabel" x="34" y="173">Linux VM · ext4 / overlay2</text>
+  <text class="sublabel" x="34" y="173">Colima · Linux 6.8 · ext4/overlay2</text>
   <rect x="240" y="142" width="74.6" height="28" rx="4" fill="#64748b"/>
   <rect x="314.6" y="142" width="31.7" height="28" rx="4" fill="#ea580c"/>
   <text class="val" x="356" y="161">16.11 s</text>

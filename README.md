@@ -9,12 +9,12 @@
 
 - **Transparent, deterministic, and yours:** Classifiers are opaque, probabilistic, and vendor-controlled. Here, nothing leaves the VM by default, real API credentials stay on the host, and egress is governed by explicit, inspectable rules you own (`borderguard` — or your own provider) with a full audit log.
 - **Cheap blast radius & instant undo:** Clone a workspace in ~1 ms (`cp -c`), take CoW checkpoints before risky edits, roll back cleanly if an agent goes sideways, or discard the clone.
-- **Without the usual VM tax:** The main reason people skip VMs on macOS is slow host mounts and bloated images; `nanofs` runs a 47,000-file `pnpm install` faster than single-CPU Docker.
+- **Without the usual VM tax:** The main reason people skip VMs on macOS is slow host mounts and bloated images; `nanofs` runs a 47,000-file `pnpm install` faster than single-CPU Docker (Colima, Linux 6.8 `ext4`/`overlay2`).
 
 </details>
 
 > **Status: Experimental & heavily AI-assisted.**
-> Yes, a lot of this was vibe-coded — steered by systems engineering, profiler measurements, and strict architectural boundaries. It currently targets a single vCPU on Apple Silicon macOS (`Hypervisor.framework`), has plenty of [known gaps](TODO.md), and is not hardened for hostile multi-tenant production. It *does* run real workloads (including `pnpm`, Nix, Claude Code, FreeCAD, and Kubernetes) and beats single-CPU Docker on filesystem-heavy tasks.
+> Yes, a lot of this was vibe-coded — steered by systems engineering, profiler measurements, and strict architectural boundaries. It currently targets a single vCPU on Apple Silicon macOS (`Hypervisor.framework`), has plenty of [known gaps](TODO.md), and is not hardened for hostile multi-tenant production. It *does* run real workloads (including `pnpm`, Nix, Claude Code, FreeCAD, and Kubernetes) and beats single-CPU Docker (Colima, Linux 6.8 `ext4`/`overlay2`) on filesystem-heavy tasks.
 
 ---
 
@@ -61,7 +61,7 @@ Most of that speedup comes from **`nanofs`** — a filesystem designed from scra
 - **Low-overhead EL1/EL0 fast path:** 16-bit hardware ASIDs (no TLB flush on context switch), lazy FP/NEON switching, a zero-trap vDSO for `clock_gettime`/`gettimeofday`, zero-copy direct I/O, and `AT_HWCAP` exposing ARMv8 crypto/CRC32/atomics.
 - **Where Docker still wins (honestly):** Tiny read-only loops like `stat` (0.66×) and `open + 4K read + close` (0.56×) still pay the EL0 VFS hop compared to Linux's in-kernel dcache — which is exactly the kind of tradeoff `nanostat` makes visible.
 
-Reproduce the filesystem microbenchmark yourself with `./bench/fs/run --docker`.
+Reproduce the filesystem microbenchmark yourself with `./bench/fs/run --docker` (baseline measured on Colima / Ubuntu 24.04, Linux 6.8, `ext4`/`overlay2`, `--cpus=1`).
 
 ---
 
