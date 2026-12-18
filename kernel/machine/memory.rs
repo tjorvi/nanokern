@@ -270,12 +270,14 @@ pub fn share(root: usize, va: usize, pages: usize, flags: u32, physical: usize) 
         }
         return Some(());
     }
+    let exec = flags & EXECUTE != 0;
     for i in 0..pages {
         let page = physical.checked_add(i * PAGE)?;
         if !(SHARED_MEMORY..HOST_MEMORY_END).contains(&page) { return None }
-        if flags & EXECUTE != 0 { clean_for_execution(page); }
+        if exec { clean_dcache(page); }
         replace(root, va.checked_add(i * PAGE)?, leaf(page, flags))?;
     }
+    if exec && pages > 0 { invalidate_icache(); }
     Some(())
 }
 
@@ -398,15 +400,17 @@ fn private_page(root: usize, va: usize) -> Option<(usize, usize, usize)> {
 pub fn write_pages(root: usize, va: usize, length: usize, mut source: impl FnMut(&mut [u8], usize) -> Option<()>) -> Option<()> {
     let end = va.checked_add(length)?;
     let mut at = va;
+    let mut cleaned = false;
     while at < end {
         let n = (end - at).min(PAGE - at % PAGE);
         let (_, _, descriptor) = private_page(root, at & !(PAGE - 1))?;
         let page = descriptor & ADDRESS;
         let piece = unsafe { core::slice::from_raw_parts_mut((page + at % PAGE) as *mut u8, n) };
         source(piece, at - va)?;
-        if descriptor & UXN == 0 { clean_for_execution(page); }
+        if descriptor & UXN == 0 { clean_dcache(page); cleaned = true; }
         at += n;
     }
+    if cleaned { invalidate_icache(); }
     Some(())
 }
 
@@ -501,12 +505,14 @@ pub fn remap(root: usize, from: usize, to: usize, pages: usize) -> Option<()> {
 }
 
 pub fn protect(root: usize, va: usize, pages: usize, flags: u32) {
+    let mut cleaned = false;
     each_owned(root, va, pages, |l3, index, descriptor| {
         if descriptor & RESERVED != 0 { return entry(l3, index, reserved(flags)) }
-        if flags & EXECUTE != 0 { clean_for_execution(descriptor & ADDRESS); }
+        if flags & EXECUTE != 0 { clean_dcache(descriptor & ADDRESS); cleaned = true; }
         let new = leaf(descriptor & ADDRESS, flags);
         entry(l3, index, if descriptor & COW != 0 { inherited(new) } else { new });
     });
+    if cleaned { invalidate_icache(); }
 }
 
 // Releases every pool page and private table reachable from root.
@@ -717,7 +723,7 @@ pub fn user_chunks(address: usize, length: usize, write: bool) -> Option<Chunks>
     Some(Chunks { address, remaining: length, write })
 }
 
-pub fn clean_for_execution(page: usize) {
+fn clean_dcache(page: usize) {
     unsafe {
         let ctr: usize;
         asm!("mrs {}, ctr_el0", out(reg) ctr, options(nostack));
@@ -725,6 +731,14 @@ pub fn clean_for_execution(page: usize) {
         for address in (page..page + PAGE).step_by(line) {
             asm!("dc cvau, {}", in(reg) address, options(nostack));
         }
-        asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack));
     }
+}
+
+fn invalidate_icache() {
+    unsafe { asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack)); }
+}
+
+pub fn clean_for_execution(page: usize) {
+    clean_dcache(page);
+    invalidate_icache();
 }

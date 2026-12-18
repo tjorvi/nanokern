@@ -122,9 +122,17 @@ impl Vfs {
     }
 
     pub(super) fn fill(&mut self,e:usize,index:u32,page:u32,count:u32)->Result<(),i64> {
-        let (fs,handle)=(self.entries[e].fs,self.entries[e].handle);
+        let (fs,ino,handle)=(self.entries[e].fs,self.entries[e].ino,self.entries[e].handle);
         if fs==Backend::Memory {
             for q in page..page+count { page_bytes(q).fill(0); }
+            return Ok(())
+        }
+        if fs==Backend::NanoFs {
+            for j in 0..count {
+                let dst=page_bytes(page+j);
+                let n=self.nanofs.read_file(ino,(index+j) as u64*PAGE,dst)?;
+                if n<PAGE_SIZE { dst[n..].fill(0); }
+            }
             return Ok(())
         }
         let step=(block::MAX/PAGE_SIZE) as u32;

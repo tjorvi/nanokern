@@ -656,7 +656,7 @@ impl NanoFs {
         Ok(slot.mode as i64)
     }
 
-    fn read_file(&self, ino: i64, mut offset: u64, out: &mut [u8]) -> Result<usize, i64> {
+    pub fn read_file(&self, ino: i64, mut offset: u64, out: &mut [u8]) -> Result<usize, i64> {
         let slot = self.inode(ino).ok_or(-2)?;
         if offset >= slot.size { return Ok(0) }
         let len = out.len().min((slot.size - offset) as usize);
