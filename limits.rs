@@ -413,4 +413,10 @@ pub mod nanofs {
     // Maximum contiguous 4 KiB pages coalesced into one direct guest-to-NanoFS
     // transfer (256 KiB = native::TRANSFER_BYTES). Larger I/O loops in chunks.
     pub const DIRECT_IO_PAGES: usize = 64;
+    // Cross-VM / host inotify event ring carved out of the unused tail of the
+    // 128 KiB shared-memory RPC window (zero extra RAM). 16 slots x 320 bytes
+    // (32-byte header + up to 255-byte name) = 5,120 bytes; overflow increments
+    // the ring overflow counter so files.nano raises IN_Q_OVERFLOW.
+    pub const EVT_RING_SLOTS: usize = 16;
+    pub const EVT_REC_SIZE: usize = 320;
 }

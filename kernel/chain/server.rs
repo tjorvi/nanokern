@@ -164,6 +164,16 @@ impl Scheduler {
         self.enqueue(base);
     }
 
+    pub(crate) fn device_notice(&mut self, owner: usize, index: usize) -> bool {
+        if let Some(s) = self.servers.iter().position(|s| s.base == owner) {
+            if self.servers[s].receiving {
+                self.notice(s, ipc::NOTICE, [0, 0, 0, index]);
+                return true;
+            }
+        }
+        false
+    }
+
     fn notice(&mut self, index: usize, kind: usize, words: [usize; 4]) {
         let server = &mut self.servers[index];
         if server.base == 0 { return }
@@ -476,7 +486,13 @@ impl Handler for Mailbox {
             scheduler.enqueue(call.caller);
         } else {
             scheduler.servers[index].receive(frame, scheduler.processes());
-            if !scheduler.servers[index].receiving { scheduler.enqueue(call.caller); }
+            if !scheduler.servers[index].receiving {
+                scheduler.enqueue(call.caller);
+            } else {
+                for i in 0..device::COUNT {
+                    if scheduler.device_owners[i] == call.caller { gic::device_enabled(i, true); }
+                }
+            }
         }
         if let Some(base) = ready {
             scheduler.switch_to(base, frame);

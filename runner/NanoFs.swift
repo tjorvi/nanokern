@@ -28,8 +28,10 @@ final class NanoFsImage {
     let memory: UnsafeMutableRawPointer
     let coordFd: Int32
     let rpcShmFd: Int32
+    let evtReadFd: Int32
     let rpcWindow: UnsafeMutableRawPointer?
     var rpcSeq: UInt64 = 0
+    private var evtInterrupt: (@Sendable (Bool) -> Void)?
 
     init(_ spec: MountSpec, coordSocket: String? = nil) {
         isShared = coordSocket != nil
@@ -82,16 +84,20 @@ final class NanoFsImage {
             guard let win, win != MAP_FAILED else { fail("mmap nanofs rpc window") }
             memset(win, 0, Self.rpcWindowSize)
 
-            // Send sfd to nanofs-coord over SCM_RIGHTS and wait for 'K' ack.
+            // Create non-blocking event wakeup pipe; send [sfd, evtPipe[1]] via SCM_RIGHTS.
+            var evtPipe: [Int32] = [-1, -1]
+            guard pipe(&evtPipe) == 0 else { fail("pipe nanofs events") }
+            _ = fcntl(evtPipe[1], F_SETFL, O_NONBLOCK)
             var byte: UInt8 = 1
             let ctrlSize = 32
             let ctrl = UnsafeMutableRawPointer.allocate(byteCount: ctrlSize, alignment: 8)
             defer { ctrl.deallocate() }
             memset(ctrl, 0, ctrlSize)
-            ctrl.storeBytes(of: UInt32(16), toByteOffset: 0, as: UInt32.self)          // cmsg_len (12 + 4)
+            ctrl.storeBytes(of: UInt32(20), toByteOffset: 0, as: UInt32.self)          // cmsg_len (12 + 8)
             ctrl.storeBytes(of: Int32(SOL_SOCKET), toByteOffset: 4, as: Int32.self)   // cmsg_level
             ctrl.storeBytes(of: Int32(SCM_RIGHTS), toByteOffset: 8, as: Int32.self)   // cmsg_type
             ctrl.storeBytes(of: sfd, toByteOffset: 12, as: Int32.self)
+            ctrl.storeBytes(of: evtPipe[1], toByteOffset: 16, as: Int32.self)
             var msg = msghdr()
             withUnsafeMutableBytes(of: &byte) { byteBuf in
                 var iov = iovec(iov_base: byteBuf.baseAddress, iov_len: 1)
@@ -99,19 +105,22 @@ final class NanoFsImage {
                     msg.msg_iov = iovPtr
                     msg.msg_iovlen = 1
                     msg.msg_control = ctrl
-                    msg.msg_controllen = socklen_t(16)
-                    guard sendmsg(s, &msg, 0) == 1 else { fail("sendmsg nanofs rpc fd") }
+                    msg.msg_controllen = socklen_t(20)
+                    guard sendmsg(s, &msg, 0) == 1 else { fail("sendmsg nanofs rpc fds") }
                 }
             }
+            close(evtPipe[1])
             var ack: UInt8 = 0
             guard Darwin.read(s, &ack, 1) == 1, ack == 75 else { fail("nanofs-coord handshake failed") }
 
             coordFd = s
             rpcShmFd = sfd
+            evtReadFd = evtPipe[0]
             rpcWindow = win
         } else {
             coordFd = -1
             rpcShmFd = -1
+            evtReadFd = -1
             rpcWindow = nil
         }
     }
@@ -173,8 +182,25 @@ final class NanoFsImage {
         OSMemoryBarrier()
     }
 
+    func startEvents(interrupt: @escaping @Sendable (Bool) -> Void) {
+        guard isShared, evtReadFd >= 0 else { return }
+        evtInterrupt = interrupt
+        let fd = evtReadFd
+        DispatchQueue.global(qos: .userInteractive).async {
+            var buf = [UInt8](repeating: 0, count: 64)
+            while Darwin.read(fd, &buf, buf.count) > 0 {
+                interrupt(true)
+            }
+        }
+    }
+
+    func ackEvents() {
+        evtInterrupt?(false)
+    }
+
     deinit {
         if let rpcWindow { munmap(rpcWindow, Self.rpcWindowSize) }
+        if evtReadFd >= 0 { close(evtReadFd) }
         if rpcShmFd >= 0 { close(rpcShmFd) }
         if coordFd >= 0 { close(coordFd) }
         munmap(memory, size)

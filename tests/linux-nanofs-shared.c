@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -84,8 +86,74 @@ static void race_lock(int id) {
     }
 }
 
+static int run_watch(void) {
+    if (mkdir("/watch", 0755) < 0) CHECK(errno == EEXIST, "mkdir /watch");
+    int ifd = inotify_init1(IN_NONBLOCK);
+    CHECK(ifd >= 0, "inotify_init1");
+    int wd = inotify_add_watch(ifd, "/watch", IN_CREATE | IN_MODIFY | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE);
+    CHECK(wd >= 0, "inotify_add_watch");
+
+    int ep = epoll_create1(0);
+    CHECK(ep >= 0, "epoll_create1");
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = ifd };
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, ifd, &ev) == 0, "epoll_ctl");
+
+    // Signal readiness outside /watch so we only receive remote events.
+    int rfd = open("/watch.ready", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    CHECK(rfd >= 0, "open /watch.ready");
+    close(rfd);
+
+    int got_create = 0, got_modify = 0, got_moved_from = 0, got_moved_to = 0, got_delete = 0;
+    uint32_t from_cookie = 0, to_cookie = 0;
+    uint8_t buf[4096] __attribute__((aligned(8)));
+
+    while (!(got_create && got_modify && got_moved_from && got_moved_to && got_delete)) {
+        struct epoll_event out;
+        int n = epoll_wait(ep, &out, 1, 5000);
+        CHECK(n == 1, "epoll_wait timeout waiting for remote inotify");
+        for (;;) {
+            ssize_t r = read(ifd, buf, sizeof(buf));
+            if (r < 0 && errno == EAGAIN) break;
+            CHECK(r > 0, "read inotify");
+            ssize_t pos = 0;
+            while (pos < r) {
+                const struct inotify_event *e = (const struct inotify_event *)(buf + pos);
+                const char *name = e->len ? e->name : "";
+                if ((e->mask & IN_CREATE) && strcmp(name, "a.txt") == 0) got_create = 1;
+                if ((e->mask & IN_MODIFY) && strcmp(name, "a.txt") == 0) got_modify = 1;
+                if ((e->mask & IN_MOVED_FROM) && strcmp(name, "a.txt") == 0) { got_moved_from = 1; from_cookie = e->cookie; }
+                if ((e->mask & IN_MOVED_TO) && strcmp(name, "b.txt") == 0) { got_moved_to = 1; to_cookie = e->cookie; }
+                if ((e->mask & IN_DELETE) && strcmp(name, "b.txt") == 0) got_delete = 1;
+                pos += (ssize_t)(sizeof(struct inotify_event) + e->len);
+            }
+        }
+    }
+    CHECK(from_cookie != 0 && from_cookie == to_cookie, "rename cookie match");
+    close(ep);
+    close(ifd);
+    printf("watch passed (create+modify+move+delete)\n");
+    return 0;
+}
+
+static int run_poke(void) {
+    wait_file("/watch.ready");
+    sleep_ms(30);
+    int fd = open("/watch/a.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    CHECK(fd >= 0, "poke open a.txt");
+    write_all(fd, "from-vm2", 8);
+    close(fd);
+    sleep_ms(10);
+    CHECK(rename("/watch/a.txt", "/watch/b.txt") == 0, "poke rename");
+    sleep_ms(10);
+    CHECK(unlink("/watch/b.txt") == 0, "poke unlink");
+    printf("poke passed\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
+    if (strcmp(argv[1], "watch") == 0) return run_watch();
+    if (strcmp(argv[1], "poke") == 0) return run_poke();
     int id = atoi(argv[1]);
     CHECK(id == 1 || id == 2, "id must be 1 or 2");
 

@@ -52,6 +52,7 @@ impl Scheduler {
         gic::device_enabled(index, false);
         let owner = self.device_owners[index];
         if owner == 0 { return }
+        if self.device_notice(owner, index) { return }
         // A server's or a native driver's only thread, without a search.
         let p = unsafe { &*process(owner) };
         if calls::lifecycle(p).is_none() { return self.notify(owner, waits::events::DEVICE) }

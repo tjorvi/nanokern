@@ -29,8 +29,12 @@ const S_IFIFO: u32 = 0o010000;
 
 const FLAG_INLINE: u8 = 1;
 const RPC_BELL: usize = 0x3000_0000;
+const RPC_EVT_ACK: usize = 0x3000_0004;
 const RPC_WINDOW: usize = 0x3000_4000; // BlockDevice.base + 16 KiB
 const RPC_MAX_PAYLOAD: usize = 120 * 1024;
+const SHM_EVT_RING: usize = 123904; // 0x1E400 inside 128 KiB RPC window
+const EVT_RING_SLOTS: usize = crate::limits::nanofs::EVT_RING_SLOTS;
+const EVT_REC_SIZE: usize = crate::limits::nanofs::EVT_REC_SIZE;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -123,6 +127,64 @@ impl NanoFs {
     }
 
     pub fn capacity(&self) -> u64 { self.len as u64 }
+
+    pub fn set_watch_active(&self, active: bool) {
+        if !self.mounted || !self.shared { return }
+        unsafe {
+            let p = (RPC_WINDOW + SHM_EVT_RING + 24) as *mut u32;
+            write_volatile(p, active as u32);
+            asm!("dmb ish", options(nostack, preserves_flags));
+        }
+    }
+
+    pub fn ack_events(&self) {
+        if !self.mounted || !self.shared { return }
+        unsafe {
+            write_volatile(RPC_EVT_ACK as *mut u32, 1);
+            asm!("dmb ish", options(nostack, preserves_flags));
+        }
+    }
+
+    // Drain remote mutation events published by nanofs-coord into the shared
+    // RPC window's event ring. Returns true if the ring overflowed.
+    pub fn drain_events<F: FnMut(i64, i64, u32, u32, u32, bool, bool, &[u8])>(&self, mut f: F) -> bool {
+        if !self.mounted || !self.shared { return false }
+        let ring = RPC_WINDOW + SHM_EVT_RING;
+        unsafe {
+            let head_p = ring as *const u64;
+            let tail_p = (ring + 8) as *mut u64;
+            let ovf_p = (ring + 16) as *mut u64;
+            let head = read_volatile(head_p);
+            asm!("dmb ish", options(nostack, preserves_flags));
+            let mut tail = read_volatile(tail_p);
+            let mut name = [0u8; 255];
+            while tail != head {
+                let slot = (tail as usize) % EVT_RING_SLOTS;
+                let rec = (ring + 32 + slot * EVT_REC_SIZE) as *const u8;
+                let ino = core::ptr::read_unaligned(rec as *const i64);
+                let parent = core::ptr::read_unaligned(rec.add(8) as *const i64);
+                let own = core::ptr::read_unaligned(rec.add(16) as *const u32);
+                let up = core::ptr::read_unaligned(rec.add(20) as *const u32);
+                let cookie = core::ptr::read_unaligned(rec.add(24) as *const u32);
+                let flags = core::ptr::read_unaligned(rec.add(28) as *const u16);
+                let nlen = (core::ptr::read_unaligned(rec.add(30) as *const u16) as usize).min(255);
+                if nlen > 0 {
+                    core::ptr::copy_nonoverlapping(rec.add(32), name.as_mut_ptr(), nlen);
+                }
+                tail = tail.wrapping_add(1);
+                asm!("dmb ish", options(nostack, preserves_flags));
+                write_volatile(tail_p, tail);
+                f(ino, parent, own, up, cookie, flags & 1 != 0, flags & 2 != 0, &name[..nlen]);
+            }
+            let ovf = read_volatile(ovf_p);
+            if ovf != 0 {
+                write_volatile(ovf_p, 0);
+                true
+            } else {
+                false
+            }
+        }
+    }
 
     fn rpc_in_place(&self, op: i64, id: i64, a: i64, b: i64, c: i64, now: i64, owner: (u32, u32), plen: usize) -> Reply {
         if plen > RPC_MAX_PAYLOAD { return Err(EINVAL) }

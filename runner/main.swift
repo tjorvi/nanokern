@@ -392,6 +392,10 @@ let block = blockSpec.map { spec in
     }
 }
 nanofsImage?.map()
+nanofsImage?.startEvents { asserted in
+    runnerLines.setDevice(asserted)
+    if asserted { wake.signal() }
+}
 // The end of a VM. Its disk gets what the guest has written to it.
 func stop(_ status: Int32) -> Never {
     if profilePath != nil { writeProfile(ram: ram) }
@@ -453,7 +457,11 @@ while true {
     if let nf = nanofsImage, nf.isShared, esr >> 26 == 0x24, esr & (1 << 24) != 0,
        (BlockDevice.base..<BlockDevice.base + UInt64(pageSize)).contains(fault.physical_address) {
         if esr & (1 << 6) != 0 {
-            nf.rpcDoorbell()
+            if fault.physical_address == BlockDevice.base + 4 {
+                nf.ackEvents()
+            } else {
+                nf.rpcDoorbell()
+            }
         }
         runnerMetrics.exitDevice.pointee += 1
         check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after nanofs rpc")

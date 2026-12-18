@@ -73,4 +73,25 @@ cat "$tmp/out1"
 [ "$(cat "$tmp/out1")" = "vm1 shared passed (counter=100)" ]
 [ "$(cat "$tmp/mnt/work/from_vm1")" = "hello-from-vm1" ]
 [ "$(wc -c < "$tmp/mnt/work/big_from_vm1" | tr -d ' ')" = "65536" ]
-echo "nanofs-host passed (macOS host <-> VM1 live coherence + 100/100 atomic lock race)"
+
+# 3. Live macOS host (NFSv3) -> idle VM inotify wakeup (create, modify, rename, delete).
+perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service \
+    --nanofs-shared "$tmp/shared.nfs:/:$tmp/coord.sock" "$build_dir/kernel.bin" /bin/shared-test -- watch > "$tmp/out_watch" &
+pw=$!
+i=0
+while [ ! -f "$tmp/mnt/watch.ready" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 200 ] || { echo "watcher VM did not become ready" >&2; exit 1; }
+    sleep 0.02
+done
+sleep 0.05
+# Create, modify, rename, delete from macOS host over NFSv3 while VM is idle in epoll_wait.
+printf 'hello' > "$tmp/mnt/watch/a.txt"
+sleep 0.02
+mv "$tmp/mnt/watch/a.txt" "$tmp/mnt/watch/b.txt"
+sleep 0.02
+rm "$tmp/mnt/watch/b.txt"
+wait "$pw"
+cat "$tmp/out_watch"
+[ "$(cat "$tmp/out_watch")" = "watch passed (create+modify+move+delete)" ]
+echo "nanofs-host passed (macOS host <-> VM1 live coherence + 100/100 lock race + host->VM inotify)"

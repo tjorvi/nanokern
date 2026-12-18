@@ -325,6 +325,10 @@ impl Vfs {
     }
 
     pub(super) fn notice(&mut self,[group,op,arg,kind]:[usize;4]) {
+        if op==0 && group==0 {
+            self.nanofs_events();
+            return
+        }
         if op==3 && self.alone {
             for table in self.tables.iter_mut().filter(|t|t.dispatcher==group) { table.dispatcher=0; }
             self.session_exited(group);

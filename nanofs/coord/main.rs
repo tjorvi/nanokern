@@ -8,6 +8,7 @@
 //! arrive here over SOCKET_PATH, are linearized under a single mutex, and are
 //! published to the MAP_SHARED image with Release ordering so all VMs see them
 //! immediately without tearing.
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -16,10 +17,22 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex};
 
 const SHM_SIZE: usize = 128 * 1024;
+const SHM_EVT_RING: usize = 123904; // 0x1E400: 32-byte hdr + 16 * 320 = 5152 bytes (< 130944)
+const EVT_RING_SLOTS: usize = 16;
+const EVT_REC_SIZE: usize = 320;
 const SHM_REQ_SEQ: usize = SHM_SIZE - 128;
 const SHM_REP_SEQ: usize = SHM_SIZE - 120;
 const SHM_COORD_SLEEP: usize = SHM_SIZE - 112;
 const SHM_RUNNER_SLEEP: usize = SHM_SIZE - 108;
+
+const IN_MODIFY: u32 = 0x2;
+const IN_ATTRIB: u32 = 0x4;
+const IN_MOVED_FROM: u32 = 0x40;
+const IN_MOVED_TO: u32 = 0x80;
+const IN_CREATE: u32 = 0x100;
+const IN_DELETE: u32 = 0x200;
+const IN_DELETE_SELF: u32 = 0x400;
+const IN_MOVE_SELF: u32 = 0x800;
 
 mod nfs;
 
@@ -56,6 +69,7 @@ unsafe extern "C" {
     fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
     fn recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
     fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
+    fn write(fd: i32, buf: *const u8, len: usize) -> isize;
 }
 
 #[repr(C)]
@@ -84,7 +98,7 @@ struct CMsgHdr {
     kind: i32,
 }
 
-fn recv_shm_fd(sock: RawFd) -> Option<OwnedFd> {
+fn recv_shm_fds(sock: RawFd) -> Option<(OwnedFd, OwnedFd)> {
     let mut byte = [0u8; 1];
     let mut iov = IoVec { base: byte.as_mut_ptr(), len: 1 };
     let mut ctrl = [0u64; 8];
@@ -100,13 +114,14 @@ fn recv_shm_fd(sock: RawFd) -> Option<OwnedFd> {
         flags: 0,
     };
     let n = unsafe { recvmsg(sock, &mut msg, 0) };
-    if n <= 0 || msg.controllen < 16 { return None }
+    if n <= 0 || msg.controllen < 20 { return None }
     let cmsg = unsafe { &*(ctrl.as_ptr() as *const CMsgHdr) };
-    if cmsg.level == 0xffff && cmsg.kind == 1 && cmsg.len >= 16 {
+    if cmsg.level == 0xffff && cmsg.kind == 1 && cmsg.len >= 20 {
         // SOL_SOCKET = 0xffff, SCM_RIGHTS = 1 on macOS
-        let fd = unsafe { *((ctrl.as_ptr() as *const u8).add(12) as *const i32) };
-        if fd >= 0 {
-            return Some(unsafe { OwnedFd::from_raw_fd(fd) });
+        let fd0 = unsafe { *((ctrl.as_ptr() as *const u8).add(12) as *const i32) };
+        let fd1 = unsafe { *((ctrl.as_ptr() as *const u8).add(16) as *const i32) };
+        if fd0 >= 0 && fd1 >= 0 {
+            return Some(unsafe { (OwnedFd::from_raw_fd(fd0), OwnedFd::from_raw_fd(fd1)) });
         }
     }
     None
@@ -161,11 +176,21 @@ fn hash_name(name: &[u8]) -> u32 {
     h
 }
 
+struct EventClient {
+    id: u64,
+    shm_ptr: usize,
+    evt_fd: RawFd,
+}
+
 pub(crate) struct CoordFs {
     base: usize,
     size: usize,
     sb: Superblock,
     max_data_pages: u64,
+    clients: Vec<EventClient>,
+    next_client_id: u64,
+    rename_cookie: u32,
+    parent_hints: HashMap<i64, (i64, Vec<u8>)>,
 }
 
 unsafe impl Send for CoordFs {}
@@ -204,7 +229,53 @@ impl CoordFs {
             }
         };
         let max_data_pages = (size as u64 - sb.data_offset) / PAGE as u64;
-        Ok(Self { base, size, sb, max_data_pages })
+        Ok(Self {
+            base, size, sb, max_data_pages,
+            clients: Vec::new(), next_client_id: 1, rename_cookie: 0,
+            parent_hints: HashMap::new(),
+        })
+    }
+
+    pub(crate) fn note_parent(&mut self, ino: i64, parent: i64, name: &[u8]) {
+        if self.parent_hints.len() >= 65536 { self.parent_hints.clear(); }
+        self.parent_hints.insert(ino, (parent, name.to_vec()));
+    }
+
+    fn emit(&self, origin: u64, ino: i64, parent: i64, own: u32, up: u32, cookie: u32, dir: bool, gone: bool, name: &[u8]) {
+        let nlen = name.len().min(255);
+        let flags: u16 = (dir as u16) | ((gone as u16) << 1);
+        for c in &self.clients {
+            if c.id == origin { continue }
+            let ring = (c.shm_ptr + SHM_EVT_RING) as *mut u8;
+            let watch_active = unsafe { &*(ring.add(24) as *const AtomicU32) };
+            if watch_active.load(Ordering::Acquire) == 0 { continue }
+            let head = unsafe { &*(ring as *const AtomicU64) };
+            let tail = unsafe { &*(ring.add(8) as *const AtomicU64) };
+            let overflow = unsafe { &*(ring.add(16) as *const AtomicU64) };
+            let h = head.load(Ordering::Relaxed);
+            let t = tail.load(Ordering::Acquire);
+            if h.wrapping_sub(t) >= EVT_RING_SLOTS as u64 {
+                overflow.fetch_add(1, Ordering::Release);
+            } else {
+                let slot = (h as usize) % EVT_RING_SLOTS;
+                unsafe {
+                    let rec = ring.add(32 + slot * EVT_REC_SIZE);
+                    std::ptr::write_unaligned(rec as *mut i64, ino);
+                    std::ptr::write_unaligned(rec.add(8) as *mut i64, parent);
+                    std::ptr::write_unaligned(rec.add(16) as *mut u32, own);
+                    std::ptr::write_unaligned(rec.add(20) as *mut u32, up);
+                    std::ptr::write_unaligned(rec.add(24) as *mut u32, cookie);
+                    std::ptr::write_unaligned(rec.add(28) as *mut u16, flags);
+                    std::ptr::write_unaligned(rec.add(30) as *mut u16, nlen as u16);
+                    if nlen > 0 {
+                        std::ptr::copy_nonoverlapping(name.as_ptr(), rec.add(32), nlen);
+                    }
+                }
+                head.store(h.wrapping_add(1), Ordering::Release);
+            }
+            let b: u8 = 1;
+            unsafe { write(c.evt_fd, &b as *const u8, 1); }
+        }
     }
 
     pub(crate) fn sync_superblock(&mut self) {
@@ -666,6 +737,10 @@ impl CoordFs {
     }
 
     pub(crate) fn handle(&mut self, hdr: [i64; 8], payload: &[u8]) -> Result<i64, i64> {
+        self.handle_from(0, hdr, payload)
+    }
+
+    pub(crate) fn handle_from(&mut self, origin: u64, hdr: [i64; 8], payload: &[u8]) -> Result<i64, i64> {
         let [op, id, a, b, c, now, uid_gid, _] = hdr;
         let owner = ((uid_gid as u64 & 0xffff_ffff) as u32, ((uid_gid as u64) >> 32) as u32);
         if id < 0 || now < 0 { return Err(EINVAL) }
@@ -726,6 +801,9 @@ impl CoordFs {
                     if dir { p.nlink += 1; }
                     p.mtime_ns = now;
                     p.ctime_ns = now;
+                    self.note_parent(ino as i64, id, name);
+                    let own = if source != 0 { IN_ATTRIB } else { 0 };
+                    self.emit(origin, ino as i64, id, own, IN_CREATE, 0, dir, false, name);
                     Ok(ino as i64)
                 } else {
                     let Some((pg, pos, ino)) = found else { return Err(-2) };
@@ -736,10 +814,14 @@ impl CoordFs {
                     if dir { p.nlink = p.nlink.saturating_sub(1); }
                     p.mtime_ns = now;
                     p.ctime_ns = now;
+                    let mut gone = dir;
                     if let Some(s) = self.inode_mut(ino) {
                         s.nlink = s.nlink.saturating_sub(if dir { 2 } else { 1 });
                         s.ctime_ns = now;
+                        if s.nlink == 0 { gone = true; }
                     }
+                    if gone { self.parent_hints.remove(&ino); }
+                    self.emit(origin, ino, id, if gone { IN_DELETE_SELF } else { IN_ATTRIB }, IN_DELETE, 0, dir, gone, name);
                     Ok(0)
                 }
             }
@@ -752,11 +834,21 @@ impl CoordFs {
                     return Err(EINVAL);
                 };
                 let len = (b as usize).min(payload.len());
-                self.write_file(id, off, now, &payload[..len])
+                let written = self.write_file(id, off, now, &payload[..len])?;
+                if written > 0 {
+                    let hint = self.parent_hints.get(&id).cloned();
+                    let (parent, name) = match &hint {
+                        Some((p, n)) => (*p, n.as_slice()),
+                        None => (0, &[][..]),
+                    };
+                    self.emit(origin, id, parent, IN_MODIFY, if parent != 0 { IN_MODIFY } else { 0 }, 0, false, false, name);
+                }
+                Ok(written)
             }
             RESIZE => {
                 let new_size = a as u64;
                 let old = *self.inode(id).ok_or(-2)?;
+                let mut inline_done = false;
                 if old.flags & FLAG_INLINE != 0 {
                     if new_size <= INLINE_MAX as u64 {
                         let s = self.inode_mut(id).ok_or(EIO)?;
@@ -764,35 +856,53 @@ impl CoordFs {
                         s.size = new_size;
                         s.mtime_ns = now;
                         s.ctime_ns = now;
-                        return Ok(0);
+                        inline_done = true;
+                    } else {
+                        self.file_promote_inline(id)?;
                     }
-                    self.file_promote_inline(id)?;
                 }
-                if new_size < old.size && new_size % PAGE as u64 != 0 {
-                    let idx = new_size / PAGE as u64;
-                    let pg = self.file_ensure_page(id, idx)?;
-                    self.page_mut(pg).ok_or(EIO)?[(new_size % PAGE as u64) as usize..].fill(0);
+                if !inline_done {
+                    if new_size < old.size && new_size % PAGE as u64 != 0 {
+                        let idx = new_size / PAGE as u64;
+                        let pg = self.file_ensure_page(id, idx)?;
+                        self.page_mut(pg).ok_or(EIO)?[(new_size % PAGE as u64) as usize..].fill(0);
+                    }
+                    fence(Ordering::Release);
+                    let s = self.inode_mut(id).ok_or(EIO)?;
+                    s.size = new_size;
+                    s.mtime_ns = now;
+                    s.ctime_ns = now;
+                    s.generation += 1;
                 }
-                fence(Ordering::Release);
-                let s = self.inode_mut(id).ok_or(EIO)?;
-                s.size = new_size;
-                s.mtime_ns = now;
-                s.ctime_ns = now;
-                s.generation += 1;
+                let hint = self.parent_hints.get(&id).cloned();
+                let (parent, name) = match &hint {
+                    Some((p, n)) => (*p, n.as_slice()),
+                    None => (0, &[][..]),
+                };
+                self.emit(origin, id, parent, IN_MODIFY, if parent != 0 { IN_MODIFY } else { 0 }, 0, false, false, name);
                 Ok(0)
             }
             ATTR => {
-                let s = self.inode_mut(id).ok_or(-2)?;
-                match a {
-                    0 => { s.mode = (s.mode & S_IFMT) | (b as u32 & 0o7777); s.ctime_ns = now; }
-                    1 => {
-                        if b as u32 != u32::MAX { s.uid = b as u32; }
-                        if c as u32 != u32::MAX { s.gid = c as u32; }
-                        s.ctime_ns = now;
+                let is_dir = {
+                    let s = self.inode_mut(id).ok_or(-2)?;
+                    match a {
+                        0 => { s.mode = (s.mode & S_IFMT) | (b as u32 & 0o7777); s.ctime_ns = now; }
+                        1 => {
+                            if b as u32 != u32::MAX { s.uid = b as u32; }
+                            if c as u32 != u32::MAX { s.gid = c as u32; }
+                            s.ctime_ns = now;
+                        }
+                        2 => { s.atime_ns = b; s.mtime_ns = c; s.ctime_ns = now; }
+                        _ => return Err(EINVAL),
                     }
-                    2 => { s.atime_ns = b; s.mtime_ns = c; s.ctime_ns = now; }
-                    _ => return Err(EINVAL),
-                }
+                    (s.mode & S_IFMT) == S_IFDIR
+                };
+                let hint = self.parent_hints.get(&id).cloned();
+                let (parent, name) = match &hint {
+                    Some((p, n)) => (*p, n.as_slice()),
+                    None => (0, &[][..]),
+                };
+                self.emit(origin, id, parent, IN_ATTRIB, if parent != 0 { IN_ATTRIB } else { 0 }, 0, is_dir, false, name);
                 Ok(0)
             }
             RENAME if (1..=255).contains(&b) && (1..=255).contains(&c.abs()) => {
@@ -806,14 +916,19 @@ impl CoordFs {
                     if rino == ino { return Ok(0) }
                     if dir && self.inode(rino).ok_or(EIO)?.size > 0 { return Err(-39) }
                 }
+                let mut replaced_info: Option<(i64, bool)> = None;
                 if let Some((rpg, rpos, rino)) = replaced {
                     self.dir_erase(a, rpg, rpos)?;
                     let dst_p = self.inode_mut(a).ok_or(EIO)?;
                     if dir { dst_p.nlink = dst_p.nlink.saturating_sub(1); }
+                    let mut rgone = dir;
                     if let Some(rs) = self.inode_mut(rino) {
                         rs.nlink = rs.nlink.saturating_sub(if dir { 2 } else { 1 });
                         rs.ctime_ns = now;
+                        if rs.nlink == 0 { rgone = true; }
                     }
+                    if rgone { self.parent_hints.remove(&rino); }
+                    replaced_info = Some((rino, rgone));
                 }
                 let mode = self.inode(ino).ok_or(EIO)?.mode;
                 self.dir_insert(a, new_name, ino as u64, mode)?;
@@ -833,6 +948,14 @@ impl CoordFs {
                     p2.ctime_ns = now;
                 }
                 if let Some(s) = self.inode_mut(ino) { s.ctime_ns = now; }
+                self.note_parent(ino, a, new_name);
+                self.rename_cookie = self.rename_cookie.wrapping_add(1).max(1);
+                let cookie = self.rename_cookie;
+                if let Some((rino, rgone)) = replaced_info {
+                    self.emit(origin, rino, 0, if rgone { IN_DELETE_SELF } else { IN_ATTRIB }, 0, 0, dir, rgone, &[]);
+                }
+                self.emit(origin, ino, id, IN_MOVE_SELF, IN_MOVED_FROM, cookie, dir, false, old_name);
+                self.emit(origin, ino, a, 0, IN_MOVED_TO, cookie, dir, false, new_name);
                 Ok(0)
             }
             SYNC => {
@@ -852,13 +975,20 @@ impl CoordFs {
 }
 
 fn serve_client(mut stream: UnixStream, fs: Arc<Mutex<CoordFs>>) {
-    let Some(shm_fd) = recv_shm_fd(stream.as_raw_fd()) else { return };
+    let Some((shm_fd, evt_fd)) = recv_shm_fds(stream.as_raw_fd()) else { return };
     let ptr = unsafe { mmap(std::ptr::null_mut(), SHM_SIZE, 3, 1, shm_fd.as_raw_fd(), 0) };
     if ptr as isize == -1 { return }
     if stream.write_all(b"K").is_err() {
         unsafe { munmap(ptr, SHM_SIZE); }
         return;
     }
+    let client_id = {
+        let mut guard = fs.lock().unwrap_or_else(|p| p.into_inner());
+        let id = guard.next_client_id;
+        guard.next_client_id += 1;
+        guard.clients.push(EventClient { id, shm_ptr: ptr as usize, evt_fd: evt_fd.as_raw_fd() });
+        id
+    };
     let req_seq = unsafe { &*(ptr.add(SHM_REQ_SEQ) as *const AtomicU64) };
     let rep_seq = unsafe { &*(ptr.add(SHM_REP_SEQ) as *const AtomicU64) };
     let coord_sleep = unsafe { &*(ptr.add(SHM_COORD_SLEEP) as *const AtomicU32) };
@@ -901,7 +1031,7 @@ fn serve_client(mut stream: UnixStream, fs: Arc<Mutex<CoordFs>>) {
         let payload = unsafe { std::slice::from_raw_parts(ptr.add(64), plen) };
         let reply = {
             let mut guard = fs.lock().unwrap_or_else(|p| p.into_inner());
-            match guard.handle(hdr, payload) {
+            match guard.handle_from(client_id, hdr, payload) {
                 Ok(v) => v,
                 Err(e) => e,
             }
@@ -914,6 +1044,11 @@ fn serve_client(mut stream: UnixStream, fs: Arc<Mutex<CoordFs>>) {
             unsafe { send(stream.as_raw_fd(), &b as *const u8 as *const u8, 1, MSG_DONTWAIT); }
         }
     }
+    {
+        let mut guard = fs.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clients.retain(|c| c.id != client_id);
+    }
+    drop(evt_fd);
     unsafe { munmap(ptr, SHM_SIZE); }
 }
 

@@ -276,6 +276,7 @@ fn handle_nfs(proc: u32, req: &mut XdrIn, owner: (u32, u32), fs: &mut CoordFs, o
             };
             match child {
                 Ok(Some(cino)) => {
+                    if name != b"." && name != b".." { fs.note_parent(cino, dir, name); }
                     out.u32(NFS3_OK);
                     out.fh(cino);
                     out.post_op_attr(fs.stat_inode(cino));

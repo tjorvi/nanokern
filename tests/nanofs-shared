@@ -33,4 +33,18 @@ cat "$tmp/out1"
 cat "$tmp/out2"
 [ "$(cat "$tmp/out1")" = "vm1 shared passed (counter=100)" ]
 [ "$(cat "$tmp/out2")" = "vm2 shared passed" ]
-echo "nanofs-shared passed"
+
+# Cross-VM inotify: VM 1 watches /watch in epoll_wait while VM 2 creates, writes, renames, deletes.
+perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service \
+    --nanofs-shared "$tmp/shared.nfs:/:$tmp/coord.sock" "$build_dir/kernel.bin" /bin/shared-test -- watch > "$tmp/out_w" &
+pw=$!
+perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service \
+    --nanofs-shared "$tmp/shared.nfs:/:$tmp/coord.sock" "$build_dir/kernel.bin" /bin/shared-test -- poke > "$tmp/out_p" &
+pp=$!
+wait "$pw"
+wait "$pp"
+cat "$tmp/out_w"
+cat "$tmp/out_p"
+[ "$(cat "$tmp/out_w")" = "watch passed (create+modify+move+delete)" ]
+[ "$(cat "$tmp/out_p")" = "poke passed" ]
+echo "nanofs-shared passed (coherence + 100/100 lock race + cross-VM inotify)"
