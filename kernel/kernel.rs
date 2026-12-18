@@ -591,6 +591,7 @@ impl Scheduler {
         let source = unsafe { (*process(parent)).root };
         let base = memory::alloc_page();
         let root = base.and_then(|_| memory::copy_space(source));
+        memory::flush_asid(source);
         let (Some(base), Some(root)) = (base, root) else {
             if let Some(base) = base { memory::free_page(base); }
             supervisor::released(id, supervisor::NOT_STARTED);

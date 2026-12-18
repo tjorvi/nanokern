@@ -269,33 +269,39 @@ fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> Result<
     if len > TRANSFER { return Err(0) }
     if len == 0 { return Ok(()) }
     let end = address.checked_add(len - 1).ok_or(0usize)?;
+    let buf_end = buffer.checked_add(len - 1).ok_or(0usize)?;
     let mut physical = [0usize; TRANSFER / PAGE + 1];
     let pages = end / PAGE - address / PAGE + 1;
-    let p = unsafe { &*process(client) };
-    memory::activate(p.root);
-    let missing = (0..pages).map(|i| ((address & !(PAGE - 1)) + i * PAGE).max(address)).enumerate().find(|&(i, va)| {
-        if write && !memory::make_writable(p.root, va) { return true }
-        if !write { memory::touch(p.root, va); }
-        memory::translate(va, write).map(|pa| physical[i] = pa & !(PAGE - 1)).is_none()
-    });
-    memory::activate(unsafe { (*process(server)).root });
-    if let Some((_, va)) = missing { return Err(va) }
-    let chunks = memory::user_chunks(buffer, len, !write).ok_or(0usize)?;
-    let mut offset = 0;
-    for chunk in chunks {
-        let mut done = 0;
-        while done < chunk.len() {
-            let va = address + offset + done;
-            let within = va % PAGE;
-            let n = (chunk.len() - done).min(PAGE - within);
-            let there = (physical[va / PAGE - address / PAGE] + within) as *mut u8;
-            unsafe {
-                if write { core::ptr::copy_nonoverlapping(chunk[done..].as_ptr(), there, n) }
-                else { core::ptr::copy_nonoverlapping(there, chunk[done..].as_mut_ptr(), n) }
-            }
-            done += n;
+    let client_root = unsafe { (*process(client)).root };
+    let server_root = unsafe { (*process(server)).root };
+    for i in 0..pages {
+        let va = ((address & !(PAGE - 1)) + i * PAGE).max(address);
+        if write && !memory::make_writable(client_root, va) { return Err(va) }
+        if !write { memory::touch(client_root, va); }
+        let Some(pa) = memory::walk_user(client_root, va, write) else { return Err(va) };
+        physical[i] = pa & !(PAGE - 1);
+    }
+    let mut buf_phys = [0usize; TRANSFER / PAGE + 1];
+    let buf_pages = buf_end / PAGE - buffer / PAGE + 1;
+    for i in 0..buf_pages {
+        let va = ((buffer & !(PAGE - 1)) + i * PAGE).max(buffer);
+        let Some(pa) = memory::walk_user(server_root, va, !write) else { return Err(0) };
+        buf_phys[i] = pa & !(PAGE - 1);
+    }
+    let mut done = 0usize;
+    while done < len {
+        let cva = address + done;
+        let sva = buffer + done;
+        let cwithin = cva % PAGE;
+        let swithin = sva % PAGE;
+        let n = (len - done).min(PAGE - cwithin).min(PAGE - swithin);
+        let there = (physical[cva / PAGE - address / PAGE] + cwithin) as *mut u8;
+        let here = (buf_phys[sva / PAGE - buffer / PAGE] + swithin) as *mut u8;
+        unsafe {
+            if write { core::ptr::copy_nonoverlapping(here, there, n) }
+            else { core::ptr::copy_nonoverlapping(there, here, n) }
         }
-        offset += chunk.len();
+        done += n;
     }
     Ok(())
 }

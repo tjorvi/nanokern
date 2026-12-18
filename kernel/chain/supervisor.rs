@@ -173,13 +173,13 @@ impl Scheduler {
             // EXEC replaces the root, so look it up for every operation.
             let root = unsafe { (*process(caller)).root };
             match word as u32 as usize {
-                UNMAP => memory::unmap(root, va, pages),
-                MAP => memory::map_window(root, va, pages, flags)?,
-                RESERVE => memory::reserve(root, va, pages, flags)?,
-                REMAP => memory::remap(root, physical, va, pages)?,
-                FILL => fill(root, va, pages, source, physical, i)?,
-                SHARE => memory::share(root, va, pages, flags, physical)?,
-                PROTECT => memory::protect(root, va, pages, flags),
+                UNMAP => { memory::unmap(root, va, pages); memory::flush_asid(root); }
+                MAP => { memory::map_window(root, va, pages, flags)?; memory::flush_asid(root); }
+                RESERVE => { memory::reserve(root, va, pages, flags)?; memory::flush_asid(root); }
+                REMAP => { memory::remap(root, physical, va, pages)?; memory::flush_asid(root); }
+                FILL => { fill(root, va, pages, source, physical, i)?; memory::flush_asid(root); }
+                SHARE => { memory::share(root, va, pages, flags, physical)?; memory::flush_asid(root); }
+                PROTECT => { memory::protect(root, va, pages, flags); memory::flush_asid(root); }
                 SPAWN => spawned &= self.spawn(caller, va, pages, flags).is_some(),
                 FORK => spawned &= self.fork(caller, va, pages, flags).is_some(),
                 EXEC => self.exec(caller, va, pages)?,

@@ -35,6 +35,7 @@ const TABLE: usize = 3;
 const ACCESS: usize = 1 << 10;
 const SHARED: usize = 3 << 8;
 const USER: usize = 1 << 6;
+const NG: usize = 1 << 11;
 const READ_ONLY: usize = 1 << 7;
 const PXN: usize = 1 << 53;
 // Software-defined descriptor bit marking pages that belong to the process.
@@ -103,11 +104,13 @@ pub fn enable(first_free: usize) {
              "msr sctlr_el1, {tmp}", "isb",
              // The MMU on, and as on Linux, EL0 may run cache maintenance
              // (UCI), read CTR_EL0 (UCT), and zero with DC ZVA (DZE).
-             sctlr = in(reg) (1usize | (1 << 26) | (1 << 15) | (1 << 14)),
+             // SPAN (bit 23) lets EL1 transfer() copy directly through
+             // 1:1 user-mapped regions like NANOFS_BASE.
+             sctlr = in(reg) (1usize | (1 << 26) | (1 << 23) | (1 << 15) | (1 << 14)),
              mair = in(reg) 0xffusize, // normal WB at index 0, device nGnRnE at 1
              // T0SZ=17 (47-bit VA), TG0=16 KiB, inner shareable write-back walks,
-             // no TTBR1 walks, and 36-bit physical addresses.
-             tcr = in(reg) (17usize | (0b10 << 14) | (0b11 << 12) | (1 << 10) | (1 << 8) | (1 << 23) | (2 << 30) | (1 << 32)),
+             // no TTBR1 walks, 40-bit PA (IPS=2), and 16-bit ASIDs (AS=1).
+             tcr = in(reg) (17usize | (0b10 << 14) | (0b11 << 12) | (1 << 10) | (1 << 8) | (1 << 23) | (2 << 30) | (1 << 32) | (1 << 36)),
              root = in(reg) ROOT, tmp = out(reg) _, options(nostack));
     }
 }
@@ -165,7 +168,7 @@ pub fn new_space() -> Option<usize> {
 }
 
 fn leaf(page: usize, flags: u32) -> usize {
-    let mut descriptor = page | ACCESS | SHARED | OWNED | PXN | TABLE;
+    let mut descriptor = page | ACCESS | SHARED | OWNED | NG | PXN | TABLE;
     if flags & (READ | WRITE | EXECUTE) == 0 { return descriptor | UXN }
     descriptor |= USER;
     if flags & WRITE == 0 { descriptor |= READ_ONLY }
@@ -215,7 +218,7 @@ pub fn map_device(root: usize, private: bool) -> Option<()> {
         let (l3, i) = slot(root, va, true)?;
         if unsafe { table(l3).add(i).read() } != 0 { return None }
         let attr = if va == BASE { 4 } else { SHARED };
-        entry(l3, i, va | ACCESS | USER | PXN | UXN | TABLE | attr);
+        entry(l3, i, va | ACCESS | USER | NG | PXN | UXN | TABLE | attr);
     }
     Some(())
 }
@@ -230,7 +233,7 @@ pub fn map_service(root: usize, va: usize, pages: usize) -> Option<()> {
         let (l3, index) = slot(root, at, true)?;
         if unsafe { table(l3).add(index).read() } != 0 { return None }
         let attr = if i == 0 { 4 } else { SHARED };
-        entry(l3, index, at | ACCESS | USER | PXN | UXN | TABLE | attr);
+        entry(l3, index, at | ACCESS | USER | NG | PXN | UXN | TABLE | attr);
     }
     Some(())
 }
@@ -263,7 +266,7 @@ pub fn share(root: usize, va: usize, pages: usize, flags: u32, physical: usize) 
             let l1 = (v >> 36) & 2047;
             let desc = unsafe { table(root).add(l1).read() };
             let l2 = if private(desc) { desc & ADDRESS } else { descend(root, l1)? };
-            entry(l2, (v >> 25) & 2047, p | ACCESS | SHARED | USER | PXN | UXN | VALID | ro);
+            entry(l2, (v >> 25) & 2047, p | ACCESS | SHARED | USER | NG | PXN | UXN | VALID | ro);
         }
         return Some(());
     }
@@ -289,7 +292,7 @@ pub fn share_metrics(root: usize, va: usize, pages: usize, physical: usize) -> O
     for i in 0..pages {
         let (l3, index) = slot(root, va + i * PAGE, true)?;
         if unsafe { table(l3).add(index).read() } != 0 { return None }
-        entry(l3, index, (physical + i * PAGE) | ACCESS | SHARED | USER | PXN | UXN | TABLE);
+        entry(l3, index, (physical + i * PAGE) | ACCESS | SHARED | USER | NG | PXN | UXN | TABLE);
     }
     Some(())
 }
@@ -500,6 +503,7 @@ pub fn remap(root: usize, from: usize, to: usize, pages: usize) -> Option<()> {
 pub fn protect(root: usize, va: usize, pages: usize, flags: u32) {
     each_owned(root, va, pages, |l3, index, descriptor| {
         if descriptor & RESERVED != 0 { return entry(l3, index, reserved(flags)) }
+        if flags & EXECUTE != 0 { clean_for_execution(descriptor & ADDRESS); }
         let new = leaf(descriptor & ADDRESS, flags);
         entry(l3, index, if descriptor & COW != 0 { inherited(new) } else { new });
     });
@@ -520,6 +524,7 @@ pub fn destroy(root: usize) {
         }
         free_page(l2);
     }
+    flush_asid(root);
     free_page(root);
 }
 
@@ -613,22 +618,58 @@ pub fn copy_space(source: usize) -> Option<usize> {
     Some(root)
 }
 
+#[inline]
+fn asid(root: usize) -> usize {
+    if root == ROOT { 0 } else { ((root - RAM_BASE) / PAGE + 1) & 0xffff }
+}
+
+// Makes page-table edits visible and drops stale translations for one ASID.
+pub fn flush_asid(root: usize) {
+    let id = asid(root);
+    if id != 0 {
+        unsafe { asm!("dsb ishst", "tlbi aside1, {}", "dsb ish", "isb", in(reg) id << 48, options(nostack)); }
+    } else {
+        flush();
+    }
+}
+
 // Makes page-table edits visible and drops stale translations.
 pub fn flush() {
     unsafe { asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb", options(nostack)) }
 }
 
 pub fn activate(root: usize) {
-    // All processes may use the same virtual addresses and no ASIDs are
-    // assigned. Discard stale translations and instructions on every switch.
+    let ttbr = (asid(root) << 48) | root;
     unsafe {
-        asm!("dsb ish", "msr ttbr0_el1, {}", "isb", "tlbi vmalle1", "dsb ish",
-             "ic iallu", "dsb ish", "isb", in(reg) root, options(nostack));
+        asm!("msr ttbr0_el1, {}", "isb", in(reg) ttbr, options(nostack));
     }
 }
 
 pub fn kernel_space() {
     activate(ROOT);
+}
+
+// Software walk of an arbitrary user page table (`root`), returning the
+// physical alias if EL0 could perform the access. Avoids switching TTBR0_EL1.
+pub fn walk_user(root: usize, va: usize, write: bool) -> Option<usize> {
+    if va >> 47 != 0 { return None }
+    let d1 = unsafe { table(root).add((va >> 36) & 2047).read() };
+    if d1 & 3 != TABLE { return None }
+    let d2 = unsafe { table(d1 & ADDRESS).add((va >> 25) & 2047).read() };
+    if d2 & 3 == VALID {
+        if d2 & USER == 0 { return None }
+        if write && d2 & READ_ONLY != 0 { return None }
+        let pa = (d2 & !(BLOCK - 1) & ADDRESS) | (va & (BLOCK - 1));
+        if super::device::contains(pa & !(PAGE - 1)) { return None }
+        return Some(pa);
+    }
+    if d2 & 3 != TABLE { return None }
+    let desc = unsafe { table(d2 & ADDRESS).add((va >> 14) & 2047).read() };
+    if desc & (TABLE | USER) != TABLE | USER { return None }
+    if write && desc & READ_ONLY != 0 { return None }
+    let pa = desc & ADDRESS;
+    if super::device::contains(pa) { return None }
+    Some(pa | (va & (PAGE - 1)))
 }
 
 // Translates an EL0 access in the active address space to the kernel's
@@ -684,6 +725,6 @@ pub fn clean_for_execution(page: usize) {
         for address in (page..page + PAGE).step_by(line) {
             asm!("dc cvau, {}", in(reg) address, options(nostack));
         }
-        asm!("dsb ish", options(nostack));
+        asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack));
     }
 }
