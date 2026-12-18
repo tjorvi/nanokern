@@ -1,0 +1,76 @@
+#!/bin/sh
+# Live macOS host (NFSv3) <-> nanokern VM shared NanoFS coherence test.
+# Zero sudo, zero kexts: uses macOS built-in mount_nfs against nanofs-coord --nfs.
+set -eu
+cd "$(dirname "$0")/.."
+build_dir=${BUILD_DIR:-build}
+tmp=$(mktemp -d)
+coord_pid=
+mounted=0
+cleanup() {
+    if [ "$mounted" = 1 ]; then umount "$tmp/mnt" 2>/dev/null || umount -f "$tmp/mnt" 2>/dev/null || true; fi
+    [ -z "$coord_pid" ] || { kill "$coord_pid" 2>/dev/null || true; wait "$coord_pid" 2>/dev/null || true; }
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+mkdir -p "$tmp/mnt"
+BUILD_DIR="$tmp" ./examples/build-linux linux-nanofs-shared
+python3 nanofs/pack.py create "$tmp/shared.nfs" 1 "$tmp/linux-nanofs-shared:/bin/shared-test"
+
+port=20499
+"$build_dir/nanofs-coord-bin" "$tmp/shared.nfs" "$tmp/coord.sock" --nfs "127.0.0.1:$port" &
+coord_pid=$!
+i=0
+while [ ! -S "$tmp/coord.sock" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || { echo "nanofs-coord did not bind socket" >&2; exit 1; }
+    sleep 0.02
+done
+
+mount_nfs -o "nolocks,vers=3,tcp,port=$port,mountport=$port,noresvport,actimeo=0" "127.0.0.1:/" "$tmp/mnt"
+mounted=1
+
+# 1. Host writes /work/from_vm2 and /work/ready2, then VM 1 reads them live via zero-exit RO mmap!
+mkdir -p "$tmp/mnt/work"
+printf 'hello-from-vm2' > "$tmp/mnt/work/from_vm2"
+touch "$tmp/mnt/work/ready2"
+
+# 2. Launch VM 1 in shared mode: it writes /work/from_vm1, /work/big_from_vm1 (64 KiB),
+#    reads /work/from_vm2 written by macOS, and runs 50 atomic O_CREAT|O_EXCL counter increments.
+perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service \
+    --nanofs-shared "$tmp/shared.nfs:/:$tmp/coord.sock" "$build_dir/kernel.bin" /bin/shared-test -- 1 > "$tmp/out1" &
+p1=$!
+
+# Simultaneously, macOS host runs 50 atomic lock+increment iterations on the SAME /work/index.lock!
+python3 - "$tmp/mnt/work" <<'PY'
+import os, sys, time
+w = sys.argv[1]
+for i in range(50):
+    while True:
+        try:
+            fd = os.open(f"{w}/index.lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            os.close(fd)
+            break
+        except FileExistsError:
+            time.sleep(0.001)
+    val = 0
+    try:
+        with open(f"{w}/counter") as f:
+            val = int(f.read().strip())
+    except FileNotFoundError:
+        pass
+    tmpf = f"{w}/counter.host.tmp"
+    with open(tmpf, "w") as f:
+        f.write(f"{val + 1}\n")
+    os.replace(tmpf, f"{w}/counter")
+    os.unlink(f"{w}/index.lock")
+PY
+touch "$tmp/mnt/work/done2"
+
+wait "$p1"
+cat "$tmp/out1"
+[ "$(cat "$tmp/out1")" = "vm1 shared passed (counter=100)" ]
+[ "$(cat "$tmp/mnt/work/from_vm1")" = "hello-from-vm1" ]
+[ "$(wc -c < "$tmp/mnt/work/big_from_vm1" | tr -d ' ')" = "65536" ]
+echo "nanofs-host passed (macOS host <-> VM1 live coherence + 100/100 atomic lock race)"

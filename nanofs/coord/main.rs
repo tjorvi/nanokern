@@ -15,8 +15,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex};
 
+mod nfs;
+
+pub(crate) const PAGE: usize = 4096;
 const MAGIC: [u8; 8] = *b"NANOFS01";
-const PAGE: usize = 4096;
 const PTRS_PER_PAGE: usize = PAGE / 8;
 const INLINE_MAX: usize = 40;
 const DIR_HDR: usize = 16;
@@ -26,16 +28,17 @@ const MAX_PAYLOAD: usize = 120 * 1024;
 
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
+const S_IFLNK: u32 = 0o120000;
 const FLAG_INLINE: u8 = 1;
 
 // Opcodes matching diskfs/volume.rs
-const ADD: i64 = 2;
-const REMOVE: i64 = 3;
-const WRITE: i64 = 9;
-const SYNC: i64 = 11;
-const RESIZE: i64 = 13;
-const ATTR: i64 = 14;
-const RENAME: i64 = 15;
+pub(crate) const ADD: i64 = 2;
+pub(crate) const REMOVE: i64 = 3;
+pub(crate) const WRITE: i64 = 9;
+pub(crate) const SYNC: i64 = 11;
+pub(crate) const RESIZE: i64 = 13;
+pub(crate) const ATTR: i64 = 14;
+pub(crate) const RENAME: i64 = 15;
 
 const EINVAL: i64 = -22;
 const EIO: i64 = -5;
@@ -67,23 +70,23 @@ struct Superblock {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct InodeSlot {
-    ino: u64,
-    mode: u32,
-    nlink: u32,
-    uid: u32,
-    gid: u32,
-    size: u64,
-    atime_ns: i64,
-    mtime_ns: i64,
-    ctime_ns: i64,
-    root_page: u64,
-    tree_depth: u8,
-    flags: u8,
-    _pad: [u8; 6],
-    blocks: u64,
-    generation: u64,
-    inline: [u8; INLINE_MAX],
+pub(crate) struct InodeSlot {
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub atime_ns: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub root_page: u64,
+    pub tree_depth: u8,
+    pub flags: u8,
+    pub _pad: [u8; 6],
+    pub blocks: u64,
+    pub generation: u64,
+    pub inline: [u8; INLINE_MAX],
 }
 
 fn hash_name(name: &[u8]) -> u32 {
@@ -95,7 +98,7 @@ fn hash_name(name: &[u8]) -> u32 {
     h
 }
 
-struct CoordFs {
+pub(crate) struct CoordFs {
     base: usize,
     size: usize,
     sb: Superblock,
@@ -141,7 +144,7 @@ impl CoordFs {
         Ok(Self { base, size, sb, max_data_pages })
     }
 
-    fn sync_superblock(&mut self) {
+    pub(crate) fn sync_superblock(&mut self) {
         self.sb.generation += 1;
         let slot = (self.sb.generation & 1) as usize;
         fence(Ordering::Release);
@@ -488,7 +491,118 @@ impl CoordFs {
         Ok(total as i64)
     }
 
-    fn handle(&mut self, hdr: [i64; 8], payload: &[u8]) -> Result<i64, i64> {
+    pub(crate) fn stat_inode(&self, ino: i64) -> Option<InodeSlot> {
+        self.inode(ino).copied()
+    }
+
+    pub(crate) fn lookup_child(&self, parent: i64, name: &[u8]) -> Result<Option<i64>, i64> {
+        Ok(self.dir_find(parent, name)?.map(|(_, _, ino)| ino))
+    }
+
+    pub(crate) fn read_symlink(&self, ino: i64) -> Result<Vec<u8>, i64> {
+        let s = *self.inode(ino).ok_or(-2)?;
+        if s.mode & S_IFMT != S_IFLNK { return Err(EINVAL) }
+        let len = (s.size as usize).min(4096);
+        if s.flags & FLAG_INLINE != 0 {
+            Ok(s.inline[..len].to_vec())
+        } else if s.root_page != 0 {
+            Ok(self.page(s.root_page).ok_or(EIO)?[..len].to_vec())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn file_get_page(&self, slot: &InodeSlot, index: u64) -> u64 {
+        if slot.flags & FLAG_INLINE != 0 || slot.root_page == 0 { return 0 }
+        match slot.tree_depth {
+            0 => if index == 0 { slot.root_page } else { 0 },
+            1 => {
+                if index >= PTRS_PER_PAGE as u64 { return 0 }
+                self.page_u64s(slot.root_page).map_or(0, |t| t[index as usize])
+            }
+            2 => {
+                let hi = (index / PTRS_PER_PAGE as u64) as usize;
+                let lo = (index % PTRS_PER_PAGE as u64) as usize;
+                if hi >= PTRS_PER_PAGE { return 0 }
+                let l1 = self.page_u64s(slot.root_page).map_or(0, |t| t[hi]);
+                if l1 == 0 { 0 } else { self.page_u64s(l1).map_or(0, |t| t[lo]) }
+            }
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn read_file_bytes(&self, ino: i64, mut offset: u64, out: &mut [u8]) -> Result<(usize, bool), i64> {
+        let slot = *self.inode(ino).ok_or(-2)?;
+        if offset >= slot.size { return Ok((0, true)) }
+        let len = out.len().min((slot.size - offset) as usize);
+        let eof = offset + len as u64 >= slot.size;
+        if slot.flags & FLAG_INLINE != 0 {
+            let start = offset as usize;
+            out[..len].copy_from_slice(&slot.inline[start..start + len]);
+            return Ok((len, eof));
+        }
+        let mut rest = &mut out[..len];
+        while !rest.is_empty() {
+            let index = offset / PAGE as u64;
+            let within = (offset % PAGE as u64) as usize;
+            let count = rest.len().min(PAGE - within);
+            let (chunk, tail) = rest.split_at_mut(count);
+            let pg = self.file_get_page(&slot, index);
+            if pg == 0 {
+                chunk.fill(0);
+            } else {
+                let src = self.page(pg).ok_or(EIO)?;
+                chunk.copy_from_slice(&src[within..within + count]);
+            }
+            offset += count as u64;
+            rest = tail;
+        }
+        Ok((len, eof))
+    }
+
+    pub(crate) fn list_entries(&self, parent: i64) -> Result<Vec<(i64, Vec<u8>)>, i64> {
+        let slot = *self.inode(parent).ok_or(-2)?;
+        if slot.mode & S_IFMT != S_IFDIR { return Err(-20) }
+        let mut out = vec![(parent, b".".to_vec()), (1, b"..".to_vec())];
+        if slot.root_page == 0 { return Ok(out) }
+        let buckets = if slot.tree_depth == 0 { 1 } else { PTRS_PER_PAGE };
+        for b in 0..buckets {
+            let mut pg = if slot.tree_depth == 0 {
+                slot.root_page
+            } else {
+                self.page_u64s(slot.root_page).ok_or(EIO)?[b]
+            };
+            while pg != 0 {
+                let data = self.page(pg).ok_or(EIO)?;
+                let next = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                let end = u16::from_le_bytes(data[8..10].try_into().unwrap()) as usize;
+                let mut pos = DIR_HDR;
+                while pos + ENT_HDR <= end {
+                    let nlen = data[pos + 12] as usize;
+                    let step = (ENT_HDR + nlen + 7) & !7;
+                    if pos + step > end { break }
+                    let ino = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+                    if ino != 0 {
+                        out.push((ino as i64, data[pos + ENT_HDR..pos + ENT_HDR + nlen].to_vec()));
+                    }
+                    pos += step;
+                }
+                pg = next;
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn fs_stats(&self) -> (u64, u64, u64, u64) {
+        let tbytes = self.max_data_pages * PAGE as u64;
+        let used_pages = self.sb.next_page.saturating_sub(1);
+        let fbytes = self.max_data_pages.saturating_sub(used_pages) * PAGE as u64;
+        let tfiles = self.sb.inode_cap;
+        let ffiles = self.sb.inode_cap.saturating_sub(self.sb.next_ino);
+        (tbytes, fbytes, tfiles, ffiles)
+    }
+
+    pub(crate) fn handle(&mut self, hdr: [i64; 8], payload: &[u8]) -> Result<i64, i64> {
         let [op, id, a, b, c, now, uid_gid, _] = hdr;
         let owner = ((uid_gid as u64 & 0xffff_ffff) as u32, ((uid_gid as u64) >> 32) as u32);
         if id < 0 || now < 0 { return Err(EINVAL) }
@@ -701,11 +815,20 @@ fn serve_client(mut stream: UnixStream, fs: Arc<Mutex<CoordFs>>) {
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() != 2 {
-        eprintln!("usage: nanofs-coord IMAGE.nfs SOCKET_PATH");
+    if args.len() < 2 {
+        eprintln!("usage: nanofs-coord IMAGE.nfs SOCKET_PATH [--nfs 127.0.0.1:PORT]");
         std::process::exit(2);
     }
     let fs = Arc::new(Mutex::new(CoordFs::open(&args[0])?));
+    if args.len() >= 4 && args[2] == "--nfs" {
+        let addr = args[3].clone();
+        let nfs_fs = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            if let Err(e) = nfs::serve(&addr, nfs_fs) {
+                eprintln!("nanofs-coord: nfs serve error: {e}");
+            }
+        });
+    }
     let _ = std::fs::remove_file(&args[1]);
     let listener = UnixListener::bind(&args[1])?;
     for conn in listener.incoming() {
