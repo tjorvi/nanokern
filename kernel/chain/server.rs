@@ -391,7 +391,10 @@ impl Handler for Mailbox {
                 return Verdict::Done;
             }
             ipc::CONTEXT => {
-                let ok = client.is_some_and(|b| context(b, frame.regs[1], frame.regs[2] != 0));
+                let ok = client.is_some_and(|b| {
+                    scheduler.flush_fp(b);
+                    context(b, frame.regs[1], frame.regs[2] != 0)
+                });
                 frame.regs[0] = if ok { 0 } else { usize::MAX };
                 return Verdict::Done;
             }

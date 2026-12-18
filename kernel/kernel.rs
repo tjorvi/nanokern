@@ -73,7 +73,13 @@ extern "C" fn stop_guest(status: u8) -> ! {
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Only the idle assembly routine unmasks IRQs in EL1.
-static mut SCHEDULER: Scheduler = Scheduler { device_owners: [0; device::COUNT], current: 0, processes: 0, woken: ready::Queue::EMPTY, busy: ready::Queue::EMPTY, payer: 0, charged: 0, given: 0, sleeping: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler { device_owners: [0; device::COUNT], current: 0, fp_owner: 0, processes: 0, woken: ready::Queue::EMPTY, busy: ready::Queue::EMPTY, payer: 0, charged: 0, given: 0, sleeping: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
+
+#[inline]
+fn set_fp_el0(allow: bool) {
+    let val: usize = if allow { 3 << 20 } else { 1 << 20 };
+    unsafe { asm!("msr cpacr_el1, {}", "isb", in(reg) val, options(nostack)); }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -290,6 +296,7 @@ const _: () = assert!(size_of::<Process>() <= PAGE);
 struct Scheduler {
     device_owners: [usize; device::COUNT],
     current: usize,
+    fp_owner: usize,
     processes: usize,
     woken: ready::Queue,
     busy: ready::Queue,
@@ -318,8 +325,30 @@ impl Scheduler {
             *link = (*process(base)).link;
         }
         if self.current == base { self.current = 0; }
+        if self.fp_owner == base { self.fp_owner = 0; set_fp_el0(false); }
         if self.payer == base { self.payer = 0; }
         memory::free_page(base);
+    }
+
+    pub(crate) fn flush_fp(&mut self, target: usize) {
+        if self.fp_owner == target && target != 0 {
+            set_fp_el0(true);
+            unsafe { save_fp(&raw mut (*process(target)).fp); }
+            self.fp_owner = 0;
+            set_fp_el0(false);
+        }
+    }
+
+    fn take_fp(&mut self) {
+        set_fp_el0(true);
+        let cur = self.current;
+        if self.fp_owner != cur {
+            unsafe {
+                if self.fp_owner != 0 { save_fp(&raw mut (*process(self.fp_owner)).fp); }
+                restore_fp(&raw const (*process(cur)).fp);
+            }
+            self.fp_owner = cur;
+        }
     }
 
     fn resume_next(&mut self, frame: &mut Frame) {
@@ -345,14 +374,10 @@ impl Scheduler {
         self.pay(next);
         self.account_run(next);
         unsafe {
-            // EL1 Rust uses the soft-float target, so hardware retains the
-            // outgoing process's FP state until we select a different one.
-            if self.current != next {
-                if self.current != 0 {
-                    save_fp(&raw mut (*process(self.current)).fp);
-                }
-                restore_fp(&raw const (*process(next)).fp);
-            }
+            // Lazy FP/NEON switching via CPACR_EL1.FPEN: soft-float servers
+            // (files.nano, linux.bin) never trap, keeping the Linux caller's
+            // FP state live in hardware across every syscall.
+            set_fp_el0(self.fp_owner == next);
             *frame = (*process(next)).frame;
         }
         self.current = next;
@@ -556,8 +581,8 @@ impl Scheduler {
         let id = core::mem::take(unsafe { &mut (*process(parent)).reserved });
         if id == 0 { return None }
         let base = memory::alloc_page()?;
+        self.flush_fp(parent);
         unsafe {
-            if parent == self.current { save_fp(&raw mut (*process(parent)).fp); }
             self.share_slice(parent);
             let mut child = *process(parent);
             child.frame.regs[0] = 0;
@@ -600,8 +625,8 @@ impl Scheduler {
             }
             return None;
         };
+        self.flush_fp(parent);
         unsafe {
-            if parent == self.current { save_fp(&raw mut (*process(parent)).fp); }
             self.share_slice(parent);
             let mut child = *process(parent);
             child.frame.regs[0] = 0;
@@ -667,8 +692,7 @@ impl Scheduler {
             memory::destroy(old);
             p.frame = Frame { regs: [0; 31], sp: stack, pc: entry, status: Frame::initial().status, thread_pointer: 0 };
             p.fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
-            // The caller's FP registers may still be live in hardware.
-            if self.current == caller { restore_fp(&raw const p.fp); }
+            if self.fp_owner == caller { self.fp_owner = 0; set_fp_el0(false); }
         }
         self.lifecycle_notice([group, 2, 0, 0]);
         Some(())
@@ -775,6 +799,10 @@ fn check_flagged(scheduler: &mut Scheduler, frame: &mut Frame) {
 fn handle(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
     if syndrome == usize::MAX {
         scheduler.tick(frame);
+        return;
+    }
+    if syndrome >> 26 == 0x07 {
+        scheduler.take_fp();
         return;
     }
     calls::trap(scheduler, frame, syndrome);

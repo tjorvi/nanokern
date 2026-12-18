@@ -231,7 +231,7 @@ impl Scheduler {
             p.call = number;
             // The service may read and replace the saved registers, so save
             // the FP state too and restore it whenever the thread resumes.
-            save_fp(&raw mut p.fp);
+            self.flush_fp(self.current);
             self.current = 0;
             let page = (&raw mut __log_buffer).cast::<usize>();
             page.write(request);
