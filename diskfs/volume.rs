@@ -49,7 +49,7 @@ pub(crate) const XATTR_GET: i64 = 17;
 pub(crate) const XATTR_LIST: i64 = 18;
 pub(crate) const XATTR_REMOVE: i64 = 19;
 
-pub(crate) const WINDOW: usize = 0x3002_8000;
+pub(crate) const WINDOW: usize = 0x3040_8000;
 pub(crate) const EIO: i64 = -5;
 pub(crate) const EINVAL: i64 = -22;
 pub(crate) type Reply = Result<i64, i64>;
@@ -76,7 +76,7 @@ pub(crate) fn check(ok: i32) -> Result<(), i64> {
 // a crash never publishes an extent whose data is missing. A crash loses
 // at most the running transaction. Ephemeral volumes commit each operation.
 pub(crate) const INTERVAL: u64 = 5; // seconds
-pub(crate) const LIMIT: u32 = 4096; // operations
+pub(crate) const LIMIT: u32 = 16384; // operations
 pub(crate) const TRACKED: usize = 64;
 
 pub(crate) struct Batch {

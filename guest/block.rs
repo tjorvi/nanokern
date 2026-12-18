@@ -83,6 +83,8 @@ const HEADER: usize = DESC + 0x300;
 const STATUS: usize = HEADER + 16;
 const DATA: usize = DESC + 0x4000;
 pub const MAX: usize = 128 * 1024;
+const WRITE_BUF: usize = 248 * 16384; // limits.rs, files::BLOCK_WRITE_BUFFER
+const READ_DATA: usize = DATA + WRITE_BUF;
 const N: usize = 8;
 
 fn get(reg: usize) -> u32 { unsafe { read_volatile((MMIO + reg) as *const u32) } }
@@ -104,6 +106,13 @@ pub struct Disk {
     index: u16,
     pub capacity: u64,
     pub writable: bool,
+    // Pending contiguous sector-aligned write in DATA[0..dirty_len] at byte offset dirty_off.
+    dirty_off: u64,
+    dirty_len: usize,
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) { let _ = self.flush_writes(); }
 }
 
 impl Disk {
@@ -126,7 +135,7 @@ impl Disk {
         put(0x70, 11);
         if get(0x70) != 11 { return None }
         let sectors = get(0x100) as u64 | ((get(0x104) as u64) << 32);
-        if features & 2 != 0 && get(0x108) < MAX as u32 { return None }
+        if features & 2 != 0 && get(0x108) < (WRITE_BUF + MAX) as u32 { return None }
         put(0x30, 0);
         if get(0x34) < N as u32 { return None }
         unsafe { core::ptr::write_bytes(DESC as *mut u8, 0, 0x4000); }
@@ -139,17 +148,17 @@ impl Disk {
         put(0x44, 1);
         if get(0x44) != 1 { return None }
         put(0x70, 15);
-        Some(Self { index: 0, capacity: sectors.checked_mul(512)?, writable: features & 32 == 0 })
+        Some(Self { index: 0, capacity: sectors.checked_mul(512)?, writable: features & 32 == 0, dirty_off: 0, dirty_len: 0 })
     }
 
-    fn submit(&mut self, op: u32, offset: u64, n: usize) -> Option<()> {
+    fn submit(&mut self, op: u32, addr: usize, offset: u64, n: usize) -> Option<()> {
         let slot = self.index as usize % N;
         unsafe {
             write_volatile(HEADER as *mut u64, op as u64);
             write_volatile((HEADER+8) as *mut u64, offset / 512);
             write_volatile(STATUS as *mut u8, 0xff);
             descriptor(0, HEADER, 16, 1, if n == 0 { 2 } else { 1 });
-            descriptor(1, DATA, n, if op == 0 { 3 } else { 1 }, 2);
+            descriptor(1, addr, n, if op == 0 { 3 } else { 1 }, 2);
             descriptor(2, STATUS, 1, 2, 0);
             write_volatile((AVAIL + 4 + 2 * slot) as *mut u16, 0);
             barrier();
@@ -183,10 +192,28 @@ impl Disk {
         Some((start, (start + n).next_multiple_of(512)))
     }
 
+    fn flush_writes(&mut self) -> Option<()> {
+        if self.dirty_len == 0 { return Some(()) }
+        let (off, len) = (self.dirty_off, self.dirty_len);
+        self.dirty_len = 0;
+        self.submit(1, DATA, off, len)
+    }
+
     pub fn read(&mut self, offset: u64, n: usize) -> Option<&[u8]> {
         let (start, len) = self.range(offset, n)?;
-        self.submit(0, offset, len)?;
-        Some(unsafe { core::slice::from_raw_parts((DATA + start) as *const u8, n) })
+        let aligned = offset - start as u64;
+        if self.dirty_len > 0 {
+            let dirty_end = self.dirty_off + self.dirty_len as u64;
+            if offset >= self.dirty_off && offset + n as u64 <= dirty_end {
+                let pos = (offset - self.dirty_off) as usize;
+                return Some(unsafe { core::slice::from_raw_parts((DATA + pos) as *const u8, n) });
+            }
+            if aligned < dirty_end && aligned + len as u64 > self.dirty_off {
+                self.flush_writes()?;
+            }
+        }
+        self.submit(0, READ_DATA, aligned, len)?;
+        Some(unsafe { core::slice::from_raw_parts((READ_DATA + start) as *const u8, n) })
     }
 
     pub fn write(&mut self, offset: u64, data: &[u8]) -> Option<()> {
@@ -206,27 +233,59 @@ impl Disk {
     fn write_some(&mut self, offset: u64, n: usize, ends: bool, fill: impl FnOnce(&mut [u8])) -> Option<()> {
         if !self.writable { return None }
         let (start, len) = self.range(offset, n)?;
-        let (first, last) = (offset / SECTOR as u64, offset / SECTOR as u64 + (len / SECTOR) as u64 - 1);
+        let aligned = offset - start as u64;
+        let aligned_end = aligned + len as u64;
+        let (first, last) = (aligned / SECTOR as u64, aligned_end / SECTOR as u64 - 1);
         let (head, tail) = (start != 0, (start + n) % SECTOR != 0);
-        if head || tail {
-            let buffer = DATA as *mut u8;
-            let end = unsafe { buffer.add(len - SECTOR) };
-            // The head's sector, kept whole, also gives a tail in the same one.
-            let mut kept = !head || recall(first, buffer);
-            if kept && tail && !(head && first == last) && !recall(last, end) {
-                if ends { unsafe { end.write_bytes(0, SECTOR) } } else { kept = false }
+        let merge = self.dirty_len > 0
+            && aligned >= self.dirty_off
+            && aligned <= self.dirty_off + self.dirty_len as u64
+            && aligned_end - self.dirty_off <= WRITE_BUF as u64;
+        if !merge { self.flush_writes()?; }
+        let (pos, old_end) = if self.dirty_len == 0 {
+            self.dirty_off = aligned;
+            (0, 0)
+        } else {
+            ((aligned - self.dirty_off) as usize, self.dirty_len)
+        };
+        let new_end = old_end.max(pos + len);
+        let need_head = head && pos >= old_end;
+        let need_tail = tail && pos + len > old_end;
+        if need_head {
+            let dst = (DATA + pos) as *mut u8;
+            if recall(first, dst) {
+                count_partial(false);
+            } else {
+                count_partial(true);
+                self.submit(0, READ_DATA, aligned, SECTOR)?;
+                unsafe { core::ptr::copy_nonoverlapping(READ_DATA as *const u8, dst, SECTOR); }
             }
-            count_partial(!kept);
-            if !kept { self.submit(0, offset, len)?; }
         }
-        fill(unsafe { core::slice::from_raw_parts_mut((DATA + start) as *mut u8, n) });
-        // Forget what this write replaces before it can fail halfway.
+        if need_tail && !(need_head && first == last) {
+            let dst = (DATA + pos + len - SECTOR) as *mut u8;
+            if ends {
+                unsafe { dst.write_bytes(0, SECTOR); }
+                count_partial(false);
+            } else if recall(last, dst) {
+                count_partial(false);
+            } else {
+                count_partial(true);
+                self.submit(0, READ_DATA, aligned_end - SECTOR as u64, SECTOR)?;
+                unsafe { core::ptr::copy_nonoverlapping(READ_DATA as *const u8, dst, SECTOR); }
+            }
+        }
+        fill(unsafe { core::slice::from_raw_parts_mut((DATA + pos + start) as *mut u8, n) });
         forget(first, last);
-        self.submit(1, offset, len)?;
-        if head { keep(first, DATA as *const u8); }
-        if tail { keep(last, (DATA + len - SECTOR) as *const u8); }
+        self.dirty_len = new_end;
+        if head { keep(first, (DATA + pos) as *const u8); }
+        if tail { keep(last, (DATA + pos + len - SECTOR) as *const u8); }
         Some(())
     }
 
-    pub fn flush(&mut self) -> Option<()> { self.submit(4, 0, 0) }
+    pub fn push(&mut self) -> Option<()> { self.flush_writes() }
+
+    pub fn flush(&mut self) -> Option<()> {
+        self.flush_writes()?;
+        self.submit(4, 0, 0, 0)
+    }
 }

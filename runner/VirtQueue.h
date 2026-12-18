@@ -64,7 +64,7 @@ static inline uint32_t nano_block_io(NanoQueue *q, int fd, uint64_t capacity,
     if (count != 3 || (write && ro) || d[1].flags != (write ? 1 : 3)) return 1;
     uint32_t n = d[1].len;
     uint8_t *data = nano_dma(q, d[1].addr, n);
-    if (!data || !n || n > 131072 || n % 512 ||
+    if (!data || !n || n > 4 * 1024 * 1024 || n % 512 ||
         req.sector >= capacity || n / 512 > capacity - req.sector) return 1;
     uint64_t offset = req.sector * 512;
     for (uint32_t done = 0; done < n;) {

@@ -25,7 +25,8 @@ static int change(const char *sql, I64 a, I64 b, I64 c, I64 d,
 int commit_changes(void) {
     if (sqlite3_get_autocommit(db)) return 1;
     if (exec_sql("INSERT INTO free_pages SELECT dev_page FROM freeing")
-        && exec_sql("DELETE FROM freeing") && exec_sql("COMMIT")) return 1;
+        && exec_sql("DELETE FROM freeing") && exec_sql("COMMIT")
+        && (ephemeral || (save_lengths(0) == SQLITE_OK && storage_push()))) return 1;
     if (!sqlite3_get_autocommit(db)) exec_sql("ROLLBACK");
     return 0;
 }

@@ -102,6 +102,12 @@ pub(crate) unsafe extern "C" fn storage_write_end(offset: u64, src: *const u8, n
 }
 
 #[unsafe(no_mangle)]
+pub(crate) extern "C" fn storage_push() -> i32 {
+    if unsafe { RAM_LIMIT != 0 } { return 1 }
+    unsafe { (*(&raw mut DEVICE)).as_mut() }.and_then(|disk| disk.push()).is_some() as i32
+}
+
+#[unsafe(no_mangle)]
 pub(crate) extern "C" fn storage_flush() -> i32 {
     if unsafe { RAM_LIMIT != 0 || !UNFLUSHED } { return 1 }
     let done = unsafe { (*(&raw mut DEVICE)).as_mut() }.and_then(|disk| disk.flush()).is_some();
@@ -151,9 +157,22 @@ pub(crate) fn write_file(ino: i64, mut offset: u64, now: i64, mut data: &[u8]) -
             let fresh = u64::try_from(unsafe { allocate_page(ino, index) }).ok()?;
             allocated = true;
             // Recycled pages may contain data from the previous inode.
-            let mut zeroed = [0; PAGE as usize];
-            zeroed[within..within + count].copy_from_slice(chunk);
-            write_at(unsafe { data_offset(fresh) }, &zeroed)?;
+            let base = unsafe { data_offset(fresh) };
+            if unsafe { RAM_LIMIT } != 0 {
+                let dst = unsafe { core::slice::from_raw_parts_mut(ram(base, PAGE as usize)?, PAGE as usize) };
+                dst[..within].fill(0);
+                dst[within..within + count].copy_from_slice(chunk);
+                dst[within + count..].fill(0);
+            } else {
+                unsafe { UNFLUSHED = true; }
+                count_write(base, PAGE as usize);
+                let disk = unsafe { (*(&raw mut DEVICE)).as_mut()? };
+                disk.write_with(base, PAGE as usize, |dst| {
+                    dst[..within].fill(0);
+                    dst[within..within + count].copy_from_slice(chunk);
+                    dst[within + count..].fill(0);
+                })?;
+            }
         } else {
             let page = u64::try_from(page).ok()?;
             if page > i64::MAX as u64 / (2 * PAGE) { return None }

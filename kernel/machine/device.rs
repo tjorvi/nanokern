@@ -7,7 +7,7 @@ use super::*;
 pub const COUNT: usize = 2;
 pub const GRANTS: usize = 3 << 8; // catalog kind bits, the first slot's lowest
 pub const BASE: usize = 0x3000_0000;
-pub const WINDOW: usize = BASE + 10 * PAGE;
+pub const WINDOW: usize = BASE + 258 * PAGE;
 pub const END: usize = WINDOW + 8 * PAGE;
 pub const SERVICE: usize = 0x6000_0000;
 pub const SERVICE_END: usize = SERVICE + (1 << 25);

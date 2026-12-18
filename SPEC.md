@@ -9,8 +9,8 @@ One AArch64 vCPU boots in EL1h with interrupts masked. The runner supplies 256 M
 | 0x20010000–0x2002FFFF | Private EL0 server's zero-initialized state (EL0 virtual addresses) |
 | 0x20030000–0x2FFFFFFF | Private EL0 server's code past its entry page (EL0 virtual addresses) |
 | 0x30000000–0x30003FFF | Optional device registers, mapped only to its native driver |
-| 0x30004000–0x30027FFF | Device DMA window, one queue page and 128 KiB of data |
-| 0x30028000–0x30047FFF | Optional 128 KiB transfer window shared by a private driver and its host client |
+| 0x30004000–0x30407FFF | Device DMA window, one queue page and 4 MiB of data |
+| 0x30408000–0x30427FFF | Optional 128 KiB transfer window shared by a private driver and its host client |
 | 0x38000000–0x3801FFFF | A native program's metrics region (see Metrics), read and written only by it and the runner |
 | 0x40000000–0x4007FFFF | Kernel image, entered at its first byte (EL1 identity mapping) |
 | 0x40080000–0x40083FFF | EL1 stack growing down from 0x40084000 |
@@ -101,7 +101,7 @@ EL1 reuses the console scratch page at 0x40084000 while interrupts are masked. A
 
 An anonymous native catalog record with bit 8 set starts a driver alongside
 the initial application. The driver receives x0 = 1 and has access to the
-transfer window at 0x30028000. The kernel gives it an ordinary process ID.
+transfer window at 0x30408000. The kernel gives it an ordinary process ID.
 It sends its initial greeting to HOST, which learns the ID from the message
 header. The private port consumes the runner's host datagram socket. Its
 shared pages lie outside the virtqueue DMA range and are inaccessible to

@@ -130,7 +130,9 @@ const _: () = {
     assert!(MAP_TABLE + ENTRIES*MAP_RECORD <= GRANT + crate::handoff::OBJECTS);
     assert!(DESCRIPTIONS < 1<<15 && SLOTS <= 1<<12 && MOUNTS < 1<<16);
 };
-const LARGE_PAGES: usize = 0x5000_0000 / PAGE_SIZE;
+const LARGE_HEAP: usize = 0xfc00_0000;
+const LARGE_HEAP_SIZE: usize = 0x400_0000;
+const LARGE_PAGES: usize = 0x4c00_0000 / PAGE_SIZE;
 const ENTRIES: usize = crate::handoff::MAX_OBJECTS;
 const RUNS: usize = 240;
 const HEAD: usize = 256;

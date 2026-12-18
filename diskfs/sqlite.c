@@ -6,6 +6,7 @@
 extern int storage_read(uint64_t offset, void *dst, int n);
 extern int storage_write(uint64_t offset, const void *src, int n);
 extern int storage_write_end(uint64_t offset, const void *src, int n);
+extern int storage_push(void);
 extern int storage_flush(void);
 static int writable;
 
@@ -180,7 +181,7 @@ int mount_db(int rw) {
     if (!init_db() ||
         sqlite3_open_v2("volume", &db, rw ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY, NULL)) return 0;
     if (rw && sqlite3_exec(db, "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;"
-                                "PRAGMA synchronous=FULL;"
+                                "PRAGMA synchronous=NORMAL;"
                                 // Restart the log at its start after a checkpoint, so
                                 // that its frames append (see write_end in vfs.h).
                                 "PRAGMA journal_size_limit=0;"

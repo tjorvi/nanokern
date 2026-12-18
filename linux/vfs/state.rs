@@ -21,7 +21,7 @@ impl Vfs {
         }
         self.alone=word(&mut p)!=0;
         if self.alone {
-            unsafe { CACHE=LARGE_CACHE; PATHS=(LARGE_PATHS,LARGE_NAMES); }
+            unsafe { CACHE=LARGE_CACHE; PATHS=(LARGE_PATHS,LARGE_NAMES); use_heap(LARGE_HEAP as *mut u8,LARGE_HEAP_SIZE as i32); }
             self.log_boot();
         }
         self.files[1].backend=Backend::Host;

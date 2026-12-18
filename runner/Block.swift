@@ -49,7 +49,7 @@ final class BlockDevice: @unchecked Sendable {
             fail("block device needs an available, sector-aligned regular file: " + spec.path)
         }
         sectors = UInt64(info.st_size) / 512
-        let size = 9 * pageSize
+        let size = 257 * pageSize
         let memory = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)!
         guard memory != MAP_FAILED else { fail("allocate block DMA window") }
         q.memory = memory.assumingMemoryBound(to: UInt8.self)
@@ -74,7 +74,7 @@ final class BlockDevice: @unchecked Sendable {
             case 0x70: return status
             case 0x100: return UInt32(truncatingIfNeeded: sectors)
             case 0x104: return UInt32(sectors >> 32)
-            case 0x108: return 128 * 1024
+            case 0x108: return 4 * 1024 * 1024
             case 0x10c: return 1
             default: return 0
             }
@@ -153,7 +153,7 @@ final class DriverPort {
         guard fd >= 0,
               let window = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0),
               window != MAP_FAILED else { fail("create driver port") }
-        check(hv_vm_map(window, BlockDevice.base + UInt64(10 * pageSize), size,
+        check(hv_vm_map(window, BlockDevice.base + UInt64(258 * pageSize), size,
                         UInt64(HV_MEMORY_READ | HV_MEMORY_WRITE)), "map driver port")
         descriptors = [pair[1], fd]
     }

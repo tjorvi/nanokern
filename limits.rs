@@ -185,6 +185,13 @@ pub mod files {
     // and the image header need two or three; past it the oldest goes, and
     // a write that needs it reads it again, as without any.
     pub const PARTIAL_SECTORS: usize = 16;
+    // Contiguous dirty write buffer inside the 4 MiB virtio-blk DMA window
+    // (guest/block.rs, WRITE_BUF: change both). Holds a full 3.25 MiB DiskFS
+    // data stripe; the remaining 128 KiB of the DMA window serves reads so
+    // non-overlapping reads do not flush pending writes. Host memory: 4 MiB
+    // outside guest RAM. Past it, or on a non-contiguous write or flush, the
+    // pending run submits as one virtio-blk write.
+    pub const BLOCK_WRITE_BUFFER: usize = 248 * 16384;
     // SQL statements each volume's connection compiles once and keeps
     // (diskfs/sqlite.c, STATEMENTS: change both). The VFS has about 55, all
     // fixed text. RAM: 16 bytes a slot, and each kept statement a few KiB of
