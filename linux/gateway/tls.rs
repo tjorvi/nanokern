@@ -11,6 +11,13 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+static CERT_US: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+pub fn cert_samples() -> Vec<u64> {
+    CERT_US.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
 
 use crate::limits::gateway::CERTIFICATES;
 
@@ -79,7 +86,9 @@ impl ResolvesServerCert for Authority {
         let name = hello.server_name().unwrap_or("127.0.0.80").to_ascii_lowercase();
         let mut made = self.made.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(certificate) = made.get(&name) { return Some(certificate.clone()) }
+        let t0 = Instant::now();
         let certificate = Arc::new(self.certificate(&name).ok()?);
+        CERT_US.lock().unwrap_or_else(|p| p.into_inner()).push(t0.elapsed().as_micros() as u64);
         if made.len() >= CERTIFICATES { made.clear(); }
         made.insert(name, certificate.clone());
         Some(certificate)

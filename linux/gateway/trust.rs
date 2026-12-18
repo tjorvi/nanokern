@@ -30,8 +30,34 @@ fn mount(source: &str, target: &str, kind: &str, flags: libc::c_ulong) -> io::Re
     Ok(())
 }
 
-pub fn publish(pem: &str, gateway: Ipv4Addr) -> io::Result<()> {
+pub fn publish_resolver(gateway: Ipv4Addr) -> io::Result<()> {
     let name = |what: &str, error: io::Error| io::Error::new(error.kind(), format!("{what}: {error}"));
+    if !Path::new("/certs").is_dir() {
+        std::fs::create_dir("/certs").map_err(|error| name("a read-only volume needs an empty /certs", error))?;
+    }
+    mount("tmpfs", "/certs", "tmpfs", 0).map_err(|error| name("mounting it", error))?;
+    let resolver = "/certs/resolv.conf";
+    std::fs::write(resolver, format!("nameserver {gateway}\n"))?;
+    mount("", "/certs", "", libc::MS_REMOUNT | libc::MS_RDONLY).map_err(|error| name("making it read-only", error))?;
+    let config = "/etc/resolv.conf";
+    if !Path::new(config).exists() { std::fs::write(config, "").map_err(|error| name("a read-only volume needs an /etc/resolv.conf", error))?; }
+    mount(resolver, config, "", libc::MS_BIND).map_err(|error| name(config, error))
+}
+
+pub fn publish(pem: &str, gateway: Ipv4Addr, keep_system: bool) -> io::Result<()> {
+    let name = |what: &str, error: io::Error| io::Error::new(error.kind(), format!("{what}: {error}"));
+    let mut bundle = String::new();
+    if keep_system {
+        for path in ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"] {
+            if let Ok(existing) = std::fs::read_to_string(path) {
+                bundle = existing;
+                if !bundle.ends_with('\n') { bundle.push('\n'); }
+                break;
+            }
+        }
+    }
+    bundle.push_str(pem);
+    let pem = bundle.as_str();
     if !Path::new("/certs").is_dir() {
         std::fs::create_dir("/certs").map_err(|error| name("a read-only volume needs an empty /certs", error))?;
     }
