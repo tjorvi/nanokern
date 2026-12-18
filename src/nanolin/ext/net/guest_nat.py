@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import limits
 from fs import guest_nodes, proc
 from net import guest_netlink, nfnetlink, nftables, vnet
-from process import namespaces
+from core import namespaces
 
 NODE = "/nat"  # What the VFS calls the question in place of a node
 PRE_ROUTING, LOCAL_IN, FORWARD, LOCAL_OUT, POST_ROUTING = range(5)
@@ -74,6 +74,7 @@ def handle(call, group, key):
 
 
 guest_netlink.nat_hooks = (lambda: active, changed, request)
+guest_nodes.node_handlers[NODE] = handle
 
 
 def travel(netns, proto, source, sport, destination, port):

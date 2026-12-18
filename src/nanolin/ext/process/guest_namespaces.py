@@ -12,7 +12,7 @@ import errno
 from fs import guest_cgroups
 from types import SimpleNamespace
 
-from process import namespaces
+from core import namespaces
 
 CONTROL = 0x4e534e53  # edit_ns in linux/vfs/namespaces.rs
 DETACH, COPY, JOIN, GONE = 1, 2, 3, 4
@@ -178,3 +178,7 @@ def setns(call, thread, backend, path):
     if result < 0:
         thread.ns, group.ns = before, bundle
     return result
+
+
+from fs import guest_nodes as _guest_nodes
+_guest_nodes.ns_hooks = (name, named)

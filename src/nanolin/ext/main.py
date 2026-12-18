@@ -18,7 +18,7 @@ from fs import tmpfs as linux_tmpfs
 from fs import vfs as linux_fs
 from net import sockets as linux_net
 from mm import memory as mm_memory
-from mm import shared as linux_shared
+from core import shared as linux_shared
 from ipc import events as linux_events
 from ipc import sysv as linux_sysv
 from dev import tty as linux_tty
@@ -27,7 +27,7 @@ from process import credentials as credentials_mod
 from process import futex
 from process import lifecycle
 from process import loader as linux_exec
-from process import namespaces as linux_ns
+from core import namespaces as linux_ns
 from process import resources
 from process import seccomp as linux_seccomp
 from process import signals

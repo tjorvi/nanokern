@@ -20,12 +20,15 @@ import types
 import uuid
 import zlib
 
-from fs import files as linux_files
 from fs import locks as linux_locks
-from net import netfilter as linux_netfilter
-from process import namespaces as linux_ns
+from core import namespaces as linux_ns
 from fs import tmpfs as linux_tmpfs
-from net import vnet as linux_vnet
+from fs import vfs as linux_vfs
+
+# Bound by fs.files and net.{vnet,netfilter} at import time so fs/ and net/ stay acyclic.
+linux_files = None
+linux_vnet = None
+linux_netfilter = None
 
 service = None  # The linux_service module, set when it starts serving.
 caller = threading.local()  # .call: the call this worker thread is handling.
@@ -1360,3 +1363,5 @@ def inside(parts, mounts=None):
 
 # struct statfs for /proc: PROC_SUPER_MAGIC, ST_VALID | ST_NOSUID | ST_NODEV | ST_NOEXEC.
 PROC_STATFS = (0x9FA0, 4096, 0, 0, 0, 0, 0, 0, 0, 255, 4096, 0x2E)
+
+linux_vfs.proc_root_ino = lambda: lookup(["proc"]).ino()

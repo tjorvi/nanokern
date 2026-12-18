@@ -979,3 +979,8 @@ def _resolve_connect(src_netns, proto, family, dst_ip_str, dst_port, _visited=No
         if mode == "direct":
             return ("nat", host_addr, vdst_ip, vdst_port, src_ip)
         return (mode, host_addr, vdst_ip, vdst_port, src_ip)
+
+
+import sys as _sys
+from fs import proc as _proc
+_proc.linux_vnet = _sys.modules[__name__]

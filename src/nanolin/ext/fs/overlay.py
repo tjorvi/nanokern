@@ -1268,3 +1268,7 @@ class ImageOverlayFS(FS):
         if self.upper.lstat(parts) is not None or self._shadowed(parts):
             return -ENOENT
         return self.lower.unix_path(parts, binding=False)
+
+
+from fs import vfs as _vfs
+_vfs.register_overlays(OverlayFS, ImageOverlayFS)

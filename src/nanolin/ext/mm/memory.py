@@ -8,15 +8,15 @@ import threading
 
 from abi import EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, LOAD, MAP, NUDGE, PROTECT, REPLY, UNMAP
 from fs import files as linux_files
-from mm import shared as linux_shared
-from process import loader as linux_exec
+from core import layout as linux_layout
+from core import shared as linux_shared
 
 service = None  # The service's main module, set before it serves.
 
 
 PAGE = 16384
 STACK_TOP = 1 << 47
-VDSO = linux_exec.VDSO  # One page below the stack's reservation.
+VDSO = linux_layout.VDSO  # One page below the stack's reservation.
 STACK_GUARD_GAP = 1 << 20  # 1 MiB unmapped guard gap below the stack/trampoline.
 AREA_TOP = VDSO - STACK_GUARD_GAP  # mmap areas and the program break stay below it.
 MMAP_BASE = 1 << 36  # Executables load below; mmap without MAP_FIXED stays above.
@@ -264,7 +264,7 @@ class AddressSpace:
         self.file_offsets = {}  # area start -> file byte offset for /proc/<pid>/maps
         self.ops = []
         self.brk_end = BRK_BASE
-        self.stack_low = STACK_TOP - linux_exec.STACK_SIZE  # Lowest mapped stack page
+        self.stack_low = STACK_TOP - linux_layout.STACK_SIZE  # Lowest mapped stack page
 
     def copy(self):
         """The areas of a forked child, whose private pages the kernel copies."""
@@ -282,7 +282,7 @@ class AddressSpace:
         """Maps the stack's reservation down to address, if address lies in
         its unmapped part. Returns whether it did."""
         low = address // PAGE * PAGE
-        if not STACK_TOP - linux_exec.STACK_LIMIT <= low < self.stack_low:
+        if not STACK_TOP - linux_layout.STACK_LIMIT <= low < self.stack_low:
             return False
         self.emit(MAP, low, self.stack_low, PROT_READ | PROT_WRITE)
         self.stack_low = low

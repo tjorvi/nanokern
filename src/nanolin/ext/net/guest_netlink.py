@@ -13,7 +13,8 @@ from types import SimpleNamespace
 import limits
 from fs import files, guest_nodes
 from net import sockets, vnet
-from process import credentials, guest_namespaces, namespaces
+from core import namespaces
+from process import credentials, guest_namespaces
 
 NODE = "/netlink"         # What the VFS calls the socket in place of a node
 NETWORK = 5               # edit_ns in linux/vfs/namespaces.rs
@@ -326,3 +327,7 @@ def handle(call, group, key):
                 return -error.errno
             break
     return len(data)
+
+
+guest_nodes.netlink_number = number
+guest_nodes.node_handlers[NODE] = handle

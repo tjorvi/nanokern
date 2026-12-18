@@ -12,10 +12,10 @@ from fs import proc as linux_proc
 from fs import tmpfs as linux_tmpfs
 from ipc import events as linux_events
 from ipc import sysv as linux_sysv
-from mm import shared as linux_shared
+from core import shared as linux_shared
 from mm.memory import AddressSpace
 from process import loader as linux_exec
-from process import namespaces as linux_ns
+from core import namespaces as linux_ns
 from process.signals import (
     CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, ERESTARTSYS, SA_NOCLDWAIT,
     SIGACTION, SIGCHLD, SIGCONT, SIGKILL, SIGSEGV, SIG_DFL, SIG_IGN, SI_USER, SS_DISABLE,

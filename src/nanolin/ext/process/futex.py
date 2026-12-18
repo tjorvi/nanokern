@@ -4,7 +4,7 @@ import struct
 import threading
 
 from abi import EAGAIN, EFAULT, EINVAL, ENOSYS, ETIMEDOUT, NOTIFY
-from mm import shared as linux_shared
+from core import shared as linux_shared
 from process.signals import ERESTARTNOHAND, ERESTARTSYS, deliverable
 from process.timers import CLOCK_MONOTONIC, CLOCK_REALTIME, monotonic_deadline, read_timespec
 

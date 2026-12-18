@@ -7,8 +7,12 @@ import struct
 import types
 
 from fs import files, guest_cgroups, proc
-from net import guest_nat, guest_netlink
-from process import guest_namespaces
+
+# Registered by process.guest_namespaces and net.{guest_netlink,guest_nat}
+# so fs/ stays strictly below process/ and net/.
+ns_hooks = None       # (name_fn, named_fn)
+netlink_number = None # fn(netns) -> int
+node_handlers = {}    # path -> fn(call, group, key)
 
 SYNTHETIC = 1 << 46
 SLASH = 1 << 45
@@ -54,7 +58,7 @@ class NamespaceNode(proc.Node):
     """What a /proc/<pid>/ns link leads to, under a name of its own."""
 
     def __init__(self, handle):
-        super().__init__(guest_namespaces.name(handle), stat.S_IFREG | 0o444)
+        super().__init__(ns_hooks[0](handle), stat.S_IFREG | 0o444)
         self.handle = handle
 
     def stat(self):
@@ -101,14 +105,14 @@ def sockets(netns):
     /proc/net/unix's, and the name is as in a socket address."""
     return [(ino, kind, refs, state, flags, name[:length])
             for ino, kind, refs, state, flags, length, name
-            in records(10, struct.Struct("<Q5I109s7x"), guest_netlink.number(netns))]
+            in records(10, struct.Struct("<Q5I109s7x"), netlink_number(netns))]
 
 
 def internet_sockets(netns):
     """(inode, flags, state, owner, receive queue, send queue, port, peer's
     port, address, peer's address) of each TCP and UDP socket of a
     network namespace. The flags are 1 for UDP and 2 for IPv6."""
-    return records(13, struct.Struct("<Q5I2H16s16s"), guest_netlink.number(netns))
+    return records(13, struct.Struct("<Q5I2H16s16s"), netlink_number(netns))
 
 
 def terminals():
@@ -221,7 +225,7 @@ def path(group, op, key):
 
 def shown(name):
     """What the link to a descriptor says, given the VFS's name for it."""
-    handle = guest_namespaces.named(name.split("/")[1:]) if name.startswith("/proc/.ns/") else None
+    handle = ns_hooks[1](name.split("/")[1:]) if ns_hooks and name.startswith("/proc/.ns/") else None
     return handle.label if handle else name
 
 
@@ -256,7 +260,7 @@ def lookup(parts, follow):
     if parts[0] != "proc":
         return None
     if parts[1:2] == [".ns"]:
-        handle = guest_namespaces.named(parts)
+        handle = ns_hooks[1](parts) if ns_hooks else None
         return NamespaceNode(handle) if handle else None
     if len(parts) > 2 or follow:
         pid, tid = proc.caller_ids()
@@ -384,10 +388,9 @@ def dispatch(call, group):
     _, address, arg, size, buf, key = call.args
     if number in (29, 64, 66, 203, 206, 211, 269):
         name = path(group.tgid, 0, key)
-        if name == guest_netlink.NODE:
-            return guest_netlink.handle(call, group, key)
-        if name == guest_nat.NODE:
-            return guest_nat.handle(call, group, key)
+        handler = node_handlers.get(name)
+        if handler is not None:
+            return handler(call, group, key)
     if 61 <= number <= 70:
         return open_node(call, group, key)
     if number == 44:

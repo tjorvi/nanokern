@@ -10,7 +10,7 @@ from abi import (
 from fs import files as linux_files
 from fs import proc as linux_proc
 from ipc import events as linux_events
-from mm import shared as linux_shared
+from core import shared as linux_shared
 from process import loader as linux_exec
 
 service = None  # The service's main module, set before it serves.

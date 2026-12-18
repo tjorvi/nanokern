@@ -26,10 +26,16 @@ import types
 import limits
 from fs import vfs as linux_fs
 from fs import locks as linux_locks
-from process import namespaces as linux_ns
+from core import namespaces as linux_ns
 from fs import proc as linux_proc
-from mm import shared as linux_shared
+from core import shared as linux_shared
 from fs import tmpfs as linux_tmpfs
+from fs import overlay as linux_overlay
+
+import sys as _sys
+
+linux_proc.linux_files = _sys.modules[__name__]
+linux_locks.get_memory = lambda: memory
 
 EPERM, ENOENT, EIO, EBADF, EAGAIN, EFAULT, EBUSY, EEXIST = 1, 2, 5, 9, 11, 14, 16, 17
 ENOTDIR, EISDIR, EINVAL, EMFILE, ENOTTY, ESPIPE, ERANGE = 20, 21, 22, 24, 25, 29, 34
@@ -1677,7 +1683,7 @@ class Calls:
         return base_fs if not rel else linux_fs.SubtreeFS(base_fs, rel)
 
     def _mount_overlay(self, target_parts, flags, data_addr):
-        from fs import overlay as linux_overlay
+        # OverlayFS mount: lowerdir=a:b,upperdir=u,workdir=w
         MS_RDONLY = 1
         if not data_addr:
             return -EINVAL
@@ -2667,3 +2673,6 @@ SYSCALLS = {
 def handle(call, files, ns=None):
     name, count = SYSCALLS[call.number]
     return getattr(Calls(call, files, ns=ns), name)(*call.args[:count])
+
+
+linux_locks.stat_description = Calls.description_stat

@@ -13,9 +13,10 @@ import tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src", "nanolin", "ext"))
 
 from fs import files as linux_files
+from fs import overlay as _linux_overlay
 from fs import vfs as linux_fs
 from fs import image as linux_image
-from process import namespaces as linux_ns
+from core import namespaces as linux_ns
 
 try:
     from compression import zstd as _zstd

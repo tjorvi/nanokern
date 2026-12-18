@@ -20,7 +20,11 @@ import os
 import struct
 import threading
 
-from fs import files as linux_files
+from fs.vfs import linux_errno
+
+# Bound by fs.files at import time so locks does not depend back on files.
+stat_description = None
+get_memory = lambda: None
 
 block = None  # The service's block(call, cancel), set at startup.
 
@@ -64,7 +68,7 @@ def key_of(description):
     if description.host >= 0:
         info = os.fstat(description.host)
     else:
-        info = linux_files.Calls.description_stat(description)
+        info = stat_description(description)
         if isinstance(info, int):
             raise OSError(errno.EBADF, os.strerror(errno.EBADF))
     return (info.st_dev, info.st_ino)
@@ -183,7 +187,7 @@ def set_lock(call, description, key, request, wait):
 
 def fcntl(calls, description, command, argument):
     """F_GETLK, F_SETLK, F_SETLKW, and their OFD forms."""
-    memory = linux_files.memory
+    memory = get_memory()
     data = memory.read(calls.root, argument, FLOCK_T.size)
     if data is None:
         return -EFAULT
@@ -202,7 +206,7 @@ def fcntl(calls, description, command, argument):
             return -EINVAL
         key = key_of(description)
     except OSError as error:
-        return -EINVAL if error.errno == errno.ESPIPE else -linux_files.linux_errno(error)
+        return -EINVAL if error.errno == errno.ESPIPE else -linux_errno(error)
     if length < 0:
         start, end = start + length, start
     else:
@@ -242,7 +246,7 @@ def flock(calls, description, operation):
     try:
         key = key_of(description)
     except OSError as error:
-        return -linux_files.linux_errno(error)
+        return -linux_errno(error)
     description.locked = True
     if shape != LOCK_UN:
         with lock:

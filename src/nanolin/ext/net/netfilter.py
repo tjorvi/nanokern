@@ -347,3 +347,8 @@ def _dnat_target(blob, data, revision, level, destination, port):
         low_port = struct.unpack_from(">H", blob, data + 36)[0]
         low = low[:IP_PART[level][0]]
     return (low if flags & 1 else destination), (low_port if flags & 2 else port)
+
+
+import sys as _sys
+from fs import proc as _proc
+_proc.linux_netfilter = _sys.modules[__name__]

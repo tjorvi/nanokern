@@ -5,7 +5,7 @@ import time
 
 from abi import EEXIST, EINVAL, ENOMEM, UNMAP
 from fs import files as linux_files
-from mm import shared as linux_shared
+from core import shared as linux_shared
 from mm.memory import (
     MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, PAGE, PROT_EXEC, PROT_READ,
     PROT_WRITE)

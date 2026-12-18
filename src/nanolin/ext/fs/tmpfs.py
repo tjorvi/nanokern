@@ -19,7 +19,7 @@ import time
 import weakref
 
 import limits
-from mm import shared as linux_shared
+from core import shared as linux_shared
 
 PAGE = linux_shared.PAGE  # 16384
 DEFAULT_MAX_BYTES = limits.TMPFS_BYTES

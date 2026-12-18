@@ -24,7 +24,7 @@ from fs import files as linux_files
 from fs import vfs as linux_fs
 from fs import image as linux_image
 from fs import proc as linux_proc
-from mm import shared as linux_shared
+from core import shared as linux_shared
 from fs import tmpfs as linux_tmpfs
 
 TAG = 0x5646

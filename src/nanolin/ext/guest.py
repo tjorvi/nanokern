@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import main as service
 import limits
 from fs import guest_cgroups, guest_nodes
-from net import guest_netlink
+from net import guest_nat, guest_netlink
 from process import guest_namespaces
 
 

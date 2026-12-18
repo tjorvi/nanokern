@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src", "nanolin", "ext"))
 
-from process import namespaces as linux_ns
+from core import namespaces as linux_ns
 from net import nfnetlink as nf
 from net.nfnetlink import attr, be32, be64, nested
 

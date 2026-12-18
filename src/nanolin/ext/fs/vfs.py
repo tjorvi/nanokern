@@ -25,9 +25,19 @@ import threading
 import time
 
 from fs import image as linux_image
-from process import namespaces as linux_ns
-from fs import proc as linux_proc
+from core import namespaces as linux_ns
 from fs import tmpfs as linux_tmpfs
+
+# Bound by fs.proc and fs.overlay at import time (keeps fs/ acyclic).
+proc_root_ino = lambda: 1
+_overlay_cls = None
+_image_overlay_cls = None
+
+
+def register_overlays(overlay_cls, image_overlay_cls):
+    global _overlay_cls, _image_overlay_cls
+    _overlay_cls = overlay_cls
+    _image_overlay_cls = image_overlay_cls
 
 TmpFS = linux_tmpfs.TmpFS
 
@@ -1242,31 +1252,28 @@ class MountTable:
 
     def overlay(self, target, upper_dir, read_only=False):
         """Stacks an OverlayFS on top of whatever is currently mounted at `target`."""
-        from fs.overlay import OverlayFS
         mp = normalize_target(target) if isinstance(target, str) else tuple(target)
         _, base_fs, rel = self.resolve(list(mp))
         if base_fs is None:
             raise ValueError(f"cannot overlay {'/' + '/'.join(mp)}: no filesystem mounted beneath it")
         lower = base_fs if not rel else SubtreeFS(base_fs, rel)
-        self.mounts[mp] = self._register(OverlayFS(lower, upper_dir, read_only=read_only))
+        self.mounts[mp] = self._register(_overlay_cls(lower, upper_dir, read_only=read_only))
         self._under[mp] = lower
 
     def overlay_image(self, target, image_path):
         """Stacks a read-only ImageOverlayFS on top of whatever is currently mounted at `target`."""
-        from fs.overlay import ImageOverlayFS
         mp = normalize_target(target) if isinstance(target, str) else tuple(target)
         _, base_fs, rel = self.resolve(list(mp))
         if base_fs is None:
             raise ValueError(f"cannot overlay image at {'/' + '/'.join(mp)}: no filesystem mounted beneath it")
         lower = base_fs if not rel else SubtreeFS(base_fs, rel)
-        self.mounts[mp] = self._register(ImageOverlayFS(lower, image_path))
+        self.mounts[mp] = self._register(_image_overlay_cls(lower, image_path))
         self._under[mp] = lower
 
     def hole(self, target):
         """Punches a pass-through hole at `target` through its enclosing mount or
         overlay, routing reads and writes under `target` straight to the
         underlying filesystem."""
-        from fs.overlay import ImageOverlayFS, OverlayFS
         mp = normalize_target(target) if isinstance(target, str) else tuple(target)
         enc_mp, enc_fs, rel = self.resolve(list(mp))
         if enc_fs is None:
@@ -1278,7 +1285,7 @@ class MountTable:
             )
         target_fs = under if not rel else SubtreeFS(under, rel)
         self.mounts[mp] = target_fs
-        if isinstance(under, (OverlayFS, ImageOverlayFS, LaunchStack)):
+        if isinstance(under, (_overlay_cls, _image_overlay_cls, LaunchStack)):
             self._under[mp] = under.lower if not rel else SubtreeFS(under.lower, rel)
         elif enc_mp in self._under and isinstance(under, SubtreeFS):
             self._under.pop(mp, None)
@@ -1609,7 +1616,7 @@ class MountTable:
                 entries[name] = (self._synthetic_dir_stat(list(parts) + [name]).st_ino, 4)
 
         if not parts and self.has_proc():
-            entries.setdefault("proc", (linux_proc.lookup(["proc"]).ino(), 4))
+            entries.setdefault("proc", (proc_root_ino(), 4))
         elif parts == ["dev"]:
             entries.setdefault("ptmx", (0xD002, 2))
             entries.setdefault("pts", (0xD001, 4))

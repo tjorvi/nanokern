@@ -125,14 +125,8 @@ def collect_python_edges() -> list[tuple[Path, Path]]:
     return edges
 
 
-# Known architectural cycles explicitly tracked as debt (zero new ones allowed).
-# Key: (parent_dir_rel_to_src, frozenset_of_cycle_members)
-KNOWN_CYCLES: dict[tuple[str, frozenset[str]], str] = {
-    ("nanolin/ext", frozenset({"fs", "ipc", "mm", "net", "process"})):
-        "Python dispatcher packages cross-import through service (tracked debt)",
-    ("nanolin/ext/fs", frozenset({"files.py", "locks.py", "overlay.py", "proc.py", "vfs.py"})):
-        "Python fs modules cross-import each other (tracked debt)",
-}
+# Zero known cycles allowed anywhere under src/ at any level of directory collapse.
+KNOWN_CYCLES: dict[tuple[str, frozenset[str]], str] = {}
 
 
 def find_cycles_in_dir(parent_dir: Path, raw_edges: list[tuple[Path, Path]]) -> list[list[str]]:

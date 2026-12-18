@@ -24,7 +24,7 @@ import time
 from fs import files as linux_files
 from net import netfilter as linux_netfilter
 from net import nfnetlink as linux_nfnetlink
-from process import namespaces as linux_ns
+from core import namespaces as linux_ns
 from fs import proc as linux_proc
 from net import vnet as linux_vnet
 from fs.files import (EBADF, EFAULT, EINVAL, EAGAIN, EACCES, ENAMETOOLONG, O_CLOEXEC, O_NONBLOCK, O_RDWR,

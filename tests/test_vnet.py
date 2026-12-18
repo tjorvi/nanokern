@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src", "nanolin", "ext"))
 
-from process import namespaces as linux_ns
+from core import namespaces as linux_ns
 from net import vnet as linux_vnet
 
 
