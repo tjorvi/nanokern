@@ -45,24 +45,27 @@ Despite being an experimental microkernel with zero Linux code in EL1, unmodifie
 
 ---
 
+## Benchmarks
+
+![pnpm install benchmark: nanokern + nanofs vs Docker vs host-dir mount](docs/assets/bench-pnpm.svg)
+
+![Filesystem microbenchmark: nanokern + nanofs vs Docker](docs/assets/bench-fs.svg)
+
+### How is a microkernel beating Docker here?
+
+- **Zero VM exits on the filesystem hot path:** `nanofs` `mmap`s a single sparse host file directly into the EL0 VFS's address space via `hv_vm_map`. macOS's unified buffer cache *is* the page cache — reads, writes, `stat`, `linkat`, and `renameat` run at memory speed with **0 device exits** (vs. 304k exits on a host-dir mount).
+- **No APFS or `virtio-blk` tax:** Hiding 47,000 files inside one sparse host file skips APFS's serialized `linkat` (607 µs → **5.4 µs**), Spotlight, FSEvents, and EndpointSecurity — and there is no virtual block queue or guest ext4 journaling in the way.
+- **Task-scoped durability & bump allocation:** No mid-run `F_FULLFSYNC` barriers, WAL double-writes, or online B-tree/extent juggling during a disposable build; `nanofs` writes fast while live and compacts offline (`nanofs-tool compact`).
+- **Low-overhead EL1/EL0 fast path:** 16-bit hardware ASIDs (no TLB flush on context switch), lazy FP/NEON switching, a zero-trap vDSO for `clock_gettime`/`gettimeofday`, zero-copy direct I/O, and `AT_HWCAP` exposing ARMv8 crypto/CRC32/atomics.
+- **Where Docker still wins (honestly):** Tiny read-only loops like `stat` (0.66×) and `open + 4K read + close` (0.56×) still pay the EL0 VFS hop compared to Linux's in-kernel dcache — which is exactly the kind of tradeoff `nanostat` makes visible.
+
+Reproduce the filesystem microbenchmark yourself with `./bench/fs/run --docker`.
+
+---
+
 ## Architecture
 
-```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│ Host (macOS / future Linux KVM)                                         │
-│  runner (VMM + lazy memory) · nanofs-coord (multi-VM + NFSv3)           │
-│  nanostat (live telemetry)  · borderguard / BYO nanogate provider       │
-├────────────────────────────── VM boundary ──────────────────────────────┤
-│ EL1 — nanokern (freestanding Rust, zero Linux semantics)                │
-│  scheduling · page tables · ASIDs · lazy FP · GICv3 · IPC · call chains │
-├─────────────────────────────────────────────────────────────────────────┤
-│ EL0 — nanolin (Linux personality)                                       │
-│  core/ (Rust supervisor, VFS, vDSO, smoltcp) · nanogate TLS gateway     │
-│  ext/  (Guest Python programmable dispatcher: /proc, netlink, cgroups)  │
-├─────────────────────────────────────────────────────────────────────────┤
-│ EL0 — Unmodified AArch64 Linux binaries (or native nanokern apps)       │
-└─────────────────────────────────────────────────────────────────────────┘
-```
+![nanokern architecture overview](docs/assets/architecture.svg)
 
 | Component | Directory | Role |
 | --- | --- | --- |
@@ -72,6 +75,8 @@ Despite being an experimental microkernel with zero Linux code in EL1, unmodifie
 | **`nanogate`** | `src/nanogate/` | Capability-based host service boundary (structured HTTP over shared-memory rings + guest TLS gateway). |
 | **`borderguard`** | `src/borderguard/` | Pluggable `nanogate` egress provider: declarative policy engine (with multi-authority named policies), host-held credentials, and audit logging. |
 | **`nanostat`** | `src/nanostat/` | Zero-exit external observability reading guest & host counters/histograms directly from RAM. |
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design and [tests/test_architecture.py](tests/test_architecture.py) for the static verifier enforcing zero dependency cycles at every directory level.
 
 ---
 
@@ -124,34 +129,7 @@ General-purpose filesystems (ext4, APFS, XFS) are designed for a long-lived bare
      - *CoW rollbackable (`--cow=on`):* Preserves old pages and an inode undo log for **instant rollback** to any checkpoint (triggered manually, from inside the guest, on layer apply, or automatically on VM start/stop).
    - **Coherent multi-VM + macOS host sharing (`--nanofs-shared`):** Untrusted VMs map the image **read-only** for wait-free, zero-exit reads, while writes go over a zero-copy shared-memory RPC ring to a host coordinator (`nanofs-coord`) that linearizes `O_CREAT|O_EXCL` (`.git/index.lock` safe!) and broadcasts instant cross-VM/host `inotify` events via IRQ. A built-in **NFSv3 server** lets macOS host tools mount and edit the exact same live workspace simultaneously.
 
-### Measured results (Apple Silicon, 1 CPU)
-
-**Full `pnpm install --frozen-lockfile` (47,000 files / 962 MiB):**
-
-| Backend | Total local CPU | OS / VFS CPU | Device exits | `linkat` mean |
-| --- | ---: | ---: | ---: | ---: |
-| Docker (`--cpus=1`, ext4/overlay2) | 16.11 s | 4.80 s | — | — |
-| `nanokern` + host-dir mount (APFS) | 71.60 s | 52.51 s | 304,762 | 607 µs |
-| **`nanokern` + `nanofs` (+ TLS gateway)** | **11.56 s** *(12.1 s wall)* | **2.99 s** | **0** | **5.4 µs** |
-
-**Pure filesystem microbenchmark (10k × 4 KiB files + 100 MiB seq I/O, 1 CPU):**
-
-| Operation | Docker (`--cpus=1`) | **`nanokern` + `nanofs`** | Speedup |
-| --- | ---: | ---: | ---: |
-| `mkdir` (128 dirs) | 6.0 ms | **0.8 ms** | **7.5×** |
-| `create + 4K write + close` (10k) | 271.9 ms | **94.7 ms** | **2.9×** |
-| `rename` (10k) | 152.1 ms | **51.3 ms** | **3.0×** |
-| `seq write 100 MiB` | 51.7 ms | **25.8 ms** | **2.0×** |
-| `link` (10k) | 95.6 ms | **50.2 ms** | **1.9×** |
-| `unlink` (20k) | 130.6 ms | **94.7 ms** | **1.4×** |
-| `seq read 100 MiB` | 14.8 ms | **12.7 ms** | **1.2×** |
-| `stat` (10k) | **23.2 ms** | 35.1 ms | 0.66× |
-| `open + 4K read + close` (10k) | **43.2 ms** | 76.6 ms | 0.56× |
-| **Total** | **790.3 ms** | **442.3 ms** | **1.79× faster** |
-
-*(Read-heavy single-syscall loops like `stat` still pay the EL0 VFS hop compared to Linux's in-kernel dcache — which is exactly the kind of tradeoff `nanostat` makes visible.)*
-
-See [src/nanofs/DESIGN.md](src/nanofs/DESIGN.md) for the full on-disk layout and design notes.
+See [src/nanofs/DESIGN.md](src/nanofs/DESIGN.md) for the full on-disk layout, benchmarks, and design notes.
 
 ---
 

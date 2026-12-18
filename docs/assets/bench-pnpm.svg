@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 270" width="820" height="270" role="img" aria-label="pnpm install benchmark: nanokern + nanofs vs Docker vs host-dir mount">
+  <defs>
+    <style>
+      .bg { fill: #0f172a; }
+      .card { fill: #1e293b; stroke: #334155; stroke-width: 1; }
+      .title { font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f8fafc; }
+      .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #94a3b8; }
+      .label { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e2e8f0; }
+      .sublabel { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #94a3b8; }
+      .val { font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #f8fafc; }
+      .val-accent { font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #38bdf8; }
+      .legend { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #cbd5e1; }
+      .badge-bg { fill: #0284c7; }
+      .badge-txt { font: 700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f9ff; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="820" height="270" rx="12"/>
+  <rect class="card" x="14" y="14" width="792" height="242" rx="9"/>
+
+  <!-- Header -->
+  <text class="title" x="34" y="44">pnpm install --frozen-lockfile (47,000 files / 962 MiB, 1 CPU)</text>
+  <text class="subtitle" x="34" y="63">Total local CPU seconds on Apple Silicon — lower is better</text>
+
+  <!-- Legend -->
+  <rect x="572" y="34" width="12" height="12" rx="3" fill="#38bdf8"/>
+  <text class="legend" x="590" y="44">App CPU</text>
+  <rect x="656" y="34" width="12" height="12" rx="3" fill="#f97316"/>
+  <text class="legend" x="674" y="44">OS / VFS CPU</text>
+
+  <!-- Grid lines (scale: 0..75s -> x=240..735, 6.6 px/s) -->
+  <line x1="240" y1="82" x2="240" y2="232" stroke="#334155" stroke-width="1"/>
+  <line x1="372" y1="82" x2="372" y2="232" stroke="#334155" stroke-width="1" stroke-dasharray="3,4"/>
+  <line x1="504" y1="82" x2="504" y2="232" stroke="#334155" stroke-width="1" stroke-dasharray="3,4"/>
+  <line x1="636" y1="82" x2="636" y2="232" stroke="#334155" stroke-width="1" stroke-dasharray="3,4"/>
+  <text class="sublabel" x="236" y="246">0s</text>
+  <text class="sublabel" x="364" y="246">20s</text>
+  <text class="sublabel" x="496" y="246">40s</text>
+  <text class="sublabel" x="628" y="246">60s</text>
+
+  <!-- Row 1: nanokern + nanofs (11.56s total: 8.57s app + 2.99s OS/VFS) -->
+  <text class="label" x="34" y="108">nanokern + nanofs</text>
+  <text class="sublabel" x="34" y="123">0 device exits · linkat 5.4 µs</text>
+  <rect x="240" y="92" width="56.6" height="28" rx="4" fill="#38bdf8"/>
+  <rect x="296.6" y="92" width="19.7" height="28" rx="4" fill="#f97316"/>
+  <text class="val-accent" x="326" y="111">11.56 s</text>
+  <rect class="badge-bg" x="392" y="96" width="128" height="20" rx="10"/>
+  <text class="badge-txt" x="403" y="110">28% faster than Docker</text>
+
+  <!-- Row 2: Docker (1 CPU) (16.11s total: 11.31s user + 4.80s sys) -->
+  <text class="label" x="34" y="158">Docker (--cpus=1)</text>
+  <text class="sublabel" x="34" y="173">Linux VM · ext4 / overlay2</text>
+  <rect x="240" y="142" width="74.6" height="28" rx="4" fill="#64748b"/>
+  <rect x="314.6" y="142" width="31.7" height="28" rx="4" fill="#ea580c"/>
+  <text class="val" x="356" y="161">16.11 s</text>
+
+  <!-- Row 3: nanokern + host-dir (APFS) (71.60s total: 19.09s app + 52.51s VFS) -->
+  <text class="label" x="34" y="208">nanokern + host-dir</text>
+  <text class="sublabel" x="34" y="223">304k exits · APFS linkat 607 µs</text>
+  <rect x="240" y="192" width="126.0" height="28" rx="4" fill="#475569"/>
+  <rect x="366.0" y="192" width="346.6" height="28" rx="4" fill="#dc2626"/>
+  <text class="val" x="722" y="211">71.6 s</text>
+</svg>
