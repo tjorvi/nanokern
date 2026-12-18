@@ -63,8 +63,13 @@ typedef struct {
     sqlite3 *conn;
     sqlite3_stmt *lookup, *info, *extent;
     int rw;
+    int64_t next_ino, next_page, free_count;
+    int meta_dirty; // bit 0: next_ino, bit 1: next_page
+    int64_t saved_ino, saved_page, saved_free;
+    int saved_dirty;
 } Database;
 static Database mounts[2];
+static Database *cur = &mounts[0];
 
 // Every statement the VFS runs is a string literal, so its address names
 // it. A connection compiles each one the first time and keeps it, reset and
@@ -112,9 +117,9 @@ static void forget_statements(int index) {
 }
 
 void select_db(int index) {
-    Database m = mounts[index];
-    db = m.conn; child = m.lookup; info = m.info; extent = m.extent;
-    writable = m.rw;
+    cur = &mounts[index];
+    db = cur->conn; child = cur->lookup; info = cur->info; extent = cur->extent;
+    writable = cur->rw;
     ephemeral = index;
 }
 
@@ -204,11 +209,34 @@ int mount_db(int rw) {
     return prepare_mount(0);
 }
 
+static int load_counters(Database *m) {
+    sqlite3_stmt *s = NULL;
+    int ok = 1;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key='next_ino'", -1, &s, NULL)
+        || sqlite3_step(s) != SQLITE_ROW) ok = 0;
+    else m->next_ino = sqlite3_column_int64(s, 0);
+    sqlite3_finalize(s); s = NULL;
+    if (ok && (sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key='next_page'", -1, &s, NULL)
+        || sqlite3_step(s) != SQLITE_ROW)) ok = 0;
+    else if (ok) m->next_page = sqlite3_column_int64(s, 0);
+    sqlite3_finalize(s); s = NULL;
+    if (ok && (sqlite3_prepare_v2(db, "SELECT count(*) FROM free_pages", -1, &s, NULL)
+        || sqlite3_step(s) != SQLITE_ROW)) ok = 0;
+    else if (ok) m->free_count = sqlite3_column_int64(s, 0);
+    sqlite3_finalize(s);
+    m->meta_dirty = 0;
+    return ok;
+}
+
 static int prepare_mount(int index) {
     int ok = !sqlite3_prepare_v2(db, "SELECT ino FROM dirents WHERE parent=? AND name=?", -1, &child, NULL)
         && !sqlite3_prepare_v2(db, "SELECT size FROM inodes WHERE ino=? AND (mode & 61440) IN (32768,4096)", -1, &info, NULL)
         && !sqlite3_prepare_v2(db, "SELECT dev_page FROM extents WHERE ino=? AND file_page=?", -1, &extent, NULL);
-    if (ok) mounts[index] = (Database){db,child,info,extent,writable};
+    if (ok) {
+        mounts[index] = (Database){db,child,info,extent,writable,0,0,0,0,0,0,0,0};
+        cur = &mounts[index];
+        ok = load_counters(cur);
+    }
     return ok;
 }
 
@@ -229,6 +257,27 @@ static int64_t scalar(sqlite3_stmt *s, int64_t ino, int bind_result) {
 int64_t lookup(int64_t parent, const void *name, int len) {
     return scalar(child, parent, sqlite3_bind_blob(child, 2, name, len, SQLITE_STATIC));
 }
+int64_t lookup_mode(int64_t parent, const void *name, int len, int64_t *mode) {
+    sqlite3_stmt *s = statement(
+        "SELECT d.ino,i.mode FROM dirents d JOIN inodes i ON d.ino=i.ino"
+        " WHERE d.parent=?1 AND d.name=?2");
+    if (!s) return -2;
+    int64_t value = -2;
+    if (!sqlite3_bind_int64(s, 1, parent) && !sqlite3_bind_blob(s, 2, name, len, SQLITE_STATIC)) {
+        int rc = sqlite3_step(s);
+        if (rc == SQLITE_DONE) value = -1;
+        if (rc == SQLITE_ROW && sqlite3_column_int64(s, 0) >= 0) {
+            value = sqlite3_column_int64(s, 0);
+            *mode = sqlite3_column_int64(s, 1);
+        }
+    }
+    done(s);
+    return value;
+}
+int64_t inode_mode(int64_t ino) {
+    sqlite3_stmt *s = statement("SELECT mode FROM inodes WHERE ino=?1");
+    return s ? scalar(s, ino, SQLITE_OK) : -2;
+}
 int64_t file_size(int64_t ino) { return scalar(info, ino, SQLITE_OK); }
 int64_t dev_page(int64_t ino, int64_t page) {
     return scalar(extent, ino, sqlite3_bind_int64(extent, 2, page));
@@ -244,14 +293,25 @@ static int exec_sql(const char *sql) {
     return rc == SQLITE_DONE;
 }
 
-// A writable volume keeps one running transaction. Each operation is a
-// savepoint in it, so a failed operation rolls back alone. The caller
-// decides when the running transaction commits.
-int begin_write(void) {
-    return writable && (!sqlite3_get_autocommit(db) || exec_sql("BEGIN IMMEDIATE"))
-        && exec_sql("SAVEPOINT op");
+// A writable volume keeps one running transaction. Operations that can
+// roll back alone use a savepoint; ones that only fail on EIO skip it.
+int begin_tx(void) {
+    return writable && (!sqlite3_get_autocommit(db) || exec_sql("BEGIN IMMEDIATE"));
 }
-void abort_write(void) { exec_sql("ROLLBACK TO op") && exec_sql("RELEASE op"); }
+int begin_write(void) {
+    cur->saved_ino = cur->next_ino;
+    cur->saved_page = cur->next_page;
+    cur->saved_free = cur->free_count;
+    cur->saved_dirty = cur->meta_dirty;
+    return begin_tx() && exec_sql("SAVEPOINT op");
+}
+void abort_write(void) {
+    cur->next_ino = cur->saved_ino;
+    cur->next_page = cur->saved_page;
+    cur->free_count = cur->saved_free;
+    cur->meta_dirty = cur->saved_dirty;
+    exec_sql("ROLLBACK TO op") && exec_sql("RELEASE op");
+}
 int end_write(void) { return exec_sql("RELEASE op"); }
 int in_transaction(void) { return !sqlite3_get_autocommit(db); }
 // Only the persistent volume batches. An ephemeral one commits each operation.
@@ -260,17 +320,32 @@ int batching(void) { return writable && !ephemeral; }
 // Reserve the lowest recycled page or extend the high water mark. All
 // allocator changes and the inode update commit in the same transaction.
 int64_t allocate_page(int64_t ino, int64_t index) {
-    sqlite3_stmt *s = statement("SELECT coalesce((SELECT min(dev_page) FROM free_pages),"
-                                "(SELECT value FROM meta WHERE key='next_page'))");
-    if (!s) return -1;
-    int64_t page = sqlite3_step(s) == SQLITE_ROW ? sqlite3_column_int64(s, 0) : -1;
-    done(s);
+    int64_t page = -1;
+    if (cur->free_count > 0) {
+        sqlite3_stmt *s = statement("SELECT min(dev_page) FROM free_pages");
+        if (!s) return -1;
+        if (sqlite3_step(s) == SQLITE_ROW && sqlite3_column_type(s, 0) != SQLITE_NULL)
+            page = sqlite3_column_int64(s, 0);
+        done(s);
+        if (page >= 0) {
+            if (!(s = statement("DELETE FROM free_pages WHERE dev_page=?1"))) return -1;
+            int ok = !sqlite3_bind_int64(s, 1, page) && sqlite3_step(s) == SQLITE_DONE;
+            done(s);
+            if (!ok) return -1;
+            cur->free_count--;
+        } else {
+            cur->free_count = 0;
+        }
+    }
+    if (page < 0) {
+        page = cur->next_page;
+        if (page < 0 || page > INT64_MAX / (2 * SUPER)) return -1;
+        cur->next_page = page + 1;
+        cur->meta_dirty |= 2;
+    }
     if (page < 0 || page > INT64_MAX / (2 * SUPER)) return -1;
-    if (!exec_sql("DELETE FROM free_pages WHERE dev_page=(SELECT min(dev_page) FROM free_pages)"))
-        return -1;
-    if (!sqlite3_changes(db) && (!exec_sql("UPDATE meta SET value=value+1 WHERE key='next_page'")
-                                || !sqlite3_changes(db))) return -1;
-    if (!(s = statement("INSERT INTO extents VALUES (?,?,?)"))) return -1;
+    sqlite3_stmt *s = statement("INSERT INTO extents VALUES (?,?,?)");
+    if (!s) return -1;
     int ok = !sqlite3_bind_int64(s, 1, ino) && !sqlite3_bind_int64(s, 2, index)
           && !sqlite3_bind_int64(s, 3, page) && sqlite3_step(s) == SQLITE_DONE;
     done(s);

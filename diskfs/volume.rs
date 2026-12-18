@@ -101,6 +101,32 @@ pub(crate) fn counter() -> (u64, u64) {
     (now, frequency)
 }
 
+// Run one operation in the running transaction without a savepoint. The caller
+// must validate any non-EIO errors before mutating SQLite.
+pub(crate) fn fast_transaction(f: impl FnOnce() -> Reply) -> Reply {
+    unsafe {
+        if batching() != 0 && batch().failed { return Err(EIO) }
+        check(begin_tx())?;
+        let result = f();
+        if batching() == 0 {
+            if result.is_ok() { check(commit_changes())?; }
+            else if in_transaction() != 0 { let _ = commit_changes(); }
+            return result
+        }
+        let b = batch();
+        if in_transaction() == 0 {
+            if b.start != 0 { b.failed = true; }
+            return result.and(Err(EIO))
+        }
+        if result == Err(EIO) { b.failed = true; return Err(EIO) }
+        if result.is_ok() {
+            if b.start == 0 { b.start = counter().0.max(1); }
+            b.changes += 1;
+        }
+        result
+    }
+}
+
 // Run one operation as a savepoint of the running transaction.
 pub(crate) fn transaction(f: impl FnOnce() -> Reply) -> Reply {
     unsafe {
@@ -246,7 +272,7 @@ impl Volume {
                     if ino != -1 { return Err(-17) }
                     let (target, source) = if b == 0 { (0,c) } else { (c,0) };
                     if !(0..=4096).contains(&target) { return Err(EINVAL) }
-                    return transaction(|| {
+                    return fast_transaction(|| {
                         let n = unsafe { add_entry(id, buf.as_ptr(), a as i32, b as i32, target as i32, source, now) };
                         if n <= 0 { return Err(EIO) }
                         if source == 0 && owner != (0, 0) {
@@ -257,7 +283,7 @@ impl Volume {
                     })
                 }
                 if ino == -1 { return Err(-2) }
-                transaction(|| self.remove(id, name, ino, b != 0, now))
+                fast_transaction(|| self.remove(id, name, ino, b != 0, now))
             }
             INFO => Ok(unsafe { inode_info(id, buf.as_mut_ptr().cast()) } as i64),
             LIST if (0..=255).contains(&a) => {
@@ -275,7 +301,7 @@ impl Volume {
                 if writable && !self.pinned(ino) {
                     match unsafe { link_count(ino) } {
                         0 => {
-                            transaction(|| check(unsafe { collect_orphans(ino) }).map(|_| 0))?;
+                            fast_transaction(|| check(unsafe { collect_orphans(ino) }).map(|_| 0))?;
                             freed();
                         }
                         n if n < 0 => return Err(EIO),
@@ -318,7 +344,12 @@ impl Volume {
                         Some(false) => Ok(b),
                         None => Err(EIO),
                     };
-                    match transaction(write) {
+                    let write_res = if unsafe { batching() } != 0 && batch().freed {
+                        transaction(write)
+                    } else {
+                        fast_transaction(write)
+                    };
+                    match write_res {
                         // Pages freed in the running transaction become
                         // usable once it commits.
                         Err(EIO) if unsafe { batching() } != 0 && batch().freed => {
@@ -375,7 +406,7 @@ impl Volume {
                 let (nlen, vlen, flags) = (a as i32, b as i32, c as i32);
                 let name = buf.as_ptr();
                 let val = unsafe { buf.as_ptr().add(a as usize) };
-                transaction(|| {
+                fast_transaction(|| {
                     let r = unsafe { xattr_set(id, name, nlen, val, vlen, flags, now) } as i64;
                     if r < 0 { Err(r) } else { Ok(0) }
                 })
@@ -384,13 +415,13 @@ impl Volume {
                 if !(1..=crate::limits::files::XATTR_NAME as i64).contains(&a) { return Err(EINVAL) }
                 let nlen = a as i32;
                 let name = buf.as_ptr();
-                transaction(|| {
+                fast_transaction(|| {
                     let r = unsafe { xattr_remove(id, name, nlen, now) } as i64;
                     if r < 0 { Err(r) } else { Ok(0) }
                 })
             }
-            RESIZE => transaction(|| resize(id, a, now)),
-            ATTR => transaction(|| {
+            RESIZE => fast_transaction(|| resize(id, a, now)),
+            ATTR => fast_transaction(|| {
                 check(unsafe { attributes(id, a as i32, b, c, now) })?;
                 Ok(0)
             }),
@@ -402,7 +433,7 @@ impl Volume {
                 let replaced = unsafe { lookup(a, new.as_ptr(), len) };
                 if ino < 1 || replaced < -1 { return Err(EIO) }
                 if ino == replaced { return Ok(0) }
-                transaction(|| {
+                fast_transaction(|| {
                     if replaced > 0 { self.remove(a, new, replaced, dir, now)?; }
                     check(unsafe { move_entry(id, a, ino, dir as i32, buf.as_ptr(), b as i32, len, now) })?;
                     Ok(0)

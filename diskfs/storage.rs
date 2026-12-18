@@ -7,6 +7,7 @@ unsafe extern "C" {
     pub(crate) fn data_offset(page: u64) -> u64;
     pub(crate) fn mount_db(writable: i32) -> i32;
     pub(crate) fn unmount_db() -> i32;
+    pub(crate) fn begin_tx() -> i32;
     pub(crate) fn begin_write() -> i32;
     pub(crate) fn abort_write();
     pub(crate) fn end_write() -> i32;
@@ -15,6 +16,10 @@ unsafe extern "C" {
     pub(crate) fn extend_file(ino: i64, end: i64, now: i64) -> i32;
     pub(crate) fn sync_db_image() -> i32;
     pub(crate) fn lookup(parent: i64, name: *const u8, len: i32) -> i64;
+    #[allow(dead_code)]
+    pub(crate) fn lookup_mode(parent: i64, name: *const u8, len: i32, mode: *mut i64) -> i64;
+    #[allow(dead_code)]
+    pub(crate) fn inode_mode(ino: i64) -> i64;
     pub(crate) fn file_size(ino: i64) -> i64;
     pub(crate) fn dev_page(ino: i64, page: i64) -> i64;
 }

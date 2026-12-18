@@ -13,15 +13,44 @@ impl Vfs {
     }
 
     pub(super) fn node(&mut self,fs:Backend,ino:i64)->Result<Node,i64>{
-        self.call(fs,INFO,ino,0,0,0)?;
-        Ok(Node{ino,mode:word(&self.buf.0,1)})
+        match fs {
+            Backend::Disk => {
+                unsafe { select_db(0); RAM_LIMIT=0; }
+                match unsafe { inode_mode(ino) } {
+                    -1 => Err(ENOENT),
+                    m if m < 0 => Err(EIO),
+                    mode => Ok(Node{ino,mode}),
+                }
+            }
+            Backend::Tmp(id) => {
+                self.tmp[id as usize].select(&mut self.volumes[1]);
+                match unsafe { inode_mode(ino) } {
+                    -1 => Err(ENOENT),
+                    m if m < 0 => Err(EIO),
+                    mode => Ok(Node{ino,mode}),
+                }
+            }
+            _ => {
+                self.call(fs,INFO,ino,0,0,0)?;
+                Ok(Node{ino,mode:word(&self.buf.0,1)})
+            }
+        }
     }
 
     pub(super) fn lookup_name(&mut self,fs:Backend,parent:i64,name:&[u8])->Result<Node,i64>{
         if let Backend::Remote(id)=fs {return self.host_child(id,parent,name)}
-        self.buf.0[..name.len()].copy_from_slice(name);
-        let ino=self.call(fs,LOOKUP,parent,name.len() as i64,0,0)?;
-        self.node(fs,ino)
+        if !(1..=255).contains(&name.len()) { return Err(ENAMETOOLONG) }
+        if name.contains(&0) || name.contains(&b'/') || matches!(name, b"." | b"..") { return Err(EINVAL) }
+        match fs {
+            Backend::Disk => unsafe { select_db(0); RAM_LIMIT=0; },
+            Backend::Tmp(id) => self.tmp[id as usize].select(&mut self.volumes[1]),
+            _ => return Err(EOPNOTSUPP),
+        }
+        let mut mode:i64 = 0;
+        let ino=unsafe { lookup_mode(parent,name.as_ptr(),name.len() as i32,&mut mode) };
+        if ino == -1 { return Err(ENOENT) }
+        if ino < 0 { return Err(EIO) }
+        Ok(Node{ino,mode})
     }
 
     // The resolved path again for Python, unless it can use its own.
@@ -334,9 +363,10 @@ impl Vfs {
             // the VM, so it cleans the image as an unmount would. msync
             // with MS_SYNC (4) and sync make everything durable.
             81|93|94|227=>{
-                self.flush_maps();
+                if n!=93 || r.tid as usize==r.group { self.flush_maps(); }
                 let mode=match n {
-                    93|94 if r.group==self.init_group=>Some(SYNC_CLEAN),
+                    94 if r.group==self.init_group=>Some(SYNC_CLEAN),
+                    93 if r.group==self.init_group && r.tid as usize==r.group=>Some(SYNC_CLEAN),
                     81=>Some(SYNC_COMMIT),
                     227 if c&4!=0=>Some(SYNC_COMMIT),
                     _=>None,
