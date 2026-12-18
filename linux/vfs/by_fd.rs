@@ -119,7 +119,7 @@ impl Vfs {
     pub(super) fn io(&mut self,f:Description,token:Token,addr:usize,len:usize,pos:i64,write:bool)->Reply{
         if let Some(e)=self.entry_for(f.backend,f.ino) { return self.cached_io(e,f,token,addr,len,pos,write) }
         let len=len.min(0x7ffff000);
-        if f.backend==Backend::NanoFs {
+        if f.backend==Backend::NanoFs && (!write || !self.nanofs.shared) {
             return if write {
                 let now=self.now();
                 self.nanofs.write_direct(f.handle,pos,now,len,|done,dst| {

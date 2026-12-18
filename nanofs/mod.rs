@@ -28,6 +28,9 @@ const S_IFLNK: u32 = 0o120000;
 const S_IFIFO: u32 = 0o010000;
 
 const FLAG_INLINE: u8 = 1;
+const RPC_BELL: usize = 0x3000_0000;
+const RPC_WINDOW: usize = 0x3000_4000; // BlockDevice.base + 16 KiB
+const RPC_MAX_PAYLOAD: usize = 120 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -83,6 +86,7 @@ pub struct NanoFs {
     base: usize,
     len: usize,
     pub writable: bool,
+    pub shared: bool,
     pub mounted: bool,
     sb: Superblock,
     max_data_pages: u64,
@@ -90,7 +94,8 @@ pub struct NanoFs {
 }
 
 impl NanoFs {
-    pub fn mount(&mut self, base: usize, len: usize, writable: bool) -> bool {
+    // mode: 0 = exclusive rw, 1 = ro, 2 = shared (RO mmap + host coordinator RPC)
+    pub fn mount(&mut self, base: usize, len: usize, mode: u8) -> bool {
         if base == 0 || len < 65536 { return false }
         let sb0 = unsafe { read_volatile(base as *const Superblock) };
         let sb1 = unsafe { read_volatile((base + PAGE) as *const Superblock) };
@@ -109,7 +114,8 @@ impl NanoFs {
         }
         self.base = base;
         self.len = len;
-        self.writable = writable;
+        self.shared = mode == 2;
+        self.writable = mode != 1;
         self.sb = sb;
         self.max_data_pages = (len as u64 - sb.data_offset) / PAGE as u64;
         self.mounted = true;
@@ -118,8 +124,37 @@ impl NanoFs {
 
     pub fn capacity(&self) -> u64 { self.len as u64 }
 
+    fn rpc_in_place(&self, op: i64, id: i64, a: i64, b: i64, c: i64, now: i64, owner: (u32, u32), plen: usize) -> Reply {
+        if plen > RPC_MAX_PAYLOAD { return Err(EINVAL) }
+        let uid_gid = (owner.0 as u64 | ((owner.1 as u64) << 32)) as i64;
+        let hdr: [i64; 8] = [op, id, a, b, c, now, uid_gid, plen as i64];
+        unsafe {
+            let dst = RPC_WINDOW as *mut i64;
+            for (i, &w) in hdr.iter().enumerate() { write_volatile(dst.add(i), w); }
+            asm!("dmb ish", options(nostack, preserves_flags));
+            write_volatile(RPC_BELL as *mut u32, 1);
+            asm!("dmb ish", options(nostack, preserves_flags));
+            let reply = read_volatile(RPC_WINDOW as *const i64);
+            if reply < 0 { Err(reply) } else { Ok(reply) }
+        }
+    }
+
+    fn rpc(&self, op: i64, id: i64, a: i64, b: i64, c: i64, now: i64, owner: (u32, u32), payload: &[u8]) -> Reply {
+        if payload.len() > RPC_MAX_PAYLOAD { return Err(EINVAL) }
+        if !payload.is_empty() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(payload.as_ptr(), (RPC_WINDOW + 64) as *mut u8, payload.len());
+            }
+        }
+        self.rpc_in_place(op, id, a, b, c, now, owner, payload.len())
+    }
+
     pub fn sync_superblock(&mut self) {
         if !self.mounted || !self.writable { return }
+        if self.shared {
+            let _ = self.rpc(SYNC, 0, 0, 0, 0, 0, (0, 0), &[]);
+            return;
+        }
         self.sb.generation = self.sb.generation.wrapping_add(1);
         let slot = (self.sb.generation & 1) as usize;
         unsafe {
@@ -248,6 +283,7 @@ impl NanoFs {
             let data = self.page(pg)?;
             let next = u64::from_le_bytes(data[0..8].try_into().unwrap());
             let used = u16::from_le_bytes(data[8..10].try_into().unwrap()) as usize;
+            if self.shared { unsafe { asm!("dmb ishld", options(nostack, preserves_flags)); } }
             let mut pos = DIR_HDR;
             while pos + ENT_HDR <= used {
                 let nlen = data[pos + 12] as usize;
@@ -596,6 +632,17 @@ impl NanoFs {
         if !(1..=255).contains(&name.len()) { return Err(-36) }
         if name.contains(&0) || name.contains(&b'/') || matches!(name, b"." | b"..") { return Err(EINVAL) }
         if target.len() > 4096 { return Err(EINVAL) }
+        if self.shared {
+            unsafe {
+                let dst = (RPC_WINDOW + 64) as *mut u8;
+                core::ptr::copy_nonoverlapping(name.as_ptr(), dst, name.len());
+                if !target.is_empty() {
+                    core::ptr::copy_nonoverlapping(target.as_ptr(), dst.add(name.len()), target.len());
+                }
+            }
+            let (b_arg, c_arg) = if source != 0 { (0, source) } else { (mode as i64, target.len() as i64) };
+            return self.rpc_in_place(ADD, parent, name.len() as i64, b_arg, c_arg, now, owner, name.len() + target.len());
+        }
         let dir = (mode & S_IFMT) == S_IFDIR;
         let (ino, imode) = if source != 0 {
             let s = self.inode_mut(source).ok_or(-2)?;
@@ -782,6 +829,32 @@ impl NanoFs {
     {
         if !self.writable { return Err(-30) }
         let f = *self.file(handle)?;
+        if self.shared {
+            if len == 0 { return Ok(0) }
+            let mut offset = match pos {
+                -2 => self.inode(f.ino).ok_or(-2)?.size as i64,
+                -1 => f.pos,
+                n if n >= 0 => n,
+                _ => return Err(EINVAL),
+            };
+            let mut done = 0usize;
+            while done < len {
+                let chunk = (len - done).min(RPC_MAX_PAYLOAD);
+                let dst = unsafe { core::slice::from_raw_parts_mut((RPC_WINDOW + 64) as *mut u8, chunk) };
+                copy_in(done, dst)?;
+                let req_off = if pos == -2 && done == 0 { -2 } else { offset };
+                let n = self.rpc_in_place(WRITE, f.ino, req_off, chunk as i64, 0, now, (0, 0), chunk)? as usize;
+                offset = if req_off == -2 {
+                    self.inode(f.ino).map_or(offset + n as i64, |s| s.size as i64)
+                } else {
+                    offset + n as i64
+                };
+                done += n;
+                if n < chunk { break }
+            }
+            if pos < 0 { self.file(handle)?.pos = offset; }
+            return Ok(done as i64);
+        }
         let mut offset = match pos {
             -2 => self.inode(f.ino).ok_or(-2)?.size as i64,
             -1 => f.pos,
@@ -950,6 +1023,7 @@ impl NanoFs {
                 let data = self.page(pg).ok_or(EIO)?;
                 let next = u64::from_le_bytes(data[0..8].try_into().unwrap());
                 let end = u16::from_le_bytes(data[8..10].try_into().unwrap()) as usize;
+                if self.shared { unsafe { asm!("dmb ishld", options(nostack, preserves_flags)); } }
                 let mut pos = DIR_HDR;
                 while pos + ENT_HDR <= end {
                     let nlen = data[pos + 12] as usize;
@@ -996,6 +1070,10 @@ impl NanoFs {
                     return found.map(|(_, _, ino, _)| ino).ok_or(-2);
                 }
                 if !self.writable { return Err(-30) }
+                if self.shared {
+                    let plen = if op == ADD && b != 0 { nlen + (c as usize).min(4096) } else { nlen };
+                    return self.rpc(op, id, a, b, c, now, owner, &buf[..plen.min(buf.len())]);
+                }
                 if op == ADD {
                     if found.is_some() { return Err(-17) }
                     let (target_len, source) = if b == 0 { (0usize, c) } else { (c as usize, 0) };
@@ -1102,7 +1180,7 @@ impl NanoFs {
             }
             CLOSE => {
                 let ino = core::mem::take(self.file(id)?).ino;
-                if self.writable { self.reclaim_inode(ino); }
+                if self.writable && !self.shared { self.reclaim_inode(ino); }
                 Ok(0)
             }
             READ | WRITE => {
@@ -1117,6 +1195,25 @@ impl NanoFs {
                     self.read_file(f.ino, pos as u64, &mut buf[..b as usize])? as i64
                 } else {
                     if !self.writable { return Err(-30) }
+                    if self.shared {
+                        let mut done = 0usize;
+                        let total = b as usize;
+                        let mut off = pos;
+                        while done < total {
+                            let chunk = (total - done).min(RPC_MAX_PAYLOAD);
+                            let req_off = if a == -2 && done == 0 { -2 } else { off };
+                            let w = self.rpc(WRITE, f.ino, req_off, chunk as i64, 0, now, owner, &buf[done..done + chunk])? as usize;
+                            off = if req_off == -2 {
+                                self.inode(f.ino).map_or(off + w as i64, |s| s.size as i64)
+                            } else {
+                                off + w as i64
+                            };
+                            done += w;
+                            if w < chunk { break }
+                        }
+                        if a < 0 { self.file(id)?.pos = off; }
+                        return Ok(done as i64);
+                    }
                     self.write_file(f.ino, pos as u64, now, &buf[..b as usize])? as i64
                 };
                 if a < 0 { self.file(id)?.pos = pos + n; }
@@ -1141,10 +1238,12 @@ impl NanoFs {
             USED => Ok((self.sb.next_page.saturating_sub(self.sb.free_count) / 4) as i64),
             RESIZE => {
                 if !self.writable { return Err(-30) }
+                if self.shared { return self.rpc(RESIZE, id, a, 0, 0, now, owner, &[]) }
                 self.resize_file(id, a as u64, now)
             }
             ATTR => {
                 if !self.writable { return Err(-30) }
+                if self.shared { return self.rpc(ATTR, id, a, b, c, now, owner, &[]) }
                 let s = self.inode_mut(id).ok_or(-2)?;
                 match a {
                     0 => { s.mode = (s.mode & S_IFMT) | (b as u32 & 0o7777); s.ctime_ns = now; }
@@ -1162,6 +1261,9 @@ impl NanoFs {
                 if !self.writable { return Err(-30) }
                 let dir = c < 0;
                 let (olen, nlen) = (b as usize, c.abs() as usize);
+                if self.shared {
+                    return self.rpc(RENAME, id, a, b, c, now, owner, &buf[..olen + nlen]);
+                }
                 let mut old_name = [0u8; 256];
                 let mut new_name = [0u8; 256];
                 old_name[..olen].copy_from_slice(&buf[..olen]);

@@ -2,7 +2,7 @@ import Foundation
 
 // An optional second mailbox with its own address space and backing memory.
 // Only mount names and capacity go into the worker's read-only startup page.
-func fileServer(disk: MountSpec?, tmp: MountSpec?, nanofs: (MountSpec, Int)?, other: [MountSpec]) -> App {
+func fileServer(disk: MountSpec?, tmp: MountSpec?, nanofs: (MountSpec, Int, Bool)?, other: [MountSpec]) -> App {
     let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
     guard let bytes = try? Data(contentsOf: directory.appendingPathComponent("disk-el0/files.nano")) else {
         fail("run ./diskfs/build before using guest mounts")
@@ -37,7 +37,7 @@ func fileServer(disk: MountSpec?, tmp: MountSpec?, nanofs: (MountSpec, Int)?, ot
     // Without the service, the VFS serves pipes, socketpairs and polling itself.
     put(noLinuxService ? 1 : 0)
     // Optional direct-mapped NanoFS image (runner/NanoFs.swift).
-    if let (nf, nfSize) = nanofs {
+    if let (nf, nfSize, nfShared) = nanofs {
         let target = nf.target
         guard target.utf8.count <= 1024, target == "/" || !target.hasSuffix("/"),
               !target.contains("//"), !target.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
@@ -46,7 +46,7 @@ func fileServer(disk: MountSpec?, tmp: MountSpec?, nanofs: (MountSpec, Int)?, ot
         config.append(contentsOf: target.utf8)
         put(NanoFsImage.base)
         put(UInt64(nfSize))
-        put(nf.readOnly ? 1 : 0)
+        put(nfShared ? 2 : (nf.readOnly ? 1 : 0))
     } else {
         put(0); put(0); put(0); put(0)
     }
@@ -71,7 +71,7 @@ func fileServer(disk: MountSpec?, tmp: MountSpec?, nanofs: (MountSpec, Int)?, ot
     } else {
         grant(0x8000_0000, 0, 32768)
     }
-    if let (_, nfSize) = nanofs {
+    if let (_, nfSize, _) = nanofs {
         let bytes = withUnsafeBytes(of: NanoFsImage.base.littleEndian) { Data($0) }
         server.regions.append(Region(address: NanoFsImage.base, pages: nfSize / pageSize, flags: 8, bytes: bytes))
     }

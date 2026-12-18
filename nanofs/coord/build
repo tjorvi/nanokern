@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+mise exec rust@1.98.1 -- cargo build --release --manifest-path nanofs/coord/Cargo.toml --target-dir build/nanofs-coord
+cp build/nanofs-coord/release/nanofs-coord build/nanofs-coord-bin

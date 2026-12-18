@@ -1,0 +1,14 @@
+# Host coordinator for multi-VM shared NanoFS (NANOFS01). Zero external deps.
+[package]
+name = "nanofs-coord"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "nanofs-coord"
+path = "main.rs"
+
+[profile.release]
+debug = 1
+overflow-checks = true

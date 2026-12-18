@@ -24,7 +24,8 @@ impl Vfs {
         let nf_root=unsafe { let s=core::slice::from_raw_parts(p,nf_len); p=p.add(nf_len); s };
         let nf_base=word(&mut p) as usize;
         let nf_size=word(&mut p) as usize;
-        let nf_ro=word(&mut p)!=0;
+        let nf_mode=word(&mut p) as u8;
+        let nf_ro=nf_mode==1;
         if self.alone {
             unsafe { CACHE=LARGE_CACHE; PATHS=(LARGE_PATHS,LARGE_NAMES); use_heap(LARGE_HEAP as *mut u8,LARGE_HEAP_SIZE as i32); }
             self.log_boot();
@@ -45,7 +46,7 @@ impl Vfs {
             if unsafe { mount_tmp() }==0 { return false }
         }
         if !nf_root.is_empty() {
-            if !self.nanofs.mount(nf_base, nf_size, !nf_ro) { return false }
+            if !self.nanofs.mount(nf_base, nf_size, nf_mode) { return false }
             self.disk_size = self.nanofs.capacity();
         }
         self.changing(0);

@@ -20,6 +20,7 @@ var blockSpec: BlockSpec?
 var guestDisk: MountSpec?
 var guestTmp: MountSpec?
 var nanofsSpec: MountSpec?
+var nanofsCoord: String?
 var noLinuxService = false
 var service: ServiceSlot?
 
@@ -116,6 +117,16 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     case "--nanofs":
         guard nanofsSpec == nil else { fail("only one nanofs mount") }
         nanofsSpec = parseMount("nanofs", takeValue(flag, inline), alwaysReadOnly: false)
+    case "--nanofs-shared":
+        guard nanofsSpec == nil else { fail("only one nanofs mount") }
+        guard blockSpec == nil else { fail("only one device slot") }
+        let raw = takeValue(flag, inline)
+        let parts = raw.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts[0].isEmpty, parts[1].hasPrefix("/"), !parts[2].isEmpty else {
+            fail("--nanofs-shared expects IMAGE:TARGET:SOCKET")
+        }
+        nanofsSpec = MountSpec(op: "nanofs", source: String(parts[0]), target: String(parts[1]), readOnly: false)
+        nanofsCoord = String(parts[2])
     case "--disk-el0":
         guard blockSpec == nil else { fail("only one device slot") }
         let mount = parseMount("disk-el0", takeValue(flag, inline), alwaysReadOnly: false)
@@ -243,12 +254,13 @@ if privateDriver {
     appendImage(Data(), nativeELF(worker), kind: 0x100)
 } else if guestDisk == nil, let blockSpec, !names.contains(Data(blockSpec.driver.utf8)) { fail("unknown block driver") }
 
-let nanofsImage = nanofsSpec.map { NanoFsImage($0) }
+let nanofsImage = nanofsSpec.map { NanoFsImage($0, coordSocket: nanofsCoord) }
 if guestFiles {
     guard initialLinux else { fail("guest mounts require a Linux initial application") }
-    let nf = nanofsSpec.flatMap { spec in nanofsImage.map { (spec, $0.size) } }
+    let nf = nanofsSpec.flatMap { spec in nanofsImage.map { (spec, $0.size, $0.isShared) } }
+    let needsDevice = guestDisk != nil || nanofsCoord != nil
     appendImage(Data(), fileServer(disk: guestDisk, tmp: guestTmp, nanofs: nf, other: mounts),
-                kind: guestDisk == nil ? 3 : 0x103)
+                kind: needsDevice ? 0x103 : 3)
 }
 
 // Anonymous records are private to kernel endpoints. They cannot be
@@ -436,6 +448,15 @@ while true {
             _ = wake.wait(timeout: DispatchTime(uptimeNanoseconds: nanoseconds))
         }
         check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after wait hint")
+        continue
+    }
+    if let nf = nanofsImage, nf.isShared, esr >> 26 == 0x24, esr & (1 << 24) != 0,
+       (BlockDevice.base..<BlockDevice.base + UInt64(pageSize)).contains(fault.physical_address) {
+        if esr & (1 << 6) != 0 {
+            nf.rpcDoorbell()
+        }
+        runnerMetrics.exitDevice.pointee += 1
+        check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after nanofs rpc")
         continue
     }
     if let block, esr >> 26 == 0x24, esr & (1 << 24) != 0,

@@ -1,0 +1,36 @@
+#!/bin/sh
+# Multi-VM shared NanoFS test: 2 concurrent VMs sharing one NANOFS01 image via
+# nanofs-coord (local hardware-RO MAP_SHARED reads + linearized CoW writes).
+set -eu
+cd "$(dirname "$0")/.."
+build_dir=${BUILD_DIR:-build}
+tmp=$(mktemp -d)
+coord_pid=
+trap '[ -z "$coord_pid" ] || { kill "$coord_pid" 2>/dev/null || true; wait "$coord_pid" 2>/dev/null || true; }; rm -rf "$tmp"' EXIT
+
+BUILD_DIR="$tmp" ./examples/build-linux linux-nanofs-shared
+python3 nanofs/pack.py create "$tmp/shared.nfs" 1 "$tmp/linux-nanofs-shared:/bin/shared-test"
+
+"$build_dir/nanofs-coord-bin" "$tmp/shared.nfs" "$tmp/coord.sock" &
+coord_pid=$!
+i=0
+while [ ! -S "$tmp/coord.sock" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || { echo "nanofs-coord did not bind socket" >&2; exit 1; }
+    sleep 0.02
+done
+
+perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service \
+    --nanofs-shared "$tmp/shared.nfs:/:$tmp/coord.sock" "$build_dir/kernel.bin" /bin/shared-test -- 1 > "$tmp/out1" &
+p1=$!
+perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service \
+    --nanofs-shared "$tmp/shared.nfs:/:$tmp/coord.sock" "$build_dir/kernel.bin" /bin/shared-test -- 2 > "$tmp/out2" &
+p2=$!
+
+wait "$p1"
+wait "$p2"
+cat "$tmp/out1"
+cat "$tmp/out2"
+[ "$(cat "$tmp/out1")" = "vm1 shared passed (counter=100)" ]
+[ "$(cat "$tmp/out2")" = "vm2 shared passed" ]
+echo "nanofs-shared passed"
