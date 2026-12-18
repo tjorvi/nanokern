@@ -41,7 +41,7 @@
 
   <rect class="box-host" x="225" y="48" width="185" height="58" rx="7"/>
   <text class="b-title" x="239" y="72">nanofs + coord</text>
-  <text class="b-sub" x="239" y="90">sparse mmap · multi-VM · NFSv3</text>
+  <text class="b-sub" x="239" y="90">mmap · multi-VM · NFSv3</text>
 
   <rect class="box-host" x="426" y="48" width="145" height="58" rx="7"/>
   <text class="b-title" x="440" y="72">nanostat</text>
@@ -69,9 +69,9 @@
   <text class="zone-title" x="34" y="172" style="fill:#38bdf8;">MICROVM (isolated hardware boundary · zero host access by default)</text>
 
   <!-- EL1 -->
-  <rect class="box-el1" x="34" y="184" width="537" height="44" rx="7"/>
-  <text class="b-title" x="50" y="205">EL1 — nanokern</text>
-  <text class="b-sub" x="185" y="205">zero Linux semantics · scheduling · page tables · ASIDs · IPC · syscall chains</text>
+  <rect class="box-el1" x="34" y="182" width="537" height="48" rx="7"/>
+  <text class="b-title" x="50" y="202">EL1 — nanokern</text>
+  <text class="b-sub" x="50" y="220">Linux-agnostic core · scheduling · page tables · ASIDs · IPC · syscall chains</text>
 
   <!-- EL0 Personality Layer -->
   <rect class="box-el0" x="34" y="242" width="350" height="72" rx="7"/>

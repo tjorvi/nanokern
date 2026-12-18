@@ -19,14 +19,14 @@
   <rect class="card" x="14" y="14" width="792" height="402" rx="9"/>
 
   <!-- Header -->
-  <text class="title" x="34" y="44">Filesystem microbenchmark (10k × 4 KiB files + 100 MiB I/O, 1 CPU)</text>
-  <text class="subtitle" x="34" y="63">Milliseconds — lower is better (Docker: Colima, Linux 6.8 ext4/overlay2 · ./bench/fs/run --docker)</text>
+  <text class="title" x="34" y="42">Filesystem microbenchmark (10k × 4 KiB files + 100 MiB I/O, 1 CPU)</text>
+  <text class="subtitle" x="34" y="61">Milliseconds — lower is better (Docker: Colima, Linux 6.8 ext4/overlay2)</text>
 
-  <!-- Legend -->
-  <rect x="536" y="34" width="12" height="12" rx="3" fill="#38bdf8"/>
-  <text class="legend" x="554" y="44">nanokern + nanofs</text>
-  <rect x="676" y="34" width="12" height="12" rx="3" fill="#64748b"/>
-  <text class="legend" x="694" y="44">Docker (--cpus=1)</text>
+  <!-- Legend (aligned right on subtitle row so it never collides with title) -->
+  <rect x="536" y="51" width="12" height="12" rx="3" fill="#38bdf8"/>
+  <text class="legend" x="554" y="61">nanokern + nanofs</text>
+  <rect x="676" y="51" width="12" height="12" rx="3" fill="#64748b"/>
+  <text class="legend" x="694" y="61">Docker (--cpus=1)</text>
 
   <!-- Scale for individual ops: 0..280ms -> x=240..660 (1.5 px/ms) -->
   <!-- Row 1: mkdir (128): 0.8 vs 6.0 -> 7.5x -->

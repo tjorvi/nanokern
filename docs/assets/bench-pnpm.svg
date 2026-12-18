@@ -44,8 +44,8 @@
   <rect x="240" y="92" width="56.6" height="28" rx="4" fill="#38bdf8"/>
   <rect x="296.6" y="92" width="19.7" height="28" rx="4" fill="#f97316"/>
   <text class="val-accent" x="326" y="111">11.56 s</text>
-  <rect class="badge-bg" x="392" y="96" width="128" height="20" rx="10"/>
-  <text class="badge-txt" x="403" y="110">28% faster than Docker</text>
+  <rect class="badge-bg" x="392" y="96" width="156" height="20" rx="10"/>
+  <text class="badge-txt" x="404" y="110">28% faster than Docker</text>
 
   <!-- Row 2: Docker (1 CPU) (16.11s total: 11.31s user + 4.80s sys) -->
   <text class="label" x="34" y="158">Docker (--cpus=1)</text>
