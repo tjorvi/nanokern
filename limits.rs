@@ -398,3 +398,19 @@ pub mod metrics {
     pub const GROUPS: usize = 1024;
     const _: () = assert!(256 + (GROUPS + 8) * 48 <= 0x1_0000);
 }
+
+// NanoFS (nanofs/mod.rs): single-file mmap-backed filesystem mapped directly
+// into files.nano's address space. All storage lives in the host image file;
+// zero guest RAM cache is reserved.
+pub mod nanofs {
+    // Bytes stored inline inside each 128-byte InodeSlot (tiny files and short
+    // symlinks). Zero extra pages; larger writes promote to the 4 KiB page pool.
+    pub const INLINE_MAX: usize = 40;
+    // Linked 4 KiB directory pages before promoting a directory to a 512-bucket
+    // hash table (1 page = ~80 entries). Keeps linear scans <= 4 KiB; promotion
+    // costs one 4 KiB table page plus re-bucketed leaf pages.
+    pub const DIR_PROMOTE_PAGES: usize = 1;
+    // Maximum contiguous 4 KiB pages coalesced into one direct guest-to-NanoFS
+    // transfer (256 KiB = native::TRANSFER_BYTES). Larger I/O loops in chunks.
+    pub const DIRECT_IO_PAGES: usize = 64;
+}

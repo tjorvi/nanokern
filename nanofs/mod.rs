@@ -13,13 +13,13 @@ use crate::volume::{
     RESIZE, Reply, SEEK, SYNC, USED, WRITE, XATTR_GET, XATTR_LIST, XATTR_REMOVE, XATTR_SET,
 };
 
+use crate::limits::nanofs::{DIR_PROMOTE_PAGES, DIRECT_IO_PAGES, INLINE_MAX};
+
 pub const MAGIC: [u8; 8] = *b"NANOFS01";
 pub const PAGE: usize = 4096;
 const PTRS_PER_PAGE: usize = PAGE / 8; // 512
-const INLINE_MAX: usize = 40;
 const DIR_HDR: usize = 16; // next_page: u64, used: u16, count: u16, pad: u32
 const ENT_HDR: usize = 14; // ino: u64, hash: u32, name_len: u8, d_type: u8
-const DIR_PROMOTE_PAGES: usize = 1;
 
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
@@ -759,7 +759,7 @@ impl NanoFs {
             // Coalesce contiguous NanoFS pages into one transfer (up to 256 KiB).
             let mut run_bytes = rem.min(PAGE - within);
             let mut run_pages = 1u64;
-            while run_bytes < rem && run_pages < 64 {
+            while run_bytes < rem && run_pages < DIRECT_IO_PAGES as u64 {
                 let next_pg = self.file_get_page(&slot, index + run_pages);
                 if next_pg != pg + run_pages { break }
                 run_pages += 1;
@@ -814,7 +814,7 @@ impl NanoFs {
             let rem = len - done;
             // Fast contiguous multi-page allocation & transfer for page-aligned writes.
             if within == 0 && rem > PAGE && self.sb.free_head == 0 {
-                let want = rem.div_ceil(PAGE).min(64);
+                let want = rem.div_ceil(PAGE).min(DIRECT_IO_PAGES);
                 let last_index = index + want as u64 - 1;
                 if last_index < (PTRS_PER_PAGE * PTRS_PER_PAGE) as u64 && want >= 2 {
                     // Promote inline/depth once for the whole run.

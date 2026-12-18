@@ -64,18 +64,35 @@ Current v1 implements **exclusive single-VM mode** (mapped RW into `files.nano`)
 - **Inode table (`inode_offset`, 128-byte `InodeSlot`s):** `ino`, `mode`, `nlink`, `uid`, `gid`, `size`, `atime_ns`, `mtime_ns`, `ctime_ns`, `root_page`, `tree_depth`, `flags`, `blocks`, `generation`, and `inline[40]` for symlinks and tiny files `<= 40` bytes.
 - **4 KiB page pool (`data_offset..end`):**
   - **File data:** `<= 40 B` inline; `41 B–4 KiB` direct single page (`tree_depth = 0`, zero internal nodes); `4 KiB–2 MiB` 1-level radix node (`[u64; 512]`); `2 MiB–1 GiB` 2-level radix tree.
-  - **Directories:** linked 4 KiB `DirPage`s with 4-byte FNV hash pre-check (`tree_depth = 0`), auto-promoting to a 512-bucket hash table (`tree_depth = 1`) once a directory exceeds 2 pages (~160 entries).
+  - **Directories:** linked 4 KiB `DirPage`s with 4-byte FNV hash pre-check (`tree_depth = 0`), auto-promoting to a 512-bucket hash table (`tree_depth = 1`) once a directory exceeds `limits::nanofs::DIR_PROMOTE_PAGES` (1 page, ~80 entries).
   - **Freelist:** linked stack of 4 KiB pages (`next`, `count`, `[u64; 510]`).
 
 ---
 
-## Measured baseline (`pnpm install --frozen-lockfile`, 47k files / 962 MiB)
+## Measured results
 
-| Backend | Non-network local time | `vfs` serving | `exit.device` | `linkat` mean |
+### Full `pnpm install --frozen-lockfile` (47k files / 962 MiB, 1 CPU)
+
+| Backend / stage | App + OS local CPU | OS / VFS CPU | `exit.device` | `linkat` mean |
 | --- | ---: | ---: | ---: | ---: |
-| Docker (`--cpus=1`, ext4/overlay2) | ~15.1–16.2 s | ~2.0–2.5 s *(est.)* | — | — |
+| Docker (`--cpus=1`, ext4/overlay2) | 16.11 s *(user 11.31 + sys 4.80)* | 4.80 s *(`sys`)* | — | — |
 | `--host-dir` (synchronous macOS APFS) | 71.6 s | 52.51 s | 304,762 | 607 µs |
-| DiskFS (baseline before session) | 38.69 s | 19.97 s | 595,229 | 59 µs |
+| DiskFS (baseline) | 38.69 s | 19.97 s | 595,229 | 59 µs |
 | DiskFS (4 MiB DMA + atomic SQL, `8c85b76`) | 28.95 s | 10.44 s | 121,820 | 46 µs |
-| DiskFS (commit-on-exit experiment) | 27.37 s | 8.75 s | 47,753 | 28 µs |
-| **NanoFS v1 (`NANOFS01`, 4 KiB `mmap`)** | **23.84 s** | **5.76 s** | **0** | **15 µs** |
+| NanoFS v1 initial (`45e8720`) | 23.84 s | 5.76 s | 0 | 15 µs |
+| **NanoFS + zero-copy + ASIDs + lazy FP (`638e15c`)** | **15.12 s** *(16.17 s incl. boot/`bash`)* | **3.10 s** *(vfs 2.66 + sup 0.24 + gw 0.14)* | **0** | **5.4 µs** |
+
+### Pure filesystem microbenchmark (10k × 4 KiB files + 100 MiB seq I/O, 1 CPU)
+
+| Operation | Docker (`--cpus=1`) | **nanokern + NanoFS** | Speedup |
+| --- | ---: | ---: | ---: |
+| `mkdir` (128 dirs) | 6.0 ms | **0.8 ms** | 7.5× |
+| `create + 4K write + close` (10k) | 271.9 ms | **94.7 ms** | 2.9× |
+| `rename` (10k) | 152.1 ms | **51.3 ms** | 3.0× |
+| `seq write 100 MiB` | 51.7 ms | **25.8 ms** | 2.0× |
+| `link` (10k) | 95.6 ms | **50.2 ms** | 1.9× |
+| `unlink` (20k) | 130.6 ms | **94.7 ms** | 1.4× |
+| `seq read 100 MiB` | 14.8 ms | **12.7 ms** | 1.2× |
+| `stat` (10k) | **23.2 ms** | 35.1 ms | 0.66× |
+| `open + 4K read + close` (10k) | **43.2 ms** | 76.6 ms | 0.56× |
+| **TOTAL** | **790.3 ms** | **442.3 ms** | **1.79× faster** |
