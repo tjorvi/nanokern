@@ -8,15 +8,18 @@ import Hypervisor
 //
 // In shared mode (--nanofs-shared image:path:socket), the image is mapped
 // MAP_SHARED on the host and HV_MEMORY_READ (hardware read-only) in the guest
-// so concurrent VMs read live coordinator updates with zero VM exits, while
-// mutations go through a 128 KiB RPC window at BlockDevice.base + 258*pageSize
-// (doorbell at BlockDevice.base) to nanofs-coord over a Unix stream socket.
+// so concurrent VMs read live coordinator updates with zero VM exits.
+// Mutations go through a 128 KiB shm_open RPC window shared directly with
+// nanofs-coord (0 syscalls on hot path; Unix socket used only as sleep bell).
 final class NanoFsImage {
     static let base: UInt64 = 0x4_0000_0000
     static let maxSize: Int = 16 * 1024 * 1024 * 1024 // 16 GiB
     static let blockSize: Int = 32 * 1024 * 1024     // 32 MiB L2 block
     static let rpcWindowSize: Int = 8 * pageSize     // 128 KiB
-    static let maxPayload: Int = 120 * 1024
+    static let shmReqSeqOff: Int = rpcWindowSize - 128
+    static let shmRepSeqOff: Int = rpcWindowSize - 120
+    static let shmCoordSleepOff: Int = rpcWindowSize - 112
+    static let shmRunnerSleepOff: Int = rpcWindowSize - 108
 
     let fd: Int32
     let size: Int
@@ -24,13 +27,13 @@ final class NanoFsImage {
     let isShared: Bool
     let memory: UnsafeMutableRawPointer
     let coordFd: Int32
+    let rpcShmFd: Int32
     let rpcWindow: UnsafeMutableRawPointer?
+    var rpcSeq: UInt64 = 0
 
     init(_ spec: MountSpec, coordSocket: String? = nil) {
         isShared = coordSocket != nil
         readOnly = !isShared && spec.readOnly
-        // Shared mode opens O_RDWR + MAP_SHARED so macOS reflects coordinator
-        // writes live, while hv_vm_map enforces HV_MEMORY_READ in the guest.
         let openFlags = (readOnly ? O_RDONLY : O_RDWR) | O_CLOEXEC
         fd = open(spec.source, openFlags)
         var info = stat()
@@ -68,12 +71,47 @@ final class NanoFsImage {
                 }
             }
             guard rc == 0 else { fail("connect nanofs-coord failed: " + sockPath) }
-            coordFd = s
-            let win = mmap(nil, Self.rpcWindowSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+
+            // Create 128 KiB unlinked shared-memory RPC window and send fd via SCM_RIGHTS.
+            let shmPath = "/tmp/nanofs-rpc.\(getpid()).\(UInt64.random(in: 0...UInt64.max))"
+            let sfd = open(shmPath, O_RDWR | O_CREAT | O_EXCL, 0o600)
+            guard sfd >= 0 else { fail("open nanofs rpc shm") }
+            unlink(shmPath)
+            guard ftruncate(sfd, off_t(Self.rpcWindowSize)) == 0 else { fail("ftruncate nanofs rpc") }
+            let win = mmap(nil, Self.rpcWindowSize, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0)
             guard let win, win != MAP_FAILED else { fail("mmap nanofs rpc window") }
+            memset(win, 0, Self.rpcWindowSize)
+
+            // Send sfd to nanofs-coord over SCM_RIGHTS and wait for 'K' ack.
+            var byte: UInt8 = 1
+            let ctrlSize = 32
+            let ctrl = UnsafeMutableRawPointer.allocate(byteCount: ctrlSize, alignment: 8)
+            defer { ctrl.deallocate() }
+            memset(ctrl, 0, ctrlSize)
+            ctrl.storeBytes(of: UInt32(16), toByteOffset: 0, as: UInt32.self)          // cmsg_len (12 + 4)
+            ctrl.storeBytes(of: Int32(SOL_SOCKET), toByteOffset: 4, as: Int32.self)   // cmsg_level
+            ctrl.storeBytes(of: Int32(SCM_RIGHTS), toByteOffset: 8, as: Int32.self)   // cmsg_type
+            ctrl.storeBytes(of: sfd, toByteOffset: 12, as: Int32.self)
+            var msg = msghdr()
+            withUnsafeMutableBytes(of: &byte) { byteBuf in
+                var iov = iovec(iov_base: byteBuf.baseAddress, iov_len: 1)
+                withUnsafeMutablePointer(to: &iov) { iovPtr in
+                    msg.msg_iov = iovPtr
+                    msg.msg_iovlen = 1
+                    msg.msg_control = ctrl
+                    msg.msg_controllen = socklen_t(16)
+                    guard sendmsg(s, &msg, 0) == 1 else { fail("sendmsg nanofs rpc fd") }
+                }
+            }
+            var ack: UInt8 = 0
+            guard Darwin.read(s, &ack, 1) == 1, ack == 75 else { fail("nanofs-coord handshake failed") }
+
+            coordFd = s
+            rpcShmFd = sfd
             rpcWindow = win
         } else {
             coordFd = -1
+            rpcShmFd = -1
             rpcWindow = nil
         }
     }
@@ -87,47 +125,57 @@ final class NanoFsImage {
         }
     }
 
-    private func writeAll(_ ptr: UnsafeRawPointer, _ count: Int) -> Bool {
-        var sent = 0
-        while sent < count {
-            let n = Darwin.write(coordFd, ptr.advanced(by: sent), count - sent)
-            if n <= 0 {
-                if n < 0 && errno == EINTR { continue }
-                return false
-            }
-            sent += n
-        }
-        return true
-    }
-
-    private func readAll(_ ptr: UnsafeMutableRawPointer, _ count: Int) -> Bool {
-        var got = 0
-        while got < count {
-            let n = Darwin.read(coordFd, ptr.advanced(by: got), count - got)
-            if n <= 0 {
-                if n < 0 && errno == EINTR { continue }
-                return false
-            }
-            got += n
-        }
-        return true
-    }
-
     func rpcDoorbell() {
         guard let rpcWindow, coordFd >= 0 else { return }
-        let plenRaw = rpcWindow.load(fromByteOffset: 56, as: Int64.self)
-        let plen = max(0, min(Int(plenRaw), Self.maxPayload))
-        var reply: Int64 = -5 // EIO
-        if writeAll(rpcWindow, 64 + plen) {
-            _ = withUnsafeMutableBytes(of: &reply) { buf in
-                readAll(buf.baseAddress!, 8)
+        rpcSeq &+= 1
+        let target = rpcSeq
+        let reqPtr = rpcWindow.advanced(by: Self.shmReqSeqOff).assumingMemoryBound(to: UInt64.self)
+        let repPtr = rpcWindow.advanced(by: Self.shmRepSeqOff).assumingMemoryBound(to: UInt64.self)
+        let coordSleepPtr = rpcWindow.advanced(by: Self.shmCoordSleepOff).assumingMemoryBound(to: UInt32.self)
+        let runnerSleepPtr = rpcWindow.advanced(by: Self.shmRunnerSleepOff).assumingMemoryBound(to: UInt32.self)
+
+        OSMemoryBarrier()
+        reqPtr.pointee = target
+        OSMemoryBarrier()
+        if coordSleepPtr.pointee != 0 {
+            var b: UInt8 = 1
+            _ = send(coordFd, &b, 1, MSG_DONTWAIT)
+        }
+
+        // Brief spin catches coordinator reply in ~1 us with 0 syscalls.
+        var spins = 0
+        while true {
+            OSMemoryBarrier()
+            if repPtr.pointee == target { break }
+            spins += 1
+            if spins > 4000 {
+                runnerSleepPtr.pointee = 1
+                OSMemoryBarrier()
+                if repPtr.pointee != target {
+                    var wakeBuf: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
+                    let n = withUnsafeMutableBytes(of: &wakeBuf) { buf in
+                        Darwin.read(coordFd, buf.baseAddress!, buf.count)
+                    }
+                    runnerSleepPtr.pointee = 0
+                    OSMemoryBarrier()
+                    if n <= 0 {
+                        rpcWindow.storeBytes(of: Int64(-5), toByteOffset: 0, as: Int64.self)
+                        return
+                    }
+                    spins = 0
+                } else {
+                    runnerSleepPtr.pointee = 0
+                    OSMemoryBarrier()
+                    break
+                }
             }
         }
-        rpcWindow.storeBytes(of: reply, toByteOffset: 0, as: Int64.self)
+        OSMemoryBarrier()
     }
 
     deinit {
         if let rpcWindow { munmap(rpcWindow, Self.rpcWindowSize) }
+        if rpcShmFd >= 0 { close(rpcShmFd) }
         if coordFd >= 0 { close(coordFd) }
         munmap(memory, size)
         close(fd)

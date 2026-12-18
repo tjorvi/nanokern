@@ -10,10 +10,16 @@
 //! immediately without tearing.
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex};
+
+const SHM_SIZE: usize = 128 * 1024;
+const SHM_REQ_SEQ: usize = SHM_SIZE - 128;
+const SHM_REP_SEQ: usize = SHM_SIZE - 120;
+const SHM_COORD_SLEEP: usize = SHM_SIZE - 112;
+const SHM_RUNNER_SLEEP: usize = SHM_SIZE - 108;
 
 mod nfs;
 
@@ -42,11 +48,68 @@ pub(crate) const RENAME: i64 = 15;
 
 const EINVAL: i64 = -22;
 const EIO: i64 = -5;
+const MSG_DONTWAIT: i32 = 0x80;
 
 unsafe extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn munmap(addr: *mut u8, len: usize) -> i32;
     fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
+    fn recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
+    fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
+}
+
+#[repr(C)]
+struct IoVec {
+    base: *mut u8,
+    len: usize,
+}
+
+#[repr(C)]
+struct MsgHdr {
+    name: *mut u8,
+    namelen: u32,
+    _pad0: u32,
+    iov: *mut IoVec,
+    iovlen: i32,
+    _pad1: i32,
+    control: *mut u8,
+    controllen: u32,
+    flags: i32,
+}
+
+#[repr(C)]
+struct CMsgHdr {
+    len: u32,
+    level: i32,
+    kind: i32,
+}
+
+fn recv_shm_fd(sock: RawFd) -> Option<OwnedFd> {
+    let mut byte = [0u8; 1];
+    let mut iov = IoVec { base: byte.as_mut_ptr(), len: 1 };
+    let mut ctrl = [0u64; 8];
+    let mut msg = MsgHdr {
+        name: std::ptr::null_mut(),
+        namelen: 0,
+        _pad0: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        _pad1: 0,
+        control: ctrl.as_mut_ptr() as *mut u8,
+        controllen: std::mem::size_of_val(&ctrl) as u32,
+        flags: 0,
+    };
+    let n = unsafe { recvmsg(sock, &mut msg, 0) };
+    if n <= 0 || msg.controllen < 16 { return None }
+    let cmsg = unsafe { &*(ctrl.as_ptr() as *const CMsgHdr) };
+    if cmsg.level == 0xffff && cmsg.kind == 1 && cmsg.len >= 16 {
+        // SOL_SOCKET = 0xffff, SCM_RIGHTS = 1 on macOS
+        let fd = unsafe { *((ctrl.as_ptr() as *const u8).add(12) as *const i32) };
+        if fd >= 0 {
+            return Some(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+    }
+    None
 }
 
 #[repr(C)]
@@ -789,28 +852,69 @@ impl CoordFs {
 }
 
 fn serve_client(mut stream: UnixStream, fs: Arc<Mutex<CoordFs>>) {
-    let mut hdr_bytes = [0u8; 64];
-    let mut payload = vec![0u8; MAX_PAYLOAD];
-    while stream.read_exact(&mut hdr_bytes).is_ok() {
+    let Some(shm_fd) = recv_shm_fd(stream.as_raw_fd()) else { return };
+    let ptr = unsafe { mmap(std::ptr::null_mut(), SHM_SIZE, 3, 1, shm_fd.as_raw_fd(), 0) };
+    if ptr as isize == -1 { return }
+    if stream.write_all(b"K").is_err() {
+        unsafe { munmap(ptr, SHM_SIZE); }
+        return;
+    }
+    let req_seq = unsafe { &*(ptr.add(SHM_REQ_SEQ) as *const AtomicU64) };
+    let rep_seq = unsafe { &*(ptr.add(SHM_REP_SEQ) as *const AtomicU64) };
+    let coord_sleep = unsafe { &*(ptr.add(SHM_COORD_SLEEP) as *const AtomicU32) };
+    let runner_sleep = unsafe { &*(ptr.add(SHM_RUNNER_SLEEP) as *const AtomicU32) };
+
+    let mut last_seq = 0u64;
+    let mut wake = [0u8; 64];
+    loop {
+        // Brief spin catches back-to-back mutations in ~50 ns with 0 syscalls.
+        let mut seq = req_seq.load(Ordering::Acquire);
+        if seq == last_seq {
+            for _ in 0..4000 {
+                std::hint::spin_loop();
+                seq = req_seq.load(Ordering::Acquire);
+                if seq != last_seq { break }
+            }
+        }
+        if seq == last_seq {
+            coord_sleep.store(1, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            seq = req_seq.load(Ordering::SeqCst);
+            if seq == last_seq {
+                let n = stream.read(&mut wake).unwrap_or(0);
+                coord_sleep.store(0, Ordering::SeqCst);
+                if n == 0 { break }
+                seq = req_seq.load(Ordering::SeqCst);
+                if seq == last_seq { continue }
+            } else {
+                coord_sleep.store(0, Ordering::SeqCst);
+            }
+        }
+        last_seq = seq;
+
         let mut hdr = [0i64; 8];
-        for i in 0..8 {
-            hdr[i] = i64::from_le_bytes(hdr_bytes[i * 8..i * 8 + 8].try_into().unwrap());
+        unsafe {
+            let src = ptr as *const i64;
+            for i in 0..8 { hdr[i] = std::ptr::read_volatile(src.add(i)); }
         }
         let plen = hdr[7].clamp(0, MAX_PAYLOAD as i64) as usize;
-        if plen > 0 && stream.read_exact(&mut payload[..plen]).is_err() {
-            break;
-        }
+        let payload = unsafe { std::slice::from_raw_parts(ptr.add(64), plen) };
         let reply = {
             let mut guard = fs.lock().unwrap_or_else(|p| p.into_inner());
-            match guard.handle(hdr, &payload[..plen]) {
+            match guard.handle(hdr, payload) {
                 Ok(v) => v,
                 Err(e) => e,
             }
         };
-        if stream.write_all(&reply.to_le_bytes()).is_err() {
-            break;
+        unsafe { std::ptr::write_volatile(ptr as *mut i64, reply); }
+        rep_seq.store(seq, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if runner_sleep.load(Ordering::Acquire) != 0 {
+            let b: u8 = 1;
+            unsafe { send(stream.as_raw_fd(), &b as *const u8 as *const u8, 1, MSG_DONTWAIT); }
         }
     }
+    unsafe { munmap(ptr, SHM_SIZE); }
 }
 
 fn main() -> io::Result<()> {
