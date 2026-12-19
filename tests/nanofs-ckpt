@@ -14,7 +14,7 @@ python3 src/nanofs/pack.py create "$tmp/ckpt.nfs" 1 "$tmp/linux-nanofs-ckpt:/bin
 "$build_dir/nanofs-tool" config "$tmp/ckpt.nfs" --cow=on --auto-ckpt=on
 
 # 2. Boot VM: auto vm_start (ckpt 1), guest setxattr checkpoint (ckpt 2), mutations, auto vm_stop (ckpt 3).
-out=$("$build_dir/nano" --no-linux-service --nanofs "$tmp/ckpt.nfs:/:rw" \
+out=$("$build_dir/nano" --nanofs "$tmp/ckpt.nfs:/:rw" \
     --nanofs-checkpoint=base-setup "$build_dir/kernel.bin" /bin/ckpt-test -- run)
 echo "$out"
 [ "$out" = "ckpt run passed" ]
@@ -43,21 +43,21 @@ PY
 # 4. Roll back to checkpoint 2 (CoW undo-log replay) and verify bit-for-bit v1 restore!
 "$build_dir/nanofs-tool" rollback "$tmp/ckpt.nfs" 2
 "$build_dir/nanofs-tool" config "$tmp/ckpt.nfs" --auto-ckpt=off
-out=$("$build_dir/nano" --no-linux-service --nanofs "$tmp/ckpt.nfs:/:ro" \
+out=$("$build_dir/nano" --nanofs "$tmp/ckpt.nfs:/:ro" \
     "$build_dir/kernel.bin" /bin/ckpt-test -- verify-v1)
 echo "$out"
 [ "$out" = "verify-v1 passed" ]
 
 # 5. Apply the extracted OCI layer back onto the rolled-back image and verify exact v2 state!
 "$build_dir/nanofs-tool" apply "$tmp/ckpt.nfs" "$tmp/layer.tar" --label reapplied
-out=$("$build_dir/nano" --no-linux-service --nanofs "$tmp/ckpt.nfs:/:ro" \
+out=$("$build_dir/nano" --nanofs "$tmp/ckpt.nfs:/:ro" \
     "$build_dir/kernel.bin" /bin/ckpt-test -- verify-v2)
 echo "$out"
 [ "$out" = "verify-v2 passed" ]
 
 # 6. Compact offline and verify all live v2 files remain intact.
 "$build_dir/nanofs-tool" compact "$tmp/ckpt.nfs"
-out=$("$build_dir/nano" --no-linux-service --nanofs "$tmp/ckpt.nfs:/:ro" \
+out=$("$build_dir/nano" --nanofs "$tmp/ckpt.nfs:/:ro" \
     "$build_dir/kernel.bin" /bin/ckpt-test -- verify-v2)
 echo "$out"
 [ "$out" = "verify-v2 passed" ]

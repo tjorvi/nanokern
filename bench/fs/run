@@ -13,7 +13,7 @@ mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -O2 -static \
 python3 src/nanofs/pack.py create "$tmp/bench.nfs" 1 "$tmp/fsbench:/bin/fsbench"
 
 echo "=== nanokern + nanofs (1 vCPU) ==="
-"$build_dir/nano" --no-linux-service --nanofs "$tmp/bench.nfs:/:rw" \
+"$build_dir/nano" --nanofs "$tmp/bench.nfs:/:rw" \
     "$build_dir/kernel.bin" /bin/fsbench -- /bench
 
 if [ "${1:-}" = "--docker" ]; then

@@ -21,5 +21,5 @@ for name in cat cp date dmesg echo env false free grep head id ls mkdir mv nc ne
     ln -s busybox "$tmp/bin/$name"
 done
 python3 src/nanofs/pack.py create "$tmp/root.nfs" 1 "$@" "$tmp/bin:/bin" "$tmp/hosts:/etc/hosts"
-"$build/nano" -it --no-linux-service --nanofs "$tmp/root.nfs:/:ro" --guest-tmpfs /tmp \
+"$build/nano" -it --nanofs "$tmp/root.nfs:/:ro" --guest-tmpfs /tmp \
     "$build/kernel.bin" python3=/usr/bin/python3.12 -- /linux/service/guest.py /bin/bash --noprofile --norc -i

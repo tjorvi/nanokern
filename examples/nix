@@ -10,7 +10,7 @@ build=${BUILD_DIR:-build}
 profile=/nix/var/nix/profiles/default
 command=${1:-'nix --version'}
 builds=/nix/var/nix/builds
-exec "$build/nano" --image "$build/images/nix.tar:/" --overlay "$build/images/nix-cs/ovl:/" \
+exec "$build/nano" --host-linux-service --image "$build/images/nix.tar:/" --overlay "$build/images/nix-cs/ovl:/" \
     --tmpfs "$builds:size=${NIX_BUILD_SIZE:-1G}" "$build/kernel.bin" "sh=$profile/bin/bash" -- -c "
 export HOME=/root USER=root PATH=/root/.nix-profile/bin:$profile/bin
 export NIX_SSL_CERT_FILE=$profile/etc/ssl/certs/ca-bundle.crt

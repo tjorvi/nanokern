@@ -10,12 +10,12 @@ trap 'rm -rf "$tmp"' EXIT
 BUILD_DIR="$tmp" ./examples/build-linux linux-nanofs
 python3 src/nanofs/pack.py create "$tmp/vol.nfs" 1 "$tmp/linux-nanofs:/bin/nanofs-test"
 
-out1=$(perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service \
+out1=$(perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" \
     --nanofs "$tmp/vol.nfs:/:rw" "$build_dir/kernel.bin" /bin/nanofs-test -- write)
 printf '%s\n' "$out1"
 [ "$out1" = "nanofs write passed" ]
 
-out2=$(perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service \
+out2=$(perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" \
     --nanofs "$tmp/vol.nfs:/:ro" "$build_dir/kernel.bin" /bin/nanofs-test -- verify)
 printf '%s\n' "$out2"
 [ "$out2" = "nanofs verify passed" ]

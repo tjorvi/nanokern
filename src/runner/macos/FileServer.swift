@@ -34,8 +34,8 @@ func fileServer(tmp: MountSpec?, nanofs: (MountSpec, Int, Bool)?, other: [MountS
         put(UInt64(target.utf8.count))
         config.append(contentsOf: target.utf8)
     }
-    // Without the service, the VFS serves pipes, socketpairs and polling itself.
-    put(noLinuxService ? 1 : 0)
+    // Without the host service, the VFS serves pipes, socketpairs and polling itself.
+    put(hostLinuxService ? 0 : 1)
     // Optional direct-mapped NanoFS image (runner/NanoFs.swift).
     if let (nf, nfSize, nfShared) = nanofs {
         let target = nf.target
@@ -60,7 +60,7 @@ func fileServer(tmp: MountSpec?, nanofs: (MountSpec, Int, Bool)?, other: [MountS
         let bytes = withUnsafeBytes(of: (sharedMemoryBase + offset).littleEndian) { Data($0) }
         server.regions.append(Region(address: address, pages: pages, flags: 8, bytes: bytes))
     }
-    if noLinuxService {
+    if !hostLinuxService {
         // The supervisor uses the low half for its catalog and app images.
         // Give tmpfs separate backing, sharing only the console and VFS state.
         grant(0x8000_0000, 0x2000_0000, 16384)

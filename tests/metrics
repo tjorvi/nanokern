@@ -9,7 +9,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 BUILD_DIR="$tmp" ./examples/build-linux linux-el0-files
 python3 src/nanofs/pack.py create "$tmp/volume.nfs" 1
-NANO_METRICS="$tmp/metrics.jsonl" perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" --no-linux-service \
+NANO_METRICS="$tmp/metrics.jsonl" perl -e 'alarm 15; exec @ARGV' "$build_dir/nano" \
     --nanofs "$tmp/volume.nfs:/data:rw" --guest-tmpfs /ram "$build_dir/kernel.bin" "$tmp/linux-el0-files" -- write > "$tmp/stdout" 2>&1
 printf '%s\n' '/data passed' '/ram passed' 'paths passed' | diff -u - "$tmp/stdout"
 python3 - "$tmp/metrics.jsonl" <<'EOF'

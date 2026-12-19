@@ -12,7 +12,7 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--no-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw]] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw]] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
 var interactive = false
@@ -23,7 +23,7 @@ var nanofsCoord: String?
 var nanofsAutoCkpt = false
 var nanofsCkptLabel: String?
 var nanofsCow = false
-var noLinuxService = false
+var hostLinuxService = false
 var service: ServiceSlot?
 
 func takeValue(_ flag: String, _ inline: Substring?) -> String {
@@ -84,8 +84,12 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
         interactive = true
         continue
     }
+    if arg == "--host-linux-service" {
+        hostLinuxService = true
+        continue
+    }
     if arg == "--no-linux-service" {
-        noLinuxService = true
+        hostLinuxService = false
         continue
     }
     let eq = arg.firstIndex(of: "=")
@@ -159,8 +163,8 @@ sys_icache_invalidate(ram, image.count)
 
 var initialLinux = false
 var linuxApps: [LinuxApp] = []
-// With --no-linux-service, the catalog name address of each Linux app, which
-// the EL0 server receives with the app's first check.
+// In default (in-guest) mode, the catalog name address of each Linux app,
+// which the EL0 server receives with the app's first check.
 var el0Apps: [(name: UInt64, app: LinuxApp)] = []
 var cursor = catalogOffset + 8
 var names = Set<Data>()
@@ -185,9 +189,9 @@ for (argument, extra) in specs {
     let label = parts.count == 2 ? String(parts[0]) : url.deletingPathExtension().lastPathComponent
     let name = Data(label.utf8)
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
-    // With guest mounts, or without the service but with a guest volume at
+    // With host mounts, or in default in-guest mode with a guest volume at
     // /, an absolute path names a file in the guest.
-    let guestRoot = noLinuxService && (guestTmp?.target == "/" || nanofsSpec?.target == "/")
+    let guestRoot = !hostLinuxService && (guestTmp?.target == "/" || nanofsSpec?.target == "/")
     let guestPath = (!mounts.isEmpty || guestRoot) && rawPath.hasPrefix("/")
     let app: App
     if guestPath {
@@ -202,27 +206,27 @@ for (argument, extra) in specs {
     if names.count == 1 { initialLinux = app.linux }
     let driver = label == blockSpec?.driver
     if driver && app.linux { fail("device requires a native driver") }
-    if app.linux && noLinuxService {
+    if app.linux && !hostLinuxService {
         el0Apps.append((ramBase + UInt64(cursor + 12), linuxApps.last!))
     }
     if let service, label == service.owner {
-        guard !app.linux || noLinuxService else { fail("a Linux owner of the HTTP service needs --no-linux-service") }
+        guard !app.linux || !hostLinuxService else { fail("a Linux owner of the HTTP service cannot use --host-linux-service") }
         let grant = withUnsafeBytes(of: ServiceSlot.windowBase.littleEndian) { Data($0) }
         let window = Region(address: ServiceSlot.windowBase, pages: service.pages, flags: 8, bytes: grant)
         appendImage(name, App(linux: false, regions: app.regions + [window]), kind: (driver ? 0x300 : 0x200) | (app.linux ? 4 : 0))
         continue
     }
-    appendImage(name, app, kind: driver ? 0x100 : (app.linux ? (noLinuxService ? 4 : 1) : 0))
+    appendImage(name, app, kind: driver ? 0x100 : (app.linux ? (hostLinuxService ? 1 : 4) : 0))
 }
 if let service, !names.contains(Data(service.owner.utf8)) { fail("unknown HTTP service owner") }
-// Without the service only the guest VFS's own volumes exist: host
-// directories, images and the older Python mounts all need Python.
-if noLinuxService && (!mounts.isEmpty || blockSpec != nil) {
-    fail("--no-linux-service supports only --nanofs, --nanofs-shared and --guest-tmpfs")
+// In default (in-guest) mode only the guest VFS's own volumes exist: host
+// directories, images and the older Python mounts need --host-linux-service.
+if !hostLinuxService && (!mounts.isEmpty || (!linuxApps.isEmpty && blockSpec != nil)) {
+    fail("host mounts and Linux --virtio-blk require --host-linux-service")
 }
 // The host service keeps its own root; only the EL0 server can stand on a guest one.
-if !noLinuxService && (guestTmp?.target == "/" || nanofsSpec?.target == "/") {
-    fail("a guest volume at / requires --no-linux-service")
+if hostLinuxService && (guestTmp?.target == "/" || nanofsSpec?.target == "/") {
+    fail("a guest volume at / cannot be used with --host-linux-service")
 }
 
 // The guest VFS owns descriptors, mounts and namespaces for Linux apps.
@@ -256,7 +260,7 @@ if !linuxApps.isEmpty {
                    Region(address: nativeBase + UInt64(pageSize), pages: 1, flags: 6, bytes: Data()),
                    Region(address: serverStateBase, pages: serverStatePages, flags: 6, bytes: Data())]
     }
-    if noLinuxService {
+    if !hostLinuxService {
         // The server's part of the host window, starting with the apps'
         // table and files (runner/LinuxEL0.swift).
         let grant = withUnsafeBytes(of: sharedMemoryBase.littleEndian) { Data($0) }
@@ -354,9 +358,9 @@ startMetrics(ram: ram)
 // finds nothing left.
 let wake = DispatchSemaphore(value: 0)
 let hostMemory = linuxApps.isEmpty ? nil : HostMemory()
-if let hostMemory, noLinuxService { writeEL0Window(hostMemory.at(sharedMemoryBase), el0Apps,
-                                                     wallNs: initialWallNs, counter: initialMach &- initialVtimerOffset) }
-let linuxService = linuxApps.isEmpty || noLinuxService ? nil : LinuxService(
+if let hostMemory, !hostLinuxService { writeEL0Window(hostMemory.at(sharedMemoryBase), el0Apps,
+                                                      wallNs: initialWallNs, counter: initialMach &- initialVtimerOffset) }
+let linuxService = linuxApps.isEmpty || !hostLinuxService ? nil : LinuxService(
     ram: ramFD, memory: hostMemory!, port: port, guestFiles: guestFiles, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
 let runnerLines = RunnerLines()
@@ -409,7 +413,7 @@ let messageSource = messageFD.map { fd in
     source.activate()
     return source
 }
-let consolePage = noLinuxService && interactive ? hostMemory?.at(sharedMemoryBase).advanced(by: pageSize) : nil
+let consolePage = !hostLinuxService && interactive ? hostMemory?.at(sharedMemoryBase).advanced(by: pageSize) : nil
 if let consolePage { startConsole(consolePage) }
 while true {
     check(hv_vcpu_run(cpu), "run CPU")

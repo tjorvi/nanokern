@@ -20,10 +20,10 @@ while [ ! -S "$tmp/coord.sock" ]; do
     sleep 0.02
 done
 
-perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service \
+perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" \
     --nanofs-shared "$tmp/shared.nfs:/:$tmp/coord.sock" "$build_dir/kernel.bin" /bin/shared-test -- 1 > "$tmp/out1" &
 p1=$!
-perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service \
+perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" \
     --nanofs-shared "$tmp/shared.nfs:/:$tmp/coord.sock" "$build_dir/kernel.bin" /bin/shared-test -- 2 > "$tmp/out2" &
 p2=$!
 
@@ -35,10 +35,10 @@ cat "$tmp/out2"
 [ "$(cat "$tmp/out2")" = "vm2 shared passed" ]
 
 # Cross-VM inotify: VM 1 watches /watch in epoll_wait while VM 2 creates, writes, renames, deletes.
-perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service \
+perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" \
     --nanofs-shared "$tmp/shared.nfs:/:$tmp/coord.sock" "$build_dir/kernel.bin" /bin/shared-test -- watch > "$tmp/out_w" &
 pw=$!
-perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" --no-linux-service \
+perl -e 'alarm 15; exec @ARGV or die $!' "$build_dir/nano" \
     --nanofs-shared "$tmp/shared.nfs:/:$tmp/coord.sock" "$build_dir/kernel.bin" /bin/shared-test -- poke > "$tmp/out_p" &
 pp=$!
 wait "$pw"

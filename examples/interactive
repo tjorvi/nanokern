@@ -6,4 +6,4 @@ cd "$(dirname "$0")/.."
 build=${BUILD_DIR:-build}
 export NANO_ROOT=${NANO_ROOT:-"$build/interactive"}
 if [ "$#" = 0 ]; then set -- "bash=$NANO_ROOT/bin/bash" -- --norc -i; fi
-exec "$build/nano" -it "$build/kernel.bin" "$@"
+exec "$build/nano" -it --host-linux-service "$build/kernel.bin" "$@"

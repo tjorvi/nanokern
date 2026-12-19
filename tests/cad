@@ -29,7 +29,7 @@ raise SystemExit(7)
 END2
 python3 src/nanofs/pack.py add "$tmp/vm.nfs" "$tmp/plate.py:/work/plate.py"
 status=0
-perl -e 'alarm shift; exec @ARGV or die $!' 90 "$build_dir/nano" --no-linux-service --nanofs "$tmp/vm.nfs:/:rw" --guest-tmpfs /tmp \
+perl -e 'alarm shift; exec @ARGV or die $!' 90 "$build_dir/nano" --nanofs "$tmp/vm.nfs:/:rw" --guest-tmpfs /tmp \
     "$build_dir/kernel.bin" /usr/bin/python3 -- /linux/service/guest.py /bin/sh -c \
     'export HOME=/root PATH=/usr/local/bin:/usr/bin:/bin; freecad-python /work/plate.py' > "$tmp/stdout" 2> "$tmp/stderr" || status=$?
 if [ "$status" != 7 ] || ! grep -q '^plate True 31 87434 drawn True' "$tmp/stdout"; then echo "status $status"; cat "$tmp/stdout" "$tmp/stderr"; exit 1; fi

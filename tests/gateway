@@ -21,7 +21,7 @@ vm() {
     seconds=$1 script=$2
     shift 2
     perl -e 'alarm shift; exec @ARGV or die $!' "$seconds" build/borderguard/release/nano-borderguard "$@" --sessions "$tmp/sessions" \
-        gateway "$build_dir/nano" --no-linux-service --nanofs "$tmp/vm.nfs:/:rw" --guest-tmpfs /tmp "$build_dir/kernel.bin" "$build_dir/gateway" -- \
+        gateway "$build_dir/nano" --nanofs "$tmp/vm.nfs:/:rw" --guest-tmpfs /tmp "$build_dir/kernel.bin" "$build_dir/gateway" -- \
         HOME=/root IS_SANDBOX=1 /usr/bin/python3 /linux/service/guest.py /bin/bash -c "$script"
 }
 
