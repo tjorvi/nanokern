@@ -68,27 +68,32 @@ pub fn init_cpu(redist: usize) {
     }
 }
 
-// Send a Group 1 SGI to the vCPUs whose bit is set in target_mask (Aff0 0..15).
-// A target parked in a host WFI wait also needs the runner's idle-wake
-// doorbell (0x7000_0034) to re-enter hv_vcpu_run and take the SGI. Writing it
-// is a VM exit, so it waits in `RING` for ring_doorbell, which the caller
-// runs after giving up the EL1 lock rather than holding everyone up.
-pub fn send_sgi(id: usize, target_mask: u16) {
-    if target_mask == 0 { return }
-    let val = ((id & 0xf) << 24) | (target_mask as usize);
-    unsafe { asm!("dsb ishst", "msr S3_0_C12_C11_5, {}", "isb", in(reg) val, options(nostack)); }
+// Sends IPI_RESCHED, a Group 1 SGI, to the vCPUs whose bit is set in
+// target_mask (Aff0 0..15), once this vCPU gives up the EL1 lock: the
+// targets wait in `RING` for ring_doorbell, which the caller runs after the
+// unlock. Writing the SGI register traps to the host, about 4.5 µs, and
+// doing it under the lock took a fifth of the time the lock was held with
+// 8 vCPUs. A target parked in a host WFI wait also needs the runner's
+// idle-wake doorbell (0x7000_0034) to re-enter hv_vcpu_run and take the SGI,
+// a VM exit that also waits for the unlock.
+pub fn send_resched(target_mask: u16) {
     RING[super::smp::cpu_id()].fetch_or(target_mask as u32, Ordering::Relaxed);
 }
 
-// Per sending vCPU, the targets whose doorbell is still to ring.
+// Per sending vCPU, the targets still to interrupt.
 static RING: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
-// Rings the doorbell for the SGIs this vCPU sent. The SGIs are already
-// pending in the GIC, so a target that wakes for another reason takes them.
+// Interrupts the targets of send_resched and rings their doorbell. The SGI
+// goes first, so a target woken by the doorbell finds it pending; one that
+// takes the lock for another reason before it arrives takes it afterwards,
+// and finds nothing to do.
 #[inline(always)]
 pub fn ring_doorbell() {
     let mask = RING[super::smp::cpu_id()].swap(0, Ordering::Relaxed);
-    if mask != 0 { write(0x7000_0034, mask); }
+    if mask == 0 { return }
+    let val = (IPI_RESCHED << 24) | mask as usize;
+    unsafe { asm!("dsb ish", "msr S3_0_C12_C11_5, {}", "isb", in(reg) val, options(nostack)); }
+    write(0x7000_0034, mask);
 }
 
 // The highest-priority pending interrupt, now active, or SPURIOUS.

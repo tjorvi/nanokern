@@ -75,7 +75,7 @@ extern "C" fn stop_guest(status: u8) -> ! {
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Guarded by the EL1 lock (machine/smp.rs).
-static mut SCHEDULER: Scheduler = Scheduler { device_owners: [0; device::COUNT], processes: 0, woken: ready::Queue::EMPTY, busy: ready::Queue::EMPTY, given: 0, sleeping: 0, waiting: [0; 3], retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler { device_owners: [0; device::COUNT], processes: 0, woken: ready::Queue::EMPTY, busy: ready::Queue::EMPTY, given: 0, sleeping: 0, waiting: [0; 3], idle_cpus: 0, waking_cpus: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
 
 #[inline]
 fn set_fp_el0(allow: bool) {
@@ -316,6 +316,10 @@ struct Scheduler {
     // Threads waiting, by what an idle guest would be waiting on
     // (accounts::IDLE_DEVICE, IDLE_SERVICE, IDLE_TIMER).
     waiting: [usize; 3],
+    // vCPUs waiting for an interrupt with nothing to run, and those woken
+    // for ready work that have not taken the lock yet, a bit each.
+    idle_cpus: u16,
+    waking_cpus: u16,
     retry_host: bool,
     host_pending: bool, // The last host poll stopped before the runner ran dry.
     last_request: usize,
@@ -431,7 +435,7 @@ impl Scheduler {
                 }
             }
             if mask == 0 { return }
-            gic::send_sgi(gic::IPI_RESCHED, mask);
+            gic::send_resched(mask);
             self.wake_for_ready();
             accounts::unlock();
             core::hint::spin_loop();
@@ -440,7 +444,7 @@ impl Scheduler {
     }
 
     fn resume_next(&mut self, frame: &mut Frame) {
-        let _in = accounts::enter(accounts::IN_SCHED);
+        let _in = accounts::enter(accounts::IN_PICK);
         let prev = self.current();
         if prev != 0 {
             unsafe { (*process(prev)).running_cpu = 0; }
@@ -455,12 +459,11 @@ impl Scheduler {
             self.expire_timers();
             // A timer may have made a thread ready: run it here.
             if !self.idle() { continue }
-            smp::this_cpu().idle = true;
+            self.going_idle();
             accounts::unlock();
             unsafe { idle_until_irq(); }
             accounts::lock(accounts::SITE_IDLE);
-            smp::this_cpu().idle = false;
-            smp::this_cpu().waking = false;
+            self.back_from_idle();
             self.charge();
             self.timer_elapsed();
         };
@@ -470,7 +473,7 @@ impl Scheduler {
     // Select a process that is off the run queue. The caller has already
     // saved the outgoing frame, whether scheduling or handing off directly.
     fn switch_to(&mut self, next: usize, frame: &mut Frame) {
-        let _in = accounts::enter(accounts::IN_SCHED);
+        let _in = accounts::enter(accounts::IN_SWITCH);
         let prev = self.current();
         if prev != 0 && prev != next {
             unsafe { (*process(prev)).running_cpu = 0; }

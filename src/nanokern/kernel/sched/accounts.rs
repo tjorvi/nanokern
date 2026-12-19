@@ -59,15 +59,18 @@ const HOLD_NAMES: [&[u8]; SITES] = [b"lock.hold.app", b"lock.hold.server", b"loc
 // only in a kernel built with NANO_LOCK_PHASES=1 ./boot (--cfg lock_phases).
 const PHASES_ON: bool = cfg!(lock_phases);
 pub const IN_CALL: usize = 0;       // Calls and faults, outside the phases below.
-pub const IN_SCHED: usize = 1;      // Picking, switching to and waking threads; timers.
+pub const IN_PICK: usize = 1;       // Choosing what runs next; a vCPU going idle and waking.
 pub const IN_MEMORY: usize = 2;     // Translation tables: building, changing, switching.
 pub const IN_COPY: usize = 3;       // Bytes between address spaces.
 pub const IN_FP: usize = 4;         // Saving and loading FP registers.
 pub const IN_SUPERVISOR: usize = 5; // A flagged thread handed to its supervisor.
 pub const IN_IDLE: usize = 6;       // Finding what an idle vCPU waits for.
-const PHASES: usize = 7;
-const IN_NAMES: [&[u8]; PHASES] = [b"lock.in.call", b"lock.in.sched", b"lock.in.memory", b"lock.in.copy",
-    b"lock.in.fp", b"lock.in.supervisor", b"lock.in.idle"];
+pub const IN_SWITCH: usize = 7;     // Switching this vCPU to the chosen thread.
+pub const IN_WAKE: usize = 8;       // Deciding which idle vCPUs to wake.
+pub const IN_TIMERS: usize = 9;     // Ending timed waits.
+const PHASES: usize = 10;
+const IN_NAMES: [&[u8]; PHASES] = [b"lock.in.call", b"lock.in.pick", b"lock.in.memory", b"lock.in.copy",
+    b"lock.in.fp", b"lock.in.supervisor", b"lock.in.idle", b"lock.in.switch", b"lock.in.wake", b"lock.in.timers"];
 
 struct Accounts {
     ins: [usize; PHASES], // Counters, or zero before init.

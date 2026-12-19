@@ -15,10 +15,6 @@ pub struct Wait {
     idle: usize, // What an idle guest waits on while this does (Scheduler.waiting).
 }
 
-impl Wait {
-    pub fn mask(&self) -> usize { self.mask }
-}
-
 impl Scheduler {
     // IRQs are masked through registration and the pending-message check.
     pub fn wait_for(&mut self, base: usize, mask: usize, deadline: usize, wake: Wake) {
@@ -73,7 +69,7 @@ impl Scheduler {
     }
 
     pub fn expire_timers(&mut self) {
-        let _in = accounts::enter(accounts::IN_SCHED);
+        let _in = accounts::enter(accounts::IN_TIMERS);
         let time = now();
         let quantum = time + self.remaining();
         while self.sleeping != 0 {

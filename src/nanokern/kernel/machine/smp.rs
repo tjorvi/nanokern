@@ -11,12 +11,10 @@ pub struct Cpu {
     pub fp_owner: usize,
     pub payer: usize,
     pub charged: usize,
-    pub idle: bool,
-    pub waking: bool, // Woken for ready work and not yet back under the lock.
 }
 
 impl Cpu {
-    const EMPTY: Cpu = Cpu { current: 0, fp_owner: 0, payer: 0, charged: 0, idle: false, waking: false };
+    const EMPTY: Cpu = Cpu { current: 0, fp_owner: 0, payer: 0, charged: 0 };
 }
 
 static NUM_CPUS: AtomicUsize = AtomicUsize::new(1);

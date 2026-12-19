@@ -71,16 +71,24 @@ impl Scheduler {
     }
 
     // Other vCPUs sitting idle and not yet woken, as a mask, and how many
-    // were woken for ready work but have not taken the lock yet.
+    // were woken for ready work but have not taken the lock yet. Kept in the
+    // scheduler rather than read from each vCPU's state, whose cache lines
+    // the other vCPUs keep writing: checking them at the end of every trap
+    // took a quarter of the time the kernel lock was held with 8 vCPUs.
+    #[inline(always)]
     fn idle_others(&self) -> (u16, usize) {
-        let me = smp::cpu_id();
-        let (mut idle, mut waking) = (0u16, 0);
-        for i in 0..smp::num_cpus() {
-            if i == me { continue }
-            let cpu = smp::cpu(i);
-            if cpu.idle { idle |= 1 << i } else if cpu.waking { waking += 1 }
-        }
-        (idle, waking)
+        let others = !(1u16 << smp::cpu_id());
+        (self.idle_cpus & others, (self.waking_cpus & others).count_ones() as usize)
+    }
+
+    // This vCPU waits for an interrupt with nothing to run.
+    pub fn going_idle(&mut self) { self.idle_cpus |= 1 << smp::cpu_id(); }
+
+    // This vCPU has the lock again after waiting.
+    pub fn back_from_idle(&mut self) {
+        let me = !(1u16 << smp::cpu_id());
+        self.idle_cpus &= me;
+        self.waking_cpus &= me;
     }
 
     // Ready threads, counted along both queues, but no further than `limit`.
@@ -102,6 +110,7 @@ impl Scheduler {
     // Whether an idle vCPU would be left over for a thread enqueued now, so it
     // starts at once without this one switching to it.
     pub fn idle_cpu_available(&self) -> bool {
+        let _in = accounts::enter(accounts::IN_WAKE);
         let (idle, waking) = self.idle_others();
         let spare = idle.count_ones() as usize + waking;
         spare > self.ready_up_to(spare)
@@ -114,21 +123,20 @@ impl Scheduler {
     // switch to, an SGI, a VM exit and a lock acquisition each time for
     // nothing. Counting the vCPUs on their way keeps every trap that ends
     // meanwhile from waking another one for the same thread.
-    pub fn wake_for_ready(&self) {
-        let _in = accounts::enter(accounts::IN_SCHED);
+    pub fn wake_for_ready(&mut self) {
+        let _in = accounts::enter(accounts::IN_WAKE);
         let (mut idle, waking) = self.idle_others();
         if idle == 0 { return }
         let mut wanted = self.ready_up_to(idle.count_ones() as usize + waking).saturating_sub(waking);
         let mut mask = 0u16;
         while wanted > 0 {
-            let i = idle.trailing_zeros() as usize;
+            mask |= idle & idle.wrapping_neg();
             idle &= idle - 1;
-            smp::cpu(i).idle = false;
-            smp::cpu(i).waking = true;
-            mask |= 1 << i;
             wanted -= 1;
         }
-        gic::send_sgi(gic::IPI_RESCHED, mask);
+        self.idle_cpus &= !mask;
+        self.waking_cpus |= mask;
+        gic::send_resched(mask);
     }
 
     pub fn dequeue(&mut self, base: usize) {
@@ -182,7 +190,7 @@ impl Scheduler {
 
     // Before the current thread returns to EL0: whether another goes first.
     pub fn reschedule(&mut self, frame: &mut Frame) {
-        let _in = accounts::enter(accounts::IN_SCHED);
+        let _in = accounts::enter(accounts::IN_PICK);
         let base = self.current();
         if base == 0 { return }
         let p = unsafe { &mut *process(base) };
