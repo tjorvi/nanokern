@@ -42,6 +42,13 @@ pub mod native {
     // The most a server copies to or from a caller at once. The kernel does
     // not take interrupts during a copy, so more means longer delays.
     pub const TRANSFER_BYTES: usize = 256 * 1024;
+    // After a thread traps for FP, its next this-many switches onto a vCPU
+    // whose registers don't hold its FP state load them at once instead of
+    // waiting for the trap, which takes the kernel lock. A thread that has
+    // stopped using FP wastes that many loads of 528 bytes, well under a
+    // microsecond each; one that keeps using it traps once per this many
+    // switches. RAM: none, the count is a byte in each thread.
+    pub const FP_EAGER_SWITCHES: u8 = 8;
 }
 
 pub mod processes {

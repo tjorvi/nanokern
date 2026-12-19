@@ -273,6 +273,9 @@ struct Process {
     // The vCPU (cpu_id + 1) whose FP registers hold this thread's current FP
     // state, or 0. Zero whenever `fp` in memory changes behind those registers.
     fp_cpu: u8,
+    // Switches left that load FP state without waiting for a trap
+    // (limits::native::FP_EAGER_SWITCHES).
+    fp_eager: u8,
     dying: bool,     // Set by another vCPU shooting down this thread/group.
     hooks: [usize; calls::HOOK_WORDS], // Per-call data of the personality's handlers.
     account: usize,  // Its group's time counter (kernel/sched/accounts.rs), or zero until it first runs.
@@ -383,19 +386,24 @@ impl Scheduler {
         }
     }
 
-    fn take_fp(&mut self) {
+    // Loads `base`'s FP state into this vCPU's registers and lets EL0 use them.
+    fn load_fp(&mut self, base: usize) {
         set_fp_el0(true);
-        let cur = self.current();
-        if !self.fp_live(cur) {
-            unsafe {
-                // One vCPU saves lazily, here; on SMP the owner was saved when it left.
-                let owner = self.fp_owner();
-                if smp::num_cpus() == 1 && self.fp_live(owner) { save_fp(&raw mut (*process(owner)).fp); }
-                restore_fp(&raw const (*process(cur)).fp);
-                (*process(cur)).fp_cpu = (smp::cpu_id() + 1) as u8;
-            }
-            self.set_fp_owner(cur);
+        if self.fp_live(base) { return }
+        unsafe {
+            // One vCPU saves lazily, here; on SMP the owner was saved when it left.
+            let owner = self.fp_owner();
+            if smp::num_cpus() == 1 && self.fp_live(owner) { save_fp(&raw mut (*process(owner)).fp); }
+            restore_fp(&raw const (*process(base)).fp);
+            (*process(base)).fp_cpu = (smp::cpu_id() + 1) as u8;
         }
+        self.set_fp_owner(base);
+    }
+
+    fn take_fp(&mut self) {
+        let cur = self.current();
+        unsafe { (*process(cur)).fp_eager = limits::native::FP_EAGER_SWITCHES; }
+        self.load_fp(cur);
     }
 
     // Shoot down any sibling thread of `group` (other than `keep`) currently
@@ -464,7 +472,15 @@ impl Scheduler {
             // Lazy FP/NEON switching via CPACR_EL1.FPEN: soft-float servers
             // (files.nano, linux.bin) never trap, keeping the Linux caller's
             // FP state live in hardware across every syscall.
-            set_fp_el0(self.fp_live(next));
+            // A thread that trapped for FP lately is likely to again: load
+            // its state now, saving the trap and the lock it takes.
+            let p = &mut *process(next);
+            if !self.fp_live(next) && p.fp_eager > 0 {
+                p.fp_eager -= 1;
+                self.load_fp(next);
+            } else {
+                set_fp_el0(self.fp_live(next));
+            }
             *frame = (*process(next)).frame;
             (*process(next)).running_cpu = (smp::cpu_id() + 1) as u8;
         }
@@ -502,7 +518,7 @@ impl Scheduler {
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         accounts::created(id, &image);
         unsafe {
-            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, slice: ready::slice(), busy: false, given: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, budget: usize::MAX, cpu_ticks: 0, zombie: false, call: 0, check: supervised, running_cpu: 0, fp_cpu: 0, dying: false, hooks: [0; calls::HOOK_WORDS], account: 0 });
+            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, slice: ready::slice(), busy: false, given: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, budget: usize::MAX, cpu_ticks: 0, zombie: false, call: 0, check: supervised, running_cpu: 0, fp_cpu: 0, fp_eager: 0, dying: false, hooks: [0; calls::HOOK_WORDS], account: 0 });
         }
         Some(base)
     }
