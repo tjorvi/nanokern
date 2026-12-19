@@ -115,6 +115,7 @@ impl Scheduler {
     // nothing. Counting the vCPUs on their way keeps every trap that ends
     // meanwhile from waking another one for the same thread.
     pub fn wake_for_ready(&self) {
+        let _in = accounts::enter(accounts::IN_SCHED);
         let (mut idle, waking) = self.idle_others();
         if idle == 0 { return }
         let mut wanted = self.ready_up_to(idle.count_ones() as usize + waking).saturating_sub(waking);
@@ -181,6 +182,7 @@ impl Scheduler {
 
     // Before the current thread returns to EL0: whether another goes first.
     pub fn reschedule(&mut self, frame: &mut Frame) {
+        let _in = accounts::enter(accounts::IN_SCHED);
         let base = self.current();
         if base == 0 { return }
         let p = unsafe { &mut *process(base) };

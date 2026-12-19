@@ -170,6 +170,7 @@ fn descend(parent: usize, index: usize) -> Option<usize> {
 }
 
 pub fn new_space() -> Option<usize> {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     let root = alloc_page()?;
     unsafe { table(root).copy_from_nonoverlapping(table(ROOT), ENTRIES); }
     Some(root)
@@ -209,6 +210,7 @@ fn slot(root: usize, va: usize, create: bool) -> Option<(usize, usize)> {
 // Maps a fresh zeroed pool page at va and returns its physical address.
 // Fails when the page is already mapped, collides with the kernel, or RAM is full.
 pub fn map(root: usize, va: usize, flags: u32) -> Option<usize> {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     if va % PAGE != 0 { return None }
     let (l3, index) = slot(root, va, true)?;
     if unsafe { table(l3).add(index).read() } != 0 { return None }
@@ -220,6 +222,7 @@ pub fn map(root: usize, va: usize, flags: u32) -> Option<usize> {
 // The first page is device-nGnRnE. The other pages are normal shared
 // memory. Neither is part of the EL1 page pool.
 pub fn map_device(root: usize, private: bool) -> Option<()> {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     use super::device::{BASE, END};
     let end = if private { END } else { super::device::WINDOW };
     for va in (BASE..end).step_by(PAGE) {
@@ -234,6 +237,7 @@ pub fn map_device(root: usize, private: bool) -> Option<()> {
 // The second device slot: its registers, then memory shared with a host
 // service from the page after them. Mapped where it is physically.
 pub fn map_service(root: usize, va: usize, pages: usize) -> Option<()> {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     use super::device::{SERVICE, SERVICE_END};
     if va != SERVICE + PAGE || pages > (SERVICE_END - va) / PAGE { return None }
     for i in 0..=pages {
@@ -249,6 +253,7 @@ pub fn map_service(root: usize, va: usize, pages: usize) -> Option<()> {
 // Gives a launched app's first address space what its catalog record granted.
 // The slot fills one L3 table.
 pub fn pass_service(from: usize, to: usize) -> Option<()> {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     use super::device::{SERVICE, SERVICE_END};
     for va in (SERVICE..SERVICE_END).step_by(PAGE) {
         let Some((l3, index)) = slot(from, va, false) else { return Some(()) };
@@ -263,6 +268,7 @@ pub fn pass_service(from: usize, to: usize) -> Option<()> {
 // Points pages at consecutive pages of the supervisor's part of the host
 // window, replacing any owned page.
 pub fn share(root: usize, va: usize, pages: usize, flags: u32, physical: usize) -> Option<()> {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     if (NANOFS_BASE..NANOFS_END).contains(&physical) {
         let len = pages.checked_mul(PAGE)?;
         if va % BLOCK != 0 || physical % BLOCK != 0 || len % BLOCK != 0
@@ -296,6 +302,7 @@ pub const METRICS_END: usize = METRICS + crate::limits::metrics::REGIONS * crate
 pub const METRICS_VA: usize = 0x3800_0000;
 
 pub fn share_metrics(root: usize, va: usize, pages: usize, physical: usize) -> Option<()> {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     if va != METRICS_VA || pages != crate::limits::metrics::PAGES || physical % PAGE != 0
         || !(METRICS..METRICS_END).contains(&physical) || physical + pages * PAGE > METRICS_END { return None }
     // Not the process's own pages: nothing frees them.
@@ -309,6 +316,7 @@ pub fn share_metrics(root: usize, va: usize, pages: usize, physical: usize) -> O
 
 // Backs pages with fresh zeroed private window pages, replacing any owned page.
 pub fn map_window(root: usize, va: usize, pages: usize, flags: u32) -> Option<()> {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     for i in 0..pages {
         let at = va.checked_add(i * PAGE)?;
         slot(root, at, true)?;
@@ -324,6 +332,7 @@ pub fn map_window(root: usize, va: usize, pages: usize, flags: u32) -> Option<()
 // Reserves pages that get their memory when first touched, replacing any
 // owned page.
 pub fn reserve(root: usize, va: usize, pages: usize, flags: u32) -> Option<()> {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     let end = pages.checked_mul(PAGE).and_then(|n| n.checked_add(va)).filter(|end| end >> 47 == 0)?;
     unmap(root, va, pages);
     let mut at = va;
@@ -358,6 +367,7 @@ pub enum Touch { Present, Backed, Full }
 
 // Backs the page at va if it is reserved and EL0 may use it.
 pub fn touch(root: usize, va: usize) -> Touch {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     let Some((l3, index)) = slot(root, va, false) else { return Touch::Present };
     let descriptor = unsafe { table(l3).add(index).read() };
     if descriptor & RESERVED == 0 || descriptor & 7 << 2 == 0 { return Touch::Present }
@@ -366,6 +376,7 @@ pub fn touch(root: usize, va: usize) -> Touch {
 
 // How many of the pages have memory.
 pub fn resident(root: usize, va: usize, pages: usize) -> usize {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     let mut count = 0;
     each_owned(root, va, pages, |_, _, descriptor| count += (descriptor & OWNED != 0) as usize);
     count
@@ -406,6 +417,7 @@ fn private_page(root: usize, va: usize) -> Option<(usize, usize, usize)> {
 // Copies length bytes into the process's own pages from va, whatever their
 // permissions, as a loader does. source fills each piece, given its offset.
 pub fn write_pages(root: usize, va: usize, length: usize, mut source: impl FnMut(&mut [u8], usize) -> Option<()>) -> Option<()> {
+    let _in = super::accounts::enter(super::accounts::IN_COPY);
     let end = va.checked_add(length)?;
     let mut at = va;
     let mut cleaned = false;
@@ -425,6 +437,7 @@ pub fn write_pages(root: usize, va: usize, length: usize, mut source: impl FnMut
 // The kernel alias of length bytes at va that EL0 may read in the given
 // address space, one page at a time.
 pub fn read_user(root: usize, va: usize, length: usize, mut sink: impl FnMut(&[u8], usize) -> Option<()>) -> Option<()> {
+    let _in = super::accounts::enter(super::accounts::IN_COPY);
     let end = va.checked_add(length)?;
     let mut at = va;
     while at < end {
@@ -467,6 +480,7 @@ fn each_owned(root: usize, va: usize, pages: usize, mut f: impl FnMut(usize, usi
 }
 
 pub fn unmap(root: usize, va: usize, pages: usize) {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     each_owned(root, va, pages, |l3, index, descriptor| {
         release_leaf(descriptor);
         entry(l3, index, 0);
@@ -476,6 +490,7 @@ pub fn unmap(root: usize, va: usize, pages: usize) {
 // Moves `pages` user mappings from `from` to `to` without copying frames,
 // preserving owned, COW, and reserved descriptors.
 pub fn remap(root: usize, from: usize, to: usize, pages: usize) -> Option<()> {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     if from % PAGE != 0 || to % PAGE != 0 { return None }
     let len = pages.checked_mul(PAGE)?;
     if from.checked_add(len)? >> 47 != 0 || to.checked_add(len)? >> 47 != 0 { return None }
@@ -513,6 +528,7 @@ pub fn remap(root: usize, from: usize, to: usize, pages: usize) -> Option<()> {
 }
 
 pub fn protect(root: usize, va: usize, pages: usize, flags: u32) {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     let mut cleaned = false;
     each_owned(root, va, pages, |l3, index, descriptor| {
         if descriptor & RESERVED != 0 { return entry(l3, index, reserved(flags)) }
@@ -525,6 +541,7 @@ pub fn protect(root: usize, va: usize, pages: usize, flags: u32) {
 
 // Releases every pool page and private table reachable from root.
 pub fn destroy(root: usize) {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     for i in 0..ENTRIES {
         let l1 = unsafe { table(root).add(i).read() };
         if !private(l1) { continue }
@@ -553,6 +570,7 @@ fn inherited(descriptor: usize) -> usize {
 // Both EL0 stores and service copyouts go through this path on the vCPU.
 // A sibling may already have resolved the fault before a copyout is polled.
 pub fn make_writable(root: usize, va: usize) -> bool {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     let Some((l3, index)) = slot(root, va, false) else { return false };
     let mut old = unsafe { table(l3).add(index).read() };
     if old & RESERVED != 0 && old >> 2 & WRITE as usize != 0 {
@@ -570,6 +588,7 @@ pub fn make_writable(root: usize, va: usize) -> bool {
 // for a service copyout or a guest fault. A page already present (a sibling
 // filled it first) counts as done.
 pub fn fill(root: usize, va: usize, flags: u32) -> bool {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     if va % PAGE != 0 || flags & (READ | WRITE | EXECUTE) == 0 { return false }
     let Some((l3, index)) = slot(root, va, true) else { return false };
     let old = unsafe { table(l3).add(index).read() };
@@ -585,6 +604,7 @@ pub fn fill(root: usize, va: usize, flags: u32) -> bool {
 // downgrade both sides before either can resume.
 // The caller flushes even on failure; leftover COW leaves upgrade in place.
 pub fn copy_space(source: usize) -> Option<usize> {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     let root = new_space()?;
     let copy = || -> Option<()> {
         for i in 0..ENTRIES {
@@ -640,6 +660,7 @@ fn asid(root: usize) -> usize {
 // Makes page-table edits visible and drops stale translations for one ASID
 // across all vCPUs (inner-shareable broadcast).
 pub fn flush_asid(root: usize) {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     let id = asid(root);
     if id != 0 {
         unsafe { asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) id << 48, options(nostack)); }
@@ -650,10 +671,12 @@ pub fn flush_asid(root: usize) {
 
 // Makes page-table edits visible and drops stale translations across all vCPUs.
 pub fn flush() {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) }
 }
 
 pub fn activate(root: usize) {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     let ttbr = (asid(root) << 48) | root;
     unsafe {
         asm!("msr ttbr0_el1, {}", "isb", in(reg) ttbr, options(nostack));
@@ -661,6 +684,7 @@ pub fn activate(root: usize) {
 }
 
 pub fn kernel_space() {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     activate(ROOT);
 }
 

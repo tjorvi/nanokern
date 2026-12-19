@@ -49,7 +49,29 @@ const SPIN_NAMES: [&[u8]; SITES] = [b"lock.spin.app", b"lock.spin.server", b"loc
 const HOLD_NAMES: [&[u8]; SITES] = [b"lock.hold.app", b"lock.hold.server", b"lock.hold.fault", b"lock.hold.fp",
     b"lock.hold.irq", b"lock.hold.idle", b"lock.hold.shootdown", b"lock.hold.start"];
 
+// What the lock's holder spends the time on, as `lock.in.<phase>` counters,
+// which together add up to the `lock.hold.*` totals. A phase starts where a
+// guard from `enter` is made and ends when it is dropped, so phases nest:
+// time goes to the innermost. Anything no guard claims is `call`, the
+// handling of the trap itself. Counters only change when the phase does,
+// which costs a read of the virtual counter: about 30 ns on the cheapest
+// round trip (2%, over the metrics budget on its own), so phases are kept
+// only in a kernel built with NANO_LOCK_PHASES=1 ./boot (--cfg lock_phases).
+const PHASES_ON: bool = cfg!(lock_phases);
+pub const IN_CALL: usize = 0;       // Calls and faults, outside the phases below.
+pub const IN_SCHED: usize = 1;      // Picking, switching to and waking threads; timers.
+pub const IN_MEMORY: usize = 2;     // Translation tables: building, changing, switching.
+pub const IN_COPY: usize = 3;       // Bytes between address spaces.
+pub const IN_FP: usize = 4;         // Saving and loading FP registers.
+pub const IN_SUPERVISOR: usize = 5; // A flagged thread handed to its supervisor.
+pub const IN_IDLE: usize = 6;       // Finding what an idle vCPU waits for.
+const PHASES: usize = 7;
+const IN_NAMES: [&[u8]; PHASES] = [b"lock.in.call", b"lock.in.sched", b"lock.in.memory", b"lock.in.copy",
+    b"lock.in.fp", b"lock.in.supervisor", b"lock.in.idle"];
+
 struct Accounts {
+    ins: [usize; PHASES], // Counters, or zero before init.
+    phase: [(usize, u64); MAX_CPUS], // Per vCPU: the holder's phase, and since when, or 0 without the lock.
     idle: [usize; 4],
     spin: usize,
     spins: [usize; SITES], // Histograms, or zero before init.
@@ -62,7 +84,7 @@ struct Accounts {
 }
 
 static mut ACCOUNTS: Accounts = Accounts {
-    idle: [0; 4], spin: 0, spins: [0; SITES], holds: [0; SITES], held: [(0, 0); MAX_CPUS], other: 0, named: 0, running: [0; MAX_CPUS], since: [0; MAX_CPUS],
+    ins: [0; PHASES], phase: [(IN_CALL, 0); MAX_CPUS], idle: [0; 4], spin: 0, spins: [0; SITES], holds: [0; SITES], held: [(0, 0); MAX_CPUS], other: 0, named: 0, running: [0; MAX_CPUS], since: [0; MAX_CPUS],
 };
 
 fn accounts() -> &'static mut Accounts { unsafe { &mut *(&raw mut ACCOUNTS) } }
@@ -81,6 +103,7 @@ pub fn init() {
         a.spins[s] = REGION.histogram(SPIN_NAMES[s], TICKS).map_or(0, |h| h.0 as usize);
         a.holds[s] = REGION.histogram(HOLD_NAMES[s], TICKS).map_or(0, |h| h.0 as usize);
     }
+    if PHASES_ON { for p in 0..PHASES { a.ins[p] = counter(IN_NAMES[p]); } }
     a.other = counter(b"cpu.other");
     let t = now();
     let n = smp::num_cpus().min(MAX_CPUS);
@@ -119,7 +142,43 @@ pub fn lock(site: usize) {
 pub fn locked(site: usize, spin: u64) {
     let a = accounts();
     if a.spins[site] != 0 { Histogram(a.spins[site] as *mut u64).record(spin); }
-    a.held[smp::cpu_id()] = (site, super::metrics::now());
+    let (c, time) = (smp::cpu_id(), super::metrics::now());
+    a.held[c] = (site, time);
+    if PHASES_ON { a.phase[c].1 = time; }
+}
+
+// Gives the time since the phase began to it, if the lock is held, and
+// starts `next`.
+#[inline(always)]
+fn switch(next: usize, time: u64) -> usize {
+    let a = accounts();
+    let c = smp::cpu_id();
+    let (phase, since) = a.phase[c];
+    if since == 0 { a.phase[c].0 = next; return phase }
+    if a.ins[phase] != 0 { unsafe { *(a.ins[phase] as *mut u64) += time.wrapping_sub(since); } }
+    a.phase[c] = (next, time);
+    phase
+}
+
+// The phase the lock's holder was in before a guard, restored when the guard
+// is dropped.
+pub struct Phase(usize);
+
+#[must_use]
+#[inline(always)]
+pub fn enter(phase: usize) -> Phase {
+    if !PHASES_ON { return Phase(phase) }
+    let now = accounts().phase[smp::cpu_id()].0;
+    if now == phase { return Phase(phase) }
+    Phase(switch(phase, super::metrics::now()))
+}
+
+impl Drop for Phase {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if !PHASES_ON { return }
+        if accounts().phase[smp::cpu_id()].0 != self.0 { switch(self.0, super::metrics::now()); }
+    }
 }
 
 // Gives the EL1 lock up, recording how long its site held it.
@@ -127,7 +186,13 @@ pub fn locked(site: usize, spin: u64) {
 pub fn unlock() {
     let a = accounts();
     let (site, since) = a.held[smp::cpu_id()];
-    if a.holds[site] != 0 { Histogram(a.holds[site] as *mut u64).record(super::metrics::now().wrapping_sub(since)); }
+    let time = super::metrics::now();
+    if a.holds[site] != 0 { Histogram(a.holds[site] as *mut u64).record(time.wrapping_sub(since)); }
+    if PHASES_ON {
+        // The phase goes on when the lock is taken again; only held time counts.
+        let phase = switch(0, time);
+        a.phase[smp::cpu_id()] = (phase, 0);
+    }
     smp::unlock();
     super::gic::ring_doorbell();
 }
@@ -223,6 +288,7 @@ impl Scheduler {
 
     // Nothing can run: name what the guest waits for.
     pub fn account_idle(&self) {
+        let _in = super::accounts::enter(super::accounts::IN_IDLE);
         let mut reason = IDLE_NOTHING;
         let servers = self.servers.iter().map(|s| s.base).filter(|&base| base != 0);
         for base in self.processes().chain(servers) {

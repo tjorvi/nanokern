@@ -196,6 +196,7 @@ fn load_image(image: Image) -> Option<usize> {
 // Copies between the current process's address space and the kernel.
 // The whole range is validated before any byte moves.
 fn copy_from_user(dst: &mut [u8], address: usize) -> bool {
+    let _in = accounts::enter(accounts::IN_COPY);
     let Some(chunks) = memory::user_chunks(address, dst.len(), false) else { return false };
     let mut offset = 0;
     for chunk in chunks {
@@ -206,6 +207,7 @@ fn copy_from_user(dst: &mut [u8], address: usize) -> bool {
 }
 
 fn copy_to_user(address: usize, src: &[u8]) -> bool {
+    let _in = accounts::enter(accounts::IN_COPY);
     let Some(chunks) = memory::user_chunks(address, src.len(), true) else { return false };
     let mut offset = 0;
     for chunk in chunks {
@@ -216,6 +218,7 @@ fn copy_to_user(address: usize, src: &[u8]) -> bool {
 }
 
 fn user_equals(address: usize, length: usize, expected: &[u8]) -> bool {
+    let _in = accounts::enter(accounts::IN_COPY);
     if expected.len() != length { return false }
     let Some(chunks) = memory::user_chunks(address, length, false) else { return false };
     let mut offset = 0;
@@ -365,6 +368,7 @@ impl Scheduler {
     // Brings `target`'s FP state in memory up to date for a caller that may
     // read or replace it, and stops any vCPU using its registers afterwards.
     pub(crate) fn flush_fp(&mut self, target: usize) {
+        let _in = accounts::enter(accounts::IN_FP);
         if self.fp_live(target) {
             set_fp_el0(true);
             unsafe { save_fp(&raw mut (*process(target)).fp); }
@@ -380,6 +384,7 @@ impl Scheduler {
     // trap or a restore. This keeps a caller's FP state live across a round
     // trip through a soft-float server, as on one vCPU.
     fn save_fp_leaving(&mut self, prev: usize) {
+        let _in = accounts::enter(accounts::IN_FP);
         if smp::num_cpus() > 1 && self.fp_live(prev) {
             set_fp_el0(true);
             unsafe { save_fp(&raw mut (*process(prev)).fp); }
@@ -388,6 +393,7 @@ impl Scheduler {
 
     // Loads `base`'s FP state into this vCPU's registers and lets EL0 use them.
     fn load_fp(&mut self, base: usize) {
+        let _in = accounts::enter(accounts::IN_FP);
         set_fp_el0(true);
         if self.fp_live(base) { return }
         unsafe {
@@ -431,6 +437,7 @@ impl Scheduler {
     }
 
     fn resume_next(&mut self, frame: &mut Frame) {
+        let _in = accounts::enter(accounts::IN_SCHED);
         let prev = self.current();
         if prev != 0 {
             unsafe { (*process(prev)).running_cpu = 0; }
@@ -460,6 +467,7 @@ impl Scheduler {
     // Select a process that is off the run queue. The caller has already
     // saved the outgoing frame, whether scheduling or handing off directly.
     fn switch_to(&mut self, next: usize, frame: &mut Frame) {
+        let _in = accounts::enter(accounts::IN_SCHED);
         let prev = self.current();
         if prev != 0 && prev != next {
             unsafe { (*process(prev)).running_cpu = 0; }
@@ -937,6 +945,7 @@ extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
 // Before a flagged thread returns to EL0, hand it to its supervisor, which
 // may deliver a signal or, for a new app, exec it.
 fn check_flagged(scheduler: &mut Scheduler, frame: &mut Frame) {
+    let _in = accounts::enter(accounts::IN_SUPERVISOR);
     while scheduler.current() != 0 {
         if supervisor::resume_filtered(scheduler, frame) { continue }
         let cur = scheduler.current();

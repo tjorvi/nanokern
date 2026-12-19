@@ -119,7 +119,7 @@ def report(new, old=None, top=None, out=sys.stdout):
 
 def times(rows, out):
     """The kernel's accounts: where the vCPU's time went."""
-    accounts = [e for e in rows if e["kind"] == "counter" and e["unit"] == "ticks" and e["value"] > 0]
+    accounts = [e for e in rows if e["kind"] == "counter" and e["unit"] == "ticks" and e["value"] > 0 and not e["name"].startswith("lock.")]
     total = sum(e["value"] for e in accounts)
     if not total:
         return
@@ -151,6 +151,12 @@ def locks(rows, out):
               f"{quantile(spin['buckets'], .99) * us:9.1f}"
               + (f"{hold['total'] / hold['hz']:9.3f}{hold['total'] / max(hold['count'], 1) * us:9.2f}"
                  f"{quantile(hold['buckets'], .99) * us:9.1f}{hold['max'] * us:9.0f}" if hold else ""), file=out)
+    phases = sorted((e for e in rows if e["kind"] == "counter" and e["name"].startswith("lock.in.") and e["value"] > 0), key=lambda e: -e["value"])
+    held = sum(e["value"] for e in phases)
+    if held:
+        print(f"\nkernel lock held for{'':4}{'s':>9}", file=out)
+        for e in phases:
+            print(f"  {e['name'][8:]:22}{e['value'] / e['hz']:10.3f} {100 * e['value'] / held:5.1f}%", file=out)
 
 
 def snapshots(path):

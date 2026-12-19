@@ -275,6 +275,7 @@ pub use limits::native::TRANSFER_BYTES as TRANSFER;
 
 // A failure names the client's address the copy could not reach.
 fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> Result<(), usize> {
+    let _in = accounts::enter(accounts::IN_COPY);
     let [_, address, buffer, len, ..] = frame.regs;
     if len > TRANSFER { return Err(0) }
     if len == 0 { return Ok(()) }

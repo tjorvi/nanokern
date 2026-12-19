@@ -69,6 +69,7 @@ impl Scheduler {
     }
 
     pub fn expire_timers(&mut self) {
+        let _in = accounts::enter(accounts::IN_SCHED);
         let time = now();
         let quantum = time + self.remaining();
         while self.sleeping != 0 {

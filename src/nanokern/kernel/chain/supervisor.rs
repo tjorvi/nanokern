@@ -90,6 +90,7 @@ pub fn released(id: usize, status: usize) {
 // A FILL's bytes, from the server's memory or the runner's staging area.
 // The staging area holds one piece of the bytes at a time.
 fn fill(root: usize, va: usize, length: usize, source: Source, word: usize, index: usize) -> Option<()> {
+    let _in = accounts::enter(accounts::IN_COPY);
     match source {
         Source::Server(from) => memory::read_user(from, word, length, |bytes, offset| {
             memory::write_pages(root, va + offset, bytes.len(), |piece, at| {
