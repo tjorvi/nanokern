@@ -1,0 +1,23 @@
+#!/bin/sh
+# Run from the repository root. Use the pre-existing Apple and Docker images.
+set -eu
+: "${RESULT_DIR:?set RESULT_DIR to a new directory}"
+mkdir "$RESULT_DIR"
+mkdir -p build
+D=$(mktemp -d "$PWD/build/load.XXXXXX")
+export D BUILD_DIR="$D"
+trap 'rm -rf "$D"' EXIT
+container image inspect ubuntu:latest >/dev/null
+docker image inspect alpine:3.22 >/dev/null
+./boot
+bench/mac/build-load
+export RESULTS="$RESULT_DIR/load.jsonl"
+mise exec uv -- uv run --offline bench/mac/load.py -2 10
+export RESULTS="$RESULT_DIR/split.jsonl"
+mise exec uv -- uv run --offline bench/mac/load.py -2 10 split
+if test -x build/borderguard/release/nano-borderguard; then
+    export RESULTS="$RESULT_DIR/http.jsonl"
+    bench/mac/http
+else
+    echo "Skipping the optional gateway test. Build src/borderguard/provider/build to enable it." >&2
+fi

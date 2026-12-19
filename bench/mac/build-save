@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+: "${D:?}"
+xcrun clang -O2 bench/mac/save.c -o "$D/save-mac"
+mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -O2 -static -Wl,-z,max-page-size=16384 bench/mac/save.c -o "$D/save-linux"

@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+: "${D:?}"
+tag="nkbench-${D##*.}"
+tag=$(echo "$tag" | tr A-Z a-z)
+echo "$tag" > "$D/tag"
+if docker image inspect "$tag:latest" >/dev/null 2>&1 || container image inspect "$tag:latest" >/dev/null 2>&1; then
+    rm "$D/tag"
+    echo "Temporary image name already in use" >&2
+    exit 1
+fi
+mkdir -p "$D/root/edit" "$D/root/work/"
+cp -Rc "$D/base" "$D/root/work/"
+export COPYFILE_DISABLE=1
+tar -C "$D/root" -cf - . | docker import - "$tag"
+docker save "$tag" -o "$D/img.tar"
+container image load -i "$D/img.tar"
+python3 src/nanofs/pack.py create "$D/base.nfs" 3 "$D/root:/" src/nanolin/ext:/linux/service

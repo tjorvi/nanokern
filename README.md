@@ -11,14 +11,40 @@ I’m looking for a handful of early experimenters. [Boot it](#quick-start), bri
 
 > Development is heavily AI-assisted. The system has [known gaps](TODO.md) and hasn’t been [hardened for hostile workloads](THREAT_MODEL.md).
 
-## What can you do when Linux is an API?
+## What makes nanokern different?
 
-- **Change a syscall in Python.** Follow [`getrusage`](src/nanolin/ext/process/resources.py) from the [dispatcher](src/nanolin/ext/main.py). Edit the handler and [start a fresh guest shell](#run-an-interactive-linux-shell-no-host-linux-service). The Python interpreter serving the shell's process tree runs inside the same VM.
-- **Watch a file from another VM.** One VM blocks in `epoll_wait`. Another creates, writes, renames and deletes a file. The first gets ordinary `inotify` events while reading the shared filesystem directly from memory. [See the two-VM test](tests/nanofs-shared).
-- **Turn a run into an OCI layer, then undo it.** [The checkpoint test](tests/nanofs-ckpt) saves a filesystem diff, rolls the image back, boots it to verify the old contents, then reapplies the layer and verifies the new contents.
-- **Profile a VM after it exits.** Run `NANO_METRICS=build/run.jsonl ./boot`, then `./src/nanostat/nanostat build/run.jsonl`. The runner reads counters from guest memory and saves a [final snapshot](tests/metrics).
+### One filesystem, many kernels
 
-Try the [filesystem tests](#run-tests--benchmarks) without Docker, or explore an open question. [Could a whole build be a filesystem transaction?](docs/nanofs-transactions.md)
+Multiple VMs and your Mac share a live workspace. Guests read files and walk directories directly in shared memory with zero VM exits. Save a file [on your Mac](tests/nanofs-host) or [in another VM](tests/nanofs-shared) and a sleeping process wakes up through ordinary `inotify`.
+
+### Overlay anything, anywhere
+
+Layer an OCI image over the root filesystem, give `/usr/local` its own writable overlay and punch a hole through a mount to expose the directory underneath. The VFS flattens nested lower layers. [Our test stacks 1,000 lower directories](tests/guest-io.c#L792).
+
+### Implement a Linux syscall in Python
+
+An ordinary Python process inside the VM can handle syscalls for an entire process tree. Edit [the `getrusage` handler](src/nanolin/ext/process/resources.py#L80) and [start a fresh guest shell](#run-an-interactive-linux-shell-no-host-linux-service) to try it without recompiling the kernel.
+
+## Benchmarks
+
+These runs use a single VM with exclusive access to its `nanofs` image. The shared workspace above uses a host coordinator for writes.
+
+![pnpm install benchmark: nanokern + nanofs vs Docker vs host-dir mount](docs/assets/bench-pnpm.svg)
+
+![Filesystem microbenchmark: nanokern + nanofs vs Docker](docs/assets/bench-fs.svg)
+
+### How is a microkernel beating Docker here?
+
+Most of that speedup comes from **`nanofs`** — a filesystem designed for microVMs rather than bare-metal servers (see [below](#nanofs--a-filesystem-built-for-microvms)):
+
+- **The "we're a microVM" cheat — skip crash-recovery work during disposable runs:** Linux (`ext4`) has to assume it's running on a server that could lose power at any millisecond and stay up for years, so it constantly does extra safety and housekeeping work on every write. A microVM runs a short-lived task on a cheap copy of an image — if it crashes halfway through `pnpm install`, nobody wants a half-baked `node_modules` recovered; you throw the copy away and retry. So `nanofs` stays fast and simple while the VM is running, saves cleanly on exit, and tidies up the image offline between runs.
+- **Let macOS be the cache (zero VM exits):** `nanofs` maps one host file straight into the VM's memory, so macOS's own file cache does the caching automatically — reads and writes run at memory speed without bouncing back and forth to the host (**0** device exits vs. 304k on a host folder mount).
+- **Hide 47,000 files from macOS:** Mounting a macOS folder directly triggers Spotlight, file watchers, and slow APFS hardlinks on every single file (`linkat` averaged 607 µs). Keeping the workspace inside one sparse host file drops that to **5.4 µs** — and lets you clone the whole workspace in ~1 ms.
+- **Where Docker still wins (honestly):** Tiny read-only loops like `stat` (0.66×) and `open + read + close` (0.56×) are still faster in Linux's in-kernel cache than hopping to our userspace VFS.
+
+Reproduce the filesystem microbenchmark yourself with `./bench/fs/run --docker` (baseline measured on Colima / Ubuntu 24.04, Linux 6.8, `ext4`/`overlay2`, `--cpus=1`).
+
+---
 
 ## Why a microVM-dedicated kernel?
 
@@ -42,25 +68,6 @@ Despite being an experimental microkernel with zero Linux code in EL1, unmodifie
 - **Full distros & package builds:** Alpine 3.22 (musl), Ubuntu 24.04 (glibc), and Nix (`nix-build` / `nix run`).
 - **GUI & heavy tools:** FreeCAD and Blender rendering on a virtual display.
 - **Containers & Kubernetes:** Full Linux namespaces, cgroups v2, seccomp, veth/bridge CNI networking, `runc`, `containerd`, `etcd`, and a Kubernetes 1.31 control plane + `kubelet` running pods with CoreDNS.
-
----
-
-## Benchmarks
-
-![pnpm install benchmark: nanokern + nanofs vs Docker vs host-dir mount](docs/assets/bench-pnpm.svg)
-
-![Filesystem microbenchmark: nanokern + nanofs vs Docker](docs/assets/bench-fs.svg)
-
-### How is a microkernel beating Docker here?
-
-Most of that speedup comes from **`nanofs`** — a filesystem designed for microVMs rather than bare-metal servers (see [below](#nanofs--a-filesystem-built-for-microvms)):
-
-- **The "we're a microVM" cheat — skip crash-recovery work during disposable runs:** Linux (`ext4`) has to assume it's running on a server that could lose power at any millisecond and stay up for years, so it constantly does extra safety and housekeeping work on every write. A microVM runs a short-lived task on a cheap copy of an image — if it crashes halfway through `pnpm install`, nobody wants a half-baked `node_modules` recovered; you throw the copy away and retry. So `nanofs` stays fast and simple while the VM is running, saves cleanly on exit, and tidies up the image offline between runs.
-- **Let macOS be the cache (zero VM exits):** `nanofs` maps one host file straight into the VM's memory, so macOS's own file cache does the caching automatically — reads and writes run at memory speed without bouncing back and forth to the host (**0** device exits vs. 304k on a host folder mount).
-- **Hide 47,000 files from macOS:** Mounting a macOS folder directly triggers Spotlight, file watchers, and slow APFS hardlinks on every single file (`linkat` averaged 607 µs). Keeping the workspace inside one sparse host file drops that to **5.4 µs** — and lets you clone the whole workspace in ~1 ms.
-- **Where Docker still wins (honestly):** Tiny read-only loops like `stat` (0.66×) and `open + read + close` (0.56×) are still faster in Linux's in-kernel cache than hopping to our userspace VFS.
-
-Reproduce the filesystem microbenchmark yourself with `./bench/fs/run --docker` (baseline measured on Colima / Ubuntu 24.04, Linux 6.8, `ext4`/`overlay2`, `--cpus=1`).
 
 ---
 
@@ -93,6 +100,8 @@ General-purpose filesystems (`ext4`, APFS, XFS) are designed for a long-lived ba
    The runner `mmap(MAP_SHARED)`s the sparse image and maps it straight into the EL0 VFS's address space via `hv_vm_map` (32 MiB L2 blocks, costing a single 16 KiB page table in EL1). Pages fault in lazily through macOS's unified buffer cache and are reclaimed automatically under pressure. Reads, `stat`, path walks, `readdir`, and single-VM writes require **zero VM exits** and no `virtio-blk` in the hot path.
 3. **Task-scoped durability (commit-or-abandon)**
    MicroVMs typically run short-lived tasks (an agent session, a build, a test suite) on cheap clones. Nobody wants a half-finished `node_modules` recovered after a crashed VM — you discard the clone and retry. Skipping mid-run `F_FULLFSYNC` barriers and WAL double-writes lets writes fly in host RAM, flipping the double-buffered superblock once on clean exit.
+   For a private writable APFS image, add [`--nanofs-durable`](src/nanofs/DESIGN.md#experimental-durable-private-images) to publish a new image on sync and clean exit. This experimental mode pays for host flushes. The benchmark write figures above use the disposable default.
+
 4. **Two-phase lifecycle: work-fast, optimize offline**
    Instead of paying for online B-tree rebalancing, extent coalescing, and tombstone reclamation during live execution, `nanofs` bump-allocates while the VM is running and leaves cleanup (compacting directories, defragmenting extents, deduplicating, punching holes) to an offline pass (`nanofs-tool compact`) between runs.
 5. **MicroVM-native superpowers: checkpoints, OCI layers, and multi-VM sharing**
@@ -100,6 +109,8 @@ General-purpose filesystems (`ext4`, APFS, XFS) are designed for a long-lived ba
      - *Lightweight (`--cow=off`):* Almost zero overhead; tracks per-inode checkpoint stamps so `nanofs-tool layer` can extract clean **OCI `.tar` layers** directly from any checkpoint diff (and `nanofs-tool apply` applies layers directly) — no `overlayfs` required.
      - *CoW rollbackable (`--cow=on`):* Preserves old pages and an inode undo log for **instant rollback** to any checkpoint (triggered manually, from inside the guest, on layer apply, or automatically on VM start/stop).
    - **Coherent multi-VM + macOS host sharing (`--nanofs-shared`):** Untrusted VMs map the image **read-only** for wait-free, zero-exit reads, while writes go over a zero-copy shared-memory RPC ring to a host coordinator (`nanofs-coord`) that linearizes `O_CREAT|O_EXCL` (`.git/index.lock` safe!) and broadcasts instant cross-VM/host `inotify` events via IRQ. A built-in **NFSv3 server** lets macOS host tools mount and edit the exact same live workspace simultaneously.
+
+The [checkpoint test](tests/nanofs-ckpt) exports a run as an OCI layer, rolls back the image and reapplies the layer. An open question for experimenters is [whether a whole build could be a filesystem transaction](docs/nanofs-transactions.md).
 
 See [src/nanofs/DESIGN.md](src/nanofs/DESIGN.md) for the full on-disk layout, benchmarks, and design notes.
 
@@ -125,12 +136,14 @@ By default, **nothing leaves the VM** — no virtual NIC, no raw sockets, no hos
 - **Lower-level networking (opt-in):** The goal isn't to be draconic. Secure-by-default structured HTTP covers most agent and build workloads, while opt-in raw networking fits right alongside it for workloads that genuinely need arbitrary TCP/UDP/ICMP.
 
 ### 4. Composable VFS mounts & free-standing overlays
-In Linux, assembling a custom filesystem view for a microVM usually means an initramfs, `pivot_root`, and fighting `overlayfs` constraints. In `nanolin`, **overlay lookup, directory merging, whiteouts, and copy-up live directly in the VFS mount table** over a backend-agnostic interface.
+At startup, `--host-linux-service` lets the host compose a guest filesystem in order. Each `--overlay` or `--overlay-image` uses the view already visible at its target as the lower layer. A [pass-through hole](tests/test_overlay.py#L622) such as `--hole /workspace/shared` routes reads and writes to the underlying subtree, so changes there can outlive a disposable overlay.
 
-That gives you a flexible, host-declared "microVM fstab": you can place **free-standing overlays** anywhere in the guest tree, mixing completely different storage backends — for example, a read-only OCI image or `nanofs` base layered under a `tmpfs` scratch upper, a host directory mount at `/workspace`, and explicit `--hole` masks to hide paths — all composed cleanly from startup flags (and matching Linux `mount` semantics at runtime) without any container-runtime gymnastics inside the guest.
+At runtime, guests use [Linux-style overlay mounts](src/nanolin/core/vfs/overlay.rs#L129) with explicit lower directories and an optional writable upper and work directory. The EL0 VFS handles lookup, directory merging, whiteouts and copy-up for both kinds of overlay.
 
 ### 5. Zero-exit observability (`nanostat`)
 Because the host already sees guest RAM, the kernel, VFS, supervisor, and runner write self-describing counters and log-bucket latency histograms into dedicated memory regions. `nanostat` reads them live from outside the VM with **zero VM exits** and **~1.5% overhead** — lining up guest syscall latencies, EL0 server times, and host VM exits in one view without eBPF, `ptrace`, or stopping the VM.
+
+To [profile a VM after it exits](tests/metrics), run `NANO_METRICS=build/run.jsonl ./boot`, then `./src/nanostat/nanostat build/run.jsonl`.
 
 ---
 

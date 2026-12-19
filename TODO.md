@@ -41,6 +41,11 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 - **Leaks.** Python never frees backends of unmounted filesystems or namespaces nobody uses any more.
 - **Writeback has no timer.** The VFS commits a guest disk's running transaction at the first request after it is 5 s old, so an idle guest keeps uncommitted changes until its next file call. A fault or signal that ends the initial process stops the VM without the clean commit its exit makes. fdatasync tracks 64 changed inodes per transaction before it commits for every file, and `sync_file_range` and `RWF_DSYNC` are not durable.
 
+## NanoFS durability
+
+- **Harden `--nanofs-durable`.** The private-image runner publishes clones on sync. Test host power interruption and failed barriers at each publication step, characterize disk pressure from retained clones and cover additional Linux sync flags. Keep shared-image durability separate.
+- **Benchmark durability separately.** Compare buffered writes, one sync per batch and one sync per file. Include parent directory sync after rename where required. Report barrier latency and state the host guarantee. Keep NanoFS write results marked with an asterisk while guest sync skips host flushes.
+
 ## nanofs branches and atomic file operations
 
 See [the research note and experiment plan](docs/nanofs-transactions.md). Start with a failing two-VM test for mixed versions, then measure the cost of preventing them.

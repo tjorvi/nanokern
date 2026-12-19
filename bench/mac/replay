@@ -1,0 +1,55 @@
+#!/bin/bash
+# Run from the repo root. Requires running Apple container and Docker services.
+set -euo pipefail
+: "${RESULT_DIR:?set RESULT_DIR to a new directory for raw measurements}"
+mkdir "$RESULT_DIR"
+mkdir -p build
+D=$(mktemp -d "$PWD/build/mac.XXXXXX")
+export D BUILD_DIR="$D" PYTHONDONTWRITEBYTECODE=1
+cleanup(){
+    set +e
+    if mount | grep -Fq " on $D/"; then
+        echo "Workspace still mounted under $D. Unmount before removing." >&2
+        return
+    fi
+    if test -f "$D/tag"; then
+        tag=$(cat "$D/tag")
+        for runtime in docker container; do
+            "$runtime" image rm "$tag:latest" || echo "Check $runtime for $tag" >&2
+        done
+    fi
+    rm -rf "$D"
+}
+trap cleanup EXIT
+container --version
+test "$(node --version)" = v24.7.0 || { echo "Put Node 24.7.0 on PATH first" >&2; exit 1; }
+docker image inspect nano-agent:latest --format '{{.Id}}'
+./boot
+mise exec rust@1.98.1 -- cargo build --locked --release --manifest-path src/nanofs/coord/Cargo.toml --target-dir "$D/coord"
+cp "$D/coord/release/nanofs-coord" "$D/nanofs-coord-bin"
+cp "$D/coord/release/nanofs-tool" "$D/nanofs-tool"
+./tests/nanofs-shared
+./tests/nanofs-host
+bench/mac/prepare
+bench/mac/images
+bench/mac/build-save
+trial(){
+    export RESULTS="$RESULT_DIR/$1.jsonl"
+    shift
+    mise exec uv -- uv run --offline bench/mac/run.py "$@"
+}
+if [[ ${FIXTURE:-} == large ]]; then
+    trial large clean -1 5 1 nano container docker native
+    bench/mac/build-load
+    mise exec uv -- uv run --offline bench/mac/checkpoint.py > "$RESULT_DIR/checkpoint.jsonl"
+    exit
+fi
+trial clean clean -2 10 1,4 mac nano container docker
+trial loops loop 0 1 1 nano container docker mac
+trial loops live 0 1 1 nano container docker
+export RESULTS="$RESULT_DIR/saves.jsonl"
+mise exec uv -- uv run --offline bench/mac/notify.py 4 250 mac nano container docker
+trial native clean -2 10 1 native
+STRATEGY=hardlink trial links clean -1 3 1 native nano container docker
+trial loops loop 0 1 4 nano container
+trial loops live 0 1 4 nano container

@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+: "${RESULT_DIR:?set RESULT_DIR to a new directory}"
+mkdir "$RESULT_DIR"
+mkdir -p build
+D=$(mktemp -d "$PWD/build/overwrite.XXXXXX")
+export D BUILD_DIR="$D"
+trap 'rm -rf "$D"' EXIT
+./boot
+mise exec rust@1.98.1 -- cargo build --locked --release --manifest-path src/nanofs/coord/Cargo.toml --target-dir "$D/coord" --bin nanofs-tool
+cp "$D/coord/release/nanofs-tool" "$D/nanofs-tool"
+xcrun clang -Wall -O3 bench/mac/overwrite.c -o "$D/overwrite-mac"
+mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -O3 -static -Wl,-z,max-page-size=16384 bench/mac/overwrite.c -o "$D/overwrite"
+mise exec uv -- uv run --offline bench/mac/overwrite.py > "$RESULT_DIR/overwrite.jsonl"

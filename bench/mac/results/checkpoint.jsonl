@@ -1,0 +1,24 @@
+{"block": -2, "method": "reclone", "clone": 4.471708, "mutate": 83.704417, "reset": 4.142292, "rerun": 81.765208}
+{"block": -2, "method": "rollback", "clone": 4.391708, "checkpoint": 4.818375, "mutate": 77.360708, "reset": 5.22575, "rerun": 75.446375}
+{"block": -1, "method": "rollback", "clone": 4.041125, "checkpoint": 4.964917, "mutate": 76.610416, "reset": 5.405166, "rerun": 74.296708}
+{"block": -1, "method": "reclone", "clone": 4.4535, "mutate": 80.872125, "reset": 4.094834, "rerun": 82.797875}
+{"block": 0, "method": "reclone", "clone": 3.909292, "mutate": 82.003667, "reset": 3.887459, "rerun": 82.7955}
+{"block": 0, "method": "rollback", "clone": 3.997208, "checkpoint": 3.836708, "mutate": 76.376084, "reset": 4.881333, "rerun": 74.347416}
+{"block": 1, "method": "rollback", "clone": 3.936583, "checkpoint": 4.180292, "mutate": 82.075792, "reset": 4.96525, "rerun": 71.62925}
+{"block": 1, "method": "reclone", "clone": 3.943333, "mutate": 85.1395, "reset": 3.931708, "rerun": 84.407834}
+{"block": 2, "method": "reclone", "clone": 3.895625, "mutate": 82.974417, "reset": 3.724, "rerun": 81.982833}
+{"block": 2, "method": "rollback", "clone": 4.196208, "checkpoint": 4.540291, "mutate": 74.918166, "reset": 4.489792, "rerun": 72.488292}
+{"block": 3, "method": "rollback", "clone": 3.870166, "checkpoint": 4.569916, "mutate": 74.78075, "reset": 4.533541, "rerun": 71.6135}
+{"block": 3, "method": "reclone", "clone": 3.71325, "mutate": 79.561583, "reset": 3.6285, "rerun": 78.223666}
+{"block": 4, "method": "reclone", "clone": 3.729042, "mutate": 84.586875, "reset": 4.15175, "rerun": 80.88525}
+{"block": 4, "method": "rollback", "clone": 4.077417, "checkpoint": 4.255708, "mutate": 80.162167, "reset": 4.496792, "rerun": 71.387583}
+{"block": 5, "method": "rollback", "clone": 3.7655, "checkpoint": 4.693125, "mutate": 83.218458, "reset": 5.891458, "rerun": 71.238875}
+{"block": 5, "method": "reclone", "clone": 3.603916, "mutate": 84.395333, "reset": 3.825709, "rerun": 82.9725}
+{"block": 6, "method": "reclone", "clone": 4.211542, "mutate": 84.747417, "reset": 4.129083, "rerun": 81.410791}
+{"block": 6, "method": "rollback", "clone": 3.753167, "checkpoint": 4.336917, "mutate": 77.78025, "reset": 4.992125, "rerun": 70.283625}
+{"block": 7, "method": "rollback", "clone": 3.9255, "checkpoint": 4.093083, "mutate": 76.52625, "reset": 4.556375, "rerun": 71.902833}
+{"block": 7, "method": "reclone", "clone": 4.154959, "mutate": 81.366, "reset": 4.531292, "rerun": 82.437625}
+{"block": 8, "method": "reclone", "clone": 4.260125, "mutate": 82.394875, "reset": 4.334916, "rerun": 85.703583}
+{"block": 8, "method": "rollback", "clone": 3.906042, "checkpoint": 4.08125, "mutate": 80.194625, "reset": 5.153791, "rerun": 75.224416}
+{"block": 9, "method": "rollback", "clone": 3.995334, "checkpoint": 4.405, "mutate": 81.693, "reset": 4.888167, "rerun": 73.682541}
+{"block": 9, "method": "reclone", "clone": 3.85575, "mutate": 86.532041, "reset": 3.738125, "rerun": 81.236125}

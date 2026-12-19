@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+: "${D:?}"
+mkdir -p "$D/bin"
+xcrun clang -Wall -O3 -ffp-contract=off bench/mac/load.c -o "$D/mac"
+mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -O3 -ffp-contract=off -static -pthread -Wl,-z,max-page-size=16384 bench/mac/load.c -o "$D/bin/load"
+python3 src/nanofs/pack.py create "$D/empty.nfs" 2

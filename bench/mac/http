@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+: "${D:?}" "${RESULTS:?}"
+. ./tools/build-rust.sh
+build_elf tests/http.ld --cfg bench_http tests/provider.rs -o "$D/app.nano"
+echo 'allow files { action npm.registry.tarball.read where { resource.service == "npm" } }' > "$D/bench.bg"
+: > "$D/port"
+python3 tests/borderguard-upstream.py > "$D/port" 2> "$D/breaches" &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :' EXIT
+until test -s "$D/port"; do kill -0 "$pid"; sleep 0.05; done
+for block in $(seq -2 9); do
+    perl -e 'alarm 40; exec @ARGV' build/borderguard/release/nano-borderguard \
+        --egress "$D/bench.bg" --sessions "$D/sessions" --stand-in "127.0.0.1:$(cat "$D/port")" \
+        app "$D/nano" "$D/kernel.bin" "$D/app.nano" > "$D/http.log"
+    grep -q 'provider passed' "$D/http.log"
+    test ! -s "$D/breaches"
+    awk -v b="$block" '/^times / {printf "{\"block\":%d,\"hz\":%s,\"bulk\":%s,\"chatty\":%s}\n", b,$2,$3,$4; found=1} END {if(!found) exit 1}' "$D/http.log" >> "$RESULTS"
+done

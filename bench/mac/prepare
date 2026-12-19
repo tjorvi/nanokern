@@ -1,0 +1,25 @@
+#!/bin/bash
+set -euo pipefail
+: "${D:?set D to an empty temporary build directory}"
+repo=$PWD
+cd "$D"
+mkdir -p base/project root
+export npm_config_cache="$D/cache" XDG_CACHE_HOME="$D/cache" XDG_CONFIG_HOME="$D/config" XDG_DATA_HOME="$D/share" PNPM_HOME="$D/pnpm"
+id=$(docker create --network none nano-agent:latest)
+trap 'docker rm "$id" >/dev/null' EXIT
+docker export "$id" | tar -xf - -C root --exclude 'dev/*' --exclude 'proc/*' --exclude 'sys/*' --exclude 'usr/share/doc/*' --exclude 'usr/share/man/*' --exclude 'usr/local/lib/node_modules/*' --exclude '.dockerenv' --exclude 'etc/resolv.conf' --exclude 'etc/hosts' --exclude 'etc/hostname'
+curl -fsSL https://registry.npmjs.org/node-linux-arm64/-/node-linux-arm64-24.7.0.tgz |tar -xzO -f - package/bin/node >root/usr/local/bin/node
+chmod +x root/usr/local/bin/node
+mkdir base/tool
+curl -fsSL https://registry.npmjs.org/pnpm/-/pnpm-10.15.1.tgz |tar -xzf - --strip-components=1 -C base/tool
+cd base/project
+echo '{"name":"nanokern-mac-fixture","version":"1.0.0","private":true,"dependencies":{"express":"5.1.0","lodash":"4.17.21","typescript":"5.9.2","zod":"4.1.5","commander":"14.0.0"}}' >package.json
+cp "$repo/bench/mac/pnpm-lock.yaml" .
+if [[ ${FIXTURE:-} == large ]]; then
+    cp "$repo/bench/mac/large/"{pnpm-lock.yaml,package.json} .
+fi
+node ../tool/bin/pnpm.cjs install --ignore-scripts --store-dir ../store --frozen-lockfile --reporter=append-only
+rm -rf node_modules
+cd "$D"
+cp "$repo/bench/mac/job.cjs" base/
+node base/job.cjs init base/project
