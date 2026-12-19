@@ -179,7 +179,8 @@ pub mod files {
     // are used. -ENFILE.
     pub const DESCRIPTIONS: usize = 8192;
     // Files open inside a volume; an open description holds one. RAM: 32
-    // bytes each, for both volumes. -ENFILE.
+    // bytes each across both volumes plus one usize per volume. Open scans
+    // to the first hole, pin checks through the highest live slot. -ENFILE.
     pub const STORAGE_HANDLES: usize = 8192;
     // Open directories whose path is kept, for calls relative to them.
     // Window: 4 KiB each, at most 1024. Past it a directory still opens, but

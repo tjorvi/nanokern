@@ -22,7 +22,7 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw]] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw]] [--nanofs-durable] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
 var interactive = false
@@ -36,6 +36,7 @@ var nanofsCoord: String?
 var nanofsAutoCkpt = false
 var nanofsCkptLabel: String?
 var nanofsCow = false
+var nanofsDurable = false
 var hostLinuxService = false
 var service: ServiceSlot?
 
@@ -153,6 +154,8 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     case "--nanofs-checkpoint":
         nanofsAutoCkpt = true
         if let inline { nanofsCkptLabel = String(inline) }
+    case "--nanofs-durable":
+        nanofsDurable = true
     case "--nanofs-cow":
         nanofsCow = true
     case "--hole":
@@ -269,11 +272,14 @@ if hostLinuxService && (guestTmp?.target == "/" || nanofsSpec?.target == "/") {
 let guestFiles = guestTmp != nil || nanofsSpec != nil || initialLinux
 if let blockSpec, !names.contains(Data(blockSpec.driver.utf8)) { fail("unknown block driver") }
 
-let nanofsImage = nanofsSpec.map { NanoFsImage($0, coordSocket: nanofsCoord) }
+if nanofsDurable && (nanofsSpec?.readOnly != false || nanofsCoord != nil || blockSpec != nil || nanofsAutoCkpt) {
+    fail("--nanofs-durable requires a private rw image without a block device or automatic checkpoints")
+}
+let nanofsImage = nanofsSpec.map { NanoFsImage($0, coordSocket: nanofsCoord, durable: nanofsDurable) }
 if guestFiles {
     guard initialLinux else { fail("guest mounts require a Linux initial application") }
-    let nf = nanofsSpec.flatMap { spec in nanofsImage.map { (spec, $0.size, $0.isShared) } }
-    let needsDevice = nanofsCoord != nil
+    let nf = nanofsSpec.flatMap { spec in nanofsImage.map { (spec, $0.size, $0.isShared, nanofsDurable) } }
+    let needsDevice = nanofsCoord != nil || nanofsDurable
     appendImage(Data(), fileServer(tmp: guestTmp, nanofs: nf, other: mounts),
                 kind: needsDevice ? 0x103 : 3)
 }
@@ -443,6 +449,7 @@ let block = blockSpec.map { spec in
     }
 }
 if let nf = nanofsImage {
+    if nanofsDurable && nf.hasAutoCheckpointFlag { fail("disable automatic checkpoints before durable use") }
     if nanofsCow { nf.enableCowFlag() }
     if nanofsAutoCkpt || nf.hasAutoCheckpointFlag {
         nf.takeCheckpoint(trigger: 1, label: nanofsCkptLabel ?? "vm-start")
@@ -521,7 +528,7 @@ func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer
             check(hv_vcpu_set_reg(vcpu, HV_REG_PC, readRegister(vcpu, HV_REG_PC) + 4), "resume after wait hint")
             continue
         }
-        if let nf = nanofsImage, nf.isShared, esr >> 26 == 0x24, esr & (1 << 24) != 0,
+        if let nf = nanofsImage, (nf.isShared || nanofsDurable), esr >> 26 == 0x24, esr & (1 << 24) != 0,
            (BlockDevice.base..<BlockDevice.base + UInt64(pageSize)).contains(fault.physical_address) {
             mmioLock.lock()
             if esr & (1 << 6) != 0 {

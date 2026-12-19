@@ -79,3 +79,11 @@ static inline void nano_console_input(void *page) {
         if (n <= 0) return;
     }
 }
+
+#include <sys/clonefile.h>
+static inline int nano_clone_at(int src, int dir, const char *name) {
+    return fclonefileat(src, dir, name, CLONE_ACL);
+}
+static inline int nano_open_clone(int dir, const char *name) {
+    return openat(dir, name, O_RDWR | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK | O_CLOEXEC);
+}

@@ -283,6 +283,7 @@ impl Vfs {
                 let _=self.call(dst.backend,SEEK,dst.handle,out_start+done as i64,0,0);
             }
             self.fd_event(di,IN_MODIFY);
+            self.write_through(dst)?;
         }
         Ok(done as i64)
     }

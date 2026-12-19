@@ -100,15 +100,18 @@ impl Vfs {
     }
 
     pub(super) fn sync(&mut self,fs:Backend,mode:i64,_ino:i64)->Reply {
-        if fs==Backend::NanoFs && mode==SYNC_CLEAN {
-            self.nanofs.sync_superblock();
+        if fs==Backend::NanoFs {
+            return self.nanofs.commit(mode)
         }
         Ok(0)
     }
 
-    // A write through an O_SYNC or O_DSYNC description is durable on return.
+    // Request the backend's sync policy. Disposable NanoFS skips host barriers.
     pub(super) fn write_through(&mut self,f:Description)->Result<(),i64> {
         if f.flags&O_DSYNC==0 { return Ok(()) }
+        if f.backend==Backend::NanoFs && self.nanofs.durable {
+            if let Some(e)=self.entry_for(f.backend,f.ino) { self.write_back(e); }
+        }
         let mode=if f.flags&O_SYNC==O_SYNC {SYNC_COMMIT} else {SYNC_DATA};
         self.sync(f.backend,mode,f.ino).map(|_|())
     }
@@ -233,7 +236,9 @@ impl Vfs {
     }
 
     // Staging pages are per thread: a thread has one call at a time.
-    pub(super) fn slot(&mut self,tid:usize,group:usize)->Option<usize> {
+    // Probe from the same bucket for allocation, redirects and exit. A
+    // tombstone is reusable but cannot end a search through a collision.
+    pub(super) fn probe_slot(&self,tid:usize)->Result<usize,Option<usize>> {
         let tid=tid as u32;
         let start=(tid as usize).wrapping_mul(2654435761)%SLOTS;
         let mut free=None;
@@ -242,18 +247,25 @@ impl Vfs {
             match self.slot_tids[i] {
                 0=>{ free.get_or_insert(i); break }
                 u32::MAX=>{ free.get_or_insert(i); }
-                x if x==tid=>return Some(i),
+                x if x==tid=>return Ok(i),
                 _=>(),
             }
         }
-        let i=free?;
-        self.slot_tids[i]=tid;
+        Err(free)
+    }
+
+    pub(super) fn slot(&mut self,tid:usize,group:usize)->Option<usize> {
+        let i=match self.probe_slot(tid) {
+            Ok(i)=>return Some(i),
+            Err(free)=>free?,
+        };
+        self.slot_tids[i]=tid as u32;
         self.slot_groups[i]=group as u32;
         Some(i)
     }
 
     pub(super) fn drop_slot(&mut self,tid:usize) {
-        if let Some(i)=self.slot_tids.iter().position(|&x| x==tid as u32) { self.release_scratch(i); self.slot_tids[i]=u32::MAX; }
+        if let Ok(i)=self.probe_slot(tid) { self.release_scratch(i); self.slot_tids[i]=u32::MAX; }
     }
 
     pub(super) fn stage(&mut self,r:&Request)->Result<usize,i64> {

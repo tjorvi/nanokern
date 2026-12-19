@@ -10,6 +10,15 @@ trap 'rm -rf "$tmp"' EXIT
 BUILD_DIR="$tmp" ./examples/build-linux linux-nanofs-ckpt
 python3 src/nanofs/pack.py create "$tmp/ckpt.nfs" 1 "$tmp/linux-nanofs-ckpt:/bin/ckpt-test"
 
+# Re-run a directory promotion after rewinding the page allocator.
+cp -c "$tmp/ckpt.nfs" "$tmp/reuse.nfs"
+"$build_dir/nanofs-tool" config "$tmp/reuse.nfs" --cow=on
+id=$("$build_dir/nanofs-tool" checkpoint "$tmp/reuse.nfs")
+for pass in first second; do
+    "$build_dir/nano" --nanofs "$tmp/reuse.nfs:/:rw" "$build_dir/kernel.bin" /bin/ckpt-test -- reuse
+    "$build_dir/nanofs-tool" rollback "$tmp/reuse.nfs" "$id"
+done
+
 # 1. Enable opt-in CoW rollback + auto VM start/stop checkpoints.
 "$build_dir/nanofs-tool" config "$tmp/ckpt.nfs" --cow=on --auto-ckpt=on
 

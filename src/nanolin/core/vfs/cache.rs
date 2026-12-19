@@ -170,7 +170,10 @@ impl Vfs {
     pub(super) fn write_back(&mut self,e:usize) {
         let Entry{fs,ino,handle,n:extents,..}=self.entries[e];
         if fs==Backend::Memory || !self.stored_to(e) { return }
-        let Ok(size)=self.size(fs,ino) else { return };
+        let Ok(size)=self.size(fs,ino) else {
+            if fs==Backend::NanoFs && self.nanofs.durable { self.nanofs.writeback_failed=true; }
+            return
+        };
         for k in 0..extents {
             let x=self.entries[e].ext[k];
             for q in 0..x.count {
@@ -180,13 +183,18 @@ impl Vfs {
                 let page=&page_bytes(x.page+q)[..n];
                 if self.call(fs,READ,handle,off,n as i64,0).is_ok_and(|got| got as usize==n && &self.buf.0[..n]==page) { continue }
                 self.buf.0[..n].copy_from_slice(page);
-                let _=self.call(fs,WRITE,handle,off,n as i64,0);
+                let result=self.call(fs,WRITE,handle,off,n as i64,0);
+                if fs==Backend::NanoFs && self.nanofs.durable && result!=Ok(n as i64) {
+                    // A later unmap may discard this entry. Never publish a
+                    // partial generation after losing a mapped write.
+                    self.nanofs.writeback_failed=true;
+                }
             }
         }
     }
 
     pub(super) fn flush_maps(&mut self) {
-        for e in 0..ENTRIES { if self.entries[e].used { self.write_back(e); } }
+        for e in 0..self.max_entry { if self.entries[e].used { self.write_back(e); } }
     }
 
     // An entry nothing holds goes away, its pages written back first.

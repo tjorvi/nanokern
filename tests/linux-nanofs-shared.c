@@ -239,6 +239,18 @@ int main(int argc, char **argv) {
         ssize_t n = read(cfd, buf, sizeof(buf) - 1);
         close(cfd);
         CHECK(n > 0 && atoi(buf) == 100, "final counter == 100");
+        // Fill a directory page with 170 aligned 24-byte records. The
+        // destination insert then promotes the directory during rename.
+        CHECK(!mkdir("/promote", 0755), "mkdir promote");
+        for (int i = 0; i < 170; ++i) {
+            snprintf(buf, sizeof(buf), "/promote/f%03d", i);
+            int fd = open(buf, O_CREAT | O_EXCL | O_WRONLY, 0600);
+            CHECK(fd >= 0 && !close(fd), "fill directory");
+        }
+        CHECK(!rename(buf, "/promote/f000"), "rename during promotion");
+        struct stat st;
+        CHECK(stat(buf, &st) < 0 && errno == ENOENT, "stale rename source");
+        CHECK(!stat("/promote/f000", &st), "lost rename target");
         printf("vm1 shared passed (counter=100)\n");
     } else {
         wait_file("/work/done1");

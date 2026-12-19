@@ -21,6 +21,7 @@ final class NanoFsImage {
     static let shmCoordSleepOff: Int = rpcWindowSize - 112
     static let shmRunnerSleepOff: Int = rpcWindowSize - 108
 
+    private let publisher: DurableNanoFs?
     let fd: Int32
     let size: Int
     let readOnly: Bool
@@ -34,12 +35,13 @@ final class NanoFsImage {
     var rpcSeq: UInt64 = 0
     private var evtInterrupt: (@Sendable (Bool) -> Void)?
 
-    init(_ spec: MountSpec, coordSocket: String? = nil) {
+    init(_ spec: MountSpec, coordSocket: String? = nil, durable: Bool = false) {
         isShared = coordSocket != nil
         coordSocketPath = coordSocket
         readOnly = !isShared && spec.readOnly
         let openFlags = (readOnly ? O_RDONLY : O_RDWR) | O_CLOEXEC
-        fd = open(spec.source, openFlags)
+        publisher = durable ? DurableNanoFs(spec.source) : nil
+        fd = publisher?.working ?? open(spec.source, openFlags)
         var info = stat()
         guard fd >= 0, fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
             fail("nanofs needs an existing regular image file: " + spec.source)
@@ -123,7 +125,11 @@ final class NanoFsImage {
             coordFd = -1
             rpcShmFd = -1
             evtReadFd = -1
-            rpcWindow = nil
+            if durable {
+                guard let win = mmap(nil, Self.rpcWindowSize, PROT_READ | PROT_WRITE,
+                                     MAP_ANON | MAP_PRIVATE, -1, 0), win != MAP_FAILED else { fail("map flush reply") }
+                rpcWindow = win
+            } else { rpcWindow = nil }
         }
     }
 
@@ -137,7 +143,16 @@ final class NanoFsImage {
     }
 
     func rpcDoorbell() {
-        guard let rpcWindow, coordFd >= 0 else { return }
+        guard let rpcWindow else { return }
+        if let publisher {
+            let clean = rpcWindow.load(fromByteOffset: 8, as: Int64.self) == 0
+            let writebackOK = rpcWindow.load(fromByteOffset: 16, as: Int64.self) == 0
+            let ok = writebackOK && publisher.publish(memory, size)
+            rpcWindow.storeBytes(of: ok ? Int64(0) : Int64(-5), as: Int64.self)
+            if !ok && clean { fail("durable NanoFS exit commit failed") }
+            return
+        }
+        guard coordFd >= 0 else { return }
         rpcSeq &+= 1
         let target = rpcSeq
         let reqPtr = rpcWindow.advanced(by: Self.shmReqSeqOff).assumingMemoryBound(to: UInt64.self)

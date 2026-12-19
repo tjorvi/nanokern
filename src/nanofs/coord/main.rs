@@ -483,6 +483,8 @@ impl CoordFs {
         let p = self.sb.next_page;
         if p == 0 || p > self.max_data_pages { return Err(-28) } // ENOSPC
         self.sb.next_page = p + 1;
+        // A rollback can reuse pages from a discarded branch.
+        self.page_mut(p).ok_or(EIO)?.fill(0);
         Ok(p)
     }
 
@@ -1194,6 +1196,16 @@ impl CoordFs {
                 }
                 let mode = self.inode(ino).ok_or(EIO)?.mode;
                 self.dir_insert(a, new_name, ino as u64, mode)?;
+                // Inserting into the same directory can promote it to hashed
+                // pages or copy a checkpointed page. Erase the live record,
+                // never the stale location in the original page.
+                let (opg, opos) = if id == a {
+                    let (pg, pos, src) = self.dir_find(id, old_name)?.ok_or(EIO)?;
+                    if src != ino { return Err(EIO) }
+                    (pg, pos)
+                } else {
+                    (opg, opos)
+                };
                 self.dir_erase(id, opg, opos)?;
                 if id == a {
                     let p = self.inode_mut(id).ok_or(EIO)?;

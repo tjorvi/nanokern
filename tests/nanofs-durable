@@ -1,0 +1,50 @@
+#!/bin/sh
+# A committed generation must survive termination without clean guest exit.
+set -eu
+cd "$(dirname "$0")/.."
+build=${BUILD_DIR:-build}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+BUILD_DIR="$tmp" ./examples/build-linux linux-nanofs
+python3 src/nanofs/pack.py create "$tmp/test.nfs" 1 "$tmp/linux-nanofs:/test"
+mise exec uv -- uv run --offline --no-cache - "$build" "$tmp/test.nfs" <<'PY'
+import os, select, subprocess, sys
+build, image = sys.argv[1:]
+def command(mode, action):
+    return [build+"/nano", "--nanofs", image+":/:"+mode, build+"/kernel.bin", "/test", "--", action]
+
+for action, value in [(["barrier"], "saved"), (["write-through", "sync", "sync!"], "sync!"),
+                      (["write-through", "dsync", "data!"], "data!")]:
+    args = [build+"/nano", "--nanofs-durable", *command("rw",action[0])[1:], *action[1:]]
+    with subprocess.Popen(args, stdout=subprocess.PIPE) as guest:
+        try:
+            assert select.select([guest.stdout], [], [], 15)[0], "no barrier response"
+            line = guest.stdout.readline()
+            assert line.strip() == b"kill now", line
+        finally:
+            guest.kill()
+            guest.wait()
+    subprocess.run([*command("ro","recover"), value], check=True, timeout=15)
+
+# Neither a barrier nor clean exit may overwrite an externally replaced name.
+args = [build+"/nano", "--nanofs-durable", *command("rw","publish-error")[1:]]
+with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as guest:
+    try:
+        assert select.select([guest.stdout], [], [], 15)[0]
+        assert guest.stdout.readline().strip() == b"replace path"
+        os.rename(image, image+".old")
+        with open(image, "xb") as sentinel:
+            sentinel.write(b"replacement")
+        out, err = guest.communicate(timeout=15)
+        assert b"observed EIO" in out and guest.returncode != 0 and b"exit commit failed" in err, (out, err)
+        with open(image, "rb") as sentinel:
+            assert sentinel.read(12) == b"replacement"
+        os.replace(image+".old", image)
+    finally:
+        if guest.poll() is None:
+            guest.kill()
+            guest.wait()
+subprocess.run([*command("ro","recover"), "data!"], check=True, timeout=15)
+PY
+"$build/nano" --nanofs-durable --nanofs "$tmp/test.nfs:/:rw" "$build/kernel.bin" /test -- write
+"$build/nano" --nanofs "$tmp/test.nfs:/:ro" "$build/kernel.bin" /test -- verify

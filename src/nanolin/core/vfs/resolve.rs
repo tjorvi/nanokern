@@ -381,7 +381,7 @@ impl Vfs {
     pub(super) fn take_redirect(&mut self,r:&Request)->Result<(),i64> {
         self.rlen=[0;2];
         self.redirect_lengths=[0;2];
-        let slot=self.slot_tids.iter().position(|&x| x==r.tid as u32);
+        let slot=self.probe_slot(r.tid).ok();
         self.start_query(r,slot);
         let Some(s)=slot else {return Ok(())};
         let h=head(s);

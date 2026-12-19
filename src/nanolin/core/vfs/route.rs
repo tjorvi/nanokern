@@ -335,7 +335,7 @@ impl Vfs {
             73=>self.poll(t,r),
             // Exits write mappings back. The initial process's exit ends
             // the VM, so it cleans the image as an unmount would. msync
-            // with MS_SYNC (4) and sync make everything durable.
+            // with MS_SYNC (4) and sync request the selected backend policy.
             81|93|94|227=>{
                 if n!=93 || r.tid as usize==r.group { self.flush_maps(); }
                 let mode=match n {
@@ -346,8 +346,8 @@ impl Vfs {
                     _=>None,
                 };
                 if let Some(mode)=mode {
-                    if self.nanofs.mounted && mode==SYNC_CLEAN {
-                        self.nanofs.sync_superblock();
+                    if self.nanofs.mounted {
+                        self.nanofs.commit(mode)?;
                     }
                 }
                 if n==93 { self.drop_slot(r.tid); }

@@ -27,8 +27,8 @@ perl -e 'alarm 30; exec @ARGV or die $!' "$build_dir/nano" \
     --nanofs-shared "$tmp/shared.nfs:/:$tmp/coord.sock" "$build_dir/kernel.bin" /bin/shared-test -- 2 > "$tmp/out2" &
 p2=$!
 
-wait "$p1"
-wait "$p2"
+wait "$p1" || { cat "$tmp/out1" >&2; exit 1; }
+wait "$p2" || { cat "$tmp/out2" >&2; exit 1; }
 cat "$tmp/out1"
 cat "$tmp/out2"
 [ "$(cat "$tmp/out1")" = "vm1 shared passed (counter=100)" ]

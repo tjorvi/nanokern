@@ -101,7 +101,7 @@ fn check(http: &Http) {
         |i, end| say!("{}: {} {} {}\n", URLS[i], end.status, end.size, if end.whole { "whole" } else { "cut" }));
 }
 
-#[cfg(not(live))]
+#[cfg(all(not(live), not(bench_http)))]
 fn check(http: &Http) {
     // Byte i of a file is i % 251, and its size is in its name.
     static mut PATTERN: [u8; 65536 + 251] = [0; 65536 + 251];
@@ -125,6 +125,9 @@ fn check(http: &Http) {
     }, |_, _, _| {}, |i, end| assert!(end.status == [471, 475, 480][i % 3] && end.whole));
     say!("300 denied\n");
 }
+
+#[cfg(bench_http)]
+include!("../bench/mac/http.rs");
 
 #[unsafe(no_mangle)]
 extern "C" fn user_main() -> usize {

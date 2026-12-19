@@ -88,12 +88,22 @@ Current v1 implements **exclusive single-VM mode** (mapped RW into `files.nano`)
 | Operation | Docker (`--cpus=1`) | **nanokern + NanoFS** | Speedup |
 | --- | ---: | ---: | ---: |
 | `mkdir` (128 dirs) | 6.0 ms | **0.8 ms** | 7.5× |
-| `create + 4K write + close` (10k) | 271.9 ms | **94.7 ms** | 2.9× |
+| `create + 4K write + close` (10k) | 271.9 ms | **94.7 ms**\* | 2.9× |
 | `rename` (10k) | 152.1 ms | **51.3 ms** | 3.0× |
-| `seq write 100 MiB` | 51.7 ms | **25.8 ms** | 2.0× |
+| `seq write 100 MiB` | 51.7 ms | **25.8 ms**\* | 2.0× |
 | `link` (10k) | 95.6 ms | **50.2 ms** | 1.9× |
 | `unlink` (20k) | 130.6 ms | **94.7 ms** | 1.4× |
 | `seq read 100 MiB` | 14.8 ms | **12.7 ms** | 1.2× |
 | `stat` (10k) | **23.2 ms** | 35.1 ms | 0.66× |
 | `open + 4K read + close` (10k) | **43.2 ms** | 76.6 ms | 0.56× |
 | **TOTAL** | **790.3 ms** | **442.3 ms** | **1.79× faster** |
+
+\* NanoFS write timings use disposable images without host flush barriers. The total includes these buffered writes. These timings do not measure durable commits.
+
+## Experimental durable private images
+
+Pass `--nanofs-durable --nanofs image.nfs:/:rw` with a private, single-link image you own on APFS. Use a trusted writable directory and give the runner exclusive use of the image and its pathname. Keep the image closed in other tools. Shared mounts, automatic checkpoints, read-only images and a simultaneous block device are unsupported.
+
+The runner maps an unlinked working clone. The EL0 VFS updates its superblock and sends a synchronous request via the existing NanoFS device window for `fsync`, `fdatasync`, synchronous writes and clean guest exit. This commits the whole image. The runner synchronizes the mapping, clones the working file, waits for `F_FULLFSYNC`, atomically renames the clone over the public name, synchronizes the directory and requests another full barrier. Previously opened host descriptors continue to see their old generation. Changed blocks, APFS metadata and retained old generations consume space. The default mode keeps its existing in-place mapping and skips host barriers.
+
+A failed explicit barrier returns EIO. A failure after rename leaves the visible generation uncertain. A failed clean-exit publication fails the runner. If killed mid-publication the runner can leave a sibling `.nanofs-*` staging file. Check ownership before removal. The [recovery test](../../tests/nanofs-durable) kills the runner after acknowledged writes, reopens the public image and checks its contents. This exercises process termination. Host power-loss behavior remains unverified.

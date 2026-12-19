@@ -56,6 +56,17 @@ int main(int argc, char **argv) {
         big_v2[i] = (uint8_t)((i * 13 + 99) & 0xff);
     }
 
+    if (!strcmp(argv[1], "reuse")) {
+        // A post-rollback promotion must start with empty hash buckets.
+        for (int i = 0; i < 256; i++) {
+            char path[32];
+            snprintf(path, sizeof(path), "/entry-%d", i);
+            CHECK(!mkdir(path, 0700), "stale entry after rollback");
+        }
+        puts("page reuse passed");
+        return 0;
+    }
+
     if (strcmp(argv[1], "run") == 0) {
         CHECK(mkdir("/app", 0755) == 0, "mkdir /app");
         CHECK(mkdir("/app/olddir", 0755) == 0, "mkdir /app/olddir");

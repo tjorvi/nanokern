@@ -128,14 +128,18 @@ pub struct NanoFs {
     len: usize,
     pub writable: bool,
     pub shared: bool,
+    pub durable: bool,
+    pub writeback_failed: bool,
     pub mounted: bool,
     sb: Superblock,
     max_data_pages: u64,
-    pub files: [File; FILES],
+    files: [File; FILES],
+    // Exclusive upper bound on live handles, in memory only.
+    handle_end: usize,
 }
 
 impl NanoFs {
-    // mode: 0 = exclusive rw, 1 = ro, 2 = shared (RO mmap + host coordinator RPC)
+    // mode: 0 = exclusive rw, 1 = ro, 2 = shared (RO mmap + host coordinator RPC), 3 = durable private
     pub fn mount(&mut self, base: usize, len: usize, mode: u8) -> bool {
         if base == 0 || len < 65536 { return false }
         let sb0 = unsafe { read_volatile(base as *const Superblock) };
@@ -156,6 +160,7 @@ impl NanoFs {
         self.base = base;
         self.len = len;
         self.shared = mode == 2;
+        self.durable = mode == 3;
         self.writable = mode != 1;
         self.sb = sb;
         self.max_data_pages = (len as u64 - sb.data_offset) / PAGE as u64;
@@ -391,6 +396,14 @@ impl NanoFs {
         self.rpc_in_place(op, id, a, b, c, now, owner, payload.len())
     }
 
+    pub fn commit(&mut self, mode: i64) -> Reply {
+        if self.durable || mode == crate::ops::SYNC_CLEAN { self.sync_superblock(); }
+        if self.durable {
+            return self.rpc(SYNC, mode, self.writeback_failed as i64, 0, 0, 0, (0, 0), &[])
+        }
+        Ok(0)
+    }
+
     pub fn sync_superblock(&mut self) {
         if !self.mounted || !self.writable { return }
         if self.shared {
@@ -597,7 +610,9 @@ impl NanoFs {
         let p = self.sb.next_page;
         if p == 0 || p > self.max_data_pages { return Err(-28) } // ENOSPC
         self.sb.next_page = p + 1;
-        // Fresh pages from a sparse host file are already zero-filled by the OS.
+        // Rollback rewinds next_page without punching out the discarded
+        // branch. Metadata and partial writes must never inherit its bytes.
+        if zero { self.page_mut(p).ok_or(EIO)?.fill(0); }
         Ok(p)
     }
 
@@ -639,7 +654,7 @@ impl NanoFs {
         Ok(ino)
     }
 
-    fn pinned(&self, ino: i64) -> bool { self.files.iter().any(|f| f.ino == ino) }
+    fn pinned(&self, ino: i64) -> bool { self.files[..self.handle_end].iter().any(|f| f.ino == ino) }
 
     fn file(&mut self, handle: i64) -> Result<&mut File, i64> {
         self.files.get_mut(handle as usize).filter(|f| f.ino > 0).ok_or(-9)
@@ -1672,11 +1687,15 @@ impl NanoFs {
                 let slot = self.files.iter().position(|f| f.ino == 0).ok_or(-23)?;
                 let s = self.inode(id).ok_or(-2)?;
                 if !matches!(s.mode & S_IFMT, S_IFREG | S_IFIFO) { return Err(-2) }
+                self.handle_end = self.handle_end.max(slot + 1);
                 self.files[slot] = File { ino: id, pos: 0 };
                 Ok(slot as i64)
             }
             CLOSE => {
                 let ino = core::mem::take(self.file(id)?).ino;
+                while self.handle_end > 0 && self.files[self.handle_end - 1].ino == 0 {
+                    self.handle_end -= 1;
+                }
                 if self.writable && !self.shared { self.reclaim_inode(ino); }
                 Ok(0)
             }

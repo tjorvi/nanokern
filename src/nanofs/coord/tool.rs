@@ -274,6 +274,8 @@ impl Image {
             return Err(io::Error::new(io::ErrorKind::StorageFull, "NanoFS out of pages"));
         }
         self.sb.next_page = p + 1;
+        // A rollback can reuse pages from a discarded branch.
+        self.page_mut(p).ok_or(io::Error::other("invalid NanoFS allocation"))?.fill(0);
         Ok(p)
     }
 

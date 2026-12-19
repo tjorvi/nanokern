@@ -98,6 +98,20 @@ static void test_asid_fp_wx(void) {
 static void do_write(void) {
     CHECK(mkdir("/work", 0755) == 0 || errno == EEXIST, "mkdir /work");
 
+    // An unlinked inode at a higher slot must survive holes and slot reuse.
+    int low = open("/work/low", O_CREAT | O_RDWR, 0600);
+    int high = open("/work/high", O_CREAT | O_RDWR, 0600);
+    CHECK(low >= 0 && high >= 0, "open pin test");
+    write_all(high, "held", 4);
+    CHECK(close(low) == 0 && unlink("/work/low") == 0, "leave handle hole");
+    CHECK(unlink("/work/high") == 0, "unlink open file");
+    low = open("/work/high", O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(low >= 0, "reuse lower handle");
+    write_all(low, "new!", 4);
+    char held[4];
+    CHECK(pread(high, held, 4, 0) == 4 && !memcmp(held, "held", 4), "old inode pinned");
+    CHECK(close(high) == 0 && close(low) == 0 && !unlink("/work/high"), "release handles");
+
     // 1. Inline file (<= 40 B) and inline->page promotion.
     int fd = open("/work/inline", O_CREAT | O_RDWR | O_TRUNC, 0644);
     CHECK(fd >= 0, "open inline");
@@ -235,6 +249,40 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: linux-nanofs write|verify\n"); return 2; }
     if (strcmp(argv[1], "write") == 0) do_write();
     else if (strcmp(argv[1], "verify") == 0) do_verify();
-    else return 2;
+    else if (!strcmp(argv[1], "publish-error")) {
+        int fd = open("/committed", O_WRONLY);
+        CHECK(fd >= 0 && write(fd, "wrong", 5) == 5, "dirty before publication failure");
+        puts("replace path");
+        fflush(stdout);
+        CHECK(fsync(fd) == -1 && errno == EIO, "report failed publication");
+        puts("observed EIO");
+        fflush(stdout);
+    } else if (!strcmp(argv[1], "barrier")) {
+        int fd = open("/committed", O_CREAT | O_WRONLY, 0600);
+        CHECK(fd >= 0, "create durable");
+        write_all(fd, "first", 5);
+        CHECK(!fsync(fd), "fsync durable");
+        CHECK(pwrite(fd, "saved", 5, 0) == 5 && !fdatasync(fd), "fdatasync durable");
+        int dir = open("/", O_RDONLY | O_DIRECTORY);
+        CHECK(dir >= 0 && !fsync(dir), "sync directory");
+        CHECK(pwrite(fd, "dirty", 5, 0) == 5, "uncommitted overwrite");
+        puts("kill now");
+        fflush(stdout);
+        sleep(30);
+        return 3;
+    } else if (argc == 4 && strlen(argv[3]) == 5 && !strcmp(argv[1], "write-through")) {
+        int flags = !strcmp(argv[2], "sync") ? O_SYNC : O_DSYNC;
+        int fd = open("/committed", O_WRONLY | flags);
+        CHECK(fd >= 0 && write(fd, argv[3], 5) == 5, "synchronous write");
+        puts("kill now");
+        fflush(stdout);
+        sleep(30);
+        return 3;
+    } else if (argc == 3 && strlen(argv[2]) == 5 && !strcmp(argv[1], "recover")) {
+        int fd = open("/committed", O_RDONLY);
+        char value[5];
+        CHECK(fd >= 0 && read(fd, value, 5) == 5 && !memcmp(value, argv[2], 5), "recover barrier");
+        puts("durable recovery passed");
+    } else return 2;
     return 0;
 }
