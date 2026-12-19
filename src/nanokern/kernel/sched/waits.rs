@@ -12,6 +12,7 @@ pub struct Wait {
     mask: usize,
     deadline: usize,
     wake: Wake,
+    idle: usize, // What an idle guest waits on while this does (Scheduler.waiting).
 }
 
 impl Wait {
@@ -27,7 +28,9 @@ impl Scheduler {
         if ready != 0 {
             return wake(self, base, ready & ready.wrapping_neg(), deadline);
         }
-        p.wait = Some(Wait { mask, deadline, wake });
+        let idle = self.idle_reason(base, mask);
+        if idle < accounts::IDLE_NOTHING { self.waiting[idle] += 1; }
+        p.wait = Some(Wait { mask, deadline, wake, idle });
         // Publish the owner and call together, so readers can reject a
         // recycled page without racing separate reads of the two fields.
         unsafe { write_volatile(&raw mut p.wait_status, (p.id << 32) | (p.call as u32 as usize)); }
@@ -52,6 +55,7 @@ impl Scheduler {
         let p = unsafe { &mut *process(base) };
         let Some(wait) = p.wait.take() else { return };
         unsafe { write_volatile(&raw mut p.wait_status, 0); }
+        if wait.idle < accounts::IDLE_NOTHING { self.waiting[wait.idle] -= 1; }
         if wait.mask & TIMER != 0 {
             let mut link = &mut self.sleeping;
             while *link != base {

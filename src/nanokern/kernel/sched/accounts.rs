@@ -286,21 +286,28 @@ impl Scheduler {
         change(p.account);
     }
 
-    // Nothing can run: name what the guest waits for.
+    // What an idle guest would be waiting on while `base` waits for `mask`,
+    // settled as the wait starts: the device slot its group owns, a timer, or
+    // nothing. Scheduler.waiting counts the waits of each.
+    pub fn idle_reason(&self, base: usize, mask: usize) -> usize {
+        if mask & DEVICE != 0 {
+            let group = unsafe { (*process(base)).group };
+            let slot = self.device_owners.iter().position(|&owner| owner != 0 && unsafe { (*process(owner)).group } == group);
+            if slot == Some(1) { IDLE_SERVICE } else { IDLE_DEVICE }
+        } else if mask & TIMER != 0 {
+            IDLE_TIMER
+        } else {
+            IDLE_NOTHING
+        }
+    }
+
+    // Nothing can run: name what the guest waits for, the first reason any
+    // thread waits on. Counting as waits start and end keeps this from
+    // walking every thread each time a vCPU goes idle, which took an eighth
+    // of the time the kernel lock was held with 8 vCPUs.
     pub fn account_idle(&self) {
         let _in = super::accounts::enter(super::accounts::IN_IDLE);
-        let mut reason = IDLE_NOTHING;
-        let servers = self.servers.iter().map(|s| s.base).filter(|&base| base != 0);
-        for base in self.processes().chain(servers) {
-            let p = unsafe { &*process(base) };
-            let Some(mask) = p.wait.map(|w| w.mask()) else { continue };
-            if mask & DEVICE != 0 {
-                let slot = self.device_owners.iter().position(|&owner| owner != 0 && unsafe { (*process(owner)).group } == p.group);
-                reason = reason.min(if slot == Some(1) { IDLE_SERVICE } else { IDLE_DEVICE });
-            } else if mask & TIMER != 0 {
-                reason = reason.min(IDLE_TIMER);
-            }
-        }
+        let reason = self.waiting.iter().position(|&n| n != 0).unwrap_or(IDLE_NOTHING);
         change(accounts().idle[reason]);
     }
 }

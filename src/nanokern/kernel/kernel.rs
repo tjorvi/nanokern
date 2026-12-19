@@ -75,7 +75,7 @@ extern "C" fn stop_guest(status: u8) -> ! {
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Guarded by the EL1 lock (machine/smp.rs).
-static mut SCHEDULER: Scheduler = Scheduler { device_owners: [0; device::COUNT], processes: 0, woken: ready::Queue::EMPTY, busy: ready::Queue::EMPTY, given: 0, sleeping: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler { device_owners: [0; device::COUNT], processes: 0, woken: ready::Queue::EMPTY, busy: ready::Queue::EMPTY, given: 0, sleeping: 0, waiting: [0; 3], retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
 
 #[inline]
 fn set_fp_el0(allow: bool) {
@@ -313,6 +313,9 @@ struct Scheduler {
     busy: ready::Queue,
     given: usize,    // Time that busy threads ran, or nobody.
     sleeping: usize, // Sorted by deadline, using Process.next while asleep.
+    // Threads waiting, by what an idle guest would be waiting on
+    // (accounts::IDLE_DEVICE, IDLE_SERVICE, IDLE_TIMER).
+    waiting: [usize; 3],
     retry_host: bool,
     host_pending: bool, // The last host poll stopped before the runner ran dry.
     last_request: usize,
