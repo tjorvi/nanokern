@@ -8,16 +8,27 @@ func fail(_ message: String) -> Never {
     exit(1)
 }
 
+// The host's performance cores, or all its cores where it has one kind.
+func performanceCores() -> Int {
+    for name in ["hw.perflevel0.physicalcpu", "hw.physicalcpu"] {
+        var count: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname(name, &count, &size, nil, 0) == 0 && count > 0 { return Int(count) }
+    }
+    return 1
+}
+
 func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--cpus N] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw]] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw]] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
 var interactive = false
 var cpuCount = 1
 let maxCpus = 16 // limits::native::MAX_CPUS
+var oversubscribe = false
 var blockSpec: BlockSpec?
 var guestTmp: MountSpec?
 var nanofsSpec: MountSpec?
@@ -88,6 +99,10 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     }
     if arg == "--host-linux-service" {
         hostLinuxService = true
+        continue
+    }
+    if arg == "--oversubscribe" {
+        oversubscribe = true
         continue
     }
     if arg == "--no-linux-service" {
@@ -233,6 +248,17 @@ if !hostLinuxService && (!mounts.isEmpty || (!linuxApps.isEmpty && blockSpec != 
 }
 if cpuCount > 1 && hostLinuxService {
     fail("--cpus > 1 is not supported with --host-linux-service")
+}
+// Every vCPU is a host thread. With more than the host has performance cores,
+// macOS parks some, and one parked or on an efficiency core while it holds
+// the kernel lock stalls every other vCPU: 16 vCPUs on 8 performance cores
+// spun nearly three times as long as 8 and finished no sooner. Tests that
+// want that on purpose, to shake out races, say so.
+if cpuCount > 1 && !oversubscribe {
+    let cores = performanceCores()
+    if cpuCount > cores {
+        fail("--cpus \(cpuCount) exceeds this host's \(cores) performance cores; pass --oversubscribe to run anyway")
+    }
 }
 // The host service keeps its own root; only the EL0 server can stand on a guest one.
 if hostLinuxService && (guestTmp?.target == "/" || nanofsSpec?.target == "/") {
