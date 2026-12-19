@@ -18,7 +18,7 @@ _start:
     mov x9, #(3 << 20)      // FPEN: allow FP and Advanced SIMD in EL0 and EL1.
     msr cpacr_el1, x9
     isb
-    bl kernel               // Branch and link to Rust (x0 = num_cpus, x1 = cpu_id).
+    bl kernel               // Branch and link to Rust (x0 = num_cpus, x1 = cpu_id, x2 = redistributor from runner).
     b .                     // Safety loop if the diverging kernel function ever returns.
 
 // AArch64 requires a 2 KiB-aligned table with sixteen 128-byte slots.

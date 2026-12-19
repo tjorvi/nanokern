@@ -350,6 +350,13 @@ diff -u "$tmp/expected" "$tmp/threads-smp"
 BUILD_DIR="$tmp" ./examples/build-linux linux-smp
 perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --cpus 4 "$build_dir/kernel.bin" "$tmp/linux-smp" \
     | grep -q '^cpus=4 '
+# FP and SIMD registers survive syscalls and moves between vCPUs.
+BUILD_DIR="$tmp" ./examples/build-linux linux-fp-smp
+for cpus in 1 4 8; do
+    perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --cpus "$cpus" "$build_dir/kernel.bin" "$tmp/linux-fp-smp" \
+        > "$tmp/fp-smp" 2>&1
+    printf '%s\n' 'fp state kept' | diff -u - "$tmp/fp-smp"
+done
 
 # File syscalls in a NANO_ROOT tree, with arguments and piped stdin. The
 # symlinks must resolve inside the root.

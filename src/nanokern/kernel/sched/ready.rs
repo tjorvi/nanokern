@@ -63,26 +63,71 @@ impl Scheduler {
         p.slice = slice().min(p.slice + (self.given - p.given));
         p.given = self.given;
         self.woken.push(base);
-        self.wake_idle_cpu();
     }
 
     // A thread that lets every ready one go first.
     pub fn enqueue_last(&mut self, base: usize) {
         self.busy.push(base);
-        self.wake_idle_cpu();
     }
 
-    pub fn wake_idle_cpu(&self) {
-        let n = smp::num_cpus();
-        if n <= 1 { return }
+    // Other vCPUs sitting idle and not yet woken, as a mask, and how many
+    // were woken for ready work but have not taken the lock yet.
+    fn idle_others(&self) -> (u16, usize) {
         let me = smp::cpu_id();
-        for i in 0..n {
-            if i != me && smp::cpu(i).idle {
-                smp::cpu(i).idle = false;
-                gic::send_sgi(gic::IPI_RESCHED, 1u16 << i);
-                return;
-            }
+        let (mut idle, mut waking) = (0u16, 0);
+        for i in 0..smp::num_cpus() {
+            if i == me { continue }
+            let cpu = smp::cpu(i);
+            if cpu.idle { idle |= 1 << i } else if cpu.waking { waking += 1 }
         }
+        (idle, waking)
+    }
+
+    // Ready threads, counted along both queues, but no further than `limit`.
+    fn ready_up_to(&self, limit: usize) -> usize {
+        let (mut count, mut cursor) = (0, self.woken.head);
+        let mut second = false;
+        while count < limit {
+            if cursor == 0 {
+                if second { break }
+                (second, cursor) = (true, self.busy.head);
+                continue;
+            }
+            count += 1;
+            cursor = unsafe { (*process(cursor)).next };
+        }
+        count
+    }
+
+    // Whether an idle vCPU would be left over for a thread enqueued now, so it
+    // starts at once without this one switching to it.
+    pub fn idle_cpu_available(&self) -> bool {
+        let (idle, waking) = self.idle_others();
+        let spare = idle.count_ones() as usize + waking;
+        spare > self.ready_up_to(spare)
+    }
+
+    // Wakes one idle vCPU for each thread still waiting in the ready queues
+    // that no vCPU already on its way will take. Run as a trap gives the lock
+    // up, when this vCPU has already taken what it will run: waking at each
+    // enqueue instead mostly woke vCPUs for the thread this one was about to
+    // switch to, an SGI, a VM exit and a lock acquisition each time for
+    // nothing. Counting the vCPUs on their way keeps every trap that ends
+    // meanwhile from waking another one for the same thread.
+    pub fn wake_for_ready(&self) {
+        let (mut idle, waking) = self.idle_others();
+        if idle == 0 { return }
+        let mut wanted = self.ready_up_to(idle.count_ones() as usize + waking).saturating_sub(waking);
+        let mut mask = 0u16;
+        while wanted > 0 {
+            let i = idle.trailing_zeros() as usize;
+            idle &= idle - 1;
+            smp::cpu(i).idle = false;
+            smp::cpu(i).waking = true;
+            mask |= 1 << i;
+            wanted -= 1;
+        }
+        gic::send_sgi(gic::IPI_RESCHED, mask);
     }
 
     pub fn dequeue(&mut self, base: usize) {
@@ -145,11 +190,9 @@ impl Scheduler {
             p.busy = true;
             if self.idle() { return }
             self.busy.push(base);
-            self.wake_idle_cpu();
         } else if p.busy && !self.woken.is_empty() {
             // It goes on with its slice afterwards.
             self.busy.push_first(base);
-            self.wake_idle_cpu();
         } else {
             return
         }

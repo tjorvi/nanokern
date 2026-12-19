@@ -399,9 +399,12 @@ pub mod metrics {
     // a 48-byte counter in the kernel's 64 KiB region (__metrics in
     // kernel/kernel.ld) and 32 bytes of its lookup table (__accounts), both
     // set aside whether used or not; a switch costs one probe of that table.
-    // Past it, groups share cpu.other.
+    // Past it, groups share cpu.other. The same region also holds 16 histograms
+    // of the EL1 lock (kernel/sched/accounts.rs: wait and hold per site), 584
+    // bytes each; recording them costs every trap two counter reads and two
+    // histogram updates.
     pub const GROUPS: usize = 1024;
-    const _: () = assert!(256 + (GROUPS + 8) * 48 <= 0x1_0000);
+    const _: () = assert!(256 + (GROUPS + 8) * 48 + 16 * 584 <= 0x1_0000);
 }
 
 // NanoFS (nanofs/mod.rs): single-file mmap-backed filesystem mapped directly

@@ -23,9 +23,11 @@ def entries(owner):
 
 # Every tick goes to one account, so together they cover the guest's run.
 kernel = entries("kernel")
-accounted = sum(e["value"] for e in kernel.values()) / regions["kernel"]["hz"]
+accounted = sum(e["value"] for e in kernel.values() if e["kind"] == "counter") / regions["kernel"]["hz"]
 assert 0.9 * snapshot["seconds"] < accounted <= snapshot["seconds"] * 1.01, (accounted, snapshot["seconds"])
 assert kernel["cpu.vfs"]["value"] > 0 and kernel["cpu.supervisor"]["value"] > 0, kernel
+# Every trap takes the EL1 lock, so its per-site histograms fill in.
+assert kernel["lock.spin.app"]["count"] > 0 and kernel["lock.hold.app"]["count"] == kernel["lock.spin.app"]["count"], kernel["lock.spin.app"]
 assert any(name.endswith(".linux-el0-files") and e["value"] > 0 for name, e in kernel.items()), sorted(kernel)
 
 vfs = entries("vfs")

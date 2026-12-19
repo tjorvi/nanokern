@@ -34,6 +34,17 @@ func createInterruptController() {
     check(hv_gic_create(config), "create GIC")
 }
 
+// Hypervisor.framework gives each vCPU the redistributor frame of its
+// creation order, not of its affinity, and the secondaries are created on
+// their own threads in any order. The kernel takes its frame in x2. Call
+// after setting the vCPU's MPIDR_EL1.
+func passRedistributor(_ vcpu: hv_vcpu_t, _ index: Int) {
+    var base: hv_ipa_t = 0
+    check(hv_gic_get_redistributor_base(vcpu, &base), "read redistributor of CPU \(index)")
+    guard base >= gicRedistributor, base < gicEnd else { fail("redistributor of CPU \(index) at \(String(base, radix: 16))") }
+    check(hv_vcpu_set_reg(vcpu, HV_REG_X2, base), "pass redistributor of CPU \(index)")
+}
+
 // The levels of the runner's interrupts. The replies line is up while
 // Linux replies wait; each refresh reads the reply queue under this lock,
 // so the last one after any change sees it. The messages line is up from

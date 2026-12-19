@@ -324,6 +324,7 @@ check(hv_vcpu_create(&cpu, &report, nil), "create CPU")
 // starts out zero; bit 31 is RES1.
 check(hv_vcpu_set_sys_reg(cpu, HV_SYS_REG_MPIDR_EL1, 0x8000_0000), "set CPU affinity")
 check(hv_vcpu_set_reg(cpu, HV_REG_X0, UInt64(cpuCount)), "set CPU count")
+passRedistributor(cpu, 0)
 check(hv_vcpu_set_reg(cpu, HV_REG_PC, ramBase), "set entry")
 check(hv_vcpu_set_reg(cpu, HV_REG_CPSR, 0x3c5), "enter EL1h with interrupts masked")
 var initialVtimerOffset: UInt64 = 0
@@ -547,6 +548,7 @@ func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer
         if fault.physical_address == 0x7000_0034 && width == 4 {
             // SGI idle-wake doorbell: wake each targeted vCPU's host thread.
             let mask = UInt32(truncatingIfNeeded: value)
+            mmioLock.lock(); runnerMetrics.exitWake.pointee += 1; mmioLock.unlock()
             for i in 0..<cpuCount where (mask & (1 << i)) != 0 {
                 wakes[i].signal()
             }
@@ -630,6 +632,7 @@ for i in 1..<cpuCount {
         check(hv_vcpu_set_sys_reg(secondary, HV_SYS_REG_MPIDR_EL1, 0x8000_0000 | UInt64(idx)), "set secondary CPU affinity")
         check(hv_vcpu_set_vtimer_offset(secondary, initialVtimerOffset), "sync secondary virtual timer offset")
         check(hv_vcpu_set_reg(secondary, HV_REG_X0, UInt64(cpuCount)), "set secondary CPU count")
+        passRedistributor(secondary, idx)
         check(hv_vcpu_set_reg(secondary, HV_REG_PC, ramBase), "set secondary entry")
         check(hv_vcpu_set_reg(secondary, HV_REG_CPSR, 0x3c5), "enter secondary EL1h")
         runVcpu(idx, secondary, secondaryReport!)

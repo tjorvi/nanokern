@@ -176,6 +176,7 @@ final class RunnerMetrics: @unchecked Sendable {
         exitWait = counter("exit.wait")
         exitDevice = counter("exit.device")
         exitDoorbell = counter("exit.doorbell")
+        exitWake = counter("exit.wake")
         exitOther = counter("exit.kernel")
         blockHost = histogram("block.host")
     }
@@ -208,6 +209,8 @@ final class RunnerMetrics: @unchecked Sendable {
     private(set) var exitWait: UnsafeMutablePointer<UInt64>!
     private(set) var exitDevice: UnsafeMutablePointer<UInt64>!
     private(set) var exitDoorbell: UnsafeMutablePointer<UInt64>!
+    // The kernel's idle-wake doorbell for SGIs (0x7000_0034).
+    private(set) var exitWake: UnsafeMutablePointer<UInt64>!
     // The kernel's own MMIO: console, host messages, exit.
     private(set) var exitOther: UnsafeMutablePointer<UInt64>!
     // The block device's requests on the host, on its queue.

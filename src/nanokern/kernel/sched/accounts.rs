@@ -11,7 +11,7 @@ use super::{process, smp, Image, Scheduler};
 use super::metrics::now;
 use super::limits::metrics::GROUPS;
 use super::limits::native::MAX_CPUS;
-use super::metrics::{Region, TICKS};
+use super::metrics::{Histogram, Region, TICKS};
 use super::waits::events::{DEVICE, TIMER};
 
 const REGION: Region = Region(0x400d_8000); // __metrics in kernel/kernel.ld
@@ -30,9 +30,31 @@ pub const IDLE_TIMER: usize = 2;
 pub const IDLE_NOTHING: usize = 3;
 const IDLE_NAMES: [&[u8]; 4] = [b"idle.device", b"idle.service", b"idle.timer", b"idle.nothing"];
 
+// Why a vCPU takes the EL1 lock, as `lock.spin.<site>` (how long it waited)
+// and `lock.hold.<site>` (how long it then kept the lock) histograms. Every
+// acquisition is recorded, so a site's count is how often it takes the lock.
+// A trap's site is settled once the lock is held: an SVC from a server (the
+// supervisor or the VFS) is told apart from one from an application.
+pub const SITE_APP: usize = 0;
+pub const SITE_SERVER: usize = 1;
+pub const SITE_FAULT: usize = 2;
+pub const SITE_FP: usize = 3;
+pub const SITE_IRQ: usize = 4;
+pub const SITE_IDLE: usize = 5;
+pub const SITE_SHOOTDOWN: usize = 6;
+pub const SITE_START: usize = 7;
+pub const SITES: usize = 8;
+const SPIN_NAMES: [&[u8]; SITES] = [b"lock.spin.app", b"lock.spin.server", b"lock.spin.fault", b"lock.spin.fp",
+    b"lock.spin.irq", b"lock.spin.idle", b"lock.spin.shootdown", b"lock.spin.start"];
+const HOLD_NAMES: [&[u8]; SITES] = [b"lock.hold.app", b"lock.hold.server", b"lock.hold.fault", b"lock.hold.fp",
+    b"lock.hold.irq", b"lock.hold.idle", b"lock.hold.shootdown", b"lock.hold.start"];
+
 struct Accounts {
     idle: [usize; 4],
     spin: usize,
+    spins: [usize; SITES], // Histograms, or zero before init.
+    holds: [usize; SITES],
+    held: [(usize, u64); MAX_CPUS], // Per vCPU: the site holding the lock, and since when.
     other: usize, // Groups past GROUPS.
     named: usize,
     running: [usize; MAX_CPUS], // Per-vCPU counter time now goes to, or zero before init.
@@ -40,7 +62,7 @@ struct Accounts {
 }
 
 static mut ACCOUNTS: Accounts = Accounts {
-    idle: [0; 4], spin: 0, other: 0, named: 0, running: [0; MAX_CPUS], since: [0; MAX_CPUS],
+    idle: [0; 4], spin: 0, spins: [0; SITES], holds: [0; SITES], held: [(0, 0); MAX_CPUS], other: 0, named: 0, running: [0; MAX_CPUS], since: [0; MAX_CPUS],
 };
 
 fn accounts() -> &'static mut Accounts { unsafe { &mut *(&raw mut ACCOUNTS) } }
@@ -55,6 +77,10 @@ pub fn init() {
     let a = accounts();
     for (i, name) in IDLE_NAMES.iter().enumerate() { a.idle[i] = counter(name); }
     a.spin = counter(b"spin.lock");
+    for s in 0..SITES {
+        a.spins[s] = REGION.histogram(SPIN_NAMES[s], TICKS).map_or(0, |h| h.0 as usize);
+        a.holds[s] = REGION.histogram(HOLD_NAMES[s], TICKS).map_or(0, |h| h.0 as usize);
+    }
     a.other = counter(b"cpu.other");
     let t = now();
     let n = smp::num_cpus().min(MAX_CPUS);
@@ -77,6 +103,33 @@ pub fn account_spin(ticks: u64) {
     if a.running[c] != 0 {
         a.since[c] = a.since[c].wrapping_add(ticks);
     }
+}
+
+// Takes the EL1 lock for `site`. Its wait is charged as account_spin does.
+#[inline(always)]
+pub fn lock(site: usize) {
+    let spin = smp::lock();
+    account_spin(spin);
+    locked(site, spin);
+}
+
+// The lock is held for `site` after waiting `spin` ticks: record the wait
+// and start timing the hold. Called again for a trap once its site is known.
+#[inline(always)]
+pub fn locked(site: usize, spin: u64) {
+    let a = accounts();
+    if a.spins[site] != 0 { Histogram(a.spins[site] as *mut u64).record(spin); }
+    a.held[smp::cpu_id()] = (site, super::metrics::now());
+}
+
+// Gives the EL1 lock up, recording how long its site held it.
+#[inline(always)]
+pub fn unlock() {
+    let a = accounts();
+    let (site, since) = a.held[smp::cpu_id()];
+    if a.holds[site] != 0 { Histogram(a.holds[site] as *mut u64).record(super::metrics::now().wrapping_sub(since)); }
+    smp::unlock();
+    super::gic::ring_doorbell();
 }
 
 pub fn flush_all() {

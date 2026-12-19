@@ -3,10 +3,11 @@
 // virtual timer is a private interrupt; the runner raises level-triggered
 // shared interrupts while it holds Linux replies or new host datagrams.
 use core::arch::asm;
-use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU32, Ordering};
+use super::limits::native::MAX_CPUS;
 
 pub const DISTRIBUTOR: usize = 0x7200_0000;
-pub const REDISTRIBUTOR: usize = 0x7400_0000; // First vCPU's; each takes 128 KiB of 32 MiB.
+pub const REDISTRIBUTOR: usize = 0x7400_0000; // First frame; each takes 128 KiB of 32 MiB.
 pub const REDIST_STRIDE: usize = 0x2_0000;
 pub const IPI_RESCHED: usize = 0; // SGI 0: wake an idle vCPU or trigger reschedule/shootdown.
 pub const TIMER: usize = 27; // EL1 virtual timer.
@@ -14,8 +15,22 @@ pub const REPLIES: usize = 32; // Linux service replies are waiting.
 pub const MESSAGES: usize = 33; // Host datagrams arrived since the last host poll.
 pub const SPURIOUS: usize = 1023;
 
-fn read(address: usize) -> u32 { unsafe { read_volatile(address as *const u32) } }
-fn write(address: usize, value: u32) { unsafe { write_volatile(address as *mut u32, value) } }
+// Hypervisor.framework emulates GIC registers from the fault syndrome, which
+// describes only plain loads and stores. The compiler may turn a volatile
+// access into one that also updates its base register (`str w, [x, #n]!`),
+// which the syndrome cannot describe, so the access would reach the runner
+// as an unexpected exception. Spell the instructions out.
+fn read(address: usize) -> u32 {
+    let value: u32;
+    unsafe { asm!("ldr {:w}, [{}]", out(reg) value, in(reg) address, options(nostack, readonly, preserves_flags)); }
+    value
+}
+fn write(address: usize, value: u32) {
+    unsafe { asm!("str {:w}, [{}]", in(reg) value, in(reg) address, options(nostack, preserves_flags)); }
+}
+fn write64(address: usize, value: u64) {
+    unsafe { asm!("str {}, [{}]", in(reg) value, in(reg) address, options(nostack, preserves_flags)); }
+}
 
 pub fn init_distributor() {
     // Affinity routing with both groups enabled; wait for the write to land.
@@ -25,13 +40,18 @@ pub fn init_distributor() {
     for id in [REPLIES, MESSAGES, DEVICES, DEVICES + 1] {
         let (word, bit) = (id / 32 * 4, 1 << (id % 32));
         write(DISTRIBUTOR + 0x80 + word, read(DISTRIBUTOR + 0x80 + word) | bit);
-        unsafe { write_volatile((DISTRIBUTOR + 0x6000 + id * 8) as *mut u64, 0); }
+        write64(DISTRIBUTOR + 0x6000 + id * 8, 0);
         if id < DEVICES { write(DISTRIBUTOR + 0x100 + word, bit); }
     }
 }
 
-pub fn init_cpu(cpu: usize) {
-    let redist = REDISTRIBUTOR + cpu * REDIST_STRIDE;
+// `redist` is this vCPU's redistributor frame as the runner read it from
+// Hypervisor.framework, which hands frames out in vCPU creation order rather
+// than by affinity. It must lie in the window the shared tables map.
+pub fn init_cpu(redist: usize) {
+    if redist < REDISTRIBUTOR || redist >= REDISTRIBUTOR + MAX_CPUS * REDIST_STRIDE || redist % REDIST_STRIDE != 0 {
+        super::stop_guest(1)
+    }
     // Wake this vCPU's redistributor, then enable SGI 0 and the virtual timer in group 1.
     write(redist + 0x14, read(redist + 0x14) & !2);
     while read(redist + 0x14) & 4 != 0 {}
@@ -49,15 +69,26 @@ pub fn init_cpu(cpu: usize) {
 }
 
 // Send a Group 1 SGI to the vCPUs whose bit is set in target_mask (Aff0 0..15).
-// Also pokes the runner's idle-wake doorbell (0x7000_0034) so any target vCPU
-// parked in a host WFI wait re-enters hv_vcpu_run immediately to take the SGI.
+// A target parked in a host WFI wait also needs the runner's idle-wake
+// doorbell (0x7000_0034) to re-enter hv_vcpu_run and take the SGI. Writing it
+// is a VM exit, so it waits in `RING` for ring_doorbell, which the caller
+// runs after giving up the EL1 lock rather than holding everyone up.
 pub fn send_sgi(id: usize, target_mask: u16) {
     if target_mask == 0 { return }
     let val = ((id & 0xf) << 24) | (target_mask as usize);
-    unsafe {
-        asm!("dsb ishst", "msr S3_0_C12_C11_5, {}", "isb", in(reg) val, options(nostack));
-        write_volatile(0x7000_0034 as *mut u32, target_mask as u32);
-    }
+    unsafe { asm!("dsb ishst", "msr S3_0_C12_C11_5, {}", "isb", in(reg) val, options(nostack)); }
+    RING[super::smp::cpu_id()].fetch_or(target_mask as u32, Ordering::Relaxed);
+}
+
+// Per sending vCPU, the targets whose doorbell is still to ring.
+static RING: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+
+// Rings the doorbell for the SGIs this vCPU sent. The SGIs are already
+// pending in the GIC, so a target that wakes for another reason takes them.
+#[inline(always)]
+pub fn ring_doorbell() {
+    let mask = RING[super::smp::cpu_id()].swap(0, Ordering::Relaxed);
+    if mask != 0 { write(0x7000_0034, mask); }
 }
 
 // The highest-priority pending interrupt, now active, or SPURIOUS.

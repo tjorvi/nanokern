@@ -87,6 +87,7 @@ def report(new, old=None, top=None, out=sys.stdout):
         rows.setdefault(key[0], []).append(minus(e, before.get(key)))
     if "kernel" in rows:
         times(rows["kernel"], out)
+        locks(rows["kernel"], out)
     for owner in rows:
         if owner == "kernel":
             continue
@@ -132,6 +133,24 @@ def times(rows, out):
         else:
             name = name.replace("idle.", "idle, waiting on ").replace("waiting on nothing", "with nothing to wait for")
         print(f"  {name:40}{e['value'] / e['hz']:9.3f} s {100 * e['value'] / total:5.1f}%", file=out)
+
+
+def locks(rows, out):
+    """The EL1 lock: per site, how often it was taken, how long the taker waited and then held it."""
+    hist = {e["name"]: e for e in rows if e["kind"] == "histogram" and e["name"].startswith("lock.")}
+    sites = sorted({n.split(".", 2)[2] for n in hist}, key=lambda s: -hist.get(f"lock.spin.{s}", {"total": 0})["total"])
+    if not any(hist[n]["count"] for n in hist):
+        return
+    print(f"\nkernel lock{'':13}{'taken':>10}{'waited s':>10}{'mean µs':>9}{'p99 µs':>9}{'held s':>9}{'mean µs':>9}{'p99 µs':>9}{'max µs':>9}", file=out)
+    for site in sites:
+        spin, hold = hist.get(f"lock.spin.{site}"), hist.get(f"lock.hold.{site}")
+        if not spin or not spin["count"]:
+            continue
+        us = 1e6 / spin["hz"]
+        print(f"  {site:22}{spin['count']:10}{spin['total'] / spin['hz']:10.3f}{spin['total'] / spin['count'] * us:9.2f}"
+              f"{quantile(spin['buckets'], .99) * us:9.1f}"
+              + (f"{hold['total'] / hold['hz']:9.3f}{hold['total'] / max(hold['count'], 1) * us:9.2f}"
+                 f"{quantile(hold['buckets'], .99) * us:9.1f}{hold['max'] * us:9.0f}" if hold else ""), file=out)
 
 
 def snapshots(path):

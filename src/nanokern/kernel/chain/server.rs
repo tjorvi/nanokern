@@ -340,6 +340,7 @@ fn context(client: usize, buffer: usize, write: bool) -> bool {
     frame.status = frame.status & 0xf000_0000 | p.frame.status & !0xf000_0000;
     p.frame = frame;
     p.fp = unsafe { core::ptr::read_unaligned(bytes[FP..].as_ptr().cast()) };
+    p.fp_cpu = 0; // The caller flushed it; no vCPU's registers hold this.
     true
 }
 
@@ -487,7 +488,19 @@ impl Handler for Mailbox {
         } else {
             scheduler.servers[index].receive(frame, scheduler.processes());
             if !scheduler.servers[index].receiving {
-                scheduler.enqueue(call.caller);
+                // The server already holds its next request. When an idle vCPU
+                // can take the replied client, keep the server hot here rather
+                // than bouncing it across vCPUs; otherwise (one vCPU, or all
+                // busy) switch to the client as before, which keeps it prompt.
+                // A forwarded call must resume on `ready` at once.
+                match ready {
+                    Some(base) if !forward && scheduler.idle_cpu_available() => {
+                        scheduler.enqueue(base);
+                        unsafe { *frame = (*process(call.caller)).frame; }
+                        return Verdict::Pending;
+                    }
+                    _ => scheduler.enqueue(call.caller),
+                }
             } else {
                 for i in 0..device::COUNT {
                     if scheduler.device_owners[i] == call.caller { gic::device_enabled(i, true); }

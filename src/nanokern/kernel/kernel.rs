@@ -74,7 +74,7 @@ extern "C" fn stop_guest(status: u8) -> ! {
 // plus its translation tables and EL0 pages until it exits.
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
-// Guarded by the EL1 ticket spinlock (machine/smp.rs).
+// Guarded by the EL1 lock (machine/smp.rs).
 static mut SCHEDULER: Scheduler = Scheduler { device_owners: [0; device::COUNT], processes: 0, woken: ready::Queue::EMPTY, busy: ready::Queue::EMPTY, given: 0, sleeping: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
 
 #[inline]
@@ -270,6 +270,9 @@ struct Process {
     call: usize,     // Call number of the pending request.
     check: bool,     // The supervisor asked to see this thread before it returns to EL0.
     running_cpu: u8, // 0 if not running on any vCPU, else (cpu_id + 1).
+    // The vCPU (cpu_id + 1) whose FP registers hold this thread's current FP
+    // state, or 0. Zero whenever `fp` in memory changes behind those registers.
+    fp_cpu: u8,
     dying: bool,     // Set by another vCPU shooting down this thread/group.
     hooks: [usize; calls::HOOK_WORDS], // Per-call data of the personality's handlers.
     account: usize,  // Its group's time counter (kernel/sched/accounts.rs), or zero until it first runs.
@@ -350,22 +353,46 @@ impl Scheduler {
         memory::free_page(base);
     }
 
+    // Whether this vCPU's FP registers hold `base`'s current FP state.
+    #[inline(always)]
+    fn fp_live(&self, base: usize) -> bool {
+        base != 0 && self.fp_owner() == base && unsafe { (*process(base)).fp_cpu } == (smp::cpu_id() + 1) as u8
+    }
+
+    // Brings `target`'s FP state in memory up to date for a caller that may
+    // read or replace it, and stops any vCPU using its registers afterwards.
     pub(crate) fn flush_fp(&mut self, target: usize) {
-        if self.fp_owner() == target && target != 0 {
+        if self.fp_live(target) {
             set_fp_el0(true);
             unsafe { save_fp(&raw mut (*process(target)).fp); }
-            self.set_fp_owner(0);
             set_fp_el0(false);
+        }
+        if target != 0 { unsafe { (*process(target)).fp_cpu = 0; } }
+        if self.fp_owner() == target { self.set_fp_owner(0); }
+    }
+
+    // On SMP, `prev` leaves this vCPU and may run on another next, so its FP
+    // state goes to memory. The registers keep it too: if `prev` comes back
+    // here before anything else loads them, switch_to enables FP without a
+    // trap or a restore. This keeps a caller's FP state live across a round
+    // trip through a soft-float server, as on one vCPU.
+    fn save_fp_leaving(&mut self, prev: usize) {
+        if smp::num_cpus() > 1 && self.fp_live(prev) {
+            set_fp_el0(true);
+            unsafe { save_fp(&raw mut (*process(prev)).fp); }
         }
     }
 
     fn take_fp(&mut self) {
         set_fp_el0(true);
         let cur = self.current();
-        if self.fp_owner() != cur {
+        if !self.fp_live(cur) {
             unsafe {
-                if self.fp_owner() != 0 { save_fp(&raw mut (*process(self.fp_owner())).fp); }
+                // One vCPU saves lazily, here; on SMP the owner was saved when it left.
+                let owner = self.fp_owner();
+                if smp::num_cpus() == 1 && self.fp_live(owner) { save_fp(&raw mut (*process(owner)).fp); }
                 restore_fp(&raw const (*process(cur)).fp);
+                (*process(cur)).fp_cpu = (smp::cpu_id() + 1) as u8;
             }
             self.set_fp_owner(cur);
         }
@@ -388,9 +415,10 @@ impl Scheduler {
             }
             if mask == 0 { return }
             gic::send_sgi(gic::IPI_RESCHED, mask);
-            smp::unlock();
+            self.wake_for_ready();
+            accounts::unlock();
             core::hint::spin_loop();
-            accounts::account_spin(smp::lock());
+            accounts::lock(accounts::SITE_SHOOTDOWN);
         }
     }
 
@@ -398,7 +426,7 @@ impl Scheduler {
         let prev = self.current();
         if prev != 0 {
             unsafe { (*process(prev)).running_cpu = 0; }
-            if smp::num_cpus() > 1 && self.fp_owner() == prev { self.flush_fp(prev); }
+            self.save_fp_leaving(prev);
             self.set_current(0);
         }
         let next = loop {
@@ -407,11 +435,14 @@ impl Scheduler {
             self.account_idle();
             memory::kernel_space();
             self.expire_timers();
+            // A timer may have made a thread ready: run it here.
+            if !self.idle() { continue }
             smp::this_cpu().idle = true;
-            smp::unlock();
+            accounts::unlock();
             unsafe { idle_until_irq(); }
-            accounts::account_spin(smp::lock());
+            accounts::lock(accounts::SITE_IDLE);
             smp::this_cpu().idle = false;
+            smp::this_cpu().waking = false;
             self.charge();
             self.timer_elapsed();
         };
@@ -424,8 +455,8 @@ impl Scheduler {
         let prev = self.current();
         if prev != 0 && prev != next {
             unsafe { (*process(prev)).running_cpu = 0; }
-            // On SMP, flush FP before prev can ever be picked up by another vCPU.
-            if smp::num_cpus() > 1 && self.fp_owner() == prev { self.flush_fp(prev); }
+            // On SMP, save FP before prev can ever be picked up by another vCPU.
+            self.save_fp_leaving(prev);
         }
         self.pay(next);
         self.account_run(next);
@@ -433,7 +464,7 @@ impl Scheduler {
             // Lazy FP/NEON switching via CPACR_EL1.FPEN: soft-float servers
             // (files.nano, linux.bin) never trap, keeping the Linux caller's
             // FP state live in hardware across every syscall.
-            set_fp_el0(self.fp_owner() == next);
+            set_fp_el0(self.fp_live(next));
             *frame = (*process(next)).frame;
             (*process(next)).running_cpu = (smp::cpu_id() + 1) as u8;
         }
@@ -471,7 +502,7 @@ impl Scheduler {
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         accounts::created(id, &image);
         unsafe {
-            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, slice: ready::slice(), busy: false, given: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, budget: usize::MAX, cpu_ticks: 0, zombie: false, call: 0, check: supervised, running_cpu: 0, dying: false, hooks: [0; calls::HOOK_WORDS], account: 0 });
+            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, slice: ready::slice(), busy: false, given: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, budget: usize::MAX, cpu_ticks: 0, zombie: false, call: 0, check: supervised, running_cpu: 0, fp_cpu: 0, dying: false, hooks: [0; calls::HOOK_WORDS], account: 0 });
         }
         Some(base)
     }
@@ -764,6 +795,7 @@ impl Scheduler {
             memory::destroy(old);
             p.frame = Frame { regs: [0; 31], sp: stack, pc: entry, status: Frame::initial().status, thread_pointer: 0 };
             p.fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
+            p.fp_cpu = 0;
             if self.fp_owner() == caller { self.set_fp_owner(0); set_fp_el0(false); }
         }
         self.lifecycle_notice([group, 2, 0, 0]);
@@ -853,9 +885,17 @@ fn arm_timer(deadline: usize) {
 
 #[unsafe(no_mangle)]
 extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
-    accounts::account_spin(smp::lock());
+    let spin = smp::lock();
+    accounts::account_spin(spin);
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     let cur = scheduler.current();
+    accounts::locked(match syndrome {
+        usize::MAX => accounts::SITE_IRQ,
+        s if s >> 26 == 0x07 => accounts::SITE_FP,
+        s if s >> 26 == 0x15 && cur != 0 && matches!(unsafe { (*process(cur)).personality }, 2 | 3) => accounts::SITE_SERVER,
+        s if s >> 26 == 0x15 => accounts::SITE_APP,
+        _ => accounts::SITE_FAULT,
+    }, spin);
     if cur != 0 && unsafe { (*process(cur)).dying } {
         if syndrome == usize::MAX {
             let id = gic::acknowledge();
@@ -867,13 +907,15 @@ extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
         memory::kernel_space();
         scheduler.resume_next(frame);
         check_flagged(scheduler, frame);
-        smp::unlock();
+        scheduler.wake_for_ready();
+        accounts::unlock();
         return;
     }
     handle(scheduler, frame, syndrome);
     scheduler.reschedule(frame);
     check_flagged(scheduler, frame);
-    smp::unlock();
+    scheduler.wake_for_ready();
+    accounts::unlock();
 }
 
 // Before a flagged thread returns to EL0, hand it to its supervisor, which
@@ -901,12 +943,12 @@ fn handle(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn kernel(num_cpus: usize, cpu_id: usize) -> ! {
+extern "C" fn kernel(num_cpus: usize, cpu_id: usize, redistributor: usize) -> ! {
     if cpu_id == 0 {
         smp::set_num_cpus(num_cpus.max(1));
         memory::enable(catalog_end().next_multiple_of(PAGE));
         gic::init_distributor();
-        gic::init_cpu(0);
+        gic::init_cpu(redistributor);
         profile::init();
         accounts::init();
         let image = find_image(|_, name| !name.is_empty()).unwrap();
@@ -925,16 +967,17 @@ extern "C" fn kernel(num_cpus: usize, cpu_id: usize) -> ! {
     } else {
         smp::wait_ready();
         memory::enable_secondary();
-        gic::init_cpu(cpu_id);
+        gic::init_cpu(redistributor);
     }
     let mut frame = Frame::initial();
-    accounts::account_spin(smp::lock());
+    accounts::lock(accounts::SITE_START);
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     smp::this_cpu().charged = now();
     if cpu_id == 0 { scheduler.expire_timers(); }
     scheduler.resume_next(&mut frame);
     check_flagged(scheduler, &mut frame);
-    smp::unlock();
+    scheduler.wake_for_ready();
+    accounts::unlock();
     unsafe { enter_user(&frame) }
 }
 

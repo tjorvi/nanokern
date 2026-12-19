@@ -1,8 +1,9 @@
 // Multi-vCPU coordination: per-CPU state, boot synchronization, and the EL1
-// ticket spinlock (BKL). Every trap enters EL1 with IRQs masked, acquires the
-// lock, and releases it before returning to EL0 or entering WFI.
+// test-and-set spinlock (BKL), whose waiters park in WFE until the holder's
+// SEV. Every trap enters EL1 with IRQs masked, acquires the lock, and
+// releases it before returning to EL0 or entering WFI.
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use super::limits::native::MAX_CPUS;
 
 pub struct Cpu {
@@ -11,16 +12,16 @@ pub struct Cpu {
     pub payer: usize,
     pub charged: usize,
     pub idle: bool,
+    pub waking: bool, // Woken for ready work and not yet back under the lock.
 }
 
 impl Cpu {
-    const EMPTY: Cpu = Cpu { current: 0, fp_owner: 0, payer: 0, charged: 0, idle: false };
+    const EMPTY: Cpu = Cpu { current: 0, fp_owner: 0, payer: 0, charged: 0, idle: false, waking: false };
 }
 
 static NUM_CPUS: AtomicUsize = AtomicUsize::new(1);
 static READY: AtomicBool = AtomicBool::new(false);
-static NEXT_TICKET: AtomicU32 = AtomicU32::new(0);
-static SERVING: AtomicU32 = AtomicU32::new(0);
+static LOCKED: AtomicBool = AtomicBool::new(false);
 static mut CPUS: [Cpu; MAX_CPUS] = [const { Cpu::EMPTY }; MAX_CPUS];
 
 #[inline(always)]
@@ -51,18 +52,24 @@ pub fn wait_ready() {
 
 #[inline]
 pub fn lock() -> u64 {
-    let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-    if SERVING.load(Ordering::Acquire) == ticket { return 0 }
-    let t0 = super::metrics::now();
-    while SERVING.load(Ordering::Acquire) != ticket {
-        core::hint::spin_loop();
+    if LOCKED.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        return 0;
     }
-    super::metrics::now().wrapping_sub(t0)
+    let t0 = super::metrics::now();
+    loop {
+        while LOCKED.load(Ordering::Relaxed) {
+            unsafe { asm!("wfe", options(nostack, nomem)); }
+        }
+        if LOCKED.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return super::metrics::now().wrapping_sub(t0);
+        }
+    }
 }
 
 #[inline]
 pub fn unlock() {
-    SERVING.fetch_add(1, Ordering::Release);
+    LOCKED.store(false, Ordering::Release);
+    unsafe { asm!("dsb ishst", "sev", options(nostack, nomem)); }
 }
 
 // Per-CPU state accessors; caller must hold the EL1 lock.
