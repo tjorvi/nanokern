@@ -12,10 +12,12 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw]] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--cpus N] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw]] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
 var interactive = false
+var cpuCount = 1
+let maxCpus = 16 // limits::native::MAX_CPUS
 var blockSpec: BlockSpec?
 var guestTmp: MountSpec?
 var nanofsSpec: MountSpec?
@@ -96,6 +98,11 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     let flag = eq.map { String(arg[..<$0]) } ?? arg
     let inline = eq.map { arg[arg.index(after: $0)...] }
     switch flag {
+    case "--cpus":
+        guard let n = Int(takeValue(flag, inline)), (1...maxCpus).contains(n) else {
+            fail("invalid --cpus (expected 1..\(maxCpus))")
+        }
+        cpuCount = n
     case "--mount":
         mounts.append(parseMount("mount", takeValue(flag, inline), alwaysReadOnly: false))
     case "--image":
@@ -224,6 +231,9 @@ if let service, !names.contains(Data(service.owner.utf8)) { fail("unknown HTTP s
 if !hostLinuxService && (!mounts.isEmpty || (!linuxApps.isEmpty && blockSpec != nil)) {
     fail("host mounts and Linux --virtio-blk require --host-linux-service")
 }
+if cpuCount > 1 && hostLinuxService {
+    fail("--cpus > 1 is not supported with --host-linux-service")
+}
 // The host service keeps its own root; only the EL0 server can stand on a guest one.
 if hostLinuxService && (guestTmp?.target == "/" || nanofsSpec?.target == "/") {
     fail("a guest volume at / cannot be used with --host-linux-service")
@@ -313,6 +323,7 @@ check(hv_vcpu_create(&cpu, &report, nil), "create CPU")
 // The GIC finds a vCPU's redistributor by the affinity in MPIDR_EL1, which
 // starts out zero; bit 31 is RES1.
 check(hv_vcpu_set_sys_reg(cpu, HV_SYS_REG_MPIDR_EL1, 0x8000_0000), "set CPU affinity")
+check(hv_vcpu_set_reg(cpu, HV_REG_X0, UInt64(cpuCount)), "set CPU count")
 check(hv_vcpu_set_reg(cpu, HV_REG_PC, ramBase), "set entry")
 check(hv_vcpu_set_reg(cpu, HV_REG_CPSR, 0x3c5), "enter EL1h with interrupts masked")
 var initialVtimerOffset: UInt64 = 0
@@ -326,11 +337,45 @@ var initialWall = timespec()
 clock_gettime(CLOCK_REALTIME, &initialWall)
 let initialWallNs = UInt64(initialWall.tv_sec) * 1_000_000_000 + UInt64(initialWall.tv_nsec)
 
-func readRegister(_ register: hv_reg_t) -> UInt64 {
+@Sendable
+func readRegister(_ vcpu: hv_vcpu_t, _ register: hv_reg_t) -> UInt64 {
     var value: UInt64 = 0
-    check(hv_vcpu_get_reg(cpu, register, &value), "read register")
+    check(hv_vcpu_get_reg(vcpu, register, &value), "read register")
     return value
 }
+
+// Per-vCPU wake condition for host-side WFI waits. Coalesces multiple signals
+// so an idle vCPU wakes immediately on SPIs or cross-CPU SGIs without losing
+// wakeups or accumulating stale counts.
+final class VcpuWake: @unchecked Sendable {
+    private let cond = NSCondition()
+    private var pending = false
+
+    func signal() {
+        cond.lock()
+        pending = true
+        cond.signal()
+        cond.unlock()
+    }
+
+    func wait(untilUptimeNs deadlineNs: UInt64) {
+        cond.lock()
+        defer { cond.unlock() }
+        if pending {
+            pending = false
+            return
+        }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if deadlineNs > nowNs {
+            let delta = Double(deadlineNs - nowNs) / 1e9
+            _ = cond.wait(until: Date(timeIntervalSinceNow: min(delta, 10.0)))
+        }
+        pending = false
+    }
+}
+
+let wakes = (0..<cpuCount).map { _ in VcpuWake() }
+let mmioLock = NSLock()
 
 // Optional connected datagram socket inherited from the host application.
 // One datagram is an 8-byte little-endian guest PID followed by its payload.
@@ -356,10 +401,10 @@ startMetrics(ram: ram)
 // A Linux reply or host datagram raises the runner's interrupt line at once,
 // and the kernel polls for them only then. The line stays up until a poll
 // finds nothing left.
-let wake = DispatchSemaphore(value: 0)
+let wake = wakes[0]
 let hostMemory = linuxApps.isEmpty ? nil : HostMemory()
 if let hostMemory, !hostLinuxService { writeEL0Window(hostMemory.at(sharedMemoryBase), el0Apps,
-                                                      wallNs: initialWallNs, counter: initialMach &- initialVtimerOffset) }
+                                                      wallNs: initialWallNs, counter: initialMach &- initialVtimerOffset, cpus: cpuCount) }
 let linuxService = linuxApps.isEmpty || !hostLinuxService ? nil : LinuxService(
     ram: ramFD, memory: hostMemory!, port: port, guestFiles: guestFiles, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
@@ -382,7 +427,9 @@ if let nf = nanofsImage {
     }
 }
 // The end of a VM. Its disk gets what the guest has written to it.
+@Sendable
 func stop(_ status: Int32) -> Never {
+    mmioLock.lock()
     if profilePath != nil { writeProfile(ram: ram) }
     writeMetrics(ram: ram)
     if let nf = nanofsImage, nanofsAutoCkpt || nf.hasAutoCheckpointFlag {
@@ -415,137 +462,180 @@ let messageSource = messageFD.map { fd in
 }
 let consolePage = !hostLinuxService && interactive ? hostMemory?.at(sharedMemoryBase).advanced(by: pageSize) : nil
 if let consolePage { startConsole(consolePage) }
-while true {
-    check(hv_vcpu_run(cpu), "run CPU")
-    let event = report!.pointee
-    if event.reason == HV_EXIT_REASON_CANCELED { runnerMetrics.exitCanceled.pointee += 1; continue }
-    guard event.reason != HV_EXIT_REASON_VTIMER_ACTIVATED else { fail("virtual timer exit despite the GIC") }
-    guard event.reason == HV_EXIT_REASON_EXCEPTION else { fail("unexpected VM exit: \(event.reason)") }
-    let fault = event.exception
-    let esr = fault.syndrome
-    if esr >> 26 == 1 { // Trapped WFI/WFE hint.
-        runnerMetrics.exitWait.pointee += 1
-        let kernelIdle = readRegister(HV_REG_CPSR) & 15 == 5 && esr & 1 == 0
-        if kernelIdle && !runnerLines.raised {
-            // CNTVCT = mach_absolute_time() - the vCPU's virtual timer offset.
-            var deadline: UInt64 = 0
-            var offset: UInt64 = 0
-            check(hv_vcpu_get_sys_reg(cpu, HV_SYS_REG_CNTV_CVAL_EL0, &deadline), "read idle timer deadline")
-            check(hv_vcpu_get_vtimer_offset(cpu, &offset), "read virtual timer offset")
-            // DispatchTime counts mach_absolute_time in nanoseconds.
-            var timebase = mach_timebase_info_data_t()
-            mach_timebase_info(&timebase)
-            let ticks = (deadline &+ offset).multipliedFullWidth(by: UInt64(timebase.numer))
-            let nanoseconds = UInt64(timebase.denom).dividingFullWidth(ticks).quotient
-            _ = wake.wait(timeout: DispatchTime(uptimeNanoseconds: nanoseconds))
+func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer<hv_vcpu_exit_t>) -> Never {
+    let myWake = wakes[cpuIndex]
+    while true {
+        check(hv_vcpu_run(vcpu), "run CPU")
+        let event = vreport.pointee
+        if event.reason == HV_EXIT_REASON_CANCELED {
+            mmioLock.lock(); runnerMetrics.exitCanceled.pointee += 1; mmioLock.unlock()
+            continue
         }
-        check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after wait hint")
-        continue
-    }
-    if let nf = nanofsImage, nf.isShared, esr >> 26 == 0x24, esr & (1 << 24) != 0,
-       (BlockDevice.base..<BlockDevice.base + UInt64(pageSize)).contains(fault.physical_address) {
-        if esr & (1 << 6) != 0 {
-            if fault.physical_address == BlockDevice.base + 4 {
-                nf.ackEvents()
-            } else {
-                nf.rpcDoorbell()
+        guard event.reason != HV_EXIT_REASON_VTIMER_ACTIVATED else { fail("virtual timer exit despite the GIC") }
+        guard event.reason == HV_EXIT_REASON_EXCEPTION else { fail("unexpected VM exit: \(event.reason)") }
+        let fault = event.exception
+        let esr = fault.syndrome
+        if esr >> 26 == 1 { // Trapped WFI/WFE hint.
+            mmioLock.lock(); runnerMetrics.exitWait.pointee += 1; mmioLock.unlock()
+            let kernelIdle = readRegister(vcpu, HV_REG_CPSR) & 15 == 5 && esr & 1 == 0
+            if kernelIdle && (cpuIndex != 0 || !runnerLines.raised) {
+                // CNTVCT = mach_absolute_time() - the vCPU's virtual timer offset.
+                var deadline: UInt64 = 0
+                var offset: UInt64 = 0
+                check(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, &deadline), "read idle timer deadline")
+                check(hv_vcpu_get_vtimer_offset(vcpu, &offset), "read virtual timer offset")
+                // DispatchTime counts mach_absolute_time in nanoseconds.
+                var timebase = mach_timebase_info_data_t()
+                mach_timebase_info(&timebase)
+                let ticks = (deadline &+ offset).multipliedFullWidth(by: UInt64(timebase.numer))
+                let nanoseconds = UInt64(timebase.denom).dividingFullWidth(ticks).quotient
+                myWake.wait(untilUptimeNs: nanoseconds)
             }
+            check(hv_vcpu_set_reg(vcpu, HV_REG_PC, readRegister(vcpu, HV_REG_PC) + 4), "resume after wait hint")
+            continue
         }
-        runnerMetrics.exitDevice.pointee += 1
-        check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after nanofs rpc")
-        continue
-    }
-    if let block, esr >> 26 == 0x24, esr & (1 << 24) != 0,
-       (BlockDevice.base..<BlockDevice.base + UInt64(pageSize)).contains(fault.physical_address) {
-        let offset = fault.physical_address - BlockDevice.base
+        if let nf = nanofsImage, nf.isShared, esr >> 26 == 0x24, esr & (1 << 24) != 0,
+           (BlockDevice.base..<BlockDevice.base + UInt64(pageSize)).contains(fault.physical_address) {
+            mmioLock.lock()
+            if esr & (1 << 6) != 0 {
+                if fault.physical_address == BlockDevice.base + 4 {
+                    nf.ackEvents()
+                } else {
+                    nf.rpcDoorbell()
+                }
+            }
+            runnerMetrics.exitDevice.pointee += 1
+            mmioLock.unlock()
+            check(hv_vcpu_set_reg(vcpu, HV_REG_PC, readRegister(vcpu, HV_REG_PC) + 4), "resume after nanofs rpc")
+            continue
+        }
+        if let block, esr >> 26 == 0x24, esr & (1 << 24) != 0,
+           (BlockDevice.base..<BlockDevice.base + UInt64(pageSize)).contains(fault.physical_address) {
+            mmioLock.lock()
+            let offset = fault.physical_address - BlockDevice.base
+            let rt = UInt32((esr >> 16) & 31)
+            let reg = hv_reg_t(rawValue: HV_REG_X0.rawValue + rt)
+            let word = (esr >> 22) & 3 == 2 && offset % 4 == 0
+            if esr & (1 << 6) != 0 {
+                if word { block.write(offset, rt == 31 ? 0 : UInt32(truncatingIfNeeded: readRegister(vcpu, reg))) }
+            } else if rt != 31 {
+                check(hv_vcpu_set_reg(vcpu, reg, word ? UInt64(block.read(offset)) : 0), "read device")
+            }
+            runnerMetrics.exitDevice.pointee += 1
+            mmioLock.unlock()
+            check(hv_vcpu_set_reg(vcpu, HV_REG_PC, readRegister(vcpu, HV_REG_PC) + 4), "resume after MMIO")
+            continue
+        }
+        if let service, esr >> 26 == 0x24, esr & (1 << 24) != 0, esr & (1 << 6) != 0,
+           (ServiceSlot.base..<ServiceSlot.windowBase).contains(fault.physical_address) {
+            mmioLock.lock()
+            service.write(fault.physical_address - ServiceSlot.base)
+            runnerMetrics.exitDoorbell.pointee += 1
+            mmioLock.unlock()
+            check(hv_vcpu_set_reg(vcpu, HV_REG_PC, readRegister(vcpu, HV_REG_PC) + 4), "resume after doorbell")
+            continue
+        }
+        // Data abort with a valid instruction syndrome for a write.
+        guard esr >> 26 == 0x24, esr & (1 << 24) != 0,
+              esr & (1 << 6) != 0 else {
+            fail("unexpected exception on vCPU \(cpuIndex) ESR=\(String(esr, radix: 16)) at PC=\(String(readRegister(vcpu, HV_REG_PC), radix: 16)) address=\(String(fault.physical_address, radix: 16))")
+        }
         let rt = UInt32((esr >> 16) & 31)
-        let reg = hv_reg_t(rawValue: HV_REG_X0.rawValue + rt)
-        let word = (esr >> 22) & 3 == 2 && offset % 4 == 0
-        if esr & (1 << 6) != 0 {
-            if word { block.write(offset, rt == 31 ? 0 : UInt32(truncatingIfNeeded: readRegister(reg))) }
-        } else if rt != 31 {
-            check(hv_vcpu_set_reg(cpu, reg, word ? UInt64(block.read(offset)) : 0), "read device")
-        }
-        runnerMetrics.exitDevice.pointee += 1
-        check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after MMIO")
-        continue
-    }
-    if let service, esr >> 26 == 0x24, esr & (1 << 24) != 0, esr & (1 << 6) != 0,
-       (ServiceSlot.base..<ServiceSlot.windowBase).contains(fault.physical_address) {
-        service.write(fault.physical_address - ServiceSlot.base)
-        runnerMetrics.exitDoorbell.pointee += 1
-        check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after doorbell")
-        continue
-    }
-    runnerMetrics.exitOther.pointee += 1
-    // Data abort with a valid instruction syndrome for a write.
-    guard esr >> 26 == 0x24, esr & (1 << 24) != 0,
-          esr & (1 << 6) != 0 else {
-        fail("unexpected exception ESR=\(String(esr, radix: 16)) at PC=\(String(readRegister(HV_REG_PC), radix: 16)) address=\(String(fault.physical_address, radix: 16))")
-    }
-    let rt = UInt32((esr >> 16) & 31)
-    // Register 31 in a store supplies zero.
-    let value = rt == 31 ? 0 : readRegister(hv_reg_t(rawValue: HV_REG_X0.rawValue + rt))
-    let width = 1 << Int((esr >> 22) & 3)
-    switch (fault.physical_address, width) {
-    case (0x7000_0000, 1):
-        var byte = UInt8(value & 0xff)
-        guard writeKernelLog(&byte, count: 1) else { fail("write to stdout failed") }
-    case (0x7000_0001, 1):
-        stop(Int32(value & 0xff))
-    case (0x7000_0004, 4):
-        let count = Int(UInt32(truncatingIfNeeded: value))
-        guard count <= logCapacity else { fail("guest log length exceeds buffer") }
-        let buffer = ram.advanced(by: logOffset)
-        guard writeKernelLog(buffer, count: count) else {
-            fail("write to stdout failed")
-        }
-    case (0x7000_000c, 4):
-        let buffer = ram.advanced(by: logOffset)
-        var status = UInt64.max
-        if let fd = messageFD, value <= 256 {
-            let length = 8 + Int(value)
-            let sent = send(fd, buffer, length, MSG_DONTWAIT)
-            if sent == length { status = 0 }
-            else if sent < 0 && [EAGAIN, ENOBUFS, EINTR].contains(errno) { status = 1 }
-        }
-        buffer.storeBytes(of: status, as: UInt64.self)
-    case (0x7000_0010, 4):
-        let buffer = ram.advanced(by: logOffset)
-        buffer.storeBytes(of: UInt64.max, as: UInt64.self)
-        if let fd = messageFD {
-            runnerLines.messagesPolled()
-            if value == 0 {
-                incomingCount = incoming.withUnsafeMutableBytes {
-                    recv(fd, $0.baseAddress!, $0.count, MSG_DONTWAIT)
-                }
-                if incomingCount < 0, let messageSource { runnerLines.messagesDrained(messageSource) }
+        // Register 31 in a store supplies zero.
+        let value = rt == 31 ? 0 : readRegister(vcpu, hv_reg_t(rawValue: HV_REG_X0.rawValue + rt))
+        let width = 1 << Int((esr >> 22) & 3)
+        if fault.physical_address == 0x7000_0034 && width == 4 {
+            // SGI idle-wake doorbell: wake each targeted vCPU's host thread.
+            let mask = UInt32(truncatingIfNeeded: value)
+            for i in 0..<cpuCount where (mask & (1 << i)) != 0 {
+                wakes[i].signal()
             }
-            if (8...maxPacket).contains(incomingCount) {
-                buffer.storeBytes(of: UInt64(incomingCount - 8), as: UInt64.self)
-                incoming.withUnsafeBytes {
-                    buffer.advanced(by: 8).copyMemory(from: $0.baseAddress!, byteCount: incomingCount)
+            check(hv_vcpu_set_reg(vcpu, HV_REG_PC, readRegister(vcpu, HV_REG_PC) + 4), "resume after SGI wake")
+            continue
+        }
+        if fault.physical_address == 0x7000_0001 && width == 1 {
+            stop(Int32(value & 0xff))
+        }
+        mmioLock.lock()
+        runnerMetrics.exitOther.pointee += 1
+        switch (fault.physical_address, width) {
+        case (0x7000_0000, 1):
+            var byte = UInt8(value & 0xff)
+            guard writeKernelLog(&byte, count: 1) else { fail("write to stdout failed") }
+        case (0x7000_0004, 4):
+            let count = Int(UInt32(truncatingIfNeeded: value))
+            guard count <= logCapacity else { fail("guest log length exceeds buffer") }
+            let buffer = ram.advanced(by: logOffset)
+            guard writeKernelLog(buffer, count: count) else {
+                fail("write to stdout failed")
+            }
+        case (0x7000_000c, 4):
+            let buffer = ram.advanced(by: logOffset)
+            var status = UInt64.max
+            if let fd = messageFD, value <= 256 {
+                let length = 8 + Int(value)
+                let sent = send(fd, buffer, length, MSG_DONTWAIT)
+                if sent == length { status = 0 }
+                else if sent < 0 && [EAGAIN, ENOBUFS, EINTR].contains(errno) { status = 1 }
+            }
+            buffer.storeBytes(of: status, as: UInt64.self)
+        case (0x7000_0010, 4):
+            let buffer = ram.advanced(by: logOffset)
+            buffer.storeBytes(of: UInt64.max, as: UInt64.self)
+            if let fd = messageFD {
+                runnerLines.messagesPolled()
+                if value == 0 {
+                    incomingCount = incoming.withUnsafeMutableBytes {
+                        recv(fd, $0.baseAddress!, $0.count, MSG_DONTWAIT)
+                    }
+                    if incomingCount < 0, let messageSource { runnerLines.messagesDrained(messageSource) }
+                }
+                if (8...maxPacket).contains(incomingCount) {
+                    buffer.storeBytes(of: UInt64(incomingCount - 8), as: UInt64.self)
+                    incoming.withUnsafeBytes {
+                        buffer.advanced(by: 8).copyMemory(from: $0.baseAddress!, byteCount: incomingCount)
+                    }
                 }
             }
+        case (0x7000_0014, 4):
+            linuxService?.submit(ram.advanced(by: logOffset))
+        case (0x7000_0018, 4):
+            if let linuxService { linuxService.poll(ram.advanced(by: logOffset)) }
+            else { ram.advanced(by: logOffset).storeBytes(of: UInt64(0), as: UInt64.self) }
+            runnerLines.refresh()
+        case (0x7000_001c, 4):
+            linuxService?.released(ram.advanced(by: logOffset))
+        case (0x7000_0028, 4):
+            linuxService?.acknowledge(UInt8(truncatingIfNeeded: value))
+        case (0x7000_002c, 4):
+            guard let hostMemory else { fail("discard without host memory") }
+            hostMemory.discard(Int(UInt32(truncatingIfNeeded: value)))
+        case (0x7000_0030, 4):
+            guard let linuxService else { fail("fill without a Linux service") }
+            linuxService.stage(UInt32(truncatingIfNeeded: value))
+        default:
+            fail("unhandled guest write at \(String(fault.physical_address, radix: 16))")
         }
-    case (0x7000_0014, 4):
-        linuxService?.submit(ram.advanced(by: logOffset))
-    case (0x7000_0018, 4):
-        if let linuxService { linuxService.poll(ram.advanced(by: logOffset)) }
-        else { ram.advanced(by: logOffset).storeBytes(of: UInt64(0), as: UInt64.self) }
-        runnerLines.refresh()
-    case (0x7000_001c, 4):
-        linuxService?.released(ram.advanced(by: logOffset))
-    case (0x7000_0028, 4):
-        linuxService?.acknowledge(UInt8(truncatingIfNeeded: value))
-    case (0x7000_002c, 4):
-        guard let hostMemory else { fail("discard without host memory") }
-        hostMemory.discard(Int(UInt32(truncatingIfNeeded: value)))
-    case (0x7000_0030, 4):
-        guard let linuxService else { fail("fill without a Linux service") }
-        linuxService.stage(UInt32(truncatingIfNeeded: value))
-    default:
-        fail("unhandled guest write at \(String(fault.physical_address, radix: 16))")
+        mmioLock.unlock()
+        check(hv_vcpu_set_reg(vcpu, HV_REG_PC, readRegister(vcpu, HV_REG_PC) + 4), "resume after store")
     }
-    check(hv_vcpu_set_reg(cpu, HV_REG_PC, readRegister(HV_REG_PC) + 4), "resume after store")
 }
+
+for i in 1..<cpuCount {
+    let idx = i
+    let thread = Thread {
+        var secondary: hv_vcpu_t = 0
+        var secondaryReport: UnsafeMutablePointer<hv_vcpu_exit_t>?
+        check(hv_vcpu_create(&secondary, &secondaryReport, nil), "create secondary CPU \(idx)")
+        check(hv_vcpu_set_sys_reg(secondary, HV_SYS_REG_MPIDR_EL1, 0x8000_0000 | UInt64(idx)), "set secondary CPU affinity")
+        check(hv_vcpu_set_vtimer_offset(secondary, initialVtimerOffset), "sync secondary virtual timer offset")
+        check(hv_vcpu_set_reg(secondary, HV_REG_X0, UInt64(cpuCount)), "set secondary CPU count")
+        check(hv_vcpu_set_reg(secondary, HV_REG_PC, ramBase), "set secondary entry")
+        check(hv_vcpu_set_reg(secondary, HV_REG_CPSR, 0x3c5), "enter secondary EL1h")
+        runVcpu(idx, secondary, secondaryReport!)
+    }
+    thread.name = "nano-vcpu-\(idx)"
+    thread.start()
+}
+
+runVcpu(0, cpu, report!)

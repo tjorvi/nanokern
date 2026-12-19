@@ -20,8 +20,8 @@ let el0WindowAddress: UInt64 = 0x10_0000_0000
 // What the service's loader starts apps with (linux/service/process/loader.py).
 let el0Environment = ["HOME=/", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
 
-func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, app: LinuxApp)], wallNs: UInt64, counter: UInt64) {
-    guard 16 + apps.count * 80 <= pageSize - 48 else { fail("too many Linux apps without a service") }
+func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, app: LinuxApp)], wallNs: UInt64, counter: UInt64, cpus: Int = 1) {
+    guard 16 + apps.count * 80 <= pageSize - 56 else { fail("too many Linux apps without a service") }
     // Reserve the second page for the console input mailbox.
     let limit = guestFiles ? 256 << 20 : el0WindowPages * pageSize
     var offset = 2 * pageSize
@@ -55,6 +55,7 @@ func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, a
         for (j, value) in fields.enumerated() { words[2 + 10 * i + j] = value }
     }
     words[1] = UInt64(offset)
+    words[pageSize / 8 - 7] = UInt64(cpus)
     words[pageSize / 8 - 6] = wallNs
     words[pageSize / 8 - 5] = counter
     arc4random_buf(window.advanced(by: pageSize - 32), 32)

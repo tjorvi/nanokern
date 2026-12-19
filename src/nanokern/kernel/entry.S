@@ -4,8 +4,12 @@
     .section .text.boot,"ax"
     .global _start
 _start:
-    ldr x9, =__stack_top    // Load the address assigned by kernel.ld into a scratch register.
-    mov sp, x9              // Give Rust a 16-byte-aligned, downward-growing kernel stack.
+    mrs x1, mpidr_el1       // x1 = cpu_id (Aff0), preserving x0 = num_cpus from runner.
+    and x1, x1, #0xff
+    add x9, x1, #1
+    lsl x9, x9, #14         // 16 KiB EL1 stack per vCPU.
+    ldr x10, =__stacks_base
+    add sp, x10, x9         // Give Rust a 16-byte-aligned, downward-growing per-vCPU stack.
     adr x9, vectors         // Compute the vector table's address relative to this instruction.
     msr vbar_el1, x9        // Tell the CPU where to branch on exceptions taken to EL1.
     isb                     // Synchronize the instruction stream so the new vector base applies.
@@ -14,7 +18,7 @@ _start:
     mov x9, #(3 << 20)      // FPEN: allow FP and Advanced SIMD in EL0 and EL1.
     msr cpacr_el1, x9
     isb
-    bl kernel               // Branch and link to Rust. BL puts the return address in x30 (LR).
+    bl kernel               // Branch and link to Rust (x0 = num_cpus, x1 = cpu_id).
     b .                     // Safety loop if the diverging kernel function ever returns.
 
 // AArch64 requires a 2 KiB-aligned table with sixteen 128-byte slots.

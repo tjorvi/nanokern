@@ -364,11 +364,18 @@ fn rlimit(req: &Request, resource: usize, new: usize, old: usize) -> usize {
     0
 }
 
-// One CPU: the mask is the first byte of a CPU set, as many bytes of it
-// as a long holds, which Linux returns the length of.
+fn cpu_count() -> usize {
+    let n = unsafe { ((WINDOW + PAGE - 56) as *const u64).read_volatile() } as usize;
+    n.clamp(1, 64)
+}
+
+// Report every online vCPU in the affinity mask (as many bytes as a long
+// holds, which Linux returns the length of).
 fn sched_getaffinity(req: &Request, len: usize, address: usize) -> usize {
     if len < 8 || len % 8 != 0 { return EINVAL }
-    if req.token.write(address, &1u64.to_le_bytes()) { 8 } else { EFAULT }
+    let n = cpu_count();
+    let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+    if req.token.write(address, &mask.to_le_bytes()) { 8 } else { EFAULT }
 }
 
 fn getrandom(req: &Request, address: usize, len: usize, flags: usize) -> usize {

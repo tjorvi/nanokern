@@ -138,7 +138,7 @@ impl calls::Handler for Filter {
 // Resume on the caller's next turn, with its registers and address space
 // active. The host completion may arrive while another thread is running.
 pub fn resume_filtered(scheduler: &mut Scheduler, frame: &mut Frame) -> bool {
-    let caller = scheduler.current;
+    let caller = scheduler.current();
     let p = unsafe { &mut *process(caller) };
     if p.hooks[calls::FILTER_STATE] != FILTER_PASSED { return false }
     p.hooks[calls::FILTER_STATE] = 0;
@@ -204,7 +204,7 @@ impl Scheduler {
     }
 
     pub fn reserve_child(&mut self, number: usize) {
-        let p = unsafe { &mut *process(self.current) };
+        let p = unsafe { &mut *process(self.current()) };
         if p.reserved != 0 || !lifecycle(p).is_some_and(|l| l.clone == number) { return }
         // A clone learns its new thread's ID before the thread exists, so the
         // supervisor can store it in the caller's memory.
@@ -223,7 +223,8 @@ impl Scheduler {
         };
         self.last_request = request;
         unsafe {
-            let p = &mut *process(self.current);
+            let cur = self.current();
+            let p = &mut *process(cur);
             let reserved = p.reserved;
             let handoff = core::mem::take(&mut p.hooks[calls::HANDOFF]);
             p.frame = *frame;
@@ -231,8 +232,9 @@ impl Scheduler {
             p.call = number;
             // The service may read and replace the saved registers, so save
             // the FP state too and restore it whenever the thread resumes.
-            self.flush_fp(self.current);
-            self.current = 0;
+            self.flush_fp(cur);
+            p.running_cpu = 0;
+            self.set_current(0);
             let page = (&raw mut __log_buffer).cast::<usize>();
             page.write(request);
             page.add(1).write(p.id);

@@ -9,9 +9,10 @@ SECTIONS {
     .data : { *(.data .data.*) } > ram
     __image_end = .;  /* EL1 may execute only below this (kernel/machine/memory.rs) */
     .bss (NOLOAD) : { *(.bss .bss.*) } > data
-    __stack_top = 0x40084000;  /* 16 KiB EL1 stack page below the console page */
+    __stack_top = 0x40084000;  /* Legacy symbol; per-vCPU stacks live at __stacks_base */
     __log_buffer = __stack_top;
     __profile = 0x40090000;  /* Call latency histograms the runner reads (kernel/chain/profile.rs) */
     __metrics = 0x400D8000;  /* 64 KiB of the kernel's metrics (kernel/sched/accounts.rs) */
     __accounts = 0x400E8000; /* 32 KiB: which counter is each thread group's (the same) */
+    __stacks_base = 0x40140000; /* 16 x 16 KiB per-vCPU EL1 stacks (above shared kernel page tables) */
 }

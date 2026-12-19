@@ -913,14 +913,20 @@ def system_stat():
     cpu = f"0 0 0 {idle} 0 0 0 0 0 0"
     with service.records_lock:
         last = max(service.threads, default=0)
-    return (f"cpu  {cpu}\ncpu0 {cpu}\nintr 0\nctxt 0\nbtime {int(BOOT_WALL)}\n"
+    ncpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 1
+    per_cpu = "".join(f"cpu{i} {cpu}\n" for i in range(ncpus))
+    return (f"cpu  {cpu}\n{per_cpu}intr 0\nctxt 0\nbtime {int(BOOT_WALL)}\n"
             f"processes {last}\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n")
 
 
 def cpuinfo():
     features = " ".join(name for bit, name in enumerate(HWCAP_NAMES) if service.linux_exec.HWCAP >> bit & 1)
-    return (f"processor\t: 0\nBogoMIPS\t: 48.00\nFeatures\t: {features}\nCPU implementer\t: 0x61\n"
-            "CPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\nCPU revision\t: 0\n\n")
+    ncpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 1
+    return "".join(
+        f"processor\t: {i}\nBogoMIPS\t: 48.00\nFeatures\t: {features}\nCPU implementer\t: 0x61\n"
+        "CPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x000\nCPU revision\t: 0\n\n"
+        for i in range(ncpus)
+    )
 
 
 def _caller_netns():

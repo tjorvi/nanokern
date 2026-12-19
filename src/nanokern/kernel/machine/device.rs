@@ -34,7 +34,7 @@ impl Scheduler {
     // Waits for any of the devices the caller's process owns. A supervised
     // thread also returns when its supervisor wants to see it.
     pub fn wait_device(&mut self, frame: &mut Frame) {
-        let base = self.current;
+        let base = self.current();
         let Some(owner) = self.device_owners.into_iter().find(|&owner| owner != 0 && self.same_group(owner, base)) else {
             frame.regs[0] = LAUNCH_ERROR;
             return;

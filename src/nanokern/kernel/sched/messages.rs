@@ -61,7 +61,7 @@ impl Scheduler {
         let mut buffer = [0u8; LIMIT];
         let bytes = &mut buffer[..length];
         if !copy_from_user(bytes, address) { return ERROR }
-        let sender = unsafe { (*process(self.current)).id };
+        let sender = unsafe { (*process(self.current())).id };
         if dest != 0 { return self.deliver(dest, sender, bytes) }
         unsafe {
             let buf = (&raw mut __log_buffer).cast::<u8>();
@@ -82,7 +82,8 @@ impl Scheduler {
             return;
         }
         unsafe {
-            let p = &mut *process(self.current);
+            let cur = self.current();
+            let p = &mut *process(cur);
             if p.inbox_len == 0 {
                 let deadline = match timeout {
                     Some(0) => { frame.regs[0] = TIMEOUT; return }
@@ -93,11 +94,11 @@ impl Scheduler {
                 frame.pc -= 4;
                 p.frame = *frame;
                 let mask = if deadline.is_some() { MESSAGE | TIMER } else { MESSAGE };
-                self.wait_for(self.current, mask, deadline.unwrap_or(0), received);
+                self.wait_for(cur, mask, deadline.unwrap_or(0), received);
                 self.resume_next(frame);
                 return;
             }
-            let msg = &*slot(self.current, p.inbox_head);
+            let msg = &*slot(cur, p.inbox_head);
             copy_to_user(dst, &msg.data[..msg.length]);
             frame.regs[0] = msg.length;
             frame.regs[1] = msg.sender;

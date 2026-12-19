@@ -63,10 +63,27 @@ impl Scheduler {
         p.slice = slice().min(p.slice + (self.given - p.given));
         p.given = self.given;
         self.woken.push(base);
+        self.wake_idle_cpu();
     }
 
     // A thread that lets every ready one go first.
-    pub fn enqueue_last(&mut self, base: usize) { self.busy.push(base); }
+    pub fn enqueue_last(&mut self, base: usize) {
+        self.busy.push(base);
+        self.wake_idle_cpu();
+    }
+
+    pub fn wake_idle_cpu(&self) {
+        let n = smp::num_cpus();
+        if n <= 1 { return }
+        let me = smp::cpu_id();
+        for i in 0..n {
+            if i != me && smp::cpu(i).idle {
+                smp::cpu(i).idle = false;
+                gic::send_sgi(gic::IPI_RESCHED, 1u16 << i);
+                return;
+            }
+        }
+    }
 
     pub fn dequeue(&mut self, base: usize) {
         if !self.woken.remove(base) { self.busy.remove(base); }
@@ -81,12 +98,13 @@ impl Scheduler {
     // Takes the time since the last charge off the paying thread's slice.
     pub fn charge(&mut self) {
         let time = now();
-        let spent = time - core::mem::replace(&mut self.charged, time);
-        if self.payer == 0 {
+        let cpu = smp::this_cpu();
+        let spent = time.saturating_sub(core::mem::replace(&mut cpu.charged, time));
+        if cpu.payer == 0 {
             self.given += spent;
             return
         }
-        let p = unsafe { &mut *process(self.payer) };
+        let p = unsafe { &mut *process(cpu.payer) };
         p.cpu_ticks = p.cpu_ticks.saturating_add(spent as u64);
         p.slice = p.slice.saturating_sub(spent);
         if p.busy { self.given += spent; }
@@ -95,10 +113,10 @@ impl Scheduler {
 
     // `next` is about to run.
     pub fn pay(&mut self, next: usize) {
-        if next == self.payer { return }
+        if next == smp::this_cpu().payer { return }
         if self.serves(next) { return }
         self.charge();
-        self.payer = next;
+        smp::this_cpu().payer = next;
     }
 
     // A thread about to be copied splits what it has left with its child, so
@@ -110,7 +128,7 @@ impl Scheduler {
 
     // What the paying thread has left, for the timer.
     pub fn remaining(&self) -> usize {
-        match self.payer {
+        match smp::this_cpu().payer {
             0 => slice(),
             base => match unsafe { (*process(base)).slice } { 0 => slice(), left => left },
         }
@@ -118,7 +136,7 @@ impl Scheduler {
 
     // Before the current thread returns to EL0: whether another goes first.
     pub fn reschedule(&mut self, frame: &mut Frame) {
-        let base = self.current;
+        let base = self.current();
         if base == 0 { return }
         let p = unsafe { &mut *process(base) };
         if self.serves(base) { return }
@@ -127,9 +145,11 @@ impl Scheduler {
             p.busy = true;
             if self.idle() { return }
             self.busy.push(base);
+            self.wake_idle_cpu();
         } else if p.busy && !self.woken.is_empty() {
             // It goes on with its slice afterwards.
             self.busy.push_first(base);
+            self.wake_idle_cpu();
         } else {
             return
         }

@@ -23,6 +23,11 @@
 
 // The kernel's own objects, for native programs and servers.
 pub mod native {
+    // Maximum vCPUs supported by the kernel and runner (--cpus). RAM: 16 KiB
+    // EL1 stack per vCPU (256 KiB total at 0x4014_0000) and 128 KiB per vCPU
+    // in the already-reserved 32 MiB GICv3 redistributor window. Exceeding
+    // this fails runner startup.
+    pub const MAX_CPUS: usize = 16;
     // A datagram between native processes, and how many wait in an inbox.
     // They live in the free end of each process's bookkeeping page.
     pub const MESSAGE_BYTES: usize = 256;

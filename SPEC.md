@@ -20,6 +20,7 @@ One AArch64 vCPU boots in EL1h with interrupts masked. The runner supplies 256 M
 | 0x400D8000–0x400E7FFF | EL1 metrics region: where the vCPU's time went (see Metrics) |
 | 0x400E8000–0x400EFFFF | EL1 table of each thread group's time counter |
 | 0x40100000–0x4010BFFF | Shared kernel translation tables |
+| 0x40140000–0x4017FFFF | Per-vCPU EL1 stacks (16 × 16 KiB, indexed by `MPIDR_EL1 & 0xff`) |
 | 0x40200000–0x41FFFFFF | EL1 app catalog followed by the page pool |
 | 0x50000000–0x503FFFFF | Native programs' metrics regions, 128 KiB each, in the runner's memory |
 | 0x60000000–0x60003FFF | Optional host service's doorbell (0) and interrupt acknowledgement (4), mapped only to the service's owner |
@@ -95,7 +96,9 @@ PID 0 is the host and PID 1 is the boot process. Any live process can send to an
 
 For host messaging, the program launching the runner supplies a connected Unix datagram socket via the inherited file descriptor named by `NANO_MESSAGE_FD`. In either direction a datagram is an eight-byte little-endian guest PID followed by the payload. Outbound the PID identifies the sender, inbound it identifies the destination. Host-originated messages always have sender 0 at EL0. Successful host-bound sends mean the socket accepted the datagram. Without a configured socket, guest-to-host sends return an error.
 
-EL1 reuses the console scratch page at 0x40084000 while interrupts are masked. A 32-bit store to 0x7000000C sends the PID and payload in the page, using the store value as the payload length. The runner writes the syscall status to the first word. A 32-bit store to 0x70000010 polls input and returns a 64-bit length, destination PID, and payload in the page (usize::MAX length for no packet). A poll value of 1 retries the previous packet. The kernel polls up to eight times per interrupt, when SPI 33 fires, and on later interrupts while its last poll stopped early, for a full inbox or the budget. A full guest inbox holds up subsequent host input until that inbox drains or its process exits. Malformed datagrams and destinations that are no longer live are discarded. The wire protocol has no delivery acknowledgement.
+EL1 reuses the console scratch page at 0x40084000 while interrupts are masked. A 32-bit store to 0x7000000C sends the PID and payload in the page, using the store value as the payload length. The runner writes the syscall status to the first word. A 32-bit store to 0x70000010 polls input and returns a 64-bit length, destination PID, and payload in the page (usize::MAX length for no packet). A poll value of 1 retries the previous packet. The kernel polls up to eight times per interrupt, when SPI 33 fires, and on later interrupts while its last poll stopped early, for a full inbox or the budget. A full guest inbox holds up subsequent host input until that inbox drains or its process exits. Malformed datagrams and destinations that are no longer live are discarded. A 32-bit store of a vCPU bitmask to 0x70000034 wakes any targeted vCPU parked in a host WFI wait so it re-enters `hv_vcpu_run` to take a pending GICv3 SGI.
+
+The wire protocol has no delivery acknowledgement.
 
 ## Private driver port
 

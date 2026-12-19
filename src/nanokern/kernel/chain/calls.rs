@@ -85,7 +85,7 @@ pub fn lifecycle(p: &Process) -> Option<&'static Lifecycle> { personality(p).sup
 
 // Decodes a trap from the current process and runs it through its chain.
 pub fn trap(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
-    let caller = scheduler.current;
+    let caller = scheduler.current();
     let personality = personality(unsafe { &*process(caller) });
     let call = match (syndrome >> 26 == 0x15).then(|| (personality.decode)(syndrome, frame)).flatten() {
         Some((number, args)) => Call { number, args, caller },

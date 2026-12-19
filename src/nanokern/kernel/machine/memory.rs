@@ -97,6 +97,14 @@ pub fn enable(first_free: usize) {
         let execute_never = if page < image_end { 0 } else { PXN };
         entry(RAM, (page - RAM_BASE) / PAGE, page | ACCESS | SHARED | UXN | execute_never | TABLE);
     }
+    enable_mmu();
+}
+
+pub fn enable_secondary() {
+    enable_mmu();
+}
+
+fn enable_mmu() {
     unsafe {
         asm!("dsb sy", "msr mair_el1, {mair}", "msr tcr_el1, {tcr}",
              "msr ttbr0_el1, {root}", "isb", "tlbi vmalle1", "dsb sy", "isb",
@@ -629,19 +637,20 @@ fn asid(root: usize) -> usize {
     if root == ROOT { 0 } else { ((root - RAM_BASE) / PAGE + 1) & 0xffff }
 }
 
-// Makes page-table edits visible and drops stale translations for one ASID.
+// Makes page-table edits visible and drops stale translations for one ASID
+// across all vCPUs (inner-shareable broadcast).
 pub fn flush_asid(root: usize) {
     let id = asid(root);
     if id != 0 {
-        unsafe { asm!("dsb ishst", "tlbi aside1, {}", "dsb ish", "isb", in(reg) id << 48, options(nostack)); }
+        unsafe { asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) id << 48, options(nostack)); }
     } else {
         flush();
     }
 }
 
-// Makes page-table edits visible and drops stale translations.
+// Makes page-table edits visible and drops stale translations across all vCPUs.
 pub fn flush() {
-    unsafe { asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb", options(nostack)) }
+    unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) }
 }
 
 pub fn activate(root: usize) {
