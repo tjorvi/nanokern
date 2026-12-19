@@ -7,9 +7,10 @@
 // format, at __metrics in kernel/kernel.ld), which the runner reads without
 // stopping the guest. A group's counter is named cpu.<group>.<what it runs>:
 // a native program's catalog name, or its kind. Its threads share it.
-use super::{process, Image, Scheduler};
+use super::{process, smp, Image, Scheduler};
 use super::metrics::now;
 use super::limits::metrics::GROUPS;
+use super::limits::native::MAX_CPUS;
 use super::metrics::{Region, TICKS};
 use super::waits::events::{DEVICE, TIMER};
 
@@ -31,14 +32,15 @@ const IDLE_NAMES: [&[u8]; 4] = [b"idle.device", b"idle.service", b"idle.timer", 
 
 struct Accounts {
     idle: [usize; 4],
+    spin: usize,
     other: usize, // Groups past GROUPS.
     named: usize,
-    running: usize, // The counter time now goes to, or zero before init.
-    since: u64,
+    running: [usize; MAX_CPUS], // Per-vCPU counter time now goes to, or zero before init.
+    since: [u64; MAX_CPUS],
 }
 
 static mut ACCOUNTS: Accounts = Accounts {
-    idle: [0; 4], other: 0, named: 0, running: 0, since: 0,
+    idle: [0; 4], spin: 0, other: 0, named: 0, running: [0; MAX_CPUS], since: [0; MAX_CPUS],
 };
 
 fn accounts() -> &'static mut Accounts { unsafe { &mut *(&raw mut ACCOUNTS) } }
@@ -52,9 +54,41 @@ pub fn init() {
     unsafe { TABLE.write([(0, 0); 2 * GROUPS]); }
     let a = accounts();
     for (i, name) in IDLE_NAMES.iter().enumerate() { a.idle[i] = counter(name); }
+    a.spin = counter(b"spin.lock");
     a.other = counter(b"cpu.other");
-    a.running = a.idle[IDLE_NOTHING];
-    a.since = now();
+    let t = now();
+    let n = smp::num_cpus().min(MAX_CPUS);
+    for c in 0..n {
+        a.running[c] = a.idle[IDLE_NOTHING];
+        a.since[c] = t;
+    }
+}
+
+// Charge ticks spent spinning on the EL1 lock and advance `since` so they
+// are not double-counted in the interrupted thread's or idle counter.
+#[inline(always)]
+pub fn account_spin(ticks: u64) {
+    if ticks == 0 { return }
+    let a = accounts();
+    let c = smp::cpu_id();
+    if a.spin != 0 {
+        unsafe { *(a.spin as *mut u64) += ticks; }
+    }
+    if a.running[c] != 0 {
+        a.since[c] = a.since[c].wrapping_add(ticks);
+    }
+}
+
+pub fn flush_all() {
+    let a = accounts();
+    let time = now();
+    let n = smp::num_cpus().min(MAX_CPUS);
+    for c in 0..n {
+        if a.running[c] != 0 {
+            unsafe { *(a.running[c] as *mut u64) += time.wrapping_sub(a.since[c]); }
+            a.since[c] = time;
+        }
+    }
 }
 
 // Gives the time since the last change to the account running now, and
@@ -62,11 +96,12 @@ pub fn init() {
 #[inline(always)]
 fn change(next: usize) {
     let a = accounts();
-    if a.running == next || a.running == 0 { return }
+    let c = smp::cpu_id();
+    if a.running[c] == next || a.running[c] == 0 { return }
     let time = now();
-    unsafe { *(a.running as *mut u64) += time.wrapping_sub(a.since); }
-    a.running = next;
-    a.since = time;
+    unsafe { *(a.running[c] as *mut u64) += time.wrapping_sub(a.since[c]); }
+    a.running[c] = next;
+    a.since[c] = time;
 }
 
 fn slot(group: usize) -> usize { group.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32 & (2 * GROUPS - 1) }

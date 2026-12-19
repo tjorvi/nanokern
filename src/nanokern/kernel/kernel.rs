@@ -65,6 +65,7 @@ fn log(message: &[u8]) {
 #[unsafe(no_mangle)]
 extern "C" fn stop_guest(status: u8) -> ! {
     // The host ends this VM when it sees the exit register write.
+    accounts::flush_all();
     unsafe { write_volatile(EXIT, status) }
     loop { core::hint::spin_loop() }
 }
@@ -389,7 +390,7 @@ impl Scheduler {
             gic::send_sgi(gic::IPI_RESCHED, mask);
             smp::unlock();
             core::hint::spin_loop();
-            smp::lock();
+            accounts::account_spin(smp::lock());
         }
     }
 
@@ -403,13 +404,13 @@ impl Scheduler {
         let next = loop {
             if let Some(next) = self.next_ready() { break next; }
             self.pay(0); // Nobody pays for the wait.
-            if smp::cpu_id() == 0 { self.account_idle(); }
+            self.account_idle();
             memory::kernel_space();
             self.expire_timers();
             smp::this_cpu().idle = true;
             smp::unlock();
             unsafe { idle_until_irq(); }
-            smp::lock();
+            accounts::account_spin(smp::lock());
             smp::this_cpu().idle = false;
             self.charge();
             self.timer_elapsed();
@@ -427,7 +428,7 @@ impl Scheduler {
             if smp::num_cpus() > 1 && self.fp_owner() == prev { self.flush_fp(prev); }
         }
         self.pay(next);
-        if smp::cpu_id() == 0 { self.account_run(next); }
+        self.account_run(next);
         unsafe {
             // Lazy FP/NEON switching via CPACR_EL1.FPEN: soft-float servers
             // (files.nano, linux.bin) never trap, keeping the Linux caller's
@@ -852,7 +853,7 @@ fn arm_timer(deadline: usize) {
 
 #[unsafe(no_mangle)]
 extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
-    smp::lock();
+    accounts::account_spin(smp::lock());
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     let cur = scheduler.current();
     if cur != 0 && unsafe { (*process(cur)).dying } {
@@ -927,7 +928,7 @@ extern "C" fn kernel(num_cpus: usize, cpu_id: usize) -> ! {
         gic::init_cpu(cpu_id);
     }
     let mut frame = Frame::initial();
-    smp::lock();
+    accounts::account_spin(smp::lock());
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
     smp::this_cpu().charged = now();
     if cpu_id == 0 { scheduler.expire_timers(); }

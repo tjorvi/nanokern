@@ -50,11 +50,14 @@ pub fn wait_ready() {
 }
 
 #[inline]
-pub fn lock() {
+pub fn lock() -> u64 {
     let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+    if SERVING.load(Ordering::Acquire) == ticket { return 0 }
+    let t0 = super::metrics::now();
     while SERVING.load(Ordering::Acquire) != ticket {
         core::hint::spin_loop();
     }
+    super::metrics::now().wrapping_sub(t0)
 }
 
 #[inline]

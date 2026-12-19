@@ -125,7 +125,12 @@ def times(rows, out):
     print(f"\nwhere the time went ({total / accounts[0]['hz']:.2f} s of vCPU)", file=out)
     for e in sorted(accounts, key=lambda e: -e["value"]):
         name = e["name"]
-        name = name[4:] if name.startswith("cpu.") else name.replace("idle.", "idle, waiting on ").replace("waiting on nothing", "with nothing to wait for")
+        if name.startswith("cpu."):
+            name = name[4:]
+        elif name == "spin.lock":
+            name = "spinning, waiting on kernel lock"
+        else:
+            name = name.replace("idle.", "idle, waiting on ").replace("waiting on nothing", "with nothing to wait for")
         print(f"  {name:40}{e['value'] / e['hz']:9.3f} s {100 * e['value'] / total:5.1f}%", file=out)
 
 
