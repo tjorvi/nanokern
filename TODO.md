@@ -41,6 +41,17 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 - **Leaks.** Python never frees backends of unmounted filesystems or namespaces nobody uses any more.
 - **Writeback has no timer.** The VFS commits a guest disk's running transaction at the first request after it is 5 s old, so an idle guest keeps uncommitted changes until its next file call. A fault or signal that ends the initial process stops the VM without the clean commit its exit makes. fdatasync tracks 64 changed inodes per transaction before it commits for every file, and `sync_file_range` and `RWF_DSYNC` are not durable.
 
+## nanofs branches and atomic file operations
+
+See [the research note and experiment plan](docs/nanofs-transactions.md). Start with a failing two-VM test for mixed versions, then measure the cost of preventing them.
+
+- **Branch from any retained CoW checkpoint.** Start a new run from an older checkpoint without discarding its descendants. Give checkpoints stable IDs and parents. Start with offline checkout using undo and redo logs through the common ancestor. Keep pages and inode versions needed by other branches safe from reuse. Make layer export, pruning and compaction respect ancestry.
+- **Switch a live mount between checkpoints.** Keep processes running while the workspace changes atomically. Define what happens to open files, working directories, mappings and watches using ordinary Unix replacement and unlink semantics where possible. Test that an old descriptor never aliases a recycled inode.
+- **Give each VM or host mount a choice of view.** Let participants share a writable branch, work on independent branches or pin a read-only checkpoint while another VM keeps writing. Explore materializing an inode table per active branch over shared CoW pages. Preserve local guest reads and scope host file handles, caches and change notifications to the right view.
+- **Offer whole-file operations in the EL0 VFS.** Let language runtimes request `readFile` and `writeFile` directly. Read one consistent version or publish a complete replacement in one step. Check policy against the resolved operation and measure the cost against open/read or write/close. Define replacement semantics for symlinks, hard links and metadata.
+- **Explore atomic transactions on one nanofs branch.** Expose a VFS operation to read a consistent set of files and conditionally publish a batch of changes. Stage writes privately, validate the base version and publish once or return a conflict without partial effects. Include ordinary writers in conflict detection. Test concurrent VM and host readers, aborts, out-of-space failures and notification ordering. Specify crash durability separately. Reject unsupported backends and cross-mount batches.
+- **Run an unmodified build and its tests in a private view.** Freeze the result, review the complete diff against policy and conditionally publish exactly what was approved. Race approval against host edits and late writes from child processes. Measure time, storage retained by pinned views and impact on direct reads.
+
 ## Networking
 
 - **Netlink lacks multicast notifications.** `AF_NETLINK` (`NETLINK_ROUTE`) handles link/address/route creation, modification, deletion, and queries (`veth`, `bridge`, `dummy`, `IFLA_NET_NS_FD`/`PID`), but does not broadcast multicast change notifications to subscribed listeners.

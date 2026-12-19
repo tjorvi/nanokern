@@ -1,26 +1,28 @@
 # nanokern
 
-*Your microVM is not a computer.*
+*Your microVM is not a computer.*<br>
+**It’s a single workload, usually short-lived.**
 
-**AI agents** are mostly fine behind zero-friction vendor classifiers — until you want real, deterministic isolation, both as a sandbox to run an agent inside and as a disposable execution vessel it can spawn on demand. If that's you, `nanokern` is an experimental OS stack built from scratch for microVMs: a freestanding microkernel, a Linux personality (`nanolin`), a zero-cache filesystem (`nanofs`), and a capability-based host gateway (`nanogate`) with declarative egress policy (`borderguard`).
+A build, a test suite, an agent session. When the work is done, you can keep the result and throw the VM away. The host already manages memory and caches files. How much of that machinery do you need to build twice?
 
-<details>
-<summary>Not sure whether you need this? Click here and make up your own mind.</summary>
+**nanokern** is an experimental microkernel built from scratch for microVMs on Apple Silicon Macs. It runs unmodified ARM64 Linux binaries, from Bash to Kubernetes, without booting a Linux kernel.
 
-- **Transparent, deterministic, and yours:** Classifiers are opaque, probabilistic, and vendor-controlled. Here, nothing leaves the VM by default, real API credentials stay on the host, and egress is governed by explicit, inspectable rules you own (`borderguard` — or your own provider) with a full audit log.
-- **Cheap blast radius & instant undo:** Clone a workspace in ~1 ms (`cp -c`), take CoW checkpoints before risky edits, roll back cleanly if an agent goes sideways, or discard the clone.
-- **Without the usual VM tax:** The main reason people skip VMs on macOS is slow host mounts and bloated images; `nanofs` runs a 47,000-file `pnpm install` faster than single-CPU Docker (Colima, Linux 6.8 `ext4`/`overlay2`).
+I’m looking for a handful of early experimenters. [Boot it](#quick-start), bring a workload and [tell me what breaks](https://github.com/tjorvi/nanokern/issues).
 
-</details>
+> Development is heavily AI-assisted. The system has [known gaps](TODO.md) and hasn’t been [hardened for hostile workloads](THREAT_MODEL.md).
 
-> **Status: Experimental & heavily AI-assisted.**
-> Yes, a lot of this was vibe-coded — steered by systems engineering, profiler measurements, and strict architectural boundaries. It currently targets a single vCPU on Apple Silicon macOS (`Hypervisor.framework`), has plenty of [known gaps](TODO.md), and is not hardened for hostile multi-tenant production. It *does* run real workloads (including `pnpm`, Nix, Claude Code, FreeCAD, and Kubernetes) and beats single-CPU Docker (Colima, Linux 6.8 `ext4`/`overlay2`) on filesystem-heavy tasks.
+## What can you do when Linux is an API?
 
----
+- **Change a syscall in Python.** Follow [`getrusage`](src/nanolin/ext/process/resources.py) from the [dispatcher](src/nanolin/ext/main.py). Edit the handler and [start a fresh guest shell](#run-an-interactive-linux-shell-no-host-linux-service). The Python interpreter serving the shell's process tree runs inside the same VM.
+- **Watch a file from another VM.** One VM blocks in `epoll_wait`. Another creates, writes, renames and deletes a file. The first gets ordinary `inotify` events while reading the shared filesystem directly from memory. [See the two-VM test](tests/nanofs-shared).
+- **Turn a run into an OCI layer, then undo it.** [The checkpoint test](tests/nanofs-ckpt) saves a filesystem diff, rolls the image back, boots it to verify the old contents, then reapplies the layer and verifies the new contents.
+- **Profile a VM after it exits.** Run `NANO_METRICS=build/run.jsonl ./boot`, then `./src/nanostat/nanostat build/run.jsonl`. The runner reads counters from guest memory and saves a [final snapshot](tests/metrics).
+
+Try the [filesystem tests](#run-tests--benchmarks) without Docker, or explore an open question. [Could a whole build be a filesystem transaction?](docs/nanofs-transactions.md)
 
 ## Why a microVM-dedicated kernel?
 
-General-purpose OS kernels assume a standalone bare-metal computer: arbitrary hardware, untrusted multi-user persistence, and 10-year uptimes. A microVM is neither standalone nor a generic computer — it's **a workload** (one that happens to be able to run a full Linux or custom environment, like a container) and **a cog in a larger system** that surrounds it:
+Consider what happens if a VM dies halfway through `pnpm install`. On a disposable workspace, you can discard the failed run and retry from a clean copy. That changes how much work the filesystem needs to do on every write.
 
 | Property | Bare-metal computer | MicroVM | What that lets the OS do |
 | --- | --- | --- | --- |
@@ -29,8 +31,6 @@ General-purpose OS kernels assume a standalone bare-metal computer: arbitrary ha
 | **Hardware** | Thousands of devices (ACPI, PCI, USB, GPUs) | Minimal virtual CPU + shared memory rings | Tiny EL1 microkernel, no driver zoo, page size matching the host |
 | **Boundary** | Standalone machine on a LAN with raw NICs | Isolated sandbox whose every I/O path is mediated by the host | Zero host access by default, structured capability services (`nanogate` + host-held credentials), host-declared free-standing overlays |
 | **Multiplicity** | One standalone box | Many ephemeral VMs running side by side on one host | Coherent multi-VM + host workspace sharing (`--nanofs-shared`, zero-copy RPC, cross-VM `inotify`, live NFSv3) |
-
-Currently runs on **Apple Silicon macOS** (`Hypervisor.framework`), with a **Linux KVM** runner as a natural next step — the core architecture (`mmap`-backed storage, host-delegated memory, shared-memory services, and zero-exit metrics) carries over directly.
 
 ---
 
@@ -155,7 +155,7 @@ Once you only have to target a microVM — no ACPI, no PCI zoo, no GPUs, no 35 y
 
 ## Quick start
 
-Requires **macOS on Apple Silicon**, Xcode Command Line Tools, and [`mise`](https://mise.jdx.dev/).
+Requires **macOS on Apple Silicon**, Xcode Command Line Tools, and [`mise`](https://mise.jdx.dev/). The runner uses `Hypervisor.framework` with one vCPU by default and experimental SMP via `--cpus N`.
 
 ```sh
 mise install rust@1.98.1 uv zig@0.17.0
@@ -172,6 +172,8 @@ child exited with 42
 
 ### Run an interactive Linux shell (no host Linux service)
 
+Building the Alpine root requires a running Docker daemon on the host.
+
 ```sh
 ./examples/build-python
 ./examples/guest-shell
@@ -181,10 +183,19 @@ This boots Alpine's Bash, BusyBox, and the EL0 Python dispatcher inside the VM w
 
 ### Run tests & benchmarks
 
+After `./boot`, try the filesystem tests. These run locally without Docker.
+
 ```sh
+./src/nanofs/coord/build
 ./tests/nanofs
 ./tests/nanofs-ckpt
 ./tests/nanofs-shared
+```
+
+For the HTTP and policy tests and the filesystem benchmark, run
+
+```sh
+./src/borderguard/provider/build
 ./tests/http-service
 ./tests/borderguard
 ./bench/fs/run
