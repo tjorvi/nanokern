@@ -160,8 +160,10 @@ impl Vfs {
     }
 
     pub(super) fn table(&mut self,group:usize)->usize {
-        if let Some(t)=self.tables.iter().position(|t| t.group==group) { return t }
+        // Searching unused descriptor tables faults in the whole array.
+        if let Some(t)=self.tables[..self.table_end].iter().position(|t| t.group==group) { return t }
         let t=self.tables.iter().position(|t| t.group==0).expect("VFS group limit");
+        self.table_end=self.table_end.max(t+1);
         // The initial process is the only one until it forks.
         if self.init_group==0 { self.init_group=group; }
         self.tables[t]=UNUSED;
@@ -317,7 +319,7 @@ impl Vfs {
             return
         }
         if op==3 && self.alone {
-            for table in self.tables.iter_mut().filter(|t|t.dispatcher==group) { table.dispatcher=0; }
+            for table in self.tables[..self.table_end].iter_mut().filter(|t|t.dispatcher==group) { table.dispatcher=0; }
             self.session_exited(group);
         }
         if op==3 && !self.tables.iter().any(|x|x.group==group) {return}

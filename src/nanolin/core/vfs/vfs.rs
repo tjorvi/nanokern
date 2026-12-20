@@ -285,6 +285,7 @@ struct Reader { token:Token, k:usize, addr:usize, count:usize }
 struct Buffer([u8;BUF_MAX]);
 struct Vfs {
     tables:[Table;GROUPS],
+    table_end:usize,      // One past the highest table ever assigned
     files:[Description;DESCRIPTIONS],
     tmpfs:nanofs::NanoFs,
     nanofs:nanofs::NanoFs,

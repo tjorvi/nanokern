@@ -63,6 +63,10 @@ const ENTRIES: usize = PAGE / 8;
 const PAGES: usize = (RAM_END - RAM_BASE) / PAGE;
 static mut USED: [u64; PAGES / 64] = [0; PAGES / 64];
 static mut FLOOR: usize = PAGES;
+// The runner supplies zero-filled RAM beyond the catalog. Track the end of
+// the ever-allocated range under the same kernel lock as USED. Never rewind
+// it on free, even when the last page in the range is returned.
+static mut FIRST_UNUSED: usize = 0;
 
 unsafe extern "C" { static __image_end: u8; }
 
@@ -136,7 +140,12 @@ pub fn alloc_page() -> Option<usize> {
             if *word & (1 << (index % 64)) == 0 {
                 *word |= 1 << (index % 64);
                 let page = RAM_BASE + index * PAGE;
-                (page as *mut u8).write_bytes(0, PAGE);
+                if index < FIRST_UNUSED {
+                    (page as *mut u8).write_bytes(0, PAGE);
+                } else {
+                    // Leave untouched BSS pages uncommitted on the host.
+                    FIRST_UNUSED = index + 1;
+                }
                 return Some(page);
             }
             index += 1;

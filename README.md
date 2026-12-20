@@ -13,6 +13,12 @@ I’m looking for a handful of early experimenters. [Boot it](#quick-start), bri
 
 ## What makes nanokern different?
 
+### Let the host allocate memory
+
+I started nanokern to learn how microVMs work and how they talk to the host. What made me keep going was realizing I could ask the host for memory.
+
+The kernel has a 256 MiB RAM pool, yet a Linux process can use gigabytes. The [host runner](src/runner/macos/HostMemory.swift) reserves a separate 8 GiB window that macOS backs on demand. When the guest frees pages, the runner tells macOS it can reclaim them while the VM keeps running.
+
 ### One filesystem, many kernels
 
 Multiple VMs and your Mac share a live workspace. Guests read files and walk directories directly in shared memory with zero VM exits. Save a file [on your Mac](tests/nanofs-host) or [in another VM](tests/nanofs-shared) and a sleeping process wakes up through ordinary `inotify`.
@@ -119,9 +125,9 @@ See [src/nanofs/DESIGN.md](src/nanofs/DESIGN.md) for the full on-disk layout, be
 ## Other options for a microVM kernel
 
 ### 1. Host-delegated memory management
-Traditional VMs carve out a fixed guest RAM pool, run a full guest page allocator, and then bolt on balloon drivers and virtio-mem to negotiate memory back to the host.
+`nanolin` decides which virtual addresses a Linux process can use, with what permissions and which mappings it shares. EL1 assigns private pages from the host window and installs the mappings. When a process unmaps memory or exits, EL1 batches the freed page indices and the runner marks those pages reclaimable with `MADV_FREE`. The [page reuse test](tests/linux-reuse.c) cycles through 7 GiB of anonymous mappings in a 6 GiB private window and checks that reused pages read as zero.
 
-`nanokern` flips this around: `nanolin` decides virtual address space policy (`mmap`, `mprotect`, copy-on-write, demand-fill), while the host runner backs a large guest physical window lazily from macOS. When pages are unmapped or a process exits, EL1 batches freed page indices into a discard list and the runner immediately returns them to the host via `MADV_FREE`. No ballooning, no double accounting, and Linux workloads can grow well beyond the small EL1 RAM pool.
+I plan to let the host set a memory budget for each VM. With more information from the guest, the host could also take the requesting process, user or allocation rate into account. Those are ideas for future experiments.
 
 ### 2. Linux as a pluggable personality (`nanolin`)
 The EL1 core knows no Linux semantics — a 49-line `Personality` hook ([`src/nanokern/kernel/personality/linux.rs`](src/nanokern/kernel/personality/linux.rs)) decodes `svc #0` (`x8`) and sends calls down a composable middleware chain (profiler → seccomp → VFS → supervisor), while Linux itself lives in EL0.

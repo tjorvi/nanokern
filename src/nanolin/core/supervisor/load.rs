@@ -320,17 +320,13 @@ pub fn stack(ops: &mut Ops, strings: &Strings, argc: usize, envc: usize, program
     let at = |va: usize| image + va - floor;
     if argc + envc > strings.count || strings.count > unsafe { (*(&raw const POINTERS)).len() } { return None }
     let pointers = unsafe { &mut (&mut *(&raw mut POINTERS))[..strings.count] };
-    // Nothing of the last program's stack shows through the padding.
-    unsafe { (image as *mut u8).write_bytes(0, IMAGE); }
     let base = (STACK_TOP - strings.len - 16) & !15;
-    unsafe { copy_nonoverlapping(strings.bytes.as_ptr(), at(base) as *mut u8, strings.len); }
     let mut string = base;
     for p in pointers.iter_mut() {
         *p = string;
         string += strings.bytes[string - base..].iter().position(|&b| b == 0)? + 1;
     }
     let random = base - 16;
-    unsafe { (at(random) as *mut [usize; 2]).write(random_bytes); }
     let execfn = pointers.get(execfn).copied().unwrap_or(0);
     const HWCAP: usize = 0xB3F7FB; // Same ARMv8 features as linux/service/process/loader.py
     let auxv = [3, program.phdr, 4, 56, 5, program.phnum, 6, PAGE, 7, loader, 9, program.entry,
@@ -339,6 +335,12 @@ pub fn stack(ops: &mut Ops, strings: &Strings, argc: usize, envc: usize, program
     let sp = (random - words * 8) & !15;
     let low = (sp - below * 8) & !15;
     if low < floor { return None }
+    // Clear all padding, but only touch the range copied to this program.
+    unsafe {
+        (at(low) as *mut u8).write_bytes(0, STACK_TOP - low);
+        copy_nonoverlapping(strings.bytes.as_ptr(), at(base) as *mut u8, strings.len);
+        (at(random) as *mut [usize; 2]).write(random_bytes);
+    }
     let mut cursor = sp;
     let mut push = |value: usize| { unsafe { (at(cursor) as *mut usize).write(value); } cursor += 8; };
     push(argc);
