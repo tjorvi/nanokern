@@ -244,10 +244,9 @@ for (argument, extra) in specs {
     appendImage(name, app, kind: driver ? 0x100 : (app.linux ? (hostLinuxService ? 1 : 4) : 0))
 }
 if let service, !names.contains(Data(service.owner.utf8)) { fail("unknown HTTP service owner") }
-// In default (in-guest) mode only the guest VFS's own volumes exist: host
-// directories, images and the older Python mounts need --host-linux-service.
-if !hostLinuxService && (!mounts.isEmpty || (!linuxApps.isEmpty && blockSpec != nil)) {
-    fail("host mounts and Linux --virtio-blk require --host-linux-service")
+let exports = hostLinuxService ? [] : mounts
+if exports.contains(where: { $0.op != "mount" }) || (!hostLinuxService && !linuxApps.isEmpty && blockSpec != nil) {
+    fail("legacy mounts other than --mount and Linux --virtio-blk require --host-linux-service")
 }
 if cpuCount > 1 && hostLinuxService {
     fail("--cpus > 1 is not supported with --host-linux-service")
@@ -269,7 +268,7 @@ if hostLinuxService && (guestTmp?.target == "/" || nanofsSpec?.target == "/") {
 }
 
 // The guest VFS owns descriptors, mounts and namespaces for Linux apps.
-let guestFiles = guestTmp != nil || nanofsSpec != nil || initialLinux
+let guestFiles = !exports.isEmpty || guestTmp != nil || nanofsSpec != nil || initialLinux
 if let blockSpec, !names.contains(Data(blockSpec.driver.utf8)) { fail("unknown block driver") }
 
 if nanofsDurable && (nanofsSpec?.readOnly != false || nanofsCoord != nil || blockSpec != nil || nanofsAutoCkpt) {
@@ -279,7 +278,7 @@ let nanofsImage = nanofsSpec.map { NanoFsImage($0, coordSocket: nanofsCoord, dur
 if guestFiles {
     guard initialLinux else { fail("guest mounts require a Linux initial application") }
     let nf = nanofsSpec.flatMap { spec in nanofsImage.map { (spec, $0.size, $0.isShared, nanofsDurable) } }
-    let needsDevice = nanofsCoord != nil || nanofsDurable
+    let needsDevice = !exports.isEmpty || nanofsCoord != nil || nanofsDurable
     appendImage(Data(), fileServer(tmp: guestTmp, nanofs: nf, other: mounts),
                 kind: needsDevice ? 0x103 : 3)
 }
@@ -441,6 +440,7 @@ if let hostMemory, !hostLinuxService { writeEL0Window(hostMemory.at(sharedMemory
 let linuxService = linuxApps.isEmpty || !hostLinuxService ? nil : LinuxService(
     ram: ramFD, memory: hostMemory!, port: port, guestFiles: guestFiles, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
+let directories = exports.isEmpty ? nil : DirectoryDevice(exports)
 let runnerLines = RunnerLines()
 let block = blockSpec.map { spec in
     BlockDevice(spec) { asserted in
@@ -526,6 +526,12 @@ func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer
                 myWake.wait(untilUptimeNs: nanoseconds)
             }
             check(hv_vcpu_set_reg(vcpu, HV_REG_PC, readRegister(vcpu, HV_REG_PC) + 4), "resume after wait hint")
+            continue
+        }
+        if let directories, fault.physical_address == BlockDevice.base + 8,
+           esr >> 26 == 0x24, esr & (1 << 24) != 0, esr & (1 << 6) != 0, (esr >> 22) & 3 == 2 {
+            directories.serve()
+            check(hv_vcpu_set_reg(vcpu, HV_REG_PC, readRegister(vcpu, HV_REG_PC) + 4), "resume directory request")
             continue
         }
         if let nf = nanofsImage, (nf.isShared || nanofsDurable), esr >> 26 == 0x24, esr & (1 << 24) != 0,

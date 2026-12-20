@@ -383,7 +383,10 @@ impl Vfs {
                 self.truncated(fs,node.ino,0);
                 self.notify(fs,node.ino,IN_MODIFY,res.parent,last_name(name),IN_MODIFY,0,false,false);
             }
-            self.call(fs,OPEN,node.ino,0,0,0)?
+            // Read and write intent for the directory provider. Internal
+            // opens (e.g. the page cache) use zero for best available access.
+            let access=if path {1} else {match flags&3 {0=>1,1=>2,_=>3}};
+            self.call(fs,OPEN,node.ino,access,0,0)?
         };
         let dir=if node.dir() { self.keep_dir(name) } else { 0 };
         let idx=match self.describe(Description{view,backend:fs,ino:node.ino,handle,flags:flags|if res.ro {VIA_RO} else {0},refs:1,cursor:0,dir,serial:0,parent:res.parent}) {
@@ -562,6 +565,7 @@ impl Vfs {
         let (magic,total)=match fs {
             Backend::Tmp(id)=>(0x01021994,self.tmp[id as usize].pages as u64),
             Backend::NanoFs=>(0x4e414e4f,self.disk_size/PAGE),
+            Backend::Directory(_)=>(0x6969,self.call(fs,USED,0,1,0,0)? as u64),
             Backend::Remote(_)=>(0x01021994,0),
             _=>return Err(EOPNOTSUPP),
         };

@@ -182,7 +182,7 @@ def mounts(group, detailed):
             fs, more = MOUNTED[kind >> 8]
             opts += more
         else:
-            fs = {0: "ext4", 1: "tmpfs", 4: "overlay", 5: "ext4"}.get(kind, "none")
+            fs = {0: "ext4", 1: "tmpfs", 4: "overlay", 5: "ext4", 7: "hostfs"}.get(kind, "none")
         dev = dev or NUMBERS.get(fs)
         number = "{}:{}".format(*files.linux_major_minor(dev)) if dev else f"0:{mid}"
         found.append((mid, parent, number, target, "/dev/root" if fs == "ext4" else fs, fs, opts))

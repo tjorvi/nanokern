@@ -353,7 +353,7 @@ impl Vfs {
         if f.backend.proxy() || matches!(f.backend,Backend::Notify|Backend::Ipc) { return Some(found) }
         let node=match self.node(f.backend,f.ino) { Ok(n)=>n, Err(_)=>return Some(found) };
         let ns=self.tns[self.fx(t)] as usize;
-        let mount=self.mounts(ns).find(|&m| (rec(m).kind&255)<2 && kind_backend(rec(m).kind)==f.backend);
+        let mount=self.mounts(ns).find(|&m| matches!(rec(m).kind&255,0|1|7) && kind_backend(rec(m).kind)==f.backend);
         Some(Ok(Resolved{fs:f.backend,view:f.view,node:Some(node),mount,ro:f.flags&VIA_RO!=0,
             len:base,trusted:base,raw:false,..NOWHERE}))
     }
@@ -373,7 +373,7 @@ impl Vfs {
         out[..raw.len()].copy_from_slice(raw);
         // A bind mount takes its backend and flags from a mount of it.
         let ns=self.tns[self.fx(t)] as usize;
-        let mount=self.mounts(ns).find(|&m| (rec(m).kind&255)<2 && kind_backend(rec(m).kind)==fs);
+        let mount=self.mounts(ns).find(|&m| matches!(rec(m).kind&255,0|1|7) && kind_backend(rec(m).kind)==fs);
         Some(Ok(Resolved{fs,node:Some(node),mount,ro,len:raw.len(),trusted:raw.len(),raw:false,..NOWHERE}))
     }
 

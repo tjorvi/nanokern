@@ -136,6 +136,20 @@ By default, **nothing leaves the VM** — no virtual NIC, no raw sockets, no hos
 - **Lower-level networking (opt-in):** The goal isn't to be draconic. Secure-by-default structured HTTP covers most agent and build workloads, while opt-in raw networking fits right alongside it for workloads that genuinely need arbitrary TCP/UDP/ICMP.
 
 ### 4. Composable VFS mounts & free-standing overlays
+Use `--mount "$PWD:/workspace:rw"` to share a live Mac directory with the guest. Writes and deletions affect the Mac immediately. Use `:ro` for read-only access. You can repeat the flag at distinct guest paths and combine it with NanoFS and guest tmpfs. With a host mount, absolute program paths resolve inside the guest.
+
+For example, after `./boot`, run a Linux binary from a read-only directory with a writable working tree at `/data`.
+
+```sh
+./examples/build-linux linux-el0-files
+work=$(mktemp -d)
+build/nano --mount build:/bin:ro --mount "$work:/data:rw" --guest-tmpfs /ram \
+    build/kernel.bin /bin/linux-el0-files -- write
+cat "$work/dir/b"
+```
+
+The guest VFS resolves paths and sends [filesystem operations](SPEC.md#host-directory-mounts) to the Mac. No host Linux service is needed.
+
 At startup, `--host-linux-service` lets the host compose a guest filesystem in order. Each `--overlay` or `--overlay-image` uses the view already visible at its target as the lower layer. A [pass-through hole](tests/test_overlay.py#L622) such as `--hole /workspace/shared` routes reads and writes to the underlying subtree, so changes there can outlive a disposable overlay.
 
 At runtime, guests use [Linux-style overlay mounts](src/nanolin/core/vfs/overlay.rs#L129) with explicit lower directories and an optional writable upper and work directory. The EL0 VFS handles lookup, directory merging, whiteouts and copy-up for both kinds of overlay.

@@ -49,6 +49,12 @@ impl Vfs {
             let ro=if nf_ro {BACKEND_RO|MOUNT_RO} else {0};
             if self.add_mount(0,nf_root,0,1,ro).is_err() { return false }
         }
+        for id in 0..word(&mut p) {
+            let flags=if word(&mut p)!=0 {BACKEND_RO|MOUNT_RO} else {0};
+            let len=word(&mut p) as usize;
+            let path=unsafe { let s=core::slice::from_raw_parts(p,len); p=p.add(len); s };
+            if self.add_mount(0,path,7|(id as u32)<<8,1,flags).is_err() {return false}
+        }
         self.changing(0);
         if nf_root==b"/" && !self.roots[1].is_empty() && !nf_ro {
             if self.mount_point(Backend::NanoFs, self.roots[1]).is_err() { return false }
@@ -83,6 +89,7 @@ impl Vfs {
         let now=self.now();
         let owner=if op==ADD && self.alone { self.tables[self.caller.0].creds.fs } else { (0,0) };
         match fs {
+            Backend::Directory(id)=>directory::request(id,op,key,a,b,c,&mut self.buf.0),
             Backend::Remote(id)=>self.remote(id,op,key,a,b),
             Backend::NanoFs=>{
                 let words=[op,key,a,b,c,now];
@@ -99,7 +106,8 @@ impl Vfs {
         }
     }
 
-    pub(super) fn sync(&mut self,fs:Backend,mode:i64,_ino:i64)->Reply {
+    pub(super) fn sync(&mut self,fs:Backend,mode:i64,ino:i64)->Reply {
+        if matches!(fs,Backend::Directory(_)) { return self.call(fs,SYNC,ino,mode,0,0) }
         if fs==Backend::NanoFs {
             return self.nanofs.commit(mode)
         }

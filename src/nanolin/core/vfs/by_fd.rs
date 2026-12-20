@@ -106,7 +106,7 @@ impl Vfs {
             }
             82|83=>{
                 if let Some(e)=self.entry_for(fs,f.ino) { self.write_back(e); }
-                if r.number==82 { self.sync(fs,SYNC_COMMIT,0) } else { self.sync(fs,SYNC_DATA,f.ino) }
+                if r.number==82 { self.sync(fs,SYNC_COMMIT,f.ino) } else { self.sync(fs,SYNC_DATA,f.ino) }
             }
             223=>Ok(0),
             29=>Err(ENOTTY),
@@ -208,7 +208,7 @@ impl Vfs {
         if src.flags&O_PATH!=0 || dst.flags&O_PATH!=0 { return Err(EBADF) }
         if src.flags&3==1 || dst.flags&3==0 { return Err(EBADF) }
         if range && dst.flags&0o2000!=0 { return Err(EBADF) }
-        if !matches!(src.backend,Backend::NanoFs|Backend::Tmp(_)) || !matches!(dst.backend,Backend::NanoFs|Backend::Tmp(_)) {
+        if !matches!(src.backend,Backend::NanoFs|Backend::Tmp(_)|Backend::Directory(_)) || !matches!(dst.backend,Backend::NanoFs|Backend::Tmp(_)|Backend::Directory(_)) {
             return Err(if range {EXDEV} else {-22})
         }
         if src.handle<0 || dst.handle<0 { return Err(-22) }

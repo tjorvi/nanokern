@@ -1,6 +1,6 @@
 // Linux VFS endpoint. Every file call enters here. A mount selects a
-// backend: DiskFS and tmpfs are served in this process, host mounts and
-// /proc by Python through a proxy. Descriptors carry that choice across dup,
+// backend. Guest volumes use local storage or the directory device.
+// Legacy mounts and /proc can go through a Python proxy. Descriptors carry that choice across dup,
 // fork, unlink and rename. Proxy requests hand off the caller's token, so
 // the VFS stays runnable during blocking host calls.
 //
@@ -102,7 +102,7 @@ const MAP_RECORD: usize = 1024;
 const HEAP: usize = GRANT + 0x1580_0000;        // SQLite's heap
 const HEAP_SIZE: usize = 0x200_0000;
 const CACHE_OFFSET: usize = 0x1780_0000;        // Mapped and executed file pages
-const MOUNT_PATH: usize = 480;
+use crate::limits::files::MOUNT_PATH;
 const MOUNT_RO: u32 = 1;      // Mounted read-only
 const BACKEND_RO: u32 = 2;    // The backend itself cannot write
 const STACKED: u32 = 1;       // pivot_root(".", ".") left the old root beneath
@@ -176,7 +176,7 @@ const FD_DIR: usize = 1 << 14;
 
 #[repr(u8)]
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Backend { None, Tmp(u16), Host, Proc, Notify, Remote(u32), Ipc, Memory, NanoFs }
+enum Backend { None, Tmp(u16), Host, Proc, Notify, Remote(u32), Directory(u16), Ipc, Memory, NanoFs }
 
 // A backend-local object. Inode zero is reserved for unused slots.
 #[derive(Clone,Copy)]
@@ -187,6 +187,7 @@ const EMPTY_ROOT:Location=Location{fs:Backend::None,ino:0};
 // adds methods to Vfs and keeps the state it owns in the fields above.
 #[path = "tmpfs.rs"] mod tmpfs;          // Runtime tmpfs on the shared heap
 #[path = "overlay.rs"] mod overlay;      // Overlay layers in the mount table
+#[path = "directory.rs"] mod directory;  // Runner directory exports
 #[path = "hostfs.rs"] mod hostfs;        // Host and image mounts served by Python
 #[path = "synthetic.rs"] mod synthetic;
 #[path = "credentials.rs"] mod credentials;
@@ -421,7 +422,7 @@ fn grec(t:usize)->&'static mut [u64;2] { unsafe { &mut *((GROUP_INFO+t*16) as *m
 fn kind_backend(kind:u32)->Backend {
     match kind & 255 {
         0=>Backend::NanoFs, 1=>Backend::Tmp((kind>>8) as u16),
-        3=>Backend::Proc, _=>Backend::Host
+        7=>Backend::Directory((kind>>8) as u16), 3=>Backend::Proc, _=>Backend::Host
     }
 }
 // `path` is `inside` or below it.

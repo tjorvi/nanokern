@@ -1,7 +1,7 @@
 import Foundation
 
 // An optional second mailbox with its own address space and backing memory.
-// Only mount names and capacity go into the worker's read-only startup page.
+// The worker receives guest mount points and modes. Host paths stay here.
 func fileServer(tmp: MountSpec?, nanofs: (MountSpec, Int, Bool, Bool)?, other: [MountSpec]) -> App {
     let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
     guard let bytes = try? Data(contentsOf: directory.appendingPathComponent("files.nano")) else {
@@ -29,7 +29,7 @@ func fileServer(tmp: MountSpec?, nanofs: (MountSpec, Int, Bool, Bool)?, other: [
         let target = m.target
         guard target.utf8.count <= 1024, target == "/" || !target.hasSuffix("/"),
               !target.contains("//"), !target.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
-              !other.contains(where: { $0.target == target || $0.target.hasPrefix(target + "/") })
+              !hostLinuxService || !other.contains(where: { $0.target == target || $0.target.hasPrefix(target + "/") })
         else { fail("guest mount requires a distinct canonical subtree") }
         put(UInt64(target.utf8.count))
         config.append(contentsOf: target.utf8)
@@ -55,6 +55,18 @@ func fileServer(tmp: MountSpec?, nanofs: (MountSpec, Int, Bool, Bool)?, other: [
        a == b || (a != "/" && b != "/" && (a.hasPrefix(b + "/") || b.hasPrefix(a + "/"))) {
         fail("overlapping guest mounts")
     }
+    put(UInt64(exports.count))
+    var targets = Set([tmp?.target, nanofs?.0.target].compactMap { $0 })
+    for export in exports {
+        let path = export.target
+        guard path.utf8.count <= 480, path == "/" || !path.hasSuffix("/"),
+              !path.contains("//"), !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+              targets.insert(path).inserted else { fail("invalid or duplicate mount target " + path) }
+        put(export.readOnly ? 1 : 0)
+        put(UInt64(path.utf8.count))
+        config.append(contentsOf: path.utf8)
+    }
+    guard config.count <= pageSize else { fail("mounts exceed VFS startup page") }
     server.regions.append(Region(address: 0x2fff_c000, pages: 1, flags: 4, bytes: config))
     func grant(_ address: UInt64, _ offset: UInt64, _ pages: Int) {
         let bytes = withUnsafeBytes(of: (sharedMemoryBase + offset).littleEndian) { Data($0) }

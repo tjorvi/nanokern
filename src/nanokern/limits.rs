@@ -219,6 +219,19 @@ pub mod files {
     // per VFS call of a thread without one, which is any outside the
     // dispatcher: 0.3 ns each (1 µs now, a fifth of a pipe write). -EAGAIN.
     pub const STAGING_SLOTS: usize = 4096;
+    // Directory.swift shares nine pages per VM (header + BUF_MAX), one
+    // synchronous exit per operation. Larger transfers split in the VFS.
+    // Per export, store one parent and <=255 name bytes per inode, O(depth)
+    // reopen, ENFILE when full. Each open handle costs one host fd up to
+    // STORAGE_HANDLES or the host fd limit. Mounts must fit the startup page.
+    pub const HOST_NODES: usize = 65536;
+    pub const HOST_PAGES: usize = 9;
+    // One buffer per VFS, also the largest payload in Directory.swift.
+    // Copies take linear time. Longer file I/O loops over chunks.
+    pub const TRANSFER_BYTES: usize = 128 * 1024;
+    // Tail of each 512-byte mount record. Comparison costs O(path length).
+    // Longer startup targets are rejected, runtime mounts get ENAMETOOLONG.
+    pub const MOUNT_PATH: usize = 480;
     // Of all mount namespaces together; a copy of a namespace copies its
     // mounts. Also how many tmpfs and overlays there can be. RAM: 78 bytes
     // each. Window: 512 bytes each, at most 3840. -ENOMEM.

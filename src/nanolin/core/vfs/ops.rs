@@ -25,7 +25,7 @@ pub(crate) const XATTR_REMOVE: i64 = 19;
 pub(crate) const EIO: i64 = -5;
 pub(crate) const EINVAL: i64 = -22;
 pub(crate) const PAGE: u64 = 16384;
-pub(crate) const BUF_MAX: usize = 128 * 1024;
+pub(crate) use crate::limits::files::TRANSFER_BYTES as BUF_MAX;
 pub(crate) const RAM_BASE: usize = 0x8000_0000;
 pub(crate) const RAM_BYTES: usize = 256 << 20;
 pub(crate) const RAM_PAGES: i64 = (RAM_BYTES as u64 / PAGE) as i64;

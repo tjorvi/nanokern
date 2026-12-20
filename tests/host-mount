@@ -1,0 +1,30 @@
+#!/bin/sh
+# Guest VFS with a live directory backend and no Linux service on the Mac.
+set -eu
+cd "$(dirname "$0")/.."
+build=${BUILD_DIR:-build}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/bin" "$tmp/data" "$tmp/outside"
+BUILD_DIR="$tmp/bin" ./examples/build-linux linux-el0-files
+guest() {
+    perl -e 'alarm 15; exec @ARGV or die $!' "$build/nano" --mount "$tmp/bin:/bin:ro" \
+        "$@" "$build/kernel.bin" /bin/linux-el0-files -- "$mode"
+}
+mode=write
+guest --mount "$tmp/data:/data" --guest-tmpfs /ram
+printf 'hello from the guest vfs\n' | diff - "$tmp/data/dir/b"
+mode=read
+guest --mount "$tmp/data:/data:ro"
+printf 'from host' > "$tmp/data/input"
+ln -s input "$tmp/data/relative"
+ln -s /data/input "$tmp/data/absolute"
+touch "$tmp/outside/secret"
+ln -s ../outside/secret "$tmp/data/escape"
+ln -s "$tmp/outside" "$tmp/data/out"
+mode=host
+guest --mount "$tmp/data:/data:rw" --mount "$tmp/data:/ro:ro"
+test ! -e "$tmp/outside/file"
+test ! -e "$tmp/data/new"
+test "$tmp/data/input" -ef "$tmp/data/link"
+test "$(readlink "$tmp/data/sym")" = link

@@ -162,8 +162,8 @@ flags (1 mounted read-only, 2 backend read-only), u64 backend (Python's id,
 or the root inode of a guest mount), u32 mount id, u32 parent id, u32 path
 length, u32 kind and the canonical mount point. The low byte of kind
 selects DiskFS (0), tmpfs (1), legacy Python (2), /proc (3), overlay (4)
-or a Python filesystem backend (5). Bits 8–31 select the tmpfs instance
-or overlay view, where applicable. Only the VFS writes the table. Python
+a Python filesystem backend (5) or a runner directory (7). Bits 8–31
+select the tmpfs instance, overlay view or directory export. Only the VFS writes the table. Python
 rebuilds its view of a namespace when the generation changes and walks
 host paths through it.
 
@@ -429,7 +429,17 @@ The kernel copies bytes to the console buffer, orders the writes, then stores a 
 
 ## Linux without the host service
 
-`nano kernel.bin app...` runs Linux apps in-guest with no host Python service by default (pass `--host-linux-service` to opt into the host Python service). By default the runner records each Linux app with kind 4 and starts no service process. Of the filesystems it accepts only the guest VFS's own volumes, `--nanofs` and `--guest-tmpfs`. Only in this mode may one of them be mounted at `/`; the other then mounts inside it, and when the root volume is writable the VFS creates the missing directories of that mount point at startup, so listings show it. The runner always starts the guest VFS, with no volumes if none are given, and the last word of the VFS's startup page is 1 in this mode. Kind 4's chain is the profiler, the EL1 sched_yield endpoint, EL1's copy-on-write fault handler, the guest VFS endpoint for the calls in `routes::FILES`, and an EL0 endpoint that sends every call to the private server, including the launch check and faults. Nothing follows it. A call the server forwards ends the caller as a fault.
+`nano kernel.bin app...` runs Linux apps in-guest with no host Python service by default (pass `--host-linux-service` to opt into the host Python service). By default the runner records each Linux app with kind 4 and starts no service process. The runner always starts the guest VFS. It accepts `--nanofs`, `--guest-tmpfs` and repeated `--mount` options. Any one can supply the root at `/`. With a writable NanoFS root the VFS creates missing directories for the guest tmpfs mount. Kind 4's chain is the profiler, the EL1 sched_yield endpoint, EL1's copy-on-write fault handler, the guest VFS endpoint for the calls in `routes::FILES`, and an EL0 endpoint that sends every call to the private server, including the launch check and faults. Nothing follows it. A call the server forwards ends the caller as a fault.
+
+### Host directory mounts
+
+`--mount HOST:TARGET[:ro|rw]` exports a live directory in default mode. The default is writable. Each target must be a distinct canonical absolute path of at most 480 bytes. Absolute app paths then name guest files. Without an export the runner opens no directory and maps no directory window. The legacy `--host-linux-service` path continues to use Python mounts.
+
+The read-only VFS startup page ends with a u64 export count followed by a u64 read-only flag, u64 length and guest path bytes for each export. The VFS owns the first device slot. The directory window starts at 0x30040000, separate from NanoFS RPC. Each request has eight little-endian 64-bit words (export index, storage opcode from `ops.rs`, inode or handle, three operation arguments, payload length, reserved) and up to 128 KiB of payload. A 32-bit store to 0x30000008 waits for completion. Word zero returns the result or negative error. The payload holds output such as metadata, directory entries or read data. OPEN takes access intent (1 read, 2 write, 3 both, 0 internal cache). Handles are local to one export.
+
+The provider pins the root, checks components and opens directories without following links. Symlinks contain guest paths. Regular files, directories and symlinks on the source filesystem are supported. Host ownership and mode bits are visible. Changing ownership, special files and extended attributes are unsupported. Directory operations use Mac naming rules. Host edits do not generate guest inotify events or invalidate already mapped guest pages. A writable export lets the guest change real files, including files with hard links elsewhere. Use a dedicated directory and treat guest-created symlinks as untrusted when accessing it on the Mac.
+
+### Guest Python dispatcher
 
 A Linux parent can run part of the personality itself. `src/nanolin/ext/guest.py` forks, binds its child before exec and serves setpriority/getpriority (140–141), uname/sethostname/setdomainname (160–162), getrlimit/setrlimit (163–164), getrusage (165), thread names via prctl (167) and prlimit64 (261) through the same Python dispatcher the host uses. The dispatcher binds the child's tree. Fork and vfork copy priority and limits and share the UTS namespace. Threads share their process's state, and exec preserves it. The dispatcher serves surviving descendants after the original child exits, then returns the original child's status. Without a binding Rust supplies fixed uname and limit defaults and the other calls return -ENOSYS. With a binding the child can change its UTS names and limits across calls. Limits and priority are bookkeeping only and usage counters read zero, as in the host service.
 

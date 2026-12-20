@@ -25,6 +25,12 @@ impl Vfs {
 
     pub(super) fn lookup_name(&mut self,fs:Backend,parent:i64,name:&[u8])->Result<Node,i64>{
         match fs {
+            Backend::Directory(_) => {
+                if name.len()>255 {return Err(ENAMETOOLONG)}
+                self.buf.0[..name.len()].copy_from_slice(name);
+                let ino=self.call(fs,LOOKUP,parent,name.len() as i64,0,0)?;
+                Ok(Node{ino,mode:word(&self.buf.0,1)})
+            }
             Backend::Remote(id) => self.host_child(id,parent,name),
             Backend::NanoFs => self.nanofs.lookup_mode(parent,name).map(|(ino,mode)| Node{ino,mode}),
             Backend::Tmp(_) => self.tmpfs.lookup_mode(parent,name).map(|(ino,mode)| Node{ino,mode}),
