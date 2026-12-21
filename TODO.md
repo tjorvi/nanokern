@@ -57,6 +57,14 @@ See [the research note and experiment plan](docs/nanofs-transactions.md). Start 
 - **Explore atomic transactions on one nanofs branch.** Expose a VFS operation to read a consistent set of files and conditionally publish a batch of changes. Stage writes privately, validate the base version and publish once or return a conflict without partial effects. Include ordinary writers in conflict detection. Test concurrent VM and host readers, aborts, out-of-space failures and notification ordering. Specify crash durability separately. Reject unsupported backends and cross-mount batches.
 - **Run an unmodified build and its tests in a private view.** Freeze the result, review the complete diff against policy and conditionally publish exactly what was approved. Race approval against host edits and late writes from child processes. Measure time, storage retained by pinned views and impact on direct reads.
 
+## OCI images without a store
+
+An OCI image is a directory on disk. The aim is to run it, change it and write a new one, with no daemon, no store and no save or load step.
+
+- **Run an image without the host service.** `--image` and `--overlay-image` read an OCI layout, a Docker save directory or either as a `.tar`, but need `--host-linux-service`, which is being retired and allows one vCPU. `tools/nanofs pack` takes only a root directory. Either let `pack` accept an image, reusing the layer and whiteout handling in `src/nanolin/ext/fs/image.py`, or mount layouts in the guest VFS. Packing looks smaller but adds a conversion step. Only the mount runs straight from disk.
+- **Say so in the README.** `tools/nanofs oci` and `overlay` already write layouts and checkpoint diffs as layers, but the README lists them under offline tools without saying that no store is involved. Lead with "An image is a directory. Run it, change it, write a new one." once running works without the host service.
+- **Optional store adapters.** Support for containerd, Docker or registry stores should read and write the same layout directories, so that no store is ever required.
+
 ## Networking
 
 - **Netlink lacks multicast notifications.** `AF_NETLINK` (`NETLINK_ROUTE`) handles link/address/route creation, modification, deletion, and queries (`veth`, `bridge`, `dummy`, `IFLA_NET_NS_FD`/`PID`), but does not broadcast multicast change notifications to subscribed listeners.
@@ -87,6 +95,19 @@ See [the research note and experiment plan](docs/nanofs-transactions.md). Start 
 - **Slow image unpacking.** containerd unpacks layers into `DiskFS` at roughly 400 KB/s, so a first `CreateContainer` for a large image outlives kubelet's CRI timeout and every retry starts over; unpacking ahead with `ctr run` works around it.
 - **The service saturates under load.** With a `kind` node running, the kernel profile shows getpid at a p50 of about 0.7 ms against 65 µs when idle, so calls mostly wait in the service's queue. In about five minutes the node made 614k nanosleep calls (Go's runtime spinning), 456k futex, 266k epoll_pwait, and 162k read. clock_gettime, answered at EL1, made 3.8M calls in the same run, which the service could not absorb; the vDSO now answers it in the caller's EL0.
 - **Memory replies apply asynchronously.** A thread's `munmap` can free pages while Python is still copying for a sibling thread's call on the same range.
+
+## Borrowed test suites
+
+Hard workloads drive the design, but they test only the paths they take. A small file grown with `ftruncate` and then written crashed the VM, although pnpm and Kubernetes ran. Nothing here has been tried yet. In rough order:
+
+- **fsx on NanoFS.** Random reads, writes, truncates and mmaps on one file, checked against a model. Keep sizes near 40 bytes (`INLINE_MAX`) and 4 KiB, and run private and `--nanofs-shared` images.
+- **Differential fuzzing against Linux.** Run the same random file operations on NanoFS and real Linux and compare results and errors. Extend to mmap, pipes and epoll later.
+- **pjdfstest.** POSIX rules for rename, unlink, permissions and error codes.
+- **gVisor's syscall tests.** Written for another Linux reimplementation, so they test what programs can see. They build with Bazel.
+- **A chosen subset of LTP's syscall tests.** Many need root, loop devices or particular kernel options.
+- **musl's libc-test and selected kernel selftests**, such as futex, seccomp and clone3.
+
+Fetch pinned versions rather than vendoring them, and check each licence (LTP is GPL). Keep a list of expected failures with reasons for each suite, so that CI catches regressions and the list serves as a compatibility table. There is no CI yet.
 
 ## Machine
 
