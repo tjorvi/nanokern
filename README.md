@@ -132,6 +132,29 @@ The [checkpoint test](tests/nanofs-ckpt) exports a run as an OCI layer, rolls ba
 
 See [src/nanofs/DESIGN.md](src/nanofs/DESIGN.md) for the full on-disk layout, benchmarks, and design notes.
 
+### Offline image tools
+
+Use [tools/nanofs](tools/nanofs) with a stopped image and a new output path. The first NanoFS export builds `build/nanofs-tool` if needed.
+
+```sh
+tools/nanofs pack ./rootfs root.nfs
+tools/nanofs extract root.nfs ./copy
+tools/nanofs oci root.nfs ./base
+tools/nanofs overlay ./base ./changes ./updated
+```
+
+`oci` and `overlay` accept a NanoFS image, a directory's contents, or an uncompressed layer tar named `*.tar`. They write a local single-image OCI layout tagged `latest`. New images default to Linux arm64 with no startup command. An overlay keeps the base layers and runtime settings.
+
+For a NanoFS input, use `--from ID` to export changes since a checkpoint, including `.wh.*` deletion markers. Use `--to ID` to stop at a historical checkpoint with continuous CoW history. Omit both for the current tree.
+
+```sh
+build/nanofs-tool list root.nfs
+tools/nanofs extract root.nfs ./changes --from 1 --to 2
+tools/nanofs oci root.nfs ./v1 --to 1
+tools/nanofs overlay ./v1 root.nfs ./v2 --from 1 --to 2
+build/nanofs-tool layer root.nfs 1 --to 2 change.tar
+```
+
 ---
 
 ## Other options for a microVM kernel

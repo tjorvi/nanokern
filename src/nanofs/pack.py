@@ -11,6 +11,7 @@ import stat
 import struct
 import sys
 
+DEFAULT_SIZE_GB = 4
 MAGIC = b"NANOFS01"
 PAGE = 4096
 PTRS = PAGE // 8  # 512
@@ -34,6 +35,7 @@ def hash_name(name: bytes) -> int:
 
 class Image:
     def __init__(self, path: str, create_size: int | None = None, inode_cap: int = 262144):
+        self.hardlinks = {}
         if create_size is not None:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
             os.ftruncate(fd, create_size)
@@ -84,7 +86,8 @@ class Image:
     def alloc_page(self) -> int:
         pg = self.next_page
         self.next_page += 1
-        assert self._pg_off(pg) + PAGE <= self.size, "image full"
+        if self._pg_off(pg) + PAGE > self.size:
+            raise ValueError("image full")
         return pg
 
     def _read_inode(self, ino: int):
@@ -231,13 +234,18 @@ class Image:
             struct.pack_into("<Q", self.mm, self._pg_off(l1s[hi]) + lo * 8, pg)
         return root, 2, 0, len(pages), b""
 
+    def alloc_inode(self):
+        if self.next_ino >= self.inode_cap:
+            raise ValueError("inode table full")
+        self.next_ino += 1
+        return self.next_ino - 1
+
     def mkdir_p(self, guest_path: str) -> int:
         cur = 1
         for part in [p.encode() for p in guest_path.split("/") if p]:
             nxt = self.dir_lookup(cur, part)
             if nxt is None:
-                nxt = self.next_ino
-                self.next_ino += 1
+                nxt = self.alloc_inode()
                 self._write_inode(nxt, 0o040755, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, b"")
                 self.dir_insert(cur, part, nxt, 0o040755)
                 rec = self._read_inode(cur)
@@ -249,7 +257,11 @@ class Image:
     def add_host_path(self, host_path: str, guest_path: str):
         st = os.lstat(host_path)
         if stat.S_ISDIR(st.st_mode):
-            self.mkdir_p(guest_path)
+            directory = self.mkdir_p(guest_path)
+            rec = self._read_inode(directory)
+            rec[1] = st.st_mode
+            rec[6:9] = st.st_atime_ns, st.st_mtime_ns, st.st_ctime_ns
+            struct.pack_into(INO_FMT, self.mm, self.inode_offset + directory * 128, *rec)
             for name in sorted(os.listdir(host_path)):
                 self.add_host_path(os.path.join(host_path, name), guest_path.rstrip("/") + "/" + name)
             return
@@ -258,13 +270,25 @@ class Image:
         name_b = leaf.encode()
         if self.dir_lookup(parent, name_b) is not None:
             return
-        ino = self.next_ino
-        self.next_ino += 1
+        key = st.st_dev, st.st_ino
+        if stat.S_ISREG(st.st_mode) and key in self.hardlinks:
+            ino = self.hardlinks[key]
+            rec = self._read_inode(ino)
+            rec[2] += 1
+            struct.pack_into(INO_FMT, self.mm, self.inode_offset + ino * 128, *rec)
+            self.dir_insert(parent, name_b, ino, rec[1])
+            return
+        ino = self.alloc_inode()
         if stat.S_ISLNK(st.st_mode):
             data = os.readlink(host_path).encode()
             mode = stat.S_IFLNK | 0o777
         elif stat.S_ISREG(st.st_mode):
-            data = open(host_path, "rb").read()
+            if st.st_size > PAGE * PTRS * PTRS:
+                raise ValueError(f"file exceeds NanoFS page tree: {host_path}")
+            if st.st_nlink > 1:
+                self.hardlinks[key] = ino
+            with open(host_path, "rb") as f:
+                data = f.read()
             mode = stat.S_IFREG | (st.st_mode & 0o7777)
         else:
             return
@@ -282,7 +306,7 @@ def main():
     if cmd == "create":
         dst = sys.argv[2]
         rest = sys.argv[3:]
-        size_gb = 4
+        size_gb = DEFAULT_SIZE_GB
         if rest and ":" not in rest[0]:
             size_gb = int(rest.pop(0))
         img = Image(dst, create_size=size_gb * (1 << 30))

@@ -1,0 +1,70 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fs=tools/nanofs
+tool=build/nanofs-tool
+img=$tmp/root.nfs
+mkdir -p "$tmp/root/bin" "$tmp/root/empty" "$tmp/change"
+echo old > "$tmp/root/bin/run"
+chmod 755 "$tmp/root/bin/run"
+ln "$tmp/root/bin/run" "$tmp/root/alias"
+ln -s bin/run "$tmp/root/link"
+echo remove > "$tmp/root/remove"
+$fs pack "$tmp/root" "$img"
+$fs extract "$img" "$tmp/copy"
+diff -r "$tmp/root" "$tmp/copy"
+test -x "$tmp/copy/bin/run"
+test "$tmp/copy/bin/run" -ef "$tmp/copy/alias"
+test "$(readlink "$tmp/copy/link")" = bin/run
+$tool config "$img" --cow=on
+$tool checkpoint "$img"
+echo new > "$tmp/change/new"
+touch "$tmp/change/.wh.remove"
+COPYFILE_DISABLE=1 tar -cf "$tmp/change.tar" -C "$tmp/change" new .wh.remove
+$tool apply "$img" "$tmp/change.tar"
+echo later > "$tmp/change/new"
+COPYFILE_DISABLE=1 tar -cf "$tmp/later.tar" -C "$tmp/change" new
+$tool apply "$img" "$tmp/later.tar"
+$fs extract "$img" "$tmp/delta" --from 1 --to 2
+test "$(cat "$tmp/delta/new")" = new
+test -f "$tmp/delta/.wh.remove"
+test ! -e "$tmp/delta/bin"
+$fs oci "$img" "$tmp/base" --to 1
+$fs overlay "$tmp/base" "$img" "$tmp/result" --from 1 --to 2
+$fs extract "$img" "$tmp/head"
+test "$(cat "$tmp/head/new")" = later
+test ! -e "$tmp/head/remove"
+$fs overlay "$tmp/result" "$tmp/later.tar" "$tmp/third"
+$fs overlay "$tmp/third" "$tmp/change" "$tmp/fourth"
+mise exec uv -- uv --no-cache run --offline python - "$tmp" <<'PY'
+import hashlib, json, sys, tarfile
+from pathlib import Path
+
+layers = []
+for name in ("base", "result", "third", "fourth"):
+    root = Path(sys.argv[1]) / name
+    def blob(desc):
+        key = desc["digest"].removeprefix("sha256:")
+        path = root / "blobs/sha256" / key
+        assert path.stat().st_size == desc["size"]
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == key
+        return path
+    index = json.loads((root / "index.json").read_text())
+    manifest = json.loads(blob(index["manifests"][0]).read_text())
+    config = json.loads(blob(manifest["config"]).read_text())
+    assert manifest["layers"][:-1] == layers
+    layers = manifest["layers"]
+    assert config["rootfs"]["diff_ids"] == [d["digest"] for d in layers]
+    for desc in layers:
+        blob(desc)
+    with tarfile.open(blob(layers[-1])) as archive:
+        if name == "base":
+            assert "remove" in archive.getnames() and "new" not in archive.getnames()
+        elif name == "result":
+            assert set(archive.getnames()) == {"new", ".wh.remove"}
+        else:
+            assert archive.extractfile("new").read() == b"later\n"
+print("nanofs-images passed")
+PY

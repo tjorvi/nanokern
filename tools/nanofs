@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+python=$(mise exec uv -- uv --no-cache python find --offline)
+exec "$python" "$root/src/nanofs/images.py" "$@"

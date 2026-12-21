@@ -7,7 +7,7 @@
 //!   nanofs-tool checkpoint IMAGE.nfs [--label LABEL]
 //!   nanofs-tool checkpoint --socket SOCK [--label LABEL]
 //!   nanofs-tool rollback IMAGE.nfs ID
-//!   nanofs-tool layer IMAGE.nfs FROM_ID [OUT.tar]
+//!   nanofs-tool layer IMAGE.nfs FROM_ID [--to ID] [OUT.tar]
 //!   nanofs-tool apply IMAGE.nfs LAYER.tar [--label LABEL]
 //!   nanofs-tool compact IMAGE.nfs
 use std::collections::{HashMap, HashSet};
@@ -184,7 +184,11 @@ impl Image {
     fn open(path: &str, writable: bool) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(writable).open(path)?;
         let size = file.metadata()?.len() as usize;
-        let prot = if writable { 3 } else { 1 };
+        if size < 2 * PAGE {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated NanoFS image"));
+        }
+        // Private mappings allow undo replay without modifying the input file.
+        let prot = 3;
         let flags = if writable { 1 } else { 2 }; // MAP_SHARED / MAP_PRIVATE
         let ptr = unsafe { mmap(std::ptr::null_mut(), size, prot, flags, file.as_raw_fd(), 0) };
         if ptr as isize == -1 { return Err(io::Error::last_os_error()) }
@@ -722,14 +726,14 @@ fn write_tar_header<W: Write>(
         };
         if path.len() > 100 { add_rec(&mut pax, "path", path); }
         if linkname.len() > 100 { add_rec(&mut pax, "linkpath", linkname); }
-        let short = &path[..path.len().min(99)];
+        let short = "PaxHeader";
         write_ustar_block(w, short, 0o644, 0, 0, pax.len() as u64, mtime, b'x', "")?;
         w.write_all(&pax)?;
         let pad = (512 - (pax.len() % 512)) % 512;
         if pad > 0 { w.write_all(&vec![0u8; pad])?; }
     }
-    let p = &path[..path.len().min(100)];
-    let l = &linkname[..linkname.len().min(100)];
+    let p = if path.len() > 100 { "PaxEntry" } else { path };
+    let l = if linkname.len() > 100 { "" } else { linkname };
     write_ustar_block(w, p, mode & 0o7777, uid, gid, size, mtime, typeflag, l)
 }
 
@@ -855,6 +859,13 @@ fn cmd_checkpoint(args: &[String]) -> io::Result<()> {
 
 fn cmd_rollback(path: &str, target_id: u32) -> io::Result<()> {
     let mut img = Image::open(path, true)?;
+    let restored = rewind(&mut img, target_id)?;
+    println!("rolled back to checkpoint {target_id} (restored {restored} pre-checkpoint inodes, next_ino={}, next_page={})",
+        img.sb.next_ino, img.sb.next_page);
+    Ok(())
+}
+
+fn rewind(img: &mut Image, target_id: u32) -> io::Result<usize> {
     let ckpts = img.checkpoints();
     let Some(pos) = ckpts.iter().position(|c| c.id == target_id) else {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("checkpoint {target_id} not found")));
@@ -885,9 +896,7 @@ fn cmd_rollback(path: &str, target_id: u32) -> io::Result<()> {
     img.sb.free_head = 0;
     img.sb.free_count = 0;
     img.commit_superblock(&ckpts[..=pos]);
-    println!("rolled back to checkpoint {} (restored {} pre-checkpoint inodes, next_ino={}, next_page={})",
-        target.id, restored, target.next_ino, target.next_page);
-    Ok(())
+    Ok(restored)
 }
 
 fn emit_layer_dir<W: Write>(
@@ -980,8 +989,17 @@ fn emit_layer_dir<W: Write>(
     Ok(count)
 }
 
-fn cmd_layer(path: &str, from_id: u32, out_path: Option<&str>) -> io::Result<()> {
-    let img = Image::open(path, false)?;
+fn cmd_layer(path: &str, from_id: u32, to_id: Option<u32>, out_path: Option<&str>) -> io::Result<()> {
+    let mut img = Image::open(path, false)?;
+    if let Some(to) = to_id {
+        if from_id >= to {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected FROM_ID < TO_ID"));
+        }
+        if img.sb.flags & SB_FLAG_COW == 0 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "historical export requires CoW"));
+        }
+        rewind(&mut img, to)?;
+    }
     let from_next_ino = if from_id == 0 {
         0
     } else {
@@ -1283,7 +1301,17 @@ fn main() -> io::Result<()> {
         }
         "layer" if args.len() >= 3 => {
             let id: u32 = args[2].parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad checkpoint id"))?;
-            cmd_layer(&args[1], id, args.get(3).map(|s| s.as_str()))
+            let (to, rest) = if args.get(3).is_some_and(|a| a == "--to") {
+                let to = args.get(4).and_then(|a| a.parse().ok())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected --to ID"))?;
+                (Some(to), &args[5..])
+            } else {
+                (None, &args[3..])
+            };
+            if rest.len() > 1 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected [--to ID] [OUT.tar]"));
+            }
+            cmd_layer(&args[1], id, to, rest.first().map(String::as_str))
         }
         "apply" if args.len() >= 3 => {
             let label = args.windows(2).find(|w| w[0] == "--label").map(|w| w[1].as_str());
