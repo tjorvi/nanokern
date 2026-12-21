@@ -11,18 +11,16 @@ use crate::{
     ValidatedPolicy, ValidatedSchemas, evaluate_validated,
 };
 
-/// Largest request body the engine will parse.
+/// Largest request body Borderguard reads, decompressed, and the engine parses.
+/// The hosts use this one too. A larger body is denied with
+/// `request_input_too_large` (or `request_body_too_large` once decompressed).
 ///
-/// A judgement call, but not a free constant: it is coupled to the serialized
-/// request bound the hosts enforce (which must hold this body plus headers plus
-/// JSON escaping) and to the evaluation fuel bound, since validation cost scales
-/// with body size — measured at roughly 0.4M fuel per KiB for flat bodies, and
-/// more for deeply nested ones. Raising it without raising those trades one
-/// confusing denial for another.
-///
-/// 1 MiB admits real-world telemetry and LLM turns; the cost is that a guest can
-/// force that much buffering and the matching evaluation budget per request.
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// 32 MiB is what Anthropic's Messages API itself accepts, and an agent sends
+/// every image in its context with each turn: two floor plans and a few
+/// renders already pass 1 MiB. Cost: a guest can make the host buffer this
+/// much per request in flight, so with nanogate's 64 slots up to 2 GiB at
+/// once, and parsing a JSON body this size takes tens of milliseconds.
+pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Deserialize)]

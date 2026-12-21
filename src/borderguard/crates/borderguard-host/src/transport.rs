@@ -7,8 +7,7 @@ use std::io::Read;
 use borderguard_engine::{Header, TransportRequest};
 use serde_json::{Value, json};
 
-/// As `MAX_BODY_BYTES` in the engine.
-pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+pub use borderguard_engine::MAX_BODY_BYTES;
 
 /// Between the guest and its side of the connection only. Dropped before the
 /// request is judged, so they neither count nor leave.

@@ -5,7 +5,8 @@ mod schema;
 use std::collections::BTreeMap;
 
 pub use mapping::{
-    Configuration, Header, MappingSource, MappingSources, TransportRequest, ValidatedConfiguration,
+    Configuration, Header, MAX_BODY_BYTES, MappingSource, MappingSources, TransportRequest,
+    ValidatedConfiguration,
 };
 pub use policy::{PolicySource, PolicySources, ValidatedPolicy};
 pub use schema::{
