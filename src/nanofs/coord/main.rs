@@ -851,7 +851,8 @@ impl CoordFs {
         self.cow_inode(ino)?;
         {
             let s = self.inode_mut(ino).ok_or(-2)?;
-            if (s.flags & FLAG_INLINE != 0 || s.root_page == 0) && end <= INLINE_MAX as u64 {
+            // A file that truncate grew past the inline area needs pages.
+            if (s.flags & FLAG_INLINE != 0 || s.root_page == 0) && end.max(s.size) <= INLINE_MAX as u64 {
                 if s.flags & FLAG_INLINE == 0 {
                     s.flags |= FLAG_INLINE;
                     s.inline.fill(0);
@@ -930,8 +931,11 @@ impl CoordFs {
         let len = out.len().min((slot.size - offset) as usize);
         let eof = offset + len as u64 >= slot.size;
         if slot.flags & FLAG_INLINE != 0 {
-            let start = offset as usize;
-            out[..len].copy_from_slice(&slot.inline[start..start + len]);
+            // Older images can hold inline files that claim to be larger. The rest is a hole.
+            let start = (offset as usize).min(INLINE_MAX);
+            let take = len.min(INLINE_MAX - start);
+            out[..take].copy_from_slice(&slot.inline[start..start + take]);
+            out[take..len].fill(0);
             return Ok((len, eof));
         }
         let mut rest = &mut out[..len];
@@ -1114,7 +1118,7 @@ impl CoordFs {
                 if old.flags & FLAG_INLINE != 0 {
                     if new_size <= INLINE_MAX as u64 {
                         let s = self.inode_mut(id).ok_or(EIO)?;
-                        if new_size < old.size { s.inline[new_size as usize..old.size as usize].fill(0); }
+                        if new_size < old.size { s.inline[new_size as usize..].fill(0); }
                         s.size = new_size;
                         s.mtime_ns = now;
                         s.ctime_ns = now;

@@ -1209,8 +1209,11 @@ impl NanoFs {
         if offset >= slot.size { return Ok(0) }
         let len = out.len().min((slot.size - offset) as usize);
         if slot.flags & FLAG_INLINE != 0 {
-            let start = offset as usize;
-            out[..len].copy_from_slice(&slot.inline[start..start + len]);
+            // Older images can hold inline files that claim to be larger. The rest is a hole.
+            let start = (offset as usize).min(INLINE_MAX);
+            let take = len.min(INLINE_MAX - start);
+            out[..take].copy_from_slice(&slot.inline[start..start + take]);
+            out[take..len].fill(0);
             return Ok(len);
         }
         let mut rest = &mut out[..len];
@@ -1240,7 +1243,8 @@ impl NanoFs {
         // Fast inline path for tiny files <= 40 bytes
         {
             let s = self.inode_mut(ino).ok_or(-2)?;
-            if (s.flags & FLAG_INLINE != 0 || s.root_page == 0) && end <= INLINE_MAX as u64 {
+            // A file that truncate grew past the inline area needs pages.
+            if (s.flags & FLAG_INLINE != 0 || s.root_page == 0) && end.max(s.size) <= INLINE_MAX as u64 {
                 if s.flags & FLAG_INLINE == 0 {
                     s.flags |= FLAG_INLINE;
                     s.inline.fill(0);
@@ -1286,13 +1290,14 @@ impl NanoFs {
         let slot = *self.inode(f.ino).ok_or(-2)?;
         if offset >= slot.size || len == 0 { return Ok(0) }
         let total = len.min((slot.size - offset) as usize);
-        if slot.flags & FLAG_INLINE != 0 {
-            let start = offset as usize;
-            copy_out(0, &slot.inline[start..start + total])?;
-            if pos < 0 { self.file(handle)?.pos = (offset + total as u64) as i64; }
-            return Ok(total as i64);
-        }
         let mut done = 0usize;
+        if slot.flags & FLAG_INLINE != 0 && offset < INLINE_MAX as u64 {
+            // Older images can hold inline files that claim to be larger. The rest is a hole.
+            let start = offset as usize;
+            done = total.min(INLINE_MAX - start);
+            copy_out(0, &slot.inline[start..start + done])?;
+            offset += done as u64;
+        }
         while done < total {
             let index = offset / PAGE as u64;
             let within = (offset % PAGE as u64) as usize;
@@ -1369,7 +1374,8 @@ impl NanoFs {
         // Fast inline path for tiny files <= 40 bytes.
         {
             let s = self.inode_mut(f.ino).ok_or(-2)?;
-            if (s.flags & FLAG_INLINE != 0 || s.root_page == 0) && end <= INLINE_MAX as u64 {
+            // A file that truncate grew past the inline area needs pages.
+            if (s.flags & FLAG_INLINE != 0 || s.root_page == 0) && end.max(s.size) <= INLINE_MAX as u64 {
                 if s.flags & FLAG_INLINE == 0 {
                     s.flags |= FLAG_INLINE;
                     s.inline.fill(0);
@@ -1476,7 +1482,7 @@ impl NanoFs {
         if old.flags & FLAG_INLINE != 0 {
             if new_size <= INLINE_MAX as u64 {
                 let s = self.inode_mut(ino).ok_or(EIO)?;
-                if new_size < old.size { s.inline[new_size as usize..old.size as usize].fill(0); }
+                if new_size < old.size { s.inline[new_size as usize..].fill(0); }
                 s.size = new_size;
                 s.mtime_ns = now;
                 s.ctime_ns = now;

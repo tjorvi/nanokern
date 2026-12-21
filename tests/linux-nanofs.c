@@ -95,6 +95,22 @@ static void test_asid_fp_wx(void) {
     munmap(code, 16384);
 }
 
+// A small write to a file that truncate already grew past the inline area.
+static void test_sparse_small(const char *path) {
+    char buf[1000];
+    struct stat st;
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    CHECK(fd >= 0 && ftruncate(fd, 1000) == 0, "grow empty file");
+    CHECK(pwrite(fd, "x", 1, 0) == 1, "small write to sparse file");
+    memset(buf, 7, sizeof(buf));
+    CHECK(pread(fd, buf, sizeof(buf), 0) == 1000 && buf[0] == 'x', "read sparse file");
+    for (int i = 1; i < 1000; i++) CHECK(buf[i] == 0, "sparse file hole");
+    CHECK(ftruncate(fd, 10) == 0 && ftruncate(fd, 1000) == 0, "shrink and grow sparse file");
+    CHECK(fstat(fd, &st) == 0 && st.st_size == 1000, "sparse file size");
+    CHECK(pread(fd, buf, sizeof(buf), 0) == 1000 && buf[0] == 'x' && buf[999] == 0, "reread sparse file");
+    close(fd);
+}
+
 static void do_write(void) {
     CHECK(mkdir("/work", 0755) == 0 || errno == EEXIST, "mkdir /work");
 
@@ -126,6 +142,8 @@ static void do_write(void) {
     CHECK(lseek(fd, 0, SEEK_SET) == 0, "lseek promoted");
     write_all(fd, big200, sizeof(big200));
     close(fd);
+
+    test_sparse_small("/work/sparse");
 
     // 2. Depth-1 file (64 KiB contiguous zero-copy write + readback).
     size_t sz64 = 65536;
@@ -210,6 +228,10 @@ static void do_verify(void) {
     fd = open("/work/file2m", O_RDONLY);
     CHECK(fd >= 0 && pread(fd, tail, 64, 2200000 - 64) == 64, "verify file2m pread");
     for (int i = 0; i < 64; i++) CHECK(tail[i] == (uint8_t)(((2200000 - 64 + i) * 13 + 3) & 0xff), "verify file2m tail");
+    close(fd);
+
+    fd = open("/work/sparse", O_RDONLY);
+    CHECK(fd >= 0 && pread(fd, buf, 200, 0) == 200 && buf[0] == 'x' && buf[199] == 0, "verify sparse");
     close(fd);
 
     // 2. Verify hash-promoted directory, renames, hardlinks, unlinks.

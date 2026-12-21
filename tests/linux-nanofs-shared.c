@@ -135,7 +135,24 @@ static int run_watch(void) {
     return 0;
 }
 
+// A small write to a file that truncate already grew past the inline area.
+static void test_sparse_small(const char *path) {
+    char buf[1000];
+    struct stat st;
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    CHECK(fd >= 0 && ftruncate(fd, 1000) == 0, "grow empty file");
+    CHECK(pwrite(fd, "x", 1, 0) == 1, "small write to sparse file");
+    memset(buf, 7, sizeof(buf));
+    CHECK(pread(fd, buf, sizeof(buf), 0) == 1000 && buf[0] == 'x', "read sparse file");
+    for (int i = 1; i < 1000; i++) CHECK(buf[i] == 0, "sparse file hole");
+    CHECK(ftruncate(fd, 10) == 0 && ftruncate(fd, 1000) == 0, "shrink and grow sparse file");
+    CHECK(fstat(fd, &st) == 0 && st.st_size == 1000, "sparse file size");
+    CHECK(pread(fd, buf, sizeof(buf), 0) == 1000 && buf[0] == 'x' && buf[999] == 0, "reread sparse file");
+    close(fd);
+}
+
 static int run_poke(void) {
+    test_sparse_small("/sparse");
     wait_file("/watch.ready");
     sleep_ms(30);
     int fd = open("/watch/a.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
