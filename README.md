@@ -1,9 +1,11 @@
 # nanokern
 
 *Your microVM is not a computer.*<br>
-**It’s a single workload, usually short-lived.**
+**It’s a sandbox for one workload.**
 
-A build, a test suite, an agent session. When the work is done, you can keep the result and throw the VM away. The host already manages memory and caches files. How much of that machinery do you need to build twice?
+A build. A test suite. A coding agent fixing a bug and running the tests. Most of these jobs are short-lived. Keep the artifact, the test report or the patch, then throw the VM away.
+
+The host already manages memory and caches files. How much of that machinery do you need to build twice?
 
 **nanokern** is an experimental microkernel built from scratch for microVMs on Apple Silicon Macs. It runs unmodified ARM64 Linux binaries, from Bash to Kubernetes, without booting a Linux kernel.
 

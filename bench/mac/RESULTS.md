@@ -35,6 +35,20 @@ When rename grew a directory into a hash table, the shared coordinator could era
 
 This test exposed stale directory entries after rollback. Rewinding the allocator can expose previously written pages. Allocators now initialize reused pages before treating them as empty.
 
+### First overwrite after preserving a version
+
+The two guest strategies preserve the same starting bytes. One checkpoints inside NanoFS. The other clones the whole image with APFS and leaves NanoFS checkpointing off. Each run first reads the entire file. Times are median milliseconds for buffered writes across [ten randomized blocks](results/overwrite.jsonl). Lower is better.
+
+| Storage | 4 MiB scattered, first | Repeat | 64 MiB sequential, first | Repeat |
+| --- | ---: | ---: | ---: | ---: |
+| NanoFS checkpoint\* | 2.25 | 2.02 | 19.74 | 19.30 |
+| APFS clone of NanoFS image\* | 4.64 | 3.66 | 19.28 | 19.39 |
+| NanoFS without snapshot\* | 4.02 | 1.51 | 19.29 | 7.05 |
+| Native APFS file clone | 4.44 | 3.81 | 7.37 | 7.02 |
+| Native APFS file | 4.77 | 4.65 | 7.58 | 7.67 |
+
+\* Disposable NanoFS. No timer includes a durability barrier. The checkpoint won the first scattered pass in all ten pairs and the sequential pass in five. The scattered result also beats the unsnapshotted first pass, so attributing the entire gap to APFS cloning would be misleading. Native APFS uses a different I/O path. See [method](README.md#first-write-after-a-checkpoint-or-clone).
+
 ### TCP profiling
 
 Three diagnostic one-vCPU runs of the 256 MiB loopback stream with temporary VFS timing probes took a median 156.2 ms. The VFS used 68 ms including 33.3 ms driving the TCP stack and 26.0 ms transferring bytes between the application and socket buffers. Replacing full verification with a first-byte check reduced the median to 68.9 ms. This diagnostic isolates validation overhead. Keep the fully checked trials for cross-runtime comparisons.

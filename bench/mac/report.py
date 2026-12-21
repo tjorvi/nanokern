@@ -189,3 +189,14 @@ for trial in records("saves-fixed"):
         fixed[trial["peer"], trial["style"]].extend(t for _, _, t in trial["samples"])
 for key, samples in sorted(fixed.items()):
     print("fixed", *key, len(samples), "roundtrip us median", median(samples), "max", max(samples))
+
+overwrites = defaultdict(list)
+for trial in records("overwrite"):
+    if trial["block"] >= 0:
+        overwrites[trial["method"]].append(trial)
+if overwrites:
+    print("Overwrite ms*, n, sparse first/repeat, dense first/repeat")
+for method, trials in sorted(overwrites.items()):
+    print(method, len(trials), *(round(median(t[stage][key] for t in trials), 3)
+                                for key in ("sparse_ms", "dense_ms")
+                                for stage in ("first", "repeat")))
