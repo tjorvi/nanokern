@@ -1,11 +1,34 @@
 // C helpers for calls Swift cannot make directly.
 #include <fcntl.h>
+#include <libproc.h>
+#include <mach/mach.h>
+#include <sys/resource.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+// Process-wide counters in Mach absolute time units. Runnable includes
+// executing threads but excludes time blocked on a wait.
+static inline int nano_host_cpu(uint64_t *runnable, uint64_t *running) {
+    struct rusage_info_v4 usage;
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage) != 0) return 0;
+    *runnable = usage.ri_runnable_time;
+    *running = usage.ri_user_time + usage.ri_system_time;
+    return 1;
+}
+
+// THREAD_BASIC_INFO times are seconds and microseconds, unlike rusage.
+static inline int nano_thread_cpu(thread_t thread, uint64_t *ns) {
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    *ns = ((uint64_t)info.user_time.seconds + info.system_time.seconds) * 1000000000
+        + ((uint64_t)info.user_time.microseconds + info.system_time.microseconds) * 1000;
+    return 1;
+}
 
 // Pairs with the guest's release store to __capacity.
 static inline uint64_t nano_capacity(const void *address) {

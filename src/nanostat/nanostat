@@ -7,6 +7,10 @@
   ./nanostat FILE --watch      each new snapshot, as what happened since the one before
   ./nanostat FILE --top K      only the K rows of each table with the most time
 
+Host CPU figures include all threads in the runner PID. Each vCPU line
+shows the CPU its Mac thread received. Guest process accounts measure
+elapsed vCPU time, which can include time waiting for macOS.
+
 Histograms are times unless their unit says otherwise. Percentiles are the
 upper bounds of their buckets. A server's `serve.*` rows are its time per
 message, by call; `receive` is its time waiting for the next one.
@@ -19,6 +23,7 @@ import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUCKETS = 64
+MIN_DEMAND_NS = 10_000_000  # limits::metrics::MIN_DEMAND_NS
 
 
 def call_names():
@@ -78,9 +83,41 @@ def minus(new, old):
                 buckets=[x - y for x, y in zip(b, a)])
 
 
+def host_cpu(new, old, span, out):
+    """Process-wide macOS usage. Never mix a lifetime total with an interval."""
+    if span <= 0 or "host_cpu" not in new or (old and "host_cpu" not in old):
+        return
+    current = new["host_cpu"]
+    previous = old["host_cpu"] if old else {}
+    if old and previous["pid"] != current["pid"]:
+        return
+    runnable = current["runnable_ns"] - previous.get("runnable_ns", 0)
+    running = current["running_ns"] - previous.get("running_ns", 0)
+    if min(runnable, running) < 0:
+        return
+    # macOS can charge CPU time before it accounts the runnable interval.
+    demand = max(runnable, running)
+    wait = demand - running
+    # Do not turn sub-millisecond accounting jitter into a starvation alert.
+    fraction = f"{100 * wait / demand:.1f}%" if demand >= MIN_DEMAND_NS else "n/a"
+    print(f"\nhost CPU availability (runner PID {current['pid']}, estimated)", file=out)
+    print(f"  requested        {demand / 1e9 / span:8.2f} cores", file=out)
+    print(f"  received         {running / 1e9 / span:8.2f} cores", file=out)
+    detail = f"{wait / 1e9:.3f} CPU-seconds waiting" if demand >= MIN_DEMAND_NS else "too little CPU demand"
+    print(f"  host contention  {fraction:>8} ({detail})", file=out)
+    prior = previous.get("vcpu_ns", {})
+    for cpu, total in sorted(current["vcpu_ns"].items(), key=lambda item: int(item[0])):
+        if old and cpu not in prior:
+            continue
+        used = total - prior.get(cpu, 0)
+        if used >= 0:
+            print(f"  vCPU {cpu:<3} received {used / 1e9:8.3f} s ({100 * used / 1e9 / span:.1f}% of one core)", file=out)
+
+
 def report(new, old=None, top=None, out=sys.stdout):
     span = new["seconds"] - (old["seconds"] if old else 0)
     print(f"{span:.2f} s" + (f" from {old['seconds']:.2f} s to {new['seconds']:.2f} s" if old else " since the start"), file=out)
+    host_cpu(new, old, span, out)
     before = entries(old) if old else {}
     rows = {}
     for key, e in entries(new).items():
@@ -123,11 +160,14 @@ def times(rows, out):
     total = sum(e["value"] for e in accounts)
     if not total:
         return
-    print(f"\nwhere the time went ({total / accounts[0]['hz']:.2f} s of vCPU)", file=out)
+    print(f"\nwhere the time went ({total / accounts[0]['hz']:.2f} s of guest vCPU time)", file=out)
     for e in sorted(accounts, key=lambda e: -e["value"]):
         name = e["name"]
         if name.startswith("cpu."):
             name = name[4:]
+            group, sep, program = name.partition(".")
+            if sep and group.isdigit():
+                name = f"guest group {group}  {program}"
         elif name == "spin.lock":
             name = "spinning, waiting on kernel lock"
         else:

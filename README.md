@@ -175,6 +175,8 @@ At runtime, guests use [Linux-style overlay mounts](src/nanolin/core/vfs/overlay
 ### 5. Zero-exit observability (`nanostat`)
 Because the host already sees guest RAM, the kernel, VFS, supervisor, and runner write self-describing counters and log-bucket latency histograms into dedicated memory regions. `nanostat` reads them live from outside the VM with **zero VM exits** and **~1.5% overhead** — lining up guest syscall latencies, EL0 server times, and host VM exits in one view without eBPF, `ptrace`, or stopping the VM.
 
+**Did the guest get the CPU time it needed?** `nanostat` shows the Mac runner PID, estimated host CPU contention and how much CPU each vCPU thread received. Match the PID to Activity Monitor, then look at the guest process groups below it. The [host and guest figures](SPEC.md#host-cpu-availability) measure different things.
+
 To [profile a VM after it exits](tests/metrics), run `NANO_METRICS=build/run.jsonl ./boot`, then `./src/nanostat/nanostat build/run.jsonl`.
 
 ---

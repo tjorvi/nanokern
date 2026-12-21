@@ -438,6 +438,11 @@ pub mod gateway {
 // Numbers each part of the system keeps about itself, for the runner to read
 // (SPEC.md, Metrics). None of it is ever read by the guest.
 pub mod metrics {
+    // nanostat suppresses the contention percentage below 10 ms of runner
+    // demand, where sampling skew can dominate. No guest storage or work.
+    // The runner reads process usage once and one Mach counter per vCPU
+    // per sample. At most MAX_CPUS port names and baselines on the host.
+    pub const MIN_DEMAND_NS: usize = 10_000_000;
     // A native program's region, which the runner grants it. Window-like:
     // the runner's memory, outside guest RAM, committed as it is touched. A
     // counter takes 48 bytes and a histogram 584, so a region holds about 220

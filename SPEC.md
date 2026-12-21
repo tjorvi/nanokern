@@ -786,6 +786,25 @@ The kernel prepares its own region at 0x400D8000, owner `kernel` (`src/nanokern/
 
 The runner keeps a region of its own, owner `runner`, with each exit counted by reason (`exit.canceled`, `exit.wait`, `exit.device`, `exit.doorbell`, and `exit.kernel` for the kernel's own MMIO) and the block device's host-side work per drained queue (`block.host`, in nanoseconds), and translates the call profile into one named `kernel.calls`. With `NANO_METRICS=<path>` it appends a snapshot of every region to that file as one JSON line at exit, on `SIGUSR1`, and every `NANO_METRICS_INTERVAL` seconds if set: `{"version": 1, "seconds": ..., "regions": [{"owner": ..., "hz": ..., "entries": [...]}]}`, each entry with its name, kind, unit, and value or count, total, max and buckets, trailing empty buckets left out. `./nanostat <path>` prints the last snapshot (or the change since an earlier one with `--from N`, or follows the file with `--watch`): where the vCPU's time went, then each region's histograms by total time with count, mean, p50, p95, p99 and maximum, and its counters.
 
+#### Host CPU availability
+
+With `NANO_METRICS` enabled, the runner takes a baseline just before the boot vCPU starts. Each snapshot can include a top-level `host_cpu` object alongside `regions`. Old files and failed host samples omit it. All time counters are cumulative from the baseline. No guest changes or extra VM exits are needed.
+
+| Field | Meaning |
+|---|---|
+| `pid` | macOS runner process ID, for matching the VM in Activity Monitor |
+| `runnable_ns` | Time all runner threads were runnable, including execution |
+| `running_ns` | User plus system CPU time received by those threads |
+| `vcpu_ns` | Map from vCPU index to CPU time on its macOS thread, omitting unavailable samples |
+
+The runner reads `proc_pid_rusage` (`RUSAGE_INFO_V4`) once per snapshot and converts Mach time units to nanoseconds. It reads `THREAD_BASIC_INFO` once per registered vCPU, including the time that thread spends handling exits. The process totals also include helper threads, so the individual rows need not sum to the total. A thread blocked in an idle wait contributes no demand during that wait.
+
+`nanostat` divides requested and received CPU time by elapsed wall time to give average cores. Estimated contention is the fraction of requested CPU time spent waiting to run. For example, four runnable CPU-seconds and three received over two seconds mean 2.00 cores requested, 1.50 received and 25% contention. `--from` and `--watch` subtract cumulative counters first. Use a separate metrics file per VM.
+
+macOS can account for execution and runnable time at different instants. Demand is floored at CPU time received, and the percentage is omitted below 10 ms of demand. Short intervals are noisy. Use longer windows for comparisons. A gap alone cannot identify a competing process. Guest group accounts measure elapsed vCPU time, including delays when macOS scheduled the runner out. A vCPU can switch guest groups without a VM exit, so the report does not apportion host delays among guest processes.
+
+### Host service copyout and process calls
+
 Python checks logical write access before copying syscall results into guest memory. For each page with bit 57 set, it sends a reply with request ID u64::MAX - 1, root in the result, VA in the PID field and no operations. The runner puts the root and VA after the ID on the scratch page. The kernel prepares the page as for a guest store and writes success (1 or 0) to 0x70000028. The runner sends that byte on the acknowledgment pipe. Python rereads the leaf before writing. Python serializes these writes with fork replies and follows each fork with a zero-root request to wait until the kernel has applied the fork.
 
 execve (221) reads the program from the guest's root through the working directory, following symlinks. It must be a regular file with an execute bit, or the call returns -EACCES. A file starting with `#!` runs its interpreter with the rest of the line as one optional argument, then the path, then argv[1] onward, up to four interpreters deep. ELF images follow the image rules above, including the interpreter, and other files return -ENOEXEC. argv and envp together take at most 64 KiB with their pointers, or the call returns -E2BIG. AT_EXECFN points at the path as given. Only a thread group's leader may exec; other threads get -ENOSYS. Past those checks the exec succeeds, as far as Python is concerned: it forgets the group's other threads, empties its areas and program break, resets caught signals to their defaults (ignored ones stay ignored), closes close-on-exec descriptors, disables the alternate stack, and clears the clear-child-TID address. It replies with an exec operation and loads for each image region, the vDSO page, and the stack. The kernel ends the group's other threads, swaps in an empty address space, frees the old one, and restarts the thread at the entry with zeroed registers, FP state, and thread pointer. If the host window cannot hold the image, the call returns -ENOMEM with the old image intact but Python's state already reset.

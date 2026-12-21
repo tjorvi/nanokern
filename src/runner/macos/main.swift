@@ -508,6 +508,7 @@ let messageSource = messageFD.map { fd in
 let consolePage = !hostLinuxService && interactive ? hostMemory?.at(sharedMemoryBase).advanced(by: pageSize) : nil
 if let consolePage { startConsole(consolePage) }
 func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer<hv_vcpu_exit_t>) -> Never {
+    registerMetricsThread(cpuIndex)
     let myWake = wakes[cpuIndex]
     while true {
         check(hv_vcpu_run(vcpu), "run CPU")

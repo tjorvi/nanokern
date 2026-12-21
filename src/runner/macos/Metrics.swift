@@ -110,9 +110,52 @@ func callProfileRegion(ram: UnsafeMutableRawPointer) -> [String: Any]? {
     return ["owner": "kernel.calls", "hz": profile.hz, "entries": entries]
 }
 
+// Use the same interval as the guest metrics. No host accounting calls
+// on vCPU exits or when metrics are off.
+private struct HostCPU {
+    var runnable: UInt64 = 0
+    var running: UInt64 = 0
+
+    init?() {
+        guard nano_host_cpu(&runnable, &running) != 0 else { return nil }
+    }
+
+    func since(_ start: HostCPU) -> [String: Any]? {
+        guard runnable >= start.runnable, running >= start.running else { return nil }
+        func ns(_ ticks: UInt64) -> UInt64 {
+            let product = ticks.multipliedFullWidth(by: UInt64(initialTimebase.numer))
+            return UInt64(initialTimebase.denom).dividingFullWidth(product).quotient
+        }
+        var threads: [String: UInt64] = [:]
+        for (id, thread) in vcpuThreads {
+            var now: UInt64 = 0
+            if nano_thread_cpu(thread.port, &now) != 0 && now >= thread.start {
+                threads[String(id)] = now - thread.start
+            }
+        }
+        return ["pid": getpid(), "vcpu_ns": threads,
+                "runnable_ns": ns(runnable - start.runnable), "running_ns": ns(running - start.running)]
+    }
+}
+
+// Borrow each thread's Mach port until VM exit. The vCPU threads never
+// terminate individually. All accesses are serialized with snapshot writes.
+private var vcpuThreads: [Int: (port: thread_t, start: UInt64)] = [:]
+private var initialHostCPU: HostCPU?
+
+func registerMetricsThread(_ id: Int) {
+    guard metricsPath != nil else { return }
+    let port = pthread_mach_thread_np(pthread_self())
+    metricsLock.lock()
+    defer { metricsLock.unlock() }
+    var start: UInt64 = 0
+    if nano_thread_cpu(port, &start) != 0 { vcpuThreads[id] = (port, start) }
+}
+
 func metricsSnapshot(ram: UnsafeMutableRawPointer) -> Data? {
     // Timestamp the sample before walking potentially large regions.
     let seconds = Double(DispatchTime.now().uptimeNanoseconds &- metricsStarted) / 1e9
+    let host = initialHostCPU.flatMap { HostCPU()?.since($0) }
     var regions: [[String: Any]] = []
     if let calls = callProfileRegion(ram: ram) { regions.append(calls) }
     // The kernel's own region, which it prepares itself (__metrics in kernel/kernel.ld).
@@ -124,7 +167,8 @@ func metricsSnapshot(ram: UnsafeMutableRawPointer) -> Data? {
         let base = UnsafeRawPointer(metricsMemory.advanced(by: index * metricsRegionSize))
         if let region = readMetricsRegion(base, size: metricsRegionSize, owner: owner) { regions.append(region) }
     }
-    let snapshot: [String: Any] = ["version": 1, "seconds": seconds, "regions": regions]
+    var snapshot: [String: Any] = ["version": 1, "seconds": seconds, "regions": regions]
+    if let host { snapshot["host_cpu"] = host }
     guard var line = try? JSONSerialization.data(withJSONObject: snapshot, options: [.sortedKeys]) else { return nil }
     line.append(10)
     return line
@@ -133,9 +177,10 @@ func metricsSnapshot(ram: UnsafeMutableRawPointer) -> Data? {
 private let metricsLock = NSLock()
 
 func writeMetrics(ram: UnsafeMutableRawPointer) {
-    guard let metricsPath, let line = metricsSnapshot(ram: ram) else { return }
+    guard let metricsPath else { return }
     metricsLock.lock()
     defer { metricsLock.unlock() }
+    guard metricsStarted != 0, let line = metricsSnapshot(ram: ram) else { return }
     let fd = open(metricsPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
     guard fd >= 0 else { return }
     _ = line.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
@@ -146,8 +191,18 @@ func writeMetrics(ram: UnsafeMutableRawPointer) {
 var metricsTimer: DispatchSourceTimer?
 
 func startMetrics(ram: UnsafeMutableRawPointer) {
-    defer { metricsStarted = DispatchTime.now().uptimeNanoseconds }
-    guard metricsPath != nil, let text = ProcessInfo.processInfo.environment["NANO_METRICS_INTERVAL"] else { return }
+    guard metricsPath != nil else { return }
+    metricsLock.lock()
+    // Secondary vCPUs may already be waiting for the boot CPU.
+    vcpuThreads = vcpuThreads.compactMapValues { thread in
+        var start: UInt64 = 0
+        guard nano_thread_cpu(thread.port, &start) != 0 else { return nil }
+        return (thread.port, start)
+    }
+    initialHostCPU = HostCPU()
+    metricsStarted = DispatchTime.now().uptimeNanoseconds
+    metricsLock.unlock()
+    guard let text = ProcessInfo.processInfo.environment["NANO_METRICS_INTERVAL"] else { return }
     guard let seconds = Double(text), seconds >= 0.01 else { fail("NANO_METRICS_INTERVAL needs seconds, at least 0.01") }
     let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
     timer.schedule(deadline: .now() + seconds, repeating: seconds)

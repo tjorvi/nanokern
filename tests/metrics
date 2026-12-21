@@ -15,6 +15,9 @@ printf '%s\n' '/data passed' '/ram passed' 'paths passed' | diff -u - "$tmp/stdo
 python3 - "$tmp/metrics.jsonl" <<'EOF'
 import json, sys
 snapshot = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+host = snapshot["host_cpu"]
+assert host["pid"] > 0 and host["running_ns"] > 0 and host["runnable_ns"] >= 0, host
+assert host["vcpu_ns"].keys() == {"0"} and host["vcpu_ns"]["0"] > 0, host
 regions = {r["owner"]: r for r in snapshot["regions"]}
 assert {"kernel", "kernel.calls", "runner", "vfs", "supervisor"} <= set(regions), sorted(regions)
 
@@ -43,4 +46,7 @@ assert entries("kernel.calls")["openat"]["count"] > 0
 EOF
 ./src/nanostat/nanostat "$tmp/metrics.jsonl" > "$tmp/report"
 grep -q '^where the time went' "$tmp/report" && grep -q 'serve.openat' "$tmp/report" || { cat "$tmp/report"; exit 1; }
+grep -q '^host CPU availability (runner PID ' "$tmp/report"
+grep -q 'guest group .*linux-el0-files' "$tmp/report"
+"$build_dir/nano-python" tests/test_nanostat.py
 echo 'metrics passed'
