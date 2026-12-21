@@ -27,6 +27,10 @@ Multiple VMs and your Mac share a live workspace. Guests read files and walk dir
 
 Layer an OCI image over the root filesystem, give `/usr/local` its own writable overlay and punch a hole through a mount to expose the directory underneath. The VFS flattens nested lower layers. [Our test stacks 1,000 lower directories](tests/guest-io.c#L792).
 
+### Inject credentials *across namespaces*
+
+I used to wrap the Docker CLI to rewrite Dockerfiles on the fly so a build could fetch private dependencies. With nanokern, the build can send a placeholder from inside its own namespace. When the request goes through `nanogate`, [`borderguard` on the host](src/borderguard/crates/borderguard-host/src/upstream.rs#L145) swaps in the real token only for an approved destination. The token never enters the VM.
+
 ### Implement a Linux syscall in Python
 
 An ordinary Python process inside the VM can handle syscalls for an entire process tree. Edit [the `getrusage` handler](src/nanolin/ext/process/resources.py#L80) and [start a fresh guest shell](#run-an-interactive-linux-shell-no-host-linux-service) to try it without recompiling the kernel.
