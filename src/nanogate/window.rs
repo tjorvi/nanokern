@@ -287,3 +287,6 @@ impl<'a> Iterator for Fields<'a> {
         })
     }
 }
+
+// A separate operation on the same ring. NUL cannot start an HTTP method.
+pub const TLS: &[u8] = b"\0tls1";

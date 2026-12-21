@@ -347,3 +347,48 @@ fn refusals() {
     assert_eq!(guest.read(0, &mut g, &mut buffer), Ok(Read::Wait));
     unsafe { std::alloc::dealloc(memory, layout); }
 }
+
+// Control frames can only drive the local TLS endpoint. No operation may
+// fall through as an outbound request or return a private key.
+#[test]
+fn gateway_tls() {
+    use nano_http::window::TLS;
+    let ca = || {
+        let client = start(|exchange| { assert!(!matches!(exchange.gateway_request(), Ok(Some(_)))); });
+        let mut half = Half::NEW;
+        let mut call = |op: &[u8], id: u32, data: &[u8]| {
+            let request = head(&[TLS, op, &id.to_le_bytes(), data]);
+            client.retry(|| client.window.open(0, &mut half).then_some(()));
+            assert_eq!(client.window.write(0, &mut half, &request), Ok(request.len()));
+            client.window.end(0, &mut half);
+            client.announce(0);
+            let mut response = Vec::new();
+            let mut buf = [0; HEAD_BYTES];
+            let result = loop {
+                match client.window.read(0, &mut half, &mut buf) {
+                    Ok(Read::Bytes(n)) => { response.extend_from_slice(&buf[..n]); client.announce(0); }
+                    Ok(Read::Wait) => { client.wait(); }
+                    Ok(Read::End) => break Some(response),
+                    Err(_) => break None,
+                }
+            };
+            client.window.done(0, &mut half);
+            client.announce(0);
+            result
+        };
+        let cert = call(b"ca", 0, &[]).unwrap();
+        assert_eq!(call(b"ca", 0, &[]).unwrap(), cert);
+        let text = String::from_utf8_lossy(&cert);
+        assert!(text.contains("BEGIN CERTIFICATE") && !text.contains("PRIVATE KEY"));
+        assert!(call(b"key", 0, &[]).is_none());
+        assert!(call(b"open", u32::MAX, &[]).is_none());
+        assert!(call(b"open", 0, &[]).is_some());
+        assert!(call(b"open", 0, &[]).is_none());
+        assert!(call(b"write", 0, b"before handshake").is_none());
+        assert!(call(b"close", 0, &[]).is_some());
+        assert!(call(b"read", 0, b"after close").is_none());
+        client.finish();
+        cert
+    };
+    assert_ne!(ca(), ca());
+}

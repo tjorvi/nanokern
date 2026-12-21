@@ -90,7 +90,7 @@ impl Secret {
 
 pub struct Upstream {
     agent: ureq::Agent,
-    secrets: Vec<Secret>,
+    broker: TrustBroker,
     stand_in: Option<SocketAddr>,
 }
 
@@ -137,7 +137,7 @@ impl Upstream {
         };
         Upstream {
             agent,
-            secrets,
+            broker: TrustBroker { secrets },
             stand_in,
         }
     }
@@ -162,7 +162,7 @@ impl Upstream {
             if matches!(name.as_str(), "host" | "content-length") {
                 continue;
             } // Both were checked.
-            builder = builder.header(name, self.reveal(request, value));
+            builder = builder.header(name, self.broker.inject(request, value));
         }
         let response = if matches!(request.method.as_str(), "POST" | "PUT" | "PATCH") {
             self.agent.run(builder.body(&request.body[..])?)?
@@ -182,8 +182,16 @@ impl Upstream {
             body: Box::new(body.into_reader()),
         })
     }
+}
 
-    fn reveal(&self, request: &Request, value: &str) -> String {
+/// Host side of trust brokering. Only the final outbound header sees the
+/// credential, after policy evaluation and before transport.
+struct TrustBroker {
+    secrets: Vec<Secret>,
+}
+
+impl TrustBroker {
+    fn inject(&self, request: &Request, value: &str) -> String {
         let mut value = value.to_owned();
         for secret in &self.secrets {
             if value.contains(&secret.placeholder)
@@ -200,6 +208,30 @@ impl Upstream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_only_injects_for_the_authorized_https_origin() {
+        let broker = TrustBroker {
+            secrets: vec![Secret {
+                placeholder: "placeholder".into(),
+                authorities: vec!["allowed.example".into()],
+                value: Arc::new(RwLock::new("credential".into())),
+            }],
+        };
+        for (url, expected) in [
+            ("https://allowed.example/", "Bearer credential"),
+            ("http://allowed.example/", "Bearer placeholder"),
+            ("https://other.example/", "Bearer placeholder"),
+        ] {
+            let parts = crate::transport::Parts {
+                method: "GET",
+                url,
+                headers: &[],
+            };
+            let request = Request::new(parts, vec![], None).unwrap();
+            assert_eq!(broker.inject(&request, "Bearer placeholder"), expected);
+        }
+    }
 
     #[test]
     fn internal_addresses() {

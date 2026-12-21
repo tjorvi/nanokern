@@ -186,6 +186,7 @@ const EMPTY_ROOT:Location=Location{fs:Backend::None,ino:0};
 // Backends served in this process, and the parts of the VFS. Each part
 // adds methods to Vfs and keeps the state it owns in the fields above.
 #[path = "tmpfs.rs"] mod tmpfs;          // Runtime tmpfs on the shared heap
+#[path = "trust.rs"] mod trust;
 #[path = "overlay.rs"] mod overlay;      // Overlay layers in the mount table
 #[path = "directory.rs"] mod directory;  // Runner directory exports
 #[path = "hostfs.rs"] mod hostfs;        // Host and image mounts served by Python
@@ -292,6 +293,7 @@ struct Vfs {
     roots:[&'static [u8];2],
     disk_size:u64,
     tmp:[tmpfs::Instance;MOUNTS],
+    trust:u16, // Zero until the launcher advertises a trust tree.
     layers:overlay::Layers,
     stacks:[overlay::View;overlay::STACKS],
     stack_refs:[u32;overlay::STACKS],

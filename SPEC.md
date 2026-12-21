@@ -379,21 +379,39 @@ It runs the program as its child, ends when that does, with its status, and
 reaps orphans. Every IPv4 name resolves to 127.0.0.80, and no name has an IPv6
 address. There it accepts connections on ports 80 and 443, speaks HTTP/1.1, and
 makes each request an exchange. Other ports and addresses lead nowhere. A reply
-cut short ends the connection with a reset. For TLS it makes a certificate
-authority when the VM starts, whose key never leaves its memory, and a
-certificate for each name a client asks for.
+cut short ends the connection with a reset. For intercepted HTTPS the host
+provider creates a fresh CA per service and a certificate for each name.
+The CA and site private keys stay in the host process.
 
-`/certs` is a tmpfs, read-only once filled, that tells programs all this:
-`ca.pem`, the same under the names Debian, Fedora and OpenSSL look for, and
-`resolv.conf`. On a read-only volume the directory has to exist. Linux has no
-such convention, so the gateway also mounts `/certs` over `/etc/ssl/certs`, and
-its files over the other places distributions use and `/etc/resolv.conf`, where
-those exist. Nothing is written to the volume, except for empty files to mount
-on. Programs with authorities of their own, such as Node, need a variable: the
-child gets `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and others (`trust.rs`). The
-mounts are of the first mount namespace and those copied from it. A container
-with a root of its own sees none of this yet, and one with a network namespace
-of its own cannot reach the gateway.
+Providers opt in with `Exchange::gateway_request`. A control head starts with
+`\0tls1` (an invalid HTTP method), then an operation, a little-endian u32
+connection index and a data field. `ca` returns the public certificate.
+`open` and `close` manage a local server connection. `read` takes TLS records
+and `write` takes plaintext. The reply carries state, certificate generation
+time and two lengths, followed by wire bytes and plaintext. These calls do
+no network I/O. The guest reserves a slot for them so a full set of HTTP
+responses can still make progress.
+
+The gateway advertises its public CA through the guest trust broker. Nanolin
+uses that CA alone by default and appends it to the system bundle for selective
+passthrough. Full passthrough leaves system trust alone and only sets up DNS.
+The guest gateway sees HTTP plaintext and guest clients hold their own TLS session secrets.
+
+At startup nanolin passes the public bundle and resolver configuration to the
+EL0 VFS in one `nanolin.trust` mount request. The VFS builds a private tmpfs
+tree, seals it before exposing `/certs`, and shares its inodes across mount
+namespaces. No image files or mount points need to be created. The launcher
+sets `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and other client variables.
+
+The VFS keeps `/certs` through `pivot_root` and resolves the trust layer relative
+to the current process root, including after `chroot`. Directory listings merge
+the image and gateway entries. Existing certificate names win, including the
+image's own CA bundle. The gateway adds `nanogate.crt` and the OpenSSL subject
+hash in `/etc/ssl/certs`. Clients that only read an existing bundle file need
+the explicit `/certs/ca.pem` setting. The gateway resolver takes precedence at
+`/etc/resolv.conf`. A separate network namespace still needs a route to the
+gateway. `tests/gateway` exercises a fresh overlay on a read-only Docker image
+with the gateway's network namespace.
 
 `examples/build-agent` packs a volume with Claude's CLI, Node and pnpm.
 `examples/build-cad` packs one with Claude's CLI, FreeCAD and Blender; a program

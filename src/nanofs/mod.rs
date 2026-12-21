@@ -1511,7 +1511,7 @@ impl NanoFs {
         Ok(0)
     }
 
-    fn list_dir(&self, parent: i64, buf: &mut [u8], key_len: usize, cap: usize) -> Result<i64, i64> {
+    fn list_dir(&self, parent: i64, buf: &mut [u8], key_len: usize, cap: usize, sorted: bool) -> Result<i64, i64> {
         let slot = self.inode(parent).ok_or(-2)?;
         if slot.mode & S_IFMT != S_IFDIR { return Err(-20) }
         if slot.root_page == 0 { return Ok(0) }
@@ -1519,6 +1519,7 @@ impl NanoFs {
         if key_len > 0 { key[..key_len].copy_from_slice(&buf[..key_len]); }
         let mut skipping = key_len > 0;
         let mut used = 0usize;
+        let mut full = false;
 
         let buckets: usize = if slot.tree_depth == 0 { 1 } else { PTRS_PER_PAGE };
         for b in 0..buckets {
@@ -1540,7 +1541,38 @@ impl NanoFs {
                     let ino = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
                     if (ino as i64) > 0 {
                         let name = &data[pos + ENT_HDR..pos + ENT_HDR + nlen];
-                        if skipping {
+                        if sorted {
+                            // Overlay pages share a lexical cursor across layers.
+                            // The key can be absent here. Keep the first page
+                            // after it in the caller's buffer, even for hashed dirs.
+                            let size = 10 + nlen;
+                            if name > &key[..key_len] {
+                                let mut at = 0;
+                                while at < used {
+                                    let end = at + 10 + buf[at + 9] as usize;
+                                    if name < &buf[at + 10..end] { break }
+                                    at = end;
+                                }
+                                if at + size > cap {
+                                    // This entry belongs before any later names.
+                                    used = at;
+                                    full = true;
+                                } else if at < used || !full {
+                                    let mut keep = at;
+                                    while keep < used {
+                                        let end = keep + 10 + buf[keep + 9] as usize;
+                                        if end + size > cap { full = true; break }
+                                        keep = end;
+                                    }
+                                    buf.copy_within(at..keep, at + size);
+                                    buf[at..at + 8].copy_from_slice(&ino.to_le_bytes());
+                                    buf[at + 8] = data[pos + 13];
+                                    buf[at + 9] = nlen as u8;
+                                    buf[at + 10..at + size].copy_from_slice(name);
+                                    used = keep + size;
+                                }
+                            }
+                        } else if skipping {
                             if nlen == key_len && name == &key[..key_len] { skipping = false; }
                         } else {
                             if used + 10 + nlen > cap { return Ok(used as i64) }
@@ -1681,7 +1713,7 @@ impl NanoFs {
             }
             LIST if (0..=255).contains(&a) => {
                 let cap = if b > 0 { buf.len().min(b as usize) } else { buf.len() };
-                self.list_dir(id, buf, a as usize, cap)
+                self.list_dir(id, buf, a as usize, cap, b > 0)
             }
             OPEN => {
                 let slot = self.files.iter().position(|f| f.ino == 0).ok_or(-23)?;

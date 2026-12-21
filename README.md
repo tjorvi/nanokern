@@ -98,7 +98,7 @@ Despite being an experimental microkernel with zero Linux code in EL1, unmodifie
 | **`nanokern`** | `src/nanokern/`, `src/runner/` | Linux-agnostic EL1 microkernel, ABI, `limits.rs`, native EL0 runtime, and VMM runner (`src/runner/macos/`). |
 | **`nanolin`** | `src/nanolin/core/`, `src/nanolin/ext/` | Linux personality: compiled EL0 Rust core (supervisor, VFS, vDSO) + programmable Python extension/dispatcher layer. |
 | **`nanofs`** | `src/nanofs/` | Zero-cache, `mmap`-backed microVM filesystem with checkpoints, OCI layer export, multi-VM sharing, and NFSv3. |
-| **`nanogate`** | `src/nanogate/` | Capability-based host service boundary (structured HTTP over shared-memory rings + guest TLS gateway). |
+| **`nanogate`** | `src/nanogate/` | Capability-based host service boundary (structured HTTP over shared-memory rings + host TLS endpoint). |
 | **`borderguard`** | `src/borderguard/` | Pluggable `nanogate` egress provider: declarative policy engine (with multi-authority named policies), host-held credentials, and audit logging. |
 | **`nanostat`** | `src/nanostat/` | Zero-exit external observability reading guest & host counters/histograms directly from RAM. |
 
@@ -149,7 +149,7 @@ The EL1 core knows no Linux semantics — a 49-line `Personality` hook ([`src/na
 
 ### 3. Capability-based networking (`nanogate` + `borderguard`), with BYO options
 By default, **nothing leaves the VM** — no virtual NIC, no raw sockets, no host filesystem. When a workload needs network access, you choose the boundary:
-- **Structured HTTP (`nanogate`):** Instead of handing an untrusted workload raw packets and trying to firewall them, HTTP itself crosses a shared-memory ring (`src/nanogate/window.rs`) as structured requests and responses. Inside the guest, an unprivileged Linux `gateway` process resolves IPv4 names to `127.0.0.80`, mints an **ephemeral per-VM CA in memory** (its key never touches disk and is worthless outside that VM), mounts `/certs` over distro CA paths without mutating the root volume, and translates HTTPS into structured host exchanges (with criteria-based TLS passthrough when needed) — so unmodified tools (`pnpm`, `curl`, `claude`) work out of the box.
+- **Structured HTTP (`nanogate`)** — The guest gateway resolves IPv4 names to `127.0.0.80` and translates HTTP into structured requests for the host provider. For intercepted HTTPS, the host runs TLS with a fresh CA per VM and keeps all server private keys. Nanolin presents the public CA through read-only `/certs`, distro paths and environment variables. Borderguard checks outbound requests before replacing credential placeholders on the host.
 - **Pluggable providers (`borderguard` or BYO):** `nanogate` is policy-agnostic — you can write your own provider in ~50 lines of Rust, or use **`borderguard`** (included) for declarative semantic egress policies, **layered multi-authority named policies** (`--policy org=... --policy human=... --policy agent=...`, intersected with `denied_by` attribution), audit logging, and **host-held credentials** (real API keys never enter the VM; the guest only sees placeholders).
 - **Lower-level networking (opt-in):** The goal isn't to be draconic. Secure-by-default structured HTTP covers most agent and build workloads, while opt-in raw networking fits right alongside it for workloads that genuinely need arbitrary TCP/UDP/ICMP.
 

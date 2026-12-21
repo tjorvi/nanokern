@@ -105,6 +105,17 @@ impl Vfs {
         index(rec(m).kind).map(|i|self.stacks[i])
     }
 
+    // Add a fallback to an open directory without modifying a shared run.
+    pub(super) fn with_fallback(&mut self,base:View,extra:Location)->Result<View,i64> {
+        let mut out=View{len:0,..base};
+        for i in 1..=base.len {
+            let layer=self.layers.at(base,i);
+            self.layers.append(&mut out,layer)?;
+        }
+        self.layers.append(&mut out,Layer{root:extra,work:0})?;
+        Ok(out)
+    }
+
     pub(super) fn register_view(&mut self,view:View)->Result<u32,i64> {
         let i=(0..STACKS).find(|&i|self.stack_refs[i]==0).ok_or(ENOMEM)?;
         self.stacks[i]=view;

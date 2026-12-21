@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 pub mod limits;
 #[path = "window.rs"]
 pub mod window;
+mod tls;
 
 use limits::http::{HEAD_BYTES, HEADERS, SLOTS};
 use window::{Error, Fields, Half, Read, SIZE, Side, Window};
@@ -30,6 +31,7 @@ unsafe extern "C" {
 struct Slot { half: Mutex<Half>, changed: Condvar }
 
 struct Shared {
+    tls: std::sync::OnceLock<io::Result<tls::Endpoint>>,
     memory: *mut u8,
     window: Window,
     slots: [Slot; SLOTS],
@@ -118,6 +120,7 @@ impl Service {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
         let bell = File::from(OwnedFd::from(ours));
         let shared = Arc::new(Shared {
+            tls: std::sync::OnceLock::new(),
             memory, window, bell: bell.try_clone()?, gone: false.into(),
             slots: std::array::from_fn(|_| Slot { half: Mutex::new(Half::NEW), changed: Condvar::new() }),
         });
@@ -183,13 +186,31 @@ pub struct Exchange { shared: Arc<Shared>, slot: usize, ended: bool }
 impl Exchange {
     /// The request's head. Call this once, before reading the body.
     pub fn request(&mut self) -> io::Result<Request> {
+        parse(&self.read_head()?)
+    }
+
+    /// Opt into the VM-local TLS endpoint. Control frames cannot be HTTP
+    /// methods and never reach an upstream. All HTTP still goes to the caller.
+    pub fn gateway_request(mut self) -> io::Result<Option<(Self, Request)>> {
+        let head = self.read_head()?;
+        let mut fields = Fields(&head);
+        if fields.next() == Some(Ok(window::TLS)) {
+            let shared = self.shared.clone();
+            let endpoint = shared.tls.get_or_init(tls::Endpoint::new).as_ref().map_err(|e| io::Error::other(e.to_string()))?;
+            endpoint.answer(self, fields)?;
+            return Ok(None)
+        }
+        Ok(Some((self, parse(&head)?)))
+    }
+
+    fn read_head(&mut self) -> io::Result<Vec<u8>> {
         let mut size = [0; 4];
         self.read_exact(&mut size)?;
         let size = u32::from_le_bytes(size) as usize;
         if size > HEAD_BYTES { return Err(invalid("the head is too large")) }
         let mut head = vec![0; size];
         self.read_exact(&mut head)?;
-        parse(&head)
+        Ok(head)
     }
 
     /// Sends the response's head.

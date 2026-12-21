@@ -145,7 +145,13 @@ impl Vfs {
             let mut path=[0u8;MOUNT_PATH];
             let len=r.len as usize;
             path[..len].copy_from_slice(r.path());
-            if self.add_mount(n,&path[..len],r.kind,r.backend,r.flags).is_err() { break }
+            if self.add_mount(n,&path[..len],r.kind,r.backend,r.flags).is_err() {
+                // A partial copy could lose a read-only mount or trust layer.
+                self.drop_under(n,b"/",true);
+                nsrec(n).id=0;
+                self.changing(n);
+                return None
+            }
         }
         self.changing(n);
         Some(n)

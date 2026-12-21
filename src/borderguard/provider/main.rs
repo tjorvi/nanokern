@@ -47,8 +47,8 @@ impl Reply for Guest<'_> {
 
 // An error drops the exchange, which tells the guest that the reply is not
 // whole.
-fn answer(session: &Session, mut exchange: Exchange) -> io::Result<()> {
-    let request = exchange.request()?;
+fn answer(session: &Session, exchange: Exchange) -> io::Result<()> {
+    let Some((exchange, request)) = exchange.gateway_request()? else { return Ok(()) };
     let parts = Parts { method: &request.method, url: &request.url, headers: &request.headers };
     session.handle(parts, &exchange, &mut Guest(&exchange))?;
     exchange.finish();

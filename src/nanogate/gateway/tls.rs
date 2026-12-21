@@ -1,17 +1,13 @@
-//! The gateway's end of HTTPS. Programs check certificates, so it has one for
-//! each name they ask for, from an authority made when the VM starts. The
-//! key is in this process's memory and opens nothing outside the VM. The
-//! provider makes the real connection and checks the real certificate.
-use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{ClientHello, ResolvesServerCert};
-use rustls::sign::CertifiedKey;
-use rustls::{ServerConfig, ServerConnection};
-use std::collections::HashMap;
+//! The host owns the server end of TLS. The guest moves records to and from
+//! the socket and presents a plaintext stream to the HTTP parser. Release
+//! the exchange slot between calls, including while waiting on the client.
+use crate::limits::{gateway::TLS_BYTES, http::RESPONSE_BYTES};
+use crate::service::Service;
+use crate::window::{Fields, TLS};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::Duration;
 
 static CERT_US: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
@@ -19,95 +15,92 @@ pub fn cert_samples() -> Vec<u64> {
     CERT_US.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-use crate::limits::gateway::CERTIFICATES;
+fn bad() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "bad host TLS reply") }
 
-/// trust.rs has a hash of it.
-const SUBJECT: &str = "nano gateway of this VM";
+struct Reply { state: u8, wire: Vec<u8>, plain: Vec<u8> }
 
-fn failure(error: impl std::error::Error + Send + Sync + 'static) -> io::Error { io::Error::other(error) }
-
-pub struct Authority { issuer: Issuer<'static, KeyPair>, pem: String, made: Mutex<HashMap<String, Arc<CertifiedKey>>> }
-
-impl std::fmt::Debug for Authority {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Authority") }
+fn call(service: &'static Service, id: u32, op: &[u8], data: &[u8]) -> io::Result<Reply> {
+    let exchange = service.begin(&[TLS, op, &id.to_le_bytes(), data])?;
+    exchange.end();
+    let timeout = Duration::from_secs(crate::limits::gateway::IDLE_SECONDS);
+    let idle = || Err(io::Error::from(io::ErrorKind::TimedOut));
+    let head = exchange.head(timeout, idle)?;
+    let fields = Fields(&head).collect::<Result<Vec<_>, _>>().map_err(|_| bad())?;
+    let [b"200", b"state", [state], b"generation", elapsed, b"wire", wire, b"plain", plain] = fields.as_slice()
+        else { return Err(bad()) };
+    let elapsed = u64::from_le_bytes((*elapsed).try_into().map_err(|_| bad())?);
+    if elapsed != 0 { CERT_US.lock().unwrap_or_else(|p| p.into_inner()).push(elapsed); }
+    let read = |size: &[u8]| -> io::Result<Vec<u8>> {
+        let n = u32::from_le_bytes(size.try_into().map_err(|_| bad())?) as usize;
+        if n > RESPONSE_BYTES { return Err(bad()) }
+        let mut bytes = vec![0; n];
+        let mut rest = &mut bytes[..];
+        while !rest.is_empty() {
+            let got = exchange.receive(rest, timeout, idle)?;
+            if got == 0 { return Err(bad()) }
+            rest = &mut rest[got..];
+        }
+        Ok(bytes)
+    };
+    Ok(Reply { state: *state, wire: read(wire)?, plain: read(plain)? })
 }
 
-// The clock can be a little off, and nothing here lives long.
-fn lifetime(params: &mut CertificateParams) {
-    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-    params.not_after = rcgen::date_time_ymd(2049, 1, 1);
+pub fn certificate(service: &'static Service) -> io::Result<String> {
+    let pem = String::from_utf8(call(service, 0, b"ca", &[])?.plain).map_err(|_| bad())?;
+    if !pem.starts_with("-----BEGIN CERTIFICATE-----") { return Err(bad()) }
+    Ok(pem)
 }
 
-impl Authority {
-    pub fn new() -> io::Result<Authority> {
-        let mut params = CertificateParams::default();
-        params.distinguished_name.push(DnType::CommonName, SUBJECT);
-        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        lifetime(&mut params);
-        let key = KeyPair::generate().map_err(failure)?;
-        let pem = params.self_signed(&key).map_err(failure)?.pem();
-        Ok(Authority { issuer: Issuer::new(params, key), pem, made: Mutex::default() })
-    }
-
-    /// The certificate, never the key.
-    pub fn pem(&self) -> &str { &self.pem }
-
-    pub fn serve(self) -> Arc<ServerConfig> {
-        // It lacks post-quantum key exchange, which traffic that never leaves
-        // the VM has no use for.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions().expect("ring has them all")
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(self));
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Arc::new(config)
-    }
-
-    fn certificate(&self, name: &str) -> io::Result<CertifiedKey> {
-        let mut params = CertificateParams::new(vec![name.to_owned()]).map_err(failure)?;
-        params.distinguished_name.push(DnType::CommonName, "nano gateway");
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        params.use_authority_key_identifier_extension = true;
-        lifetime(&mut params);
-        let key = KeyPair::generate().map_err(failure)?;
-        let certificate: CertificateDer = params.signed_by(&key, &self.issuer).map_err(failure)?.into();
-        let key = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(key.serialize_der().into())).map_err(failure)?;
-        Ok(CertifiedKey::new(vec![certificate], key))
-    }
+pub struct Stream<'a> {
+    service: &'static Service,
+    socket: &'a TcpStream,
+    id: u32,
+    pending: io::Cursor<Vec<u8>>,
+    closed: bool,
 }
-
-impl ResolvesServerCert for Authority {
-    fn resolve(&self, hello: ClientHello) -> Option<Arc<CertifiedKey>> {
-        // Without a name the program connected to an address, which only the
-        // gateway's own can be.
-        let name = hello.server_name().unwrap_or("127.0.0.80").to_ascii_lowercase();
-        let mut made = self.made.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(certificate) = made.get(&name) { return Some(certificate.clone()) }
-        let t0 = Instant::now();
-        let certificate = Arc::new(self.certificate(&name).ok()?);
-        CERT_US.lock().unwrap_or_else(|p| p.into_inner()).push(t0.elapsed().as_micros() as u64);
-        if made.len() >= CERTIFICATES { made.clear(); }
-        made.insert(name, certificate.clone());
-        Some(certificate)
-    }
-}
-
-/// A connection in TLS. Dropping it says nothing to the client, so only a
-/// `flush` that was the last says that all went well.
-pub struct Stream<'a> { connection: ServerConnection, socket: &'a TcpStream }
 
 impl<'a> Stream<'a> {
-    pub fn new(connection: ServerConnection, socket: &'a TcpStream) -> Stream<'a> { Stream { connection, socket } }
+    pub fn new(service: &'static Service, socket: &'a TcpStream, id: u32, prefix: &[u8]) -> io::Result<Self> {
+        call(service, id, b"open", &[])?;
+        let mut stream = Self { service, socket, id, pending: io::Cursor::default(), closed: false };
+        let mut input = prefix.chain(socket);
+        while stream.receive(&mut input)? {}
+        Ok(stream)
+    }
+
+    // True while the host needs more handshake records.
+    fn receive(&mut self, mut source: impl Read) -> io::Result<bool> {
+        let mut buf = [0; TLS_BYTES];
+        let n = source.read(&mut buf)?;
+        if n == 0 { return Err(io::ErrorKind::UnexpectedEof.into()) }
+        let reply = call(self.service, self.id, b"read", &buf[..n])?;
+        self.socket.write_all(&reply.wire)?;
+        self.pending = io::Cursor::new(reply.plain);
+        self.closed = reply.state == 2;
+        Ok(reply.state == 1)
+    }
 }
 
 impl Read for Stream<'_> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> { rustls::Stream::new(&mut self.connection, &mut &*self.socket).read(bytes) }
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.pending.read(bytes)?;
+            if n != 0 || self.closed || bytes.is_empty() { return Ok(n) }
+            self.receive(self.socket)?;
+        }
+    }
 }
 
 impl Write for Stream<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { rustls::Stream::new(&mut self.connection, &mut &*self.socket).write(bytes) }
-    fn flush(&mut self) -> io::Result<()> { rustls::Stream::new(&mut self.connection, &mut &*self.socket).flush() }
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = bytes.len().min(TLS_BYTES);
+        let reply = call(self.service, self.id, b"write", &bytes[..n])?;
+        self.socket.write_all(&reply.wire)?;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> { self.socket.flush() }
+}
+
+impl Drop for Stream<'_> {
+    fn drop(&mut self) { let _ = call(self.service, self.id, b"close", &[]); }
 }

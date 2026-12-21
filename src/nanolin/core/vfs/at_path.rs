@@ -371,10 +371,16 @@ impl Vfs {
             if flags&0o1000!=0 { want|=2; }
             self.check_mode(t,fs,node.ino,want)?;
         }
-        let view=match res.view {
+        let mut view=match res.view {
             Some(v)=>Some(v),
             None=>res.mount.and_then(|m|self.view(m)).map(|v|v.upper_file(node.ino)),
         };
+        // Merge listings only. Creates in a real directory still go to the
+        // container's filesystem, including an overlay with its own upper.
+        if node.dir() && let Some((_,extra))=self.trust_path(t,name) && extra.fs!=fs && self.node(extra.fs,extra.ino)?.dir() {
+            let base=view.unwrap_or(overlay::View::single(Location{fs,ino:node.ino}));
+            view=Some(self.with_fallback(base,extra)?);
+        }
         // An O_PATH descriptor of a file or named pipe keeps it alive too, as on Linux:
         // runc execs one after unlinking its name.
         let handle=if node.dir() || path && !matches!(node.mode&TYPE,REG|FIFO) {-1} else {

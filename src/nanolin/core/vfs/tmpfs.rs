@@ -8,7 +8,7 @@ pub(super) struct Instance {
     pub(super) root:i64,
     pub(super) pages:i64,
     pub(super) mounts:u32,
-    writable:bool,
+    pub(super) writable:bool,
 }
 
 impl Instance {
@@ -116,7 +116,7 @@ impl Vfs {
         self.reap=false;
         for id in 1..MOUNTS {
             let instance=self.tmp[id];
-            if instance.root==0 || instance.mounts!=0 { continue }
+            if instance.root==0 || instance.mounts!=0 || id==self.trust as usize { continue }
             let fs=Backend::Tmp(id as u16);
             if self.stack_refs.iter().enumerate().any(|(i,&n)|n!=0 && self.stacks[i].contains(&self.layers,fs))
                 || self.files.iter().any(|f|f.refs!=0 && (f.backend==fs || f.view.is_some_and(|v|v.contains(&self.layers,fs))))

@@ -1,23 +1,10 @@
 #!/bin/sh
-# Builds build/gateway, a static program for Linux. Zig is the C compiler.
+# Builds build/gateway, a static program for Linux.
 set -eu
 cd "$(dirname "$0")"
 root=$PWD/../../..
 mkdir -p "${BUILD_DIR:-$root/build}/gateway-target"
 build=$(cd "${BUILD_DIR:-$root/build}" && pwd)
-cc=$build/gateway-target/cc
-cat > "$cc" <<'END'
-#!/bin/sh
-# Rust's name for the target is not Zig's.
-for word; do
-    shift
-    case "$word" in --target=*) ;; *) set -- "$@" "$word" ;; esac
-done
-exec mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl "$@"
-END
-printf '#!/bin/sh\nexec mise exec zig@0.17.0 -- zig ar "$@"\n' > "$build/gateway-target/ar"
-chmod +x "$cc" "$build/gateway-target/ar"
-export CC_aarch64_unknown_linux_musl="$cc" AR_aarch64_unknown_linux_musl="$build/gateway-target/ar"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 export CARGO_TARGET_DIR="$build/gateway-target"
 mise exec rust@1.98.1 -- cargo build --release --target aarch64-unknown-linux-musl "$@"

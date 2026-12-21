@@ -106,6 +106,10 @@ impl Vfs {
         if fstype==0 { return Err(-22) }
         let mut ty=[0u8;32];
         let n=path(r.token,fstype,&mut ty)?;
+        if &ty[..n]==b"nanolin.trust" {
+            if ns!=0 || tpath!=b"/" || self.tables[t].dispatcher!=0 {return Err(EPERM)}
+            return self.install_trust(r).map(Step::Reply)
+        }
         if &ty[..n]==b"tmpfs" {
             return self.mount_tmpfs(ns,tpath,flags,r).map(Step::Reply)
         }
@@ -252,6 +256,8 @@ impl Vfs {
         let all:Smallvec=self.mounts(ns).collect();
         for &m in all.iter() {
             let mut out=[0u8;PATH];
+            // The public trust tree follows the new root.
+            if self.trust_mount(m as usize) {continue}
             match rebase(rec(m as usize).path(),&mut out) {
                 Some(n) if n<=MOUNT_PATH => { let _=self.rename_mount(m as usize,&out[..n]); }
                 _ => self.drop_mount(ns,m as usize),

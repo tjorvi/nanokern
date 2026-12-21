@@ -46,6 +46,18 @@ impl Vfs {
         let mut links=0;
         let mut handoff=false;
         loop {
+            // A dirfd, cwd or ".." can start inside a directory supplied
+            // entirely by the fallback, with no inode in the image.
+            if self.trust!=0 && node.is_none() && len>1 && trusted==len
+                && let Some(mi)=m.filter(|_|self.guest(m))
+                && let Some((source,extra))=self.trust_path(t,&out[..len])
+                && matches!(self.walk_mount(mi,&out[..len]),Err(ENOENT)) {
+                m=Some(source);
+                leaf_mount=true;
+                view=None;
+                node=Some(self.node(extra.fs,extra.ino)?);
+                (parent,found,exact)=(0,node,true);
+            }
             while pos<end && work[pos]==b'/' { pos+=1 }
             if pos==end { break }
             let start=pos;
@@ -54,7 +66,6 @@ impl Vfs {
             if n>255 { return Err(ENAMETOOLONG) }
             let name=&work[start..pos];
             let last=work[pos..end].iter().all(|&b| b==b'/');
-            exact=false;
             // Search precedes even "." and ".." and crossing a mount.
             if self.alone && self.guest(m) && self.tables[t].creds!=credentials::ROOT {
                 let dir=match node {
@@ -65,6 +76,7 @@ impl Vfs {
                 self.check_mode(t,self.backend_of(m),dir.ino,1)?;
             }
             if name==b"." { continue }
+            exact=false;
             let untrusted=trusted<len;
             if name==b".." && !untrusted {
                 if &out[..len]==stored(root_path(self.fx(t))) { continue }
@@ -148,6 +160,19 @@ impl Vfs {
                     n
                 })
             } else {self.lookup_name(fs,dir.ino,name)};
+            // Container names win over the trust layer. DNS is configured
+            // by the gateway even when the image shipped a resolv.conf.
+            if self.trust!=0 && (matches!(child,Err(ENOENT)) || name==b"resolv.conf")
+                && let Some((source,extra))=self.trust_path(t,&out[..len]) {
+                let child=self.node(extra.fs,extra.ino)?;
+                m=Some(source);
+                leaf_mount=true;
+                view=None;
+                node=Some(child);
+                trusted=len;
+                (parent,found,exact)=(0,node,true);
+                continue
+            }
             match child {
                 Err(ENOENT) if last => { (parent,found,exact)=(dir.ino,None,true); node=None; trusted=len; }
                 Err(e) => return Err(e),

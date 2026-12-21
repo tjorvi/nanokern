@@ -21,8 +21,8 @@ vm() {
     seconds=$1 script=$2
     shift 2
     perl -e 'alarm shift; exec @ARGV or die $!' "$seconds" build/borderguard/release/nano-borderguard "$@" --sessions "$tmp/sessions" \
-        gateway "$build_dir/nano" --nanofs "$tmp/vm.nfs:/:rw" --guest-tmpfs /tmp "$build_dir/kernel.bin" "$build_dir/gateway" -- \
-        HOME=/root IS_SANDBOX=1 /usr/bin/python3 /linux/service/guest.py /bin/bash -c "$script"
+        gateway "$build_dir/nano" --nanofs "$tmp/vm.nfs:/:${root_mode:-rw}" --guest-tmpfs /tmp "$build_dir/kernel.bin" "$build_dir/gateway" -- \
+        HOME=/root IS_SANDBOX=1 "NANO_PASSTHROUGH=${passthrough:-0}" /usr/bin/python3 /linux/service/guest.py /bin/bash -c "$script"
 }
 
 if [ "${1:-}" = install ]; then
@@ -41,6 +41,20 @@ echo '{"access_token":"stand-in-access","refresh_token":"stand-in-refresh","expi
 chmod 600 "$tmp/agents/claude/auth.json"
 export BORDERGUARD_AGENTS_DIR="$tmp/agents"
 
+(passthrough=1 vm 30 '
+    test ! -e /certs/ca.pem && test -z "${SSL_CERT_FILE-}" &&
+    grep -qx "nameserver 127.0.0.80" /etc/resolv.conf &&
+    echo "ok full passthrough keeps system trust and gateway DNS"
+' --egress "$tmp/npm.egress.bg")
+(passthrough=example.org vm 30 '
+    test "$(grep -c "BEGIN CERTIFICATE" "$SSL_CERT_FILE")" -gt 1 &&
+    echo "ok selective passthrough includes system roots"
+' --egress "$tmp/npm.egress.bg")
+
+(root_mode=ro vm 30 "python3 - <<'PY'
+$(cat tests/gateway-container.py)
+PY" --egress "$tmp/npm.egress.bg" --stand-in "127.0.0.1:$(cat "$tmp/port")")
+
 cat > "$tmp/script" <<'END2'
 set -u
 file=https://registry.npmjs.org/file/-
@@ -56,6 +70,8 @@ check 'another host is denied' "$(code https://example.com/)" 475
 check 'plain http is denied' "$(code http://registry.npmjs.org/file/-/1.tgz)" 475
 check 'an address goes nowhere' "$(curl -s -m 5 -o /dev/null http://93.184.215.14/ || echo error)" error
 check '/certs cannot be written' "$( (echo x > /certs/ca.pem) 2> /dev/null || echo refused)" refused
+check 'gateway CA alone' "$(grep -c 'BEGIN CERTIFICATE' "$SSL_CERT_FILE")" 1
+check 'one bundle for all aliases' "$(stat -c %i /certs/{ca.pem,ca-certificates.crt,ca-bundle.crt,bd13c675.0} | sort -u | wc -l)" 1
 check 'the placeholder' "$(env | grep -c 'CLAUDE_CODE_OAUTH_TOKEN=.*Placeholder')" 1
 check 'no real token' "$(grep -rsl stand-in-access /root /work /etc /certs /proc/self/environ /proc/1/environ | wc -l)" 0
 cd /work && answer=$(claude -p 'what is six times seven' --dangerously-skip-permissions 2>&1)

@@ -1,4 +1,4 @@
-# What a provider of nano's HTTP service uses on the host. No dependencies.
+# Host side of the HTTP service and gateway TLS endpoint.
 [package]
 name = "nano-http"
 version = "0.1.0"
@@ -19,3 +19,7 @@ path = "../../tests/http-window.rs"
 [profile.release]
 debug = 1
 overflow-checks = true
+
+[dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

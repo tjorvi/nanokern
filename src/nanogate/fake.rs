@@ -28,8 +28,8 @@ fn pattern(exchange: &mut Exchange, size: u64, chunk: usize, pause: Duration) ->
     Ok(())
 }
 
-fn answer(mut exchange: Exchange) -> io::Result<()> {
-    let request = exchange.request()?;
+fn answer(exchange: Exchange) -> io::Result<()> {
+    let Some((mut exchange, request)) = exchange.gateway_request()? else { return Ok(()) };
     let path = request.url.strip_prefix("https://fake").unwrap_or("");
     let (name, size) = path[path.len().min(1)..].split_once('/').unwrap_or((path.trim_start_matches('/'), "0"));
     let size: u64 = size.parse().unwrap_or(0);

@@ -20,6 +20,7 @@ pub struct Service {
     // Slots nobody here uses. The provider may not be done with one yet.
     spare: Mutex<Vec<usize>>,
     freed: Condvar,
+    tls_freed: Condvar,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
@@ -44,6 +45,7 @@ impl Service {
             slots: std::array::from_fn(|_| Slot { half: Mutex::new(Half::NEW), changed: Condvar::new() }),
             spare: Mutex::new((0..SLOTS).rev().collect()),
             freed: Condvar::new(),
+            tls_freed: Condvar::new(),
         }));
         std::thread::Builder::new().name("events".into()).spawn(|| service.listen()).ok()?;
         Some(service)
@@ -73,7 +75,8 @@ impl Service {
             // can be hundreds waiting for one, and most events are not that.
             let freed = lock(&self.spare).iter().filter(|&&slot| all >> slot & 1 == 1).count();
             for _ in 0..freed { self.freed.notify_one(); }
-            if gone { self.freed.notify_all(); return }
+            if freed > 0 { self.tls_freed.notify_all(); }
+            if gone { self.tls_freed.notify_all(); self.freed.notify_all(); return }
         }
     }
 
@@ -87,10 +90,12 @@ impl Service {
         let size = fields.iter().map(|field| 4 + field.len()).sum::<usize>();
         if size > HEAD_BYTES { return Err(io::Error::new(io::ErrorKind::InvalidInput, "the head is too large")) }
         let mut spare = lock(&self.spare);
+        let tls = fields.first() == Some(&crate::window::TLS);
+        let available = if tls { &self.tls_freed } else { &self.freed };
         let slot = loop {
             if self.window.gone() { return Err(failure(Error::Gone)) }
-            if let Some(i) = spare.iter().rposition(|&slot| self.window.open(slot, &mut lock(&self.slots[slot].half))) { break spare.remove(i) }
-            spare = self.freed.wait(spare).unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(i) = spare.iter().rposition(|&slot| (tls || slot >= crate::limits::gateway::TLS_SLOTS) && self.window.open(slot, &mut lock(&self.slots[slot].half))) { break spare.remove(i) }
+            spare = available.wait(spare).unwrap_or_else(|poisoned| poisoned.into_inner());
         };
         drop(spare);
         let exchange = Exchange { service: self, slot };
@@ -187,5 +192,6 @@ impl Drop for Exchange {
         self.service.announce(self.slot);
         lock(&self.service.spare).push(self.slot);
         self.service.freed.notify_one();
+        self.service.tls_freed.notify_one();
     }
 }

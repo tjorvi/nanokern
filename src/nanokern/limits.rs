@@ -415,10 +415,17 @@ pub mod http {
 // (linux/gateway), a Linux program itself. Past HEAD_BYTES and HEADERS above
 // it answers 431.
 pub mod gateway {
-    // Connections at a time, idle ones too. A thread and a descriptor each,
+    // Connections at a time, idle ones too. Each TLS connection also holds
+    // a rustls server on the host. Excess opens are refused. A thread and a descriptor each,
     // and two of net::SOCKETS, so at most half of those. The next one waits
     // to be accepted.
     pub const CONNECTIONS: usize = 480;
+    // TLS record input per exchange. One plaintext record (16 KiB) per
+    // active call, linear copy cost. Larger buffers go in separate calls.
+    pub const TLS_BYTES: usize = 16 * 1024;
+    // Keep a slot for TLS work while all other slots stream HTTP bodies.
+    // No extra memory. HTTP waits when the remaining slots are taken.
+    pub const TLS_SLOTS: usize = 1;
     // Their threads' stacks, of which only what they touch takes memory: 60 KB
     // or so with TLS. Running out ends the gateway, and so the VM.
     pub const STACK_BYTES: usize = 256 * 1024;

@@ -3,10 +3,9 @@
 //!
 //! Runs as the VM's first process and starts the program as its child. Every
 //! name resolves to GATEWAY, where this accepts connections and makes each
-//! request an exchange with the provider. For HTTPS it has a certificate
-//! authority of its own, made anew for each VM, which the program is told to
-//! trust. It has no more rights than the
-//! programs it serves: a provider judges what it gets, not who sent it.
+//! request an exchange with the provider. The host terminates intercepted
+//! TLS and supplies the public CA certificate for this VM. The provider
+//! judges each outbound request on its contents.
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::process::{Command, exit};
@@ -83,29 +82,6 @@ impl Passthrough {
             }
         }
     }
-}
-
-struct PrefixedStream<'a> {
-    prefix: &'a [u8],
-    pos: usize,
-    socket: &'a TcpStream,
-}
-
-impl Read for PrefixedStream<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos < self.prefix.len() {
-            let n = (self.prefix.len() - self.pos).min(buf.len());
-            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
-            self.pos += n;
-            return Ok(n);
-        }
-        (&*self.socket).read(buf)
-    }
-}
-
-impl Write for PrefixedStream<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { (&*self.socket).write(buf) }
-    fn flush(&mut self) -> io::Result<()> { (&*self.socket).flush() }
 }
 
 // Extract the SNI hostname from a TLS ClientHello record.
@@ -195,7 +171,11 @@ mod names;
 mod proxy;
 mod service;
 mod tls;
+#[path = "../../nanokern/guest/trust.rs"]
 mod trust;
+#[path = "../../nanolin/guest/trust.rs"]
+mod linux_trust;
+use trust::{Trust, TrustBroker};
 #[allow(dead_code)]
 #[path = "../window.rs"]
 mod window;
@@ -212,48 +192,34 @@ fn fail(what: &str, error: impl std::fmt::Display) -> ! {
 }
 
 // Counts connections, so that there are never more threads than fit.
-#[derive(Default)]
-struct Count { used: Mutex<usize>, freed: Condvar }
-struct Place(Arc<Count>);
+struct Count { free: Mutex<Vec<u32>>, freed: Condvar }
+struct Place(Arc<Count>, u32);
 
 impl Count {
     fn take(self: &Arc<Self>) -> Place {
-        let mut used = self.used.lock().unwrap();
-        while *used >= CONNECTIONS { used = self.freed.wait(used).unwrap(); }
-        *used += 1;
-        Place(self.clone())
+        let mut free = self.free.lock().unwrap();
+        while free.is_empty() { free = self.freed.wait(free).unwrap(); }
+        Place(self.clone(), free.pop().unwrap())
     }
 }
 
 impl Drop for Place {
-    fn drop(&mut self) { *self.0.used.lock().unwrap() -= 1; self.0.freed.notify_one(); }
+    fn drop(&mut self) { self.0.free.lock().unwrap().push(self.1); self.0.freed.notify_one(); }
 }
 
-fn serve_tls(service: &'static Service, socket: TcpStream, tls: Arc<rustls::ServerConfig>, prefix: Option<&[u8]>, t0: Instant) {
-    let Ok(mut connection) = rustls::ServerConnection::new(tls) else { return };
-    let mut ok = true;
-    if let Some(prefix) = prefix {
-        let mut io = PrefixedStream { prefix, pos: 0, socket: &socket };
-        while connection.is_handshaking() {
-            if connection.complete_io(&mut io).is_err() { ok = false; break }
-        }
-    } else {
-        while connection.is_handshaking() {
-            if connection.complete_io(&mut &socket).is_err() { ok = false; break }
-        }
-    }
-    if ok {
+fn serve_tls(service: &'static Service, socket: TcpStream, id: u32, prefix: &[u8], t0: Instant) {
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(limits::gateway::IDLE_SECONDS)));
+    if let Ok(stream) = tls::Stream::new(service, &socket, id, prefix) {
         HANDSHAKE_US.lock().unwrap_or_else(|p| p.into_inner()).push(t0.elapsed().as_micros() as u64);
-        proxy::serve(service, "https", tls::Stream::new(connection, &socket), &socket);
+        proxy::serve(service, "https", stream, &socket);
     }
 }
 
-fn listen(service: &'static Service, count: Arc<Count>, port: u16, tls: Option<Arc<rustls::ServerConfig>>, passthrough: Passthrough) -> io::Result<()> {
+fn listen(service: &'static Service, count: Arc<Count>, port: u16, tls: bool, passthrough: Passthrough) -> io::Result<()> {
     let listener = TcpListener::bind((GATEWAY, port))?;
     std::thread::Builder::new().name(format!("port {port}")).spawn(move || loop {
         let place = count.take();
         let Ok((mut socket, _)) = listener.accept() else { std::thread::sleep(std::time::Duration::from_millis(10)); continue };
-        let tls = tls.clone();
         let passthrough = passthrough.clone();
         let _ = std::thread::Builder::new().stack_size(STACK_BYTES).spawn(move || {
             let _place = place;
@@ -264,14 +230,14 @@ fn listen(service: &'static Service, count: Arc<Count>, port: u16, tls: Option<A
                     passthrough_stream(service, socket, &hello, &host, t0);
                     return;
                 }
-                if let Some(tls) = tls {
-                    serve_tls(service, socket, tls, Some(&hello), t0);
+                if tls {
+                    serve_tls(service, socket, _place.1, &hello, t0);
                 }
                 return;
             }
             match tls {
-                None => proxy::serve(service, "http", &socket, &socket),
-                Some(tls) => serve_tls(service, socket, tls, None, Instant::now()),
+                false => proxy::serve(service, "http", &socket, &socket),
+                true => serve_tls(service, socket, _place.1, &[], Instant::now()),
             }
         });
     })?;
@@ -293,20 +259,13 @@ fn main() {
     );
     let show_stats = environment.iter().any(|(k, v)| k == "NANO_GATEWAY_STATS" && v == "1");
     names::serve(GATEWAY).unwrap_or_else(|error| fail("serving names", error));
-    let count = Arc::default();
-    listen(service, Arc::clone(&count), 80, None, Passthrough::Never).unwrap_or_else(|error| fail("listening", error));
+    let count = Arc::new(Count { free: Mutex::new((0..CONNECTIONS as u32).collect()), freed: Condvar::new() });
+    listen(service, Arc::clone(&count), 80, false, Passthrough::Never).unwrap_or_else(|error| fail("listening", error));
     let mut cmd = Command::new(program);
     cmd.args(words);
-    if passthrough.is_all() {
-        trust::publish_resolver(GATEWAY).unwrap_or_else(|error| fail("publishing /etc/resolv.conf", error));
-        listen(service, count, 443, None, passthrough).unwrap_or_else(|error| fail("listening", error));
-    } else {
-        let authority = tls::Authority::new().unwrap_or_else(|error| fail("making a certificate authority", error));
-        let keep_system = passthrough.is_active();
-        trust::publish(authority.pem(), GATEWAY, keep_system).unwrap_or_else(|error| fail("publishing in /certs", error));
-        listen(service, count, 443, Some(authority.serve()), passthrough).unwrap_or_else(|error| fail("listening", error));
-        cmd.envs(trust::VARIABLES.map(|name| (name, trust::CERTIFICATE)));
-    }
+    let broker = linux_trust::broker(&mut cmd, GATEWAY);
+    let tls = negotiate_trust(service, &passthrough, broker).unwrap_or_else(|error| fail("setting up trust", error));
+    listen(service, count, 443, tls, passthrough).unwrap_or_else(|error| fail("listening", error));
     let code = run(cmd.envs(environment).env_remove("NANO_HTTP"));
     if show_stats {
         print_hist("tls_handshake", HANDSHAKE_US.lock().unwrap_or_else(|p| p.into_inner()).clone());
@@ -334,4 +293,18 @@ fn run(command: &mut Command) -> i32 {
         if ended < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted { return 1 }
         if ended == child { return if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) } }
     }
+}
+
+fn negotiate_trust(
+    service: &'static Service,
+    passthrough: &Passthrough,
+    broker: TrustBroker<impl FnOnce(Trust<'_>) -> io::Result<()>>,
+) -> io::Result<bool> {
+    if passthrough.is_all() {
+        broker.advertise(Trust::System)?;
+        return Ok(false)
+    }
+    let pem = tls::certificate(service)?;
+    broker.advertise(if passthrough.is_active() { Trust::Additional(&pem) } else { Trust::Exclusive(&pem) })?;
+    Ok(true)
 }
