@@ -21,6 +21,12 @@ I started nanokern to learn how microVMs work and how they talk to the host. Wha
 
 The kernel has a 256 MiB RAM pool, yet a Linux process can use gigabytes. The [host runner](src/runner/macos/HostMemory.swift) reserves a separate 8 GiB window that macOS backs on demand. When the guest frees pages, the runner tells macOS it can reclaim them while the VM keeps running.
 
+### Share CPUs between busy VMs
+
+macOS schedules the vCPU threads. Inside each VM, each vCPU picks work from its own queue and can steal from its peers. Threads can move between vCPUs, and several threads from one process can run at once.
+
+By default a VM can use all the vCPUs you give it with `--cpus`. The optional [`tools/share-cpus` launcher](docs/elastic-scheduling.md) lets VMs share a CPU budget. Two busy four-vCPU guests can run two vCPUs each. When one finishes, the other can use all four again. Linux sees the same four CPUs throughout.
+
 ### One filesystem, many kernels
 
 Multiple VMs and your Mac share a live workspace. Guests read files and walk directories directly in shared memory with zero VM exits. Save a file [on your Mac](tests/nanofs-host) or [in another VM](tests/nanofs-shared) and a sleeping process wakes up through ordinary `inotify`.
@@ -249,6 +255,7 @@ More examples (Nix, Alpine, Ubuntu, Go, Claude Code + `borderguard`, and Kuberne
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Design principles, EL1/EL0 split, syscall chains, host services, and observability.
 - [THREAT_MODEL.md](THREAT_MODEL.md) — Trust boundaries, adversary model, enforced security properties, and explicit non-goals.
 - [src/nanofs/DESIGN.md](src/nanofs/DESIGN.md) — Deep dive into `nanofs` layout, benchmarks, checkpoints, and multi-VM sharing.
+- [Sharing CPUs across microVMs](docs/elastic-scheduling.md) — Try the launcher, choose a budget and understand its limits.
 - [SPEC.md](SPEC.md) — Machine memory map, catalog format, syscall ABIs, and wire protocols.
 - [src/nanokern/limits.rs](src/nanokern/limits.rs) — Every chosen size and count in the guest, with its cost in memory/time and overflow behavior.
 - [TODO.md](TODO.md) — Known gaps and what's next.

@@ -21,6 +21,7 @@ use core::arch::{asm, global_asm};
 pub const WINDOW: usize = 0x10_0000_0000;
 const MMAP_BASE: usize = 0x20_0000_0000;
 use crate::limits::memory::RESERVED_BYTES as RESERVATION;
+use crate::limits::processes::{RANDOM_BATCH, RANDOM_MAX, RANDOM_TURN};
 // The program break grows from here, as with the host service, clear of the
 // kernel's own ranges below.
 const BRK_BASE: usize = 0x10_0000_0000;
@@ -244,7 +245,7 @@ pub fn handle(req: Request) -> Message {
         178 => pids::local(pids::of(req.group), req.tid), // gettid
         173 => processes().parent(req.group), // getppid
         260 => return processes().wait4(req),
-        278 => getrandom(&req, a, b, c),
+        278 => return random_turn(req),
         124 => 0, // sched_yield: the kernel switches at the reply anyway.
         123 => sched_getaffinity(&req, b, c),
         163 => rlimit(&req, a, 0, b),  // getrlimit
@@ -378,19 +379,59 @@ fn sched_getaffinity(req: &Request, len: usize, address: usize) -> usize {
     if req.token.write(address, &mask.to_le_bytes()) { 8 } else { EFAULT }
 }
 
+fn random_turn(req: Request) -> Message {
+    // Private to this endpoint. The client cannot supply a handoff word.
+    const PROGRESS: usize = 0x524e << 48;
+    let [address, len, flags, ..] = req.args;
+    let total = len.min(RANDOM_MAX);
+    let done = if req.handoff & !handoff::VALUE == PROGRESS { req.handoff & handoff::VALUE } else { 0 };
+    let Some(start) = address.checked_add(done) else { return faulted(req, done) };
+    let count = (total - done).min(RANDOM_TURN);
+    let n = getrandom(&req, start, count, flags);
+    if n > count { return faulted(req, if done == 0 { n } else { done }) }
+    if n < count || done + n == total { return faulted(req, done + n) }
+    req.token.requeue_and_receive(PROGRESS | (done + n))
+}
+
 fn getrandom(req: &Request, address: usize, len: usize, flags: usize) -> usize {
+    const _: () = assert!(RANDOM_BATCH > 0 && RANDOM_BATCH.is_multiple_of(64)
+        && RANDOM_BATCH <= crate::limits::native::TRANSFER_BYTES
+        && RANDOM_TURN >= RANDOM_BATCH && RANDOM_TURN.is_multiple_of(RANDOM_BATCH));
     if flags & !7 != 0 || flags & 6 == 6 { return EINVAL }
-    let len = len.min((32 << 20) - 1);
+    let len = len.min(RANDOM_MAX);
+    // The supervisor has one receiver. WRITE cannot enter the mailbox,
+    // and the buffer is no longer borrowed when we requeue a request.
+    static mut BUFFER: [u8; RANDOM_BATCH] = [0; RANDOM_BATCH];
+    let buffer = unsafe { &mut *(&raw mut BUFFER) };
     let mut done = 0;
-    let mut failed = false;
-    random::fill(|bytes| {
-        let n = (len - done).min(64);
-        if n == 0 { return false }
-        if !req.token.write(address + done, &bytes[..n]) { failed = true; return false }
-        done += n;
-        true
-    });
-    if failed && done == 0 { EFAULT } else { done }
+    while done < len {
+        let Some(dst) = address.checked_add(done) else { break };
+        let batch = &mut buffer[..(len - done).min(RANDOM_BATCH)];
+        let mut pos = 0;
+        random::fill(|bytes| {
+            let n = (batch.len() - pos).min(bytes.len());
+            batch[pos..pos + n].copy_from_slice(&bytes[..n]);
+            pos += n;
+            pos < batch.len()
+        });
+        if !req.token.write(dst, batch) {
+            // WRITE checks the whole range before copying. Retry a failed
+            // batch in the original 64-byte units to preserve short reads.
+            if batch.len() > 64 {
+                for chunk in batch.chunks(64) {
+                    let Some(dst) = address.checked_add(done) else { break };
+                    if !req.token.write(dst, chunk) { break }
+                    done += chunk.len();
+                }
+            }
+            break
+        }
+        done += batch.len();
+    }
+    for b in &mut buffer[..len.min(RANDOM_BATCH)] {
+        unsafe { core::ptr::write_volatile(b, 0); }
+    }
+    if len != 0 && done == 0 { EFAULT } else { done }
 }
 
 // Every clock reads the virtual counter; the realtime ones add the wall

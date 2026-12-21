@@ -91,5 +91,5 @@ See [the research note and experiment plan](docs/nanofs-transactions.md). Start 
 ## Machine
 
 - **CPU features are fixed, not probed.** `AT_HWCAP` is a constant list that every Apple silicon guest supports, so newer features go unreported. EL0 reads of ID registers trap and raise SIGILL, where Linux emulates them and sets `HWCAP_CPUID`.
-- **One vCPU and 256 MiB of guest RAM.** RAM holds the catalog, page tables, bookkeeping, and native apps. Linux images and anonymous memory use the 8 GiB host window.
+- **One vCPU by default and 256 MiB of guest RAM.** `--cpus` configures up to 16 vCPUs for native programs and in-guest Linux. The optional [CPU coordinator](docs/elastic-scheduling.md) can limit how many run at once. The host Linux service still requires one vCPU. RAM holds the catalog, page tables, bookkeeping, and native apps. Linux images and anonymous memory use the 8 GiB host window.
 - **Native app limits:** 16 kernel pipes of 256 bytes each, and eight 256-byte messages per inbox.

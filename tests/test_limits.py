@@ -1,4 +1,4 @@
-"""limits.py repeats some of limits.rs; the two must agree."""
+"""Mirrors in the Linux extension, runner and tools must agree with limits.rs."""
 import os
 import re
 import sys
@@ -14,4 +14,12 @@ with open(os.path.join(ROOT, "src/nanokern/limits.rs")) as f:
 
 for name in ("DESCRIPTORS", "PROCESSES", "MOUNTS", "MOUNT_NAMESPACES", "EXEC_RECORD_BYTES"):
     assert rust[name] == [getattr(limits, name)], (name, rust[name], getattr(limits, name))
+with open(os.path.join(ROOT, "tools/share_cpus.py")) as f:
+    coordinator = f.read()
+for name in ("CAPACITY_SAMPLE_MS", "CAPACITY_SAMPLES"):
+    value = int(re.search(rf"^{name} = (\d+)$", coordinator, re.M).group(1))
+    assert rust[name] == [value], (name, rust[name], value)
+with open(os.path.join(ROOT, "src/runner/macos/Capacity.swift")) as f:
+    lease = int(re.search(r"let leaseMs = (\d+)", f.read()).group(1))
+assert rust["CAPACITY_LEASE_MS"] == [lease], (rust["CAPACITY_LEASE_MS"], lease)
 print("ok limits agree")

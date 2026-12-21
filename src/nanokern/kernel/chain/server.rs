@@ -21,6 +21,9 @@ pub struct Endpoint {
     pub(super) base: usize,
     serial: usize,
     receiving: bool,
+    // A server continuing work after a requeue, even for another client,
+    // runs on a normal, preemptible slice until its next receive.
+    pub(super) own_turn: bool,
     queued: Queue,
     revoked: bool,
     notices: [(usize, [usize; 4]); NOTICES],
@@ -34,7 +37,7 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub const fn new() -> Self {
-        Self { base: 0, serial: 0, receiving: false, queued: Queue::EMPTY, revoked: false,
+        Self { base: 0, serial: 0, receiving: false, own_turn: false, queued: Queue::EMPTY, revoked: false,
                notices: [(0, [0; 4]); NOTICES], first_notice: 0, pending_notices: 0, lost: false, recent: None }
     }
 
@@ -61,6 +64,11 @@ impl Endpoint {
         true
     }
 
+    fn ticket(&mut self) -> usize {
+        self.serial = self.serial.checked_add(1).unwrap();
+        self.serial
+    }
+
     fn deliver(&mut self, caller: usize) {
         let p = unsafe { &mut *process(caller) };
         let regs = unsafe { &mut (*saved(self.base)).frame.regs };
@@ -70,7 +78,7 @@ impl Endpoint {
         regs[11] = p.reserved;
         regs[12] = core::mem::take(&mut p.hooks[EVENT]);
         regs[13] = core::mem::take(&mut p.hooks[DEADLINE]);
-        // The word an earlier endpoint forwarded the call with, if any.
+        // An earlier forward or requeue may have left a continuation.
         regs[14] = core::mem::take(&mut p.hooks[HANDOFF]);
         p.hooks[DELIVERED] = 1;
         self.recent = Some((p.hooks[TICKET], caller));
@@ -102,13 +110,15 @@ impl Endpoint {
 
     // The pending caller's queue link is free until we deliver it. A wait
     // uses the same link, and is unlinked before its wake is put back.
-    fn receive(&mut self, frame: &Frame) {
+    fn receive(&mut self, frame: &Frame, requeued: bool) {
+        self.own_turn = false;
         unsafe { (*saved(self.base)).frame = *frame; }
         if core::mem::take(&mut self.revoked) {
             return self.deliver_tokenless(ipc::REVOKED, [0; 4]);
         }
         if self.deliver_notice() { return }
         if let Some(caller) = self.queued.pop() {
+            self.own_turn = requeued;
             self.deliver(caller);
         } else {
             self.receiving = true;
@@ -211,9 +221,8 @@ impl Handler for Filter {
 fn submit(scheduler: &mut Scheduler, index: usize, frame: &mut Frame, call: &Call) {
     let server = &mut scheduler.servers[index];
     let p = unsafe { &mut *process(call.caller) };
-    server.serial = server.serial.checked_add(1).unwrap();
     p.hooks[calls::ENDPOINT] = server.base;
-    p.hooks[TICKET] = server.serial;
+    p.hooks[TICKET] = server.ticket();
     [p.hooks[ARG0], p.hooks[ARG1]] = call.args;
     unsafe { (*saved(call.caller)).frame = *frame; }
     p.call = call.number;
@@ -447,7 +456,8 @@ impl Handler for Mailbox {
                 frame.regs[0] = client.is_some() as usize;
                 return Verdict::Done;
             }
-            ipc::WAIT_RECEIVE | ipc::REPLY_RECEIVE | ipc::FORWARD_RECEIVE | ipc::FORWARD | ipc::REPLY => {}
+            ipc::REQUEUE_RECEIVE | ipc::WAIT_RECEIVE | ipc::REPLY_RECEIVE
+                | ipc::FORWARD_RECEIVE | ipc::FORWARD | ipc::REPLY => {}
             _ => stop_guest(1),
         }
 
@@ -461,6 +471,16 @@ impl Handler for Mailbox {
                 return None
             }
             scheduler.servers[index].forget(base);
+            if call.number == ipc::REQUEUE_RECEIVE {
+                // A fresh ticket preserves FIFO order relative to future
+                // wakes. The caller stays blocked at this chain position.
+                let server = &mut scheduler.servers[index];
+                let p = unsafe { &mut *process(base) };
+                p.hooks[TICKET] = server.ticket();
+                p.hooks[HANDOFF] = result;
+                server.queued.push(base);
+                return None
+            }
             if forward {
                 // The next endpoint receives the server's continuation word.
                 unsafe {
@@ -484,8 +504,17 @@ impl Handler for Mailbox {
             unsafe { (*saved(call.caller)).frame = *frame; }
             scheduler.enqueue(call.caller);
         } else {
-            scheduler.servers[index].receive(frame);
-            if !scheduler.servers[index].receiving {
+            let requeued = call.number == ipc::REQUEUE_RECEIVE && client.is_some();
+            let server = &mut scheduler.servers[index];
+            server.receive(frame, requeued);
+            if !server.receiving {
+                if server.own_turn {
+                    // Keep the service's slice across chunks, even when
+                    // their callers differ. A fresh wake per chunk would
+                    // let two long calls starve the entire local queue.
+                    scheduler.switch_to(call.caller, frame);
+                    return Verdict::Pending
+                }
                 // The reply can continue on this CPU. Let a short caller
                 // return to the same server without ringing another CPU.
                 scheduler.enqueue(call.caller);
@@ -499,7 +528,7 @@ impl Handler for Mailbox {
         if let Some(base) = ready {
             // If another CPU is idle it can take a woken peer. Otherwise
             // let the normal queue order decide who gets the next turn.
-            if scheduler.idle_cpus != 0 { unsafe { (*saved(base)).busy = false; } }
+            if scheduler.idle_cpus & scheduler.capacity.allowed != 0 { unsafe { (*saved(base)).busy = false; } }
             scheduler.switch_to(base, frame);
             if forward {
                 let p = unsafe { &*process(base) };

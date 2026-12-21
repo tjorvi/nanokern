@@ -23,6 +23,8 @@ The [experiment log](../docs/scheduler-experiments.md) compares run queues, lock
 
 The [workload comparison](../docs/scheduler-workloads.md) compares the per-CPU scheduler with `d63a8e6` on the same Mac. The [paired measurements](mac/results/scheduler.csv) cover TypeScript jobs, rendering, storage, networking and synchronization. The [follow-up](mac/results/scheduler-capacity.csv) includes the idle-CPU reply rule used by the default kernel.
 
+[Sharing CPUs across microVMs](../docs/elastic-scheduling.md#when-sharing-helps) covers the optional host coordinator, the per-vCPU scheduler and shorter turns for long service calls. The [paired results](mac/results/scheduler-sharing.csv) include completion times, periodic deadlines and pauses between short requests.
+
 ## `pnpm install` (`tests/gateway install DIRECTORY`)
 
 Runs `pnpm install --frozen-lockfile --ignore-scripts` inside `nanokern` with `nanofs` + `nanogate` + `borderguard` against a project directory containing `package.json` and `pnpm-lock.yaml`.

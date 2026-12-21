@@ -14,5 +14,6 @@ SECTIONS {
     __profile = 0x40090000;  /* Call latency histograms the runner reads (kernel/chain/profile.rs) */
     __metrics = 0x400D8000;  /* 64 KiB of the kernel's metrics (kernel/sched/accounts.rs) */
     __accounts = 0x400E8000; /* 32 KiB: which counter is each thread group's (the same) */
+    __capacity = 0x400F0000; /* One aligned demand sample for an optional VM coordinator */
     __stacks_base = 0x40140000; /* 16 x 16 KiB per-vCPU EL1 stacks (above shared kernel page tables) */
 }

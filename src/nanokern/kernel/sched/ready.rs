@@ -47,10 +47,10 @@ impl Scheduler {
     fn put(&mut self, base: usize, turn: Turn) {
         let mut id = smp::cpu_id();
         if turn == Turn::Expired {
-            let peer = (id + 1) % smp::num_cpus();
+            let peer = (id + 1) % self.capacity.width;
             if self.depth[peer] <= self.depth[id] + 1 { id = peer; }
         } else if turn == Turn::Yield && self.depth[id] != 0 {
-            for i in 0..smp::num_cpus() {
+            for i in 0..self.capacity.width {
                 if self.depth[i] < self.depth[id] { id = i; }
             }
         }
@@ -72,7 +72,11 @@ impl Scheduler {
     }
 
     // This vCPU waits for an interrupt with nothing to run.
-    pub fn going_idle(&mut self) { self.handoff = false; self.idle_cpus |= 1 << smp::cpu_id(); }
+    pub fn going_idle(&mut self) {
+        self.handoff = false;
+        self.idle_cpus |= 1 << smp::cpu_id();
+        self.publish_capacity();
+    }
 
     // This vCPU has the lock again after waiting.
     pub fn back_from_idle(&mut self) {
@@ -88,9 +92,10 @@ impl Scheduler {
         let _in = accounts::enter(accounts::IN_WAKE);
         smp::this_cpu().check = !self.woken.is_empty();
         let handoff = core::mem::take(&mut self.handoff);
-        let mut idle = self.idle_cpus;
+        self.publish_capacity();
+        let mut idle = self.idle_cpus & self.capacity.allowed;
         if idle == 0 { return None }
-        let waking = self.waking_cpus.count_ones() as usize;
+        let waking = (self.waking_cpus & self.capacity.allowed).count_ones() as usize;
         // A client often blocks again straight away. If only its server
         // would run, give it one trap or a short timer, whichever comes first.
         if handoff && self.ready == 1 && waking == 0 && self.serves(self.woken.head) {
@@ -132,7 +137,7 @@ impl Scheduler {
         if let Some(base) = self.woken.pop() { return Some(base) }
         let mut id = smp::cpu_id();
         if self.depth[id] == 0 {
-            for i in 0..smp::num_cpus() {
+            for i in 0..self.capacity.width {
                 if self.depth[i] > self.depth[id] { id = i; }
             }
         }
@@ -141,6 +146,12 @@ impl Scheduler {
     }
 
     fn serves(&self, base: usize) -> bool { base != 0 && self.servers.iter().any(|s| s.base == base) }
+
+    // A synchronous server normally borrows the caller's remaining slice.
+    // Receiving work after a requeue opts into ordinary preemption.
+    pub(super) fn borrows_turn(&self, base: usize) -> bool {
+        base != 0 && self.servers.iter().any(|s| s.base == base && !s.own_turn)
+    }
 
     // Takes the time since the last charge off the paying thread's slice.
     pub fn charge(&mut self) {
@@ -157,7 +168,7 @@ impl Scheduler {
     // `next` is about to run.
     pub fn pay(&mut self, next: usize) {
         if next == smp::this_cpu().payer { return }
-        if self.serves(next) { return }
+        if self.borrows_turn(next) { return }
         self.charge();
         smp::this_cpu().payer = next;
     }
@@ -172,6 +183,9 @@ impl Scheduler {
     // Detach the old thread before publishing it to another CPU. Take the
     // replacement first so a voluntary yield cannot select itself.
     pub fn rotate(&mut self, frame: &mut Frame, turn: Turn) {
+        // A yield can race a reduction. Dispatch will save and withdraw
+        // this thread, so leave the replacement for an eligible CPU.
+        if !self.capacity.admitted() { return }
         let base = self.current();
         self.pay(0);
         unsafe { (*saved(base)).frame = *frame; }
@@ -185,7 +199,7 @@ impl Scheduler {
     pub fn reschedule(&mut self, frame: &mut Frame) {
         let _in = accounts::enter(accounts::IN_PICK);
         let base = self.current();
-        if base == 0 || self.serves(base) { return }
+        if base == 0 || self.borrows_turn(base) { return }
         let p = unsafe { &mut *saved(base) };
         if p.slice == 0 {
             p.renew();

@@ -2,9 +2,15 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+// Pairs with the guest's release store to __capacity.
+static inline uint64_t nano_capacity(const void *address) {
+    return __atomic_load_n((const uint64_t *)address, __ATOMIC_ACQUIRE);
+}
 
 // An anonymous POSIX shared memory object of the given size, or -1. macOS
 // commits its pages only when touched. The name is unlinked at once; the

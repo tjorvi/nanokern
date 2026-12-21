@@ -37,7 +37,10 @@ impl Scheduler {
         // A new earliest wait makes this CPU responsible for the timer.
         // Its old owner may get one early interrupt. Cancellation can only
         // move a deadline later, so it never needs a remote rearm.
-        if self.sleeping.head == base { self.timer_cpu = smp::cpu_id(); }
+        if self.sleeping.head == base {
+            self.timer_cpu = if self.capacity.admitted() { smp::cpu_id() }
+                else { gic::send_resched(1); 0 };
+        }
     }
 
     pub fn cancel_wait(&mut self, base: usize) {
@@ -69,7 +72,7 @@ impl Scheduler {
 
     fn next_period(&self) -> usize {
         let ticks = ready::slice();
-        let load = 1 + self.ready / smp::num_cpus();
+        let load = 1 + self.ready / self.capacity.width;
         (frequency() * limits::native::ROUND_MS / (1000 * load))
             .clamp(frequency() * limits::native::MIN_US / 1_000_000, ticks)
     }

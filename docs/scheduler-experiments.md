@@ -4,8 +4,10 @@ Started 2026-12-21 on an Apple M1 Pro, 32 GiB, macOS 27.2.1. The reference kerne
 is `d63a8e6`. The trials used isolated builds. “Keep” in a trial means
 carry the idea into the next prototype.
 
-**The default kernel combines the checkpoint in 44 with the idle-CPU
-reply rule in 47.** The same scheduler serves one and many vCPUs.
+**The scheduler adopted in this series combines the checkpoint in 44
+with the idle-CPU reply rule in 47.** The same scheduler serves one and
+many vCPUs. The [later CPU sharing work](elastic-scheduling.md) builds
+on this design.
 The [workload report](scheduler-workloads.md#does-one-vcpu-need-a-different-kernel)
 calls this build S. Build the runner and kernel together with `./boot`
 so the runner understands the kernel's clear-and-discard request.

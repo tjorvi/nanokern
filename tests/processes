@@ -369,6 +369,10 @@ assert sum(yields["buckets"]) == yields["count"] == calls["getppid"]["count"] > 
 PY
 done
 
+# A live limit preserves affinity, running contexts and pending deadlines.
+BUILD_DIR="$tmp" ./examples/build-linux linux-elastic
+BUILD_DIR="$build_dir" mise exec uv -- uv --no-cache run --offline --no-config --script tests/elastic.py "$tmp"
+
 # File syscalls in a NANO_ROOT tree, with arguments and piped stdin. The
 # symlinks must resolve inside the root.
 BUILD_DIR="$tmp" ./examples/build-linux linux-files

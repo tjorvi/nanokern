@@ -62,6 +62,10 @@ impl Token {
         exchange::<{ ipc::REPLY_RECEIVE }>(self.0, result, completion(ops))
     }
 
+    pub fn requeue_and_receive(self, continuation: usize) -> Message {
+        exchange::<{ ipc::REQUEUE_RECEIVE }>(self.0, continuation, 0)
+    }
+
     pub fn forward_and_receive(self) -> Message {
         self.forward_with(0)
     }

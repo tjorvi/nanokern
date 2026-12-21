@@ -20,7 +20,7 @@ This document states what `nanokern` protects, what adversary it assumes, which 
 
 | Layer | Trust level | Runs as | What it can access |
 | --- | --- | --- | --- |
-| **Host services** (`runner`, `nanofs-coord`, `borderguard`, `nanostat`) | Trusted (TCB) | macOS host processes | Host OS, real credentials (`borderguard` only), backing sparse image files, audit logs. |
+| **Host services** (`runner`, `nanofs-coord`, `borderguard`, `nanostat`, optional `share-cpus`) | Trusted (TCB) | macOS host processes | Host OS, real credentials (`borderguard` only), backing sparse image files, audit logs. |
 | **EL1 microkernel** (`src/nanokern/kernel/`) | Trusted inside VM | Guest EL1 | VM RAM, page tables, GICv3, trap/syscall chains. Zero Linux semantics. |
 | **EL0 Linux personality** (`nanolin`, `nanogate/gateway`) | Semi-trusted (defense-in-depth) | Guest EL0 | Guest VFS, `nanofs` image mapping, `nanogate` HTTP ring (gateway only). Compromise should not breach the host boundary. |
 | **Guest workload / AI agent** | **Untrusted** | Guest EL0 | Only its own address space, explicitly mounted files, and whatever host service is attached. |
@@ -65,6 +65,7 @@ We assume the **host OS, `Hypervisor.framework`, runner binary, `nanofs-coord`, 
 
 - **Multi-tenant cloud isolation:** `nanokern` does not mitigate microarchitectural side channels (e.g., Spectre/cache timing) between co-resident untrusted tenants.
 - **No formal security audit:** The codebase is experimental and heavily AI-assisted. Memory-safety or logic bugs in the Swift runner, `nanofs-coord`, `nanogate` framing, or EL1 kernel could lead to host DoS or VM escape.
+- **CPU sharing.** A trusted host controller holding `NANO_CAPACITY_FD` can observe runnable work and change a VM's dispatch limit. A guest can influence that decision by making work runnable. The shared budget is advisory and the runner restores full capacity if updates stop. Do not rely on it for isolation or denial-of-service protection.
 - **Intra-VM resource exhaustion:** Fixed guest tables (`src/nanokern/limits.rs`) and incomplete `rlimit`/cgroup enforcement mean a malicious guest can exhaust resources inside its own VM. Mitigate by bounding VM wall-clock lifetimes and discarding misbehaving VMs.
 - **Covert channels through allowed endpoints:** `borderguard` enforces *which* endpoints, methods, and structured fields are allowed, not the semantics of free-text payloads (e.g., a prompt or PR description sent to an allowed API).
 - **Opt-in escape hatches:** Mounting a host directory (`--mount`) exposes that directory's contents; opting into raw networking bypasses HTTP-level policy (and should not be combined with a filtering HTTP provider).

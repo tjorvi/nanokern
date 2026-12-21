@@ -347,7 +347,8 @@ ram.storeBytes(of: UInt64(cursor - catalogOffset).littleEndian, toByteOffset: ca
 check(hv_vm_create(nil), "create VM")
 check(hv_vm_map(ram, ramBase, ramSize, UInt64(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)), "map RAM")
 mapMetrics()
-createInterruptController()
+let capacityText = ProcessInfo.processInfo.environment["NANO_CAPACITY_FD"]
+createInterruptController(capacity: capacityText != nil)
 var cpu: hv_vcpu_t = 0
 var report: UnsafeMutablePointer<hv_vcpu_exit_t>?
 check(hv_vcpu_create(&cpu, &report, nil), "create CPU")
@@ -428,6 +429,9 @@ let externalFD: Int32? = ProcessInfo.processInfo.environment["NANO_MESSAGE_FD"].
 }
 if port != nil && externalFD != nil { fail("filesystem worker requires the host message port") }
 let messageFD = port?.runner ?? externalFD
+if let capacityText, let messageFD, Int32(capacityText) == messageFD {
+    fail("capacity and message sockets must differ")
+}
 let maxPacket = 8 + 256
 var incoming = [UInt8](repeating: 0, count: maxPacket + 1)
 var incomingCount = 0
@@ -446,6 +450,9 @@ let linuxService = linuxApps.isEmpty || !hostLinuxService ? nil : LinuxService(
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
 let directories = exports.isEmpty ? nil : DirectoryDevice(exports)
 let runnerLines = RunnerLines()
+let capacityPort = CapacityPort(capacityText, cpus: cpuCount, wake: wake,
+                                sample: ram.advanced(by: 0xF_0000)) // __capacity at 0x400F0000
+check(hv_vcpu_set_reg(cpu, HV_REG_X3, capacityPort == nil ? 0 : 1), "set CPU control")
 let block = blockSpec.map { spec in
     BlockDevice(spec) { asserted in
         runnerLines.setDevice(asserted)
@@ -583,6 +590,13 @@ func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer
             runnerMetrics.exitDoorbell.pointee += 1
             mmioLock.unlock()
             check(hv_vcpu_set_reg(vcpu, HV_REG_PC, readRegister(vcpu, HV_REG_PC) + 4), "resume after doorbell")
+            continue
+        }
+        if let capacityPort, fault.physical_address == CapacityPort.register,
+           esr >> 26 == 0x24, esr & (1 << 24) != 0 {
+            mmioLock.lock(); runnerMetrics.exitOther.pointee += 1; mmioLock.unlock()
+            capacityPort.access(vcpu, esr)
+            check(hv_vcpu_set_reg(vcpu, HV_REG_PC, readRegister(vcpu, HV_REG_PC) + 4), "resume after capacity")
             continue
         }
         // Data abort with a valid instruction syndrome for a write.

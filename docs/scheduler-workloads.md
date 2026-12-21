@@ -9,8 +9,9 @@ recovered most of that loss by checking whether another CPU is idle.
 
 The main comparison is between `d63a8e6` and the [scheduler checkpoint](scheduler-experiments.md)
 on 2026-12-21. It includes the candidate's memory, timer and accounting changes.
-The adopted kernel is **build S** in the [follow-up](#does-one-vcpu-need-a-different-kernel).
+The kernel adopted in this comparison is **build S** in the [follow-up](#does-one-vcpu-need-a-different-kernel).
 It adds the idle-CPU reply rule to the checkpoint measured in the main tables.
+These measurements predate [live CPU limits and shorter service turns](elastic-scheduling.md).
 The main runs use the same updated macOS runner, Linux supervisor and VFS for
 both kernels. A second series uses each build's own runner. All 460 main
 runs and 84 cross-checks passed, including 76 warmup runs. These counts

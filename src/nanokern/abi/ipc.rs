@@ -28,6 +28,9 @@ pub const RESIDENT: usize = 17;
 pub const BUDGET: usize = 18;
 // Query a thread group's accumulated CPU time in microseconds.
 pub const CPU_TIME: usize = 19;
+// Return a delivered call to this endpoint's FIFO with a continuation
+// in x1. Invalidate the token and receive the next message.
+pub const REQUEUE_RECEIVE: usize = 20;
 // With token zero, x1 says what a receive returned instead of a request.
 pub const REVOKED: usize = 0; // Recheck retained tokens.
 pub const NOTICE: usize = 1;  // A supervisor's notice in x5-x8.

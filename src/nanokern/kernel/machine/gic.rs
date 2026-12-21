@@ -13,6 +13,7 @@ pub const IPI_RESCHED: usize = 0; // SGI 0: wake an idle vCPU or trigger resched
 pub const TIMER: usize = 27; // EL1 virtual timer.
 pub const REPLIES: usize = 32; // Linux service replies are waiting.
 pub const MESSAGES: usize = 33; // Host datagrams arrived since the last host poll.
+pub const CAPACITY: usize = 36; // An updated dispatch limit from the runner.
 pub const SPURIOUS: usize = 1023;
 
 // Hypervisor.framework emulates GIC registers from the fault syndrome, which
@@ -32,16 +33,17 @@ fn write64(address: usize, value: u64) {
     unsafe { asm!("str {}, [{}]", in(reg) value, in(reg) address, options(nostack, preserves_flags)); }
 }
 
-pub fn init_distributor() {
+pub fn init_distributor(controlled: bool) {
     // Affinity routing with both groups enabled; wait for the write to land.
     write(DISTRIBUTOR, 1 << 4 | 1 << 1 | 1);
     while read(DISTRIBUTOR) & 1 << 31 != 0 {}
     // The runner's lines: group 1, routed to vCPU 0 (affinity 0).
-    for id in [REPLIES, MESSAGES, DEVICES, DEVICES + 1] {
+    for id in [REPLIES, MESSAGES, DEVICES, DEVICES + 1, CAPACITY] {
+        if id == CAPACITY && !controlled { continue }
         let (word, bit) = (id / 32 * 4, 1 << (id % 32));
         write(DISTRIBUTOR + 0x80 + word, read(DISTRIBUTOR + 0x80 + word) | bit);
         write64(DISTRIBUTOR + 0x6000 + id * 8, 0);
-        if id < DEVICES { write(DISTRIBUTOR + 0x100 + word, bit); }
+        if id < DEVICES || id == CAPACITY { write(DISTRIBUTOR + 0x100 + word, bit); }
     }
 }
 

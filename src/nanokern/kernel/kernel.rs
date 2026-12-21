@@ -22,6 +22,7 @@ use core::ptr::write_volatile;
 #[path = "sched/queue.rs"] mod queue;
 use queue::Queue;
 #[path = "sched/ready.rs"] mod ready;
+#[path = "sched/capacity.rs"] mod capacity;
 #[path = "sched/waits.rs"] mod waits;
 #[path = "sched/messages.rs"] mod messages;
 #[path = "sched/pipes.rs"] mod pipes;
@@ -40,6 +41,7 @@ global_asm!(include_str!("entry.S"));
 const EXIT: *mut u8 = 0x7000_0001 as *mut u8;
 const LOG_LENGTH: *mut u32 = 0x7000_0004 as *mut u32;
 const LOG_CAPACITY: usize = 4096;
+const CAPACITY_CONTROL: usize = 0x7000_0040; // Optional CPU control register.
 
 unsafe extern "C" {
     fn idle_until_irq();
@@ -47,6 +49,7 @@ unsafe extern "C" {
     fn restore_fp(state: *const FpState);
     fn enter_user(frame: &Frame) -> !;
     static mut __log_buffer: [u8; LOG_CAPACITY];
+    static __capacity: core::sync::atomic::AtomicU64; // 0x400F0000 in kernel.ld
 }
 
 fn log(message: &[u8]) {
@@ -78,7 +81,14 @@ extern "C" fn stop_guest(status: u8) -> ! {
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Guarded by the EL1 lock (machine/smp.rs).
-static mut SCHEDULER: Scheduler = Scheduler { device_owners: [0; device::COUNT], processes: 0, woken: Queue::EMPTY, depth: [0; limits::native::MAX_CPUS], ready: 0, sleeping: Queue::EMPTY, timer_cpu: 0, waiting: [0; 3], idle_cpus: 0, waking_cpus: 0, handoff: false, retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler {
+    device_owners: [0; device::COUNT], processes: 0,
+    woken: Queue::EMPTY, depth: [0; limits::native::MAX_CPUS], ready: 0,
+    sleeping: Queue::EMPTY, timer_cpu: 0, capacity: capacity::Capacity::INITIAL,
+    waiting: [0; 3], idle_cpus: 0, waking_cpus: 0, handoff: false,
+    retry_host: false, host_pending: false, last_request: 0, last_id: 0,
+    servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new(),
+};
 
 #[inline]
 fn set_fp_el0(allow: bool) {
@@ -314,6 +324,7 @@ struct Scheduler {
     woken: Queue,
     depth: [usize; limits::native::MAX_CPUS], // Local queue lengths, excluding running threads.
     ready: usize, // Both kinds, excluding running threads.
+    capacity: capacity::Capacity,
     timer_cpu: usize, // CPU responsible for the head of the sleep list.
     sleeping: Queue, // Sorted by deadline, using Saved.next while asleep.
     // Threads waiting, by what an idle guest would be waiting on
@@ -452,13 +463,16 @@ impl Scheduler {
         }
         self.pay(0);
         let next = loop {
-            if let Some(next) = self.next_ready() { break next; }
+            if self.capacity.admitted() {
+                if let Some(next) = self.next_ready() { break next; }
+            }
             self.account_idle();
             memory::kernel_space();
             self.expire_timers();
             // A timer may have made a thread ready: run it here.
-            if !self.idle() { continue }
+            if !self.idle() && self.capacity.admitted() { continue }
             self.going_idle();
+            if !self.capacity.admitted() { self.parked(); }
             self.program_timer(None);
             accounts::unlock();
             unsafe { idle_until_irq(); }
@@ -616,6 +630,7 @@ impl Scheduler {
         // interrupts.
         let id = gic::acknowledge();
         if let Some(index) = id.checked_sub(gic::DEVICES).filter(|&i| i < device::COUNT) { self.device_interrupt(index); }
+        if id == gic::CAPACITY { self.change_capacity(); }
         if id == gic::REPLIES { self.poll_supervisor(); }
         if id == gic::MESSAGES || self.host_pending { self.poll_host(); }
         self.expire_timers();
@@ -990,7 +1005,8 @@ extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
         scheduler.resume_next(frame);
     } else {
         handle(scheduler, frame, syndrome);
-        scheduler.reschedule(frame);
+        if scheduler.capacity.admitted() { scheduler.reschedule(frame); }
+        else { scheduler.withdraw(frame); }
     }
     check_flagged(scheduler, frame);
     let handoff = scheduler.wake_for_ready();
@@ -1028,17 +1044,18 @@ fn handle(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn kernel(num_cpus: usize, cpu_id: usize, redistributor: usize) -> ! {
+extern "C" fn kernel(num_cpus: usize, cpu_id: usize, redistributor: usize, controlled: usize) -> ! {
     if cpu_id == 0 {
         let started = metrics::now();
         smp::set_num_cpus(num_cpus.max(1));
         memory::enable(catalog_end().next_multiple_of(PAGE));
-        gic::init_distributor();
+        gic::init_distributor(controlled == 1);
         gic::init_cpu(redistributor);
         profile::init();
         accounts::init(started);
         let image = find_image(|_, name| !name.is_empty()).unwrap();
         let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
+        scheduler.capacity.init(controlled == 1);
         assert!(scheduler.create(image, 0, 0).is_some());
         // A private native driver is started alongside the initial application.
         if let Some(driver) = find_image(|kind, name| kind == 0 && name.is_empty()) {

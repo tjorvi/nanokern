@@ -28,6 +28,15 @@ pub mod native {
     // in the already-reserved 32 MiB GICv3 redistributor window. Exceeding
     // this fails runner startup.
     pub const MAX_CPUS: usize = 16;
+    // Optional host coordinator. One 8-byte demand word touches one 16 KiB
+    // guest page on first publish. One socket per VM, about 40 samples/sec
+    // without guest interrupts. Two matching samples filter short bursts.
+    // A dropped request costs another sample. If requests stop for a second,
+    // the runner's one-shot timer restores all configured CPUs.
+    // Mirrored in tools/share_cpus.py and src/runner/macos/Capacity.swift.
+    pub const CAPACITY_SAMPLE_MS: usize = 25;
+    pub const CAPACITY_SAMPLES: usize = 2;
+    pub const CAPACITY_LEASE_MS: usize = 1000;
     // Maximum delay before waking a CPU just for a replying server.
     // Costs one flag and at most one extra interrupt per long handoff.
     // Short callers return to the server without waking another CPU.
@@ -61,6 +70,17 @@ pub mod native {
 }
 
 pub mod processes {
+    // Per-call ceiling for getrandom and random device reads. Longer calls
+    // return a short count. No allocation per request, at most 1024 turns
+    // at the current batch and turn sizes for one getrandom.
+    pub const RANDOM_MAX: usize = (32 << 20) - 1;
+    // One private staging buffer in the supervisor. One copy trap per
+    // batch. On a bad range retry in the original 64-byte units so a valid
+    // prefix can still be returned. Larger requests reuse the same buffer.
+    pub const RANDOM_BATCH: usize = 4096;
+    // Check the mailbox after 32 KiB of a getrandom call. Further chunks
+    // cost one requeue apiece. Progress fits in the existing handoff word.
+    pub const RANDOM_TURN: usize = 32 * 1024;
     // RAM: 2.3 KB each, of which 2 KB is the descriptor table
     // (files::DESCRIPTORS). Window: 10 KiB each, at most 1024. fork returns
     // -EAGAIN past it. In the VFS a thread with its own working directory

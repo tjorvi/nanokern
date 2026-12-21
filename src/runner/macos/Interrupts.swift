@@ -7,11 +7,12 @@ let gicRedistributor: UInt64 = 0x7400_0000
 let gicEnd: UInt64 = 0x7600_0000
 let deviceInterrupt: UInt32 = 34   // The block device's slot.
 let serviceInterrupt: UInt32 = 35  // The host service's slot.
+let capacityInterrupt: UInt32 = 36 // Updated dispatch limit, delivered to vCPU 0.
 let repliesInterrupt: UInt32 = 32   // The kernel polls for Linux replies.
 let messagesInterrupt: UInt32 = 33  // The kernel polls for host datagrams.
 
 // Must run after the VM exists and before any vCPU does.
-func createInterruptController() {
+func createInterruptController(capacity: Bool) {
     var size = 0, alignment = 0
     check(hv_gic_get_distributor_size(&size), "read GIC distributor size")
     check(hv_gic_get_distributor_base_alignment(&alignment), "read GIC distributor alignment")
@@ -25,8 +26,9 @@ func createInterruptController() {
     }
     var base: UInt32 = 0, count: UInt32 = 0
     check(hv_gic_get_spi_interrupt_range(&base, &count), "read GIC shared interrupt range")
-    guard (base..<base + count).contains(serviceInterrupt), base <= repliesInterrupt else {
-        fail("GIC lacks interrupts \(repliesInterrupt) through \(serviceInterrupt)")
+    let last = capacity ? capacityInterrupt : serviceInterrupt
+    guard (base..<base + count).contains(last), base <= repliesInterrupt else {
+        fail("GIC lacks interrupts \(repliesInterrupt) through \(last)")
     }
     let config = hv_gic_config_create()
     check(hv_gic_config_set_distributor_base(config, gicDistributor), "place GIC distributor")
@@ -58,6 +60,24 @@ final class RunnerLines: @unchecked Sendable {
     private var messages = false
     private var suspended = false
 
+    private var capacity: UInt32 = 0
+
+    func offerCapacity(_ value: UInt32) {
+        lock.lock()
+        defer { lock.unlock() }
+        if capacity == 0 { check(hv_gic_set_spi(capacityInterrupt, true), "request capacity") }
+        capacity = value
+    }
+
+    func takeCapacity() -> UInt32 {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = capacity
+        capacity = 0
+        check(hv_gic_set_spi(capacityInterrupt, false), "accept capacity")
+        return value
+    }
+
     private var device = false
     private var service = false
 
@@ -80,7 +100,7 @@ final class RunnerLines: @unchecked Sendable {
     var raised: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return replyLevel || messages || device || service
+        return replyLevel || messages || device || service || capacity != 0
     }
 
     func refresh() {
