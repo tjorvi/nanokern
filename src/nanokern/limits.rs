@@ -123,8 +123,9 @@ pub mod processes {
     // An exec's arguments and environment; Linux allows 2 MiB. RAM: this
     // plus 32 KiB, once. -E2BIG.
     pub const ARGUMENT_BYTES: usize = 128 * 1024;
-    // A stack's size. Its pages come from the window's private part, all of
-    // them at exec.
+    // A stack's size. Its pages come from the window's private part when
+    // first touched, at 3 µs a page, so a larger limit costs nothing until
+    // it is used. With none left the access ends the process.
     pub const STACK_PAGES: usize = 512;
 }
 
@@ -192,6 +193,12 @@ pub mod memory {
     // Time: touching all of a large piece takes 10 % longer than if it had
     // come at once, and 0 to 64 pages here made no difference to programs.
     pub const EAGER_PAGES: usize = 4;
+    // How long freed private pages stay mapped for quick reuse. Unused ones
+    // leave the runner's footprint after one to two of these. Reusing one
+    // later costs a fault in macOS, about 1.3 µs. Time: one timer interrupt
+    // each while any are warm, none after. Memory: macOS can reclaim warm
+    // pages but counts them as in use. No refusal.
+    pub const WARM_MS: usize = 300;
     // A PROT_NONE mapping this long gets no pages until mprotect opens part
     // of it. Shorter ones get all of theirs at once.
     pub const RESERVED_BYTES: usize = 64 << 20;

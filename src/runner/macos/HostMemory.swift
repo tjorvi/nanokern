@@ -12,6 +12,7 @@ import Hypervisor
 // the start of it for the apps' files.
 let hostMemoryBase: UInt64 = 0x1_0000_0000
 let hostMemorySize = 8 << 30
+let hostMemoryAccess = UInt64(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)
 let sharedMemoryBase: UInt64 = 0x2_8000_0000
 
 // The kernel's bookkeeping at the top of the private part: its discard
@@ -66,16 +67,14 @@ final class HostMemory {
         guard memory != MAP_FAILED else { fail("reserving host memory failed") }
         host = memory
         check(hv_vm_map(host, hostMemoryBase, hostMemorySize,
-                        UInt64(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)), "map host memory")
+                        hostMemoryAccess), "map host memory")
     }
 
     // The host's view of a guest-physical address in the window.
     func at(_ physical: UInt64) -> UnsafeMutableRawPointer { host.advanced(by: Int(physical - hostMemoryBase)) }
 
-    // A new kernel requires clean pages at return (0x38). Older kernels
-    // send 0x2c and clear each page themselves when reusing its index.
-    // MADV_FREE alone can leave old bytes readable until reclamation.
-    func discard(_ count: Int, clear: Bool) {
+    // Calls body with each contiguous run of the page indices at discardBase.
+    private func runs(_ count: Int, _ body: (UnsafeMutableRawPointer, Int) -> Void) {
         guard count <= pageSize / MemoryLayout<UInt32>.stride else { fail("discard list too long") }
         let list = at(discardBase).assumingMemoryBound(to: UInt32.self)
         let limit = Int(discardBase - hostMemoryBase) / pageSize
@@ -93,10 +92,29 @@ final class HostMemory {
                 i += 1
             }
             guard end <= limit else { fail("discarding outside the private window") }
-            let bytes = (end - first) * pageSize
-            let start = host.advanced(by: first * pageSize)
+            body(host.advanced(by: first * pageSize), (end - first) * pageSize)
+        }
+    }
+
+    // A new kernel requires clean pages at return (0x38). Older kernels
+    // send 0x2c and clear each page themselves when reusing its index.
+    // MADV_FREE alone can leave old bytes readable until reclamation.
+    func discard(_ count: Int, clear: Bool) {
+        runs(count) { start, bytes in
             if clear && madvise(start, bytes, MADV_ZERO) != 0 { memset(start, 0, bytes) }
             madvise(start, bytes, MADV_FREE)
+        }
+    }
+
+    // Takes discarded pages that stayed unused out of the footprint. macOS
+    // counts a page against this process while the VM's own tables map it,
+    // whatever the advice. Revoking access drops those entries. The next
+    // touch faults the page in and counts it again.
+    func retire(_ count: Int) {
+        runs(count) { start, bytes in
+            let physical = hostMemoryBase + UInt64(start - host)
+            check(hv_vm_protect(physical, bytes, 0), "unmap freed pages")
+            check(hv_vm_protect(physical, bytes, hostMemoryAccess), "restore access to freed pages")
         }
     }
 

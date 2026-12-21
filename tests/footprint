@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Freed guest memory leaves the VM's macOS footprint and reused memory
+returns to it. Needs ./boot first."""
+import ctypes, os, subprocess, tempfile, time
+from pathlib import Path
+
+root = Path(__file__).resolve().parent.parent
+build = Path(os.environ.get("BUILD_DIR", root / "build")).resolve()
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def footprint(pid):
+    # rusage_info_v0: a 16-byte UUID, then u64 counters. The eighth is
+    # ri_phys_footprint, which Activity Monitor shows as Memory.
+    info = (ctypes.c_uint64 * 64)()
+    if libc.proc_pid_rusage(pid, 0, info):
+        raise OSError(ctypes.get_errno(), "proc_pid_rusage")
+    return info[9] / (1 << 20)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    subprocess.run([root / "examples/build-linux", "linux-footprint"], check=True, env=os.environ | {"BUILD_DIR": tmp})
+    vm = subprocess.Popen([build / "nano", build / "kernel.bin", Path(tmp) / "linux-footprint"],
+                          stdout=subprocess.PIPE)
+    try:
+        idle = None
+        for name, expected in [("idle", 0), ("used", 256), ("freed", 0), ("reused", 128), ("freed again", 0)]:
+            line = vm.stdout.readline().decode().strip()
+            if line == "nano: Linux app faulted":  # The deliberate stack overflow.
+                line = vm.stdout.readline().decode().strip()
+            assert line == name, f"expected {name!r}, got {line!r}"
+            time.sleep(1)  # Freed pages leave after one to two of WARM_MS (limits.rs).
+            size = footprint(vm.pid)
+            idle = size if idle is None else idle
+            print(f"{name}: {size:.1f} MiB")
+            assert abs(size - idle - expected) < 16, f"{name}: expected about {idle + expected:.0f} MiB"
+        assert vm.wait(10) == 0, "guest failed"
+    finally:
+        vm.kill()
+print("footprint passed")

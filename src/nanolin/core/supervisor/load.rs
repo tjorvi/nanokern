@@ -11,7 +11,7 @@ use core::ptr::copy_nonoverlapping;
 
 pub const PAGE: usize = 16384;
 pub const STACK_TOP: usize = 1 << 47;
-// 8 MiB, Linux's default RLIMIT_STACK, mapped up front: nothing grows it.
+// 8 MiB, Linux's default RLIMIT_STACK, reserved up front: nothing grows it.
 pub use crate::limits::processes::STACK_PAGES;
 // The vDSO's page, right below the stack's, and what linux/vdso/vdso.ld fixes
 // in it: the signal return trampoline, then two words the loader fills in.
@@ -351,7 +351,7 @@ pub fn stack(ops: &mut Ops, strings: &Strings, argc: usize, envc: usize, program
     auxv.iter().for_each(|&w| push(w));
     // Below the stack's pages, as Linux leaves them, nothing is mapped.
     let bottom = STACK_TOP - STACK_PAGES * PAGE;
-    ops.push(map(bottom, STACK_PAGES, 6)).ok()?;
+    ops.push(reserve(bottom, STACK_PAGES, 6)).ok()?;
     areas::insert(areas::staged(), Area::new(bottom, STACK_TOP, 3 | areas::BACKED, areas::STACK, 0));
     ops.push(fill(low, STACK_TOP - low, at(low))).ok()?;
     vdso(ops).ok()?;

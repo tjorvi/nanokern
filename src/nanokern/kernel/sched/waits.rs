@@ -63,6 +63,7 @@ impl Scheduler {
     pub fn expire_timers(&mut self) {
         let _in = accounts::enter(accounts::IN_TIMERS);
         let time = now();
+        frames::expire(time);
         while !self.sleeping.is_empty() {
             let deadline = unsafe { (*process(self.sleeping.head)).wait.unwrap().deadline };
             if deadline > time { break }
@@ -81,7 +82,7 @@ impl Scheduler {
     // on an idle CPU. Keep servicing a pending host poll until drained.
     pub fn program_timer(&self, handoff: Option<usize>) {
         let cpu = smp::this_cpu();
-        let mut first = handoff.unwrap_or(usize::MAX);
+        let mut first = handoff.unwrap_or(usize::MAX).min(frames::deadline().unwrap_or(usize::MAX));
         if !self.sleeping.is_empty() && self.timer_cpu == smp::cpu_id() {
             first = first.min(unsafe { (*process(self.sleeping.head)).wait.unwrap().deadline });
         }

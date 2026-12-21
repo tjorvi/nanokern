@@ -676,6 +676,9 @@ func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer
         case (0x7000_002c, 4), (0x7000_0038, 4):
             guard let hostMemory else { fail("discard without host memory") }
             hostMemory.discard(Int(UInt32(truncatingIfNeeded: value)), clear: fault.physical_address == 0x7000_0038)
+        case (0x7000_003c, 4):
+            guard let hostMemory else { fail("retire without host memory") }
+            hostMemory.retire(Int(UInt32(truncatingIfNeeded: value)))
         case (0x7000_0030, 4):
             guard let linuxService else { fail("fill without a Linux service") }
             linuxService.stage(UInt32(truncatingIfNeeded: value))

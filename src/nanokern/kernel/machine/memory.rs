@@ -342,7 +342,7 @@ pub fn map_window(root: usize, va: usize, pages: usize, flags: u32) -> Option<()
 // owned page.
 pub fn reserve(root: usize, va: usize, pages: usize, flags: u32) -> Option<()> {
     let _in = super::accounts::enter(super::accounts::IN_MEMORY);
-    let end = pages.checked_mul(PAGE).and_then(|n| n.checked_add(va)).filter(|end| end >> 47 == 0)?;
+    let end = pages.checked_mul(PAGE).and_then(|n| n.checked_add(va)).filter(|&end| end <= 1 << 47)?;
     unmap(root, va, pages);
     let mut at = va;
     while at < end {
