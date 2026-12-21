@@ -98,22 +98,21 @@ func histogram(_ slot: UnsafeRawPointer, into entry: inout [String: Any]) {
 
 // The kernel's call profile as a region of histograms named by call.
 func callProfileRegion(ram: UnsafeMutableRawPointer) -> [String: Any]? {
-    let base = UnsafeRawPointer(ram.advanced(by: profileOffset))
-    func word(_ offset: Int) -> UInt64 { base.load(fromByteOffset: offset, as: UInt64.self) }
-    guard word(0) == UInt64(littleEndian: 0x666f_7270_6f6e_616e), word(8) == 1,
-          word(24) == 512, word(32) == 64, word(40) == 544, word(48) == 256 else { return nil }
+    guard let profile = CallProfile(ram) else { return nil }
     var entries: [[String: Any]] = []
     for index in 0..<512 {
-        let slot = base.advanced(by: 256 + 544 * index)
-        guard slot.load(as: UInt64.self) > 0 else { continue }
-        var entry: [String: Any] = ["name": syscallNames[index] ?? "#\(index)", "kind": "histogram", "unit": "ticks"]
-        histogram(slot, into: &entry)
-        entries.append(entry)
+        guard let row = profile.read(index) else { continue }
+        let end = (row.buckets.lastIndex { $0 != 0 } ?? -1) + 1
+        entries.append(["name": syscallNames[index] ?? "#\(index)", "kind": "histogram",
+                        "unit": "ticks", "count": row.count, "total": row.total, "max": row.max,
+                        "buckets": Array(row.buckets.prefix(end))])
     }
-    return ["owner": "kernel.calls", "hz": word(16), "entries": entries]
+    return ["owner": "kernel.calls", "hz": profile.hz, "entries": entries]
 }
 
 func metricsSnapshot(ram: UnsafeMutableRawPointer) -> Data? {
+    // Timestamp the sample before walking potentially large regions.
+    let seconds = Double(DispatchTime.now().uptimeNanoseconds &- metricsStarted) / 1e9
     var regions: [[String: Any]] = []
     if let calls = callProfileRegion(ram: ram) { regions.append(calls) }
     // The kernel's own region, which it prepares itself (__metrics in kernel/kernel.ld).
@@ -125,7 +124,6 @@ func metricsSnapshot(ram: UnsafeMutableRawPointer) -> Data? {
         let base = UnsafeRawPointer(metricsMemory.advanced(by: index * metricsRegionSize))
         if let region = readMetricsRegion(base, size: metricsRegionSize, owner: owner) { regions.append(region) }
     }
-    let seconds = Double(DispatchTime.now().uptimeNanoseconds &- metricsStarted) / 1e9
     let snapshot: [String: Any] = ["version": 1, "seconds": seconds, "regions": regions]
     guard var line = try? JSONSerialization.data(withJSONObject: snapshot, options: [.sortedKeys]) else { return nil }
     line.append(10)
@@ -148,7 +146,7 @@ func writeMetrics(ram: UnsafeMutableRawPointer) {
 var metricsTimer: DispatchSourceTimer?
 
 func startMetrics(ram: UnsafeMutableRawPointer) {
-    metricsStarted = DispatchTime.now().uptimeNanoseconds
+    defer { metricsStarted = DispatchTime.now().uptimeNanoseconds }
     guard metricsPath != nil, let text = ProcessInfo.processInfo.environment["NANO_METRICS_INTERVAL"] else { return }
     guard let seconds = Double(text), seconds >= 0.01 else { fail("NANO_METRICS_INTERVAL needs seconds, at least 0.01") }
     let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))

@@ -47,11 +47,10 @@ pub fn now() -> u64 {
 }
 
 impl Region {
-    // Writes the header of a region nobody else prepared: the kernel's.
+    // Writes the header of the kernel region in fresh, zero-filled guest RAM.
     pub fn init(self, size: usize, owner: &[u8]) {
         unsafe {
             let h = self.0 as *mut u64;
-            core::ptr::write_bytes(h.cast::<u8>(), 0, size);
             h.write(MAGIC);
             h.add(1).write(VERSION);
             h.add(2).write(size as u64);

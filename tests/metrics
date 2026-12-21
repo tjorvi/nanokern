@@ -26,7 +26,7 @@ kernel = entries("kernel")
 accounted = sum(e["value"] for n, e in kernel.items() if e["kind"] == "counter" and not n.startswith("lock.")) / regions["kernel"]["hz"]
 assert 0.9 * snapshot["seconds"] < accounted <= snapshot["seconds"] * 1.01, (accounted, snapshot["seconds"])
 assert kernel["cpu.vfs"]["value"] > 0 and kernel["cpu.supervisor"]["value"] > 0, kernel
-# Every trap takes the EL1 lock, so its per-site histograms fill in.
+# Calls that take the shared EL1 lock record one wait and one hold each.
 assert kernel["lock.spin.app"]["count"] > 0 and kernel["lock.hold.app"]["count"] == kernel["lock.spin.app"]["count"], kernel["lock.spin.app"]
 # What the lock's holder did, if timed, adds up to how long it was held, give or take
 # the instants between reading the clock for the one and for the other.

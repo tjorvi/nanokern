@@ -7,14 +7,45 @@ import Foundation
 let profileOffset = 0x9_0000  // __profile in kernel/kernel.ld
 let profilePath = ProcessInfo.processInfo.environment["NANO_PROFILE"]
 
-func profileReport(ram: UnsafeMutableRawPointer) -> String {
-    let base = ram.advanced(by: profileOffset)
-    func word(_ offset: Int) -> UInt64 { base.load(fromByteOffset: offset, as: UInt64.self) }
-    guard word(0) == UInt64(littleEndian: 0x666f_7270_6f6e_616e), word(8) == 1 else {
-        return "nano profile: no profile in guest RAM\n"
+// Both reports use the same aggregate. Existing kernels leave header
+// word 7 zero. A live read can straddle an update, as for ordinary slots.
+struct CallProfile {
+    let base: UnsafeRawPointer
+    let hz: UInt64
+    let shards: Int
+
+    init?(_ ram: UnsafeMutableRawPointer) {
+        let ptr = UnsafeRawPointer(ram.advanced(by: profileOffset))
+        func word(_ offset: Int) -> UInt64 { ptr.load(fromByteOffset: offset, as: UInt64.self) }
+        guard word(0) == 0x666f_7270_6f6e_616e, word(8) == 1, word(16) > 0,
+              word(24) == 512, word(32) == 64, word(40) == 544, word(48) == 256,
+              word(56) <= UInt64(maxCpus), word(56) == 0 || word(64) == 640 else { return nil }
+        base = ptr
+        hz = word(16)
+        shards = Int(word(56))
     }
-    let hz = Double(word(16)), slots = Int(word(24)), buckets = Int(word(32))
-    let slotSize = Int(word(40)), first = Int(word(48))
+
+    func read(_ index: Int) -> (count: UInt64, total: UInt64, max: UInt64, buckets: [UInt64])? {
+        let slot = base.advanced(by: 256 + index * 544)
+        let n = index == 124 ? shards : 0
+        guard n > 0 || slot.load(as: UInt64.self) > 0 else { return nil }
+        var count: UInt64 = 0, total: UInt64 = 0, maximum: UInt64 = 0
+        var buckets = [UInt64](repeating: 0, count: 64)
+        for i in 0...n {
+            let p = i == 0 ? slot : base.advanced(by: 256 + 512 * 544 + (i - 1) * 640)
+            func word(_ offset: Int) -> UInt64 { p.load(fromByteOffset: offset, as: UInt64.self) }
+            count &+= word(0)
+            total &+= word(8)
+            maximum = Swift.max(maximum, word(16))
+            for j in buckets.indices { buckets[j] &+= word(32 + j * 8) }
+        }
+        return count == 0 ? nil : (count, total, maximum, buckets)
+    }
+}
+
+func profileReport(ram: UnsafeMutableRawPointer) -> String {
+    guard let profile = CallProfile(ram) else { return "nano profile: no profile in guest RAM\n" }
+    let hz = Double(profile.hz)
     // Bucket 2k starts at 2^k ticks and bucket 2k + 1 at 1.5 * 2^k.
     func lower(_ bucket: Int) -> Double {
         bucket < 2 ? Double(bucket) : Double(UInt64(1) << (bucket / 2)) * (bucket % 2 == 1 ? 1.5 : 1)
@@ -22,13 +53,9 @@ func profileReport(ram: UnsafeMutableRawPointer) -> String {
     func micros(_ ticks: Double) -> Double { ticks * 1e6 / hz }
     struct Row { var name: String; var count: UInt64; var total: UInt64; var max: UInt64; var marks: [Double] }
     var rows: [Row] = []
-    for index in 0..<slots {
-        let slot = first + index * slotSize
-        let count = word(slot)
-        guard count > 0 else { continue }
-        let counts = (0..<buckets).map { word(slot + 32 + 8 * $0) }
-        let seen = counts.reduce(0, +)
-        let max = word(slot + 16)
+    for index in 0..<512 {
+        guard let (count, total, max, counts) = profile.read(index) else { continue }
+        let seen = counts.reduce(0, &+)
         // Each percentile reports the upper edge of its bucket, capped at the max.
         let marks = [0.05, 0.5, 0.95, 0.99].map { quantile -> Double in
             let target = UInt64((Double(seen) * quantile).rounded(.up))
@@ -39,7 +66,7 @@ func profileReport(ram: UnsafeMutableRawPointer) -> String {
             }
             return Double(max)
         }
-        rows.append(Row(name: syscallNames[index] ?? "#\(index)", count: count, total: word(slot + 8), max: max, marks: marks))
+        rows.append(Row(name: syscallNames[index] ?? "#\(index)", count: count, total: total, max: max, marks: marks))
     }
     rows.sort { $0.total > $1.total }
     func field(_ text: String, _ width: Int) -> String { String(repeating: " ", count: Swift.max(0, width - text.count)) + text }

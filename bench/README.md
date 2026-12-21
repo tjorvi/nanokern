@@ -17,6 +17,12 @@ Measures 128 `mkdir`, 10k × 4 KiB `create + write + close`, 10k `stat`, 10k `op
 
 Measures short virtual-timer sleep latencies (inspired by Go's runtime spinning).
 
+## Scheduler experiments
+
+The [experiment log](../docs/scheduler-experiments.md) compares run queues, lock waits, thread fairness, idle wakeups and memory use. It includes rejected designs and the workloads that exposed their costs.
+
+The [workload comparison](../docs/scheduler-workloads.md) compares the per-CPU scheduler with `d63a8e6` on the same Mac. The [paired measurements](mac/results/scheduler.csv) cover TypeScript jobs, rendering, storage, networking and synchronization. The [follow-up](mac/results/scheduler-capacity.csv) includes the idle-CPU reply rule used by the default kernel.
+
 ## `pnpm install` (`tests/gateway install DIRECTORY`)
 
 Runs `pnpm install --frozen-lockfile --ignore-scripts` inside `nanokern` with `nanofs` + `nanogate` + `borderguard` against a project directory containing `package.json` and `pnpm-lock.yaml`.

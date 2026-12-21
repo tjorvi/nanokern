@@ -390,10 +390,15 @@ final class VcpuWake: @unchecked Sendable {
         cond.unlock()
     }
 
-    func wait(untilUptimeNs deadlineNs: UInt64) {
+    func wait(untilUptimeNs deadlineNs: UInt64?) {
         cond.lock()
         defer { cond.unlock() }
         if pending {
+            pending = false
+            return
+        }
+        guard let deadlineNs else {
+            while !pending { cond.wait() }
             pending = false
             return
         }
@@ -429,7 +434,6 @@ var incomingCount = 0
 
 signal(SIGPIPE, SIG_IGN)
 watchProfileSignal(ram: ram)
-startMetrics(ram: ram)
 // A Linux reply or host datagram raises the runner's interrupt line at once,
 // and the kernel polls for them only then. The line stays up until a poll
 // finds nothing left.
@@ -514,16 +518,22 @@ func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer
             let kernelIdle = readRegister(vcpu, HV_REG_CPSR) & 15 == 5 && esr & 1 == 0
             if kernelIdle && (cpuIndex != 0 || !runnerLines.raised) {
                 // CNTVCT = mach_absolute_time() - the vCPU's virtual timer offset.
-                var deadline: UInt64 = 0
-                var offset: UInt64 = 0
-                check(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, &deadline), "read idle timer deadline")
-                check(hv_vcpu_get_vtimer_offset(vcpu, &offset), "read virtual timer offset")
-                // DispatchTime counts mach_absolute_time in nanoseconds.
-                var timebase = mach_timebase_info_data_t()
-                mach_timebase_info(&timebase)
-                let ticks = (deadline &+ offset).multipliedFullWidth(by: UInt64(timebase.numer))
-                let nanoseconds = UInt64(timebase.denom).dividingFullWidth(ticks).quotient
-                myWake.wait(untilUptimeNs: nanoseconds)
+                var control: UInt64 = 0
+                check(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_CNTV_CTL_EL0, &control), "read idle timer control")
+                if control & 1 == 0 {
+                    myWake.wait(untilUptimeNs: nil)
+                } else {
+                    var deadline: UInt64 = 0
+                    var offset: UInt64 = 0
+                    check(hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_CNTV_CVAL_EL0, &deadline), "read idle timer deadline")
+                    check(hv_vcpu_get_vtimer_offset(vcpu, &offset), "read virtual timer offset")
+                    // DispatchTime counts mach_absolute_time in nanoseconds.
+                    var timebase = mach_timebase_info_data_t()
+                    mach_timebase_info(&timebase)
+                    let ticks = (deadline &+ offset).multipliedFullWidth(by: UInt64(timebase.numer))
+                    let nanoseconds = UInt64(timebase.denom).dividingFullWidth(ticks).quotient
+                    myWake.wait(untilUptimeNs: nanoseconds)
+                }
             }
             check(hv_vcpu_set_reg(vcpu, HV_REG_PC, readRegister(vcpu, HV_REG_PC) + 4), "resume after wait hint")
             continue
@@ -648,9 +658,9 @@ func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer
             linuxService?.released(ram.advanced(by: logOffset))
         case (0x7000_0028, 4):
             linuxService?.acknowledge(UInt8(truncatingIfNeeded: value))
-        case (0x7000_002c, 4):
+        case (0x7000_002c, 4), (0x7000_0038, 4):
             guard let hostMemory else { fail("discard without host memory") }
-            hostMemory.discard(Int(UInt32(truncatingIfNeeded: value)))
+            hostMemory.discard(Int(UInt32(truncatingIfNeeded: value)), clear: fault.physical_address == 0x7000_0038)
         case (0x7000_0030, 4):
             guard let linuxService else { fail("fill without a Linux service") }
             linuxService.stage(UInt32(truncatingIfNeeded: value))
@@ -680,4 +690,6 @@ for i in 1..<cpuCount {
     thread.start()
 }
 
+// Measure the run, excluding host window and device setup.
+startMetrics(ram: ram)
 runVcpu(0, cpu, report!)

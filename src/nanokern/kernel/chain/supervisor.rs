@@ -187,6 +187,7 @@ impl Scheduler {
                 CONTEXT | FILTER => {
                     let hook = if word as u32 as usize == FILTER { calls::FILTER } else { calls::CONTEXT };
                     for member in self.members(va) {
+                        if hook == calls::FILTER { self.revoke(member); }
                         unsafe { (*process(member)).hooks[hook] = pages; }
                     }
                 }
@@ -228,13 +229,13 @@ impl Scheduler {
             let p = &mut *process(cur);
             let reserved = p.reserved;
             let handoff = core::mem::take(&mut p.hooks[calls::HANDOFF]);
-            p.frame = *frame;
+            (*saved(cur)).frame = *frame;
             p.request = request;
             p.call = number;
             // The service may read and replace the saved registers, so save
             // the FP state too and restore it whenever the thread resumes.
             self.flush_fp(cur);
-            p.running_cpu = 0;
+            p.lane = 0;
             self.set_current(0);
             let page = (&raw mut __log_buffer).cast::<usize>();
             page.write(request);
@@ -247,7 +248,7 @@ impl Scheduler {
             page.add(9).write(p.root);
             page.add(10).write(p.group);
             page.add(11).write(reserved);
-            page.add(12).write(p as *mut Process as usize);
+            page.add(12).write(cur);
             page.add(13).write(handoff);
             messages::exchange(SUBMIT, 0);
         }
@@ -291,13 +292,13 @@ impl Scheduler {
                 None => self.exit_thread(base, FAULT, true),
                 Some(Err(status)) => self.exit_thread(base, status, true),
                 Some(Ok(_)) if !filtering && lifecycle(p).is_some_and(|l| p.call == l.exit || p.call == l.exit_group) => {
-                    let status = p.frame.regs[0] as u8 as usize;
+                    let status = (*saved(base)).frame.regs[0] as u8 as usize;
                     let whole = lifecycle(p).is_some_and(|l| p.call == l.exit_group);
                     self.exit_thread(base, status, whole);
                 }
                 Some(Ok(spawned)) => {
                     if !spawned { result = EAGAIN; }
-                    p.frame.regs[0] = result;
+                    (*saved(base)).frame.regs[0] = result;
                     return Some(base);
                 }
             }
@@ -341,6 +342,7 @@ impl Scheduler {
                     for base in self.processes() {
                         let p = &mut *process(base);
                         if lifecycle(p).is_some() && p.id == result && p.root != 0 {
+                            self.revoke(base);
                             p.check = true;
                             self.notify(base, waits::events::CHECK);
                         }

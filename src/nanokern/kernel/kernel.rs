@@ -17,7 +17,10 @@ use core::ptr::write_volatile;
 #[path = "machine/gic.rs"] mod gic;
 #[path = "machine/device.rs"] mod device;
 #[path = "machine/memory.rs"] mod memory;
+#[path = "machine/records.rs"] mod records;
 #[path = "machine/frames.rs"] mod frames;
+#[path = "sched/queue.rs"] mod queue;
+use queue::Queue;
 #[path = "sched/ready.rs"] mod ready;
 #[path = "sched/waits.rs"] mod waits;
 #[path = "sched/messages.rs"] mod messages;
@@ -70,12 +73,12 @@ extern "C" fn stop_guest(status: u8) -> ! {
     loop { core::hint::spin_loop() }
 }
 
-// Each process owns one kernel-only bookkeeping page, which identifies it,
+// Each process owns one kernel-only bookkeeping slot, which identifies it,
 // plus its translation tables and EL0 pages until it exits.
 const FAULT: usize = 256;
 const LAUNCH_ERROR: usize = usize::MAX;
 // Guarded by the EL1 lock (machine/smp.rs).
-static mut SCHEDULER: Scheduler = Scheduler { device_owners: [0; device::COUNT], processes: 0, woken: ready::Queue::EMPTY, busy: ready::Queue::EMPTY, given: 0, sleeping: 0, waiting: [0; 3], idle_cpus: 0, waking_cpus: 0, retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
+static mut SCHEDULER: Scheduler = Scheduler { device_owners: [0; device::COUNT], processes: 0, woken: Queue::EMPTY, depth: [0; limits::native::MAX_CPUS], ready: 0, sleeping: Queue::EMPTY, timer_cpu: 0, waiting: [0; 3], idle_cpus: 0, waking_cpus: 0, handoff: false, retry_host: false, host_pending: false, last_request: 0, last_id: 0, servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new() };
 
 #[inline]
 fn set_fp_el0(allow: bool) {
@@ -240,55 +243,54 @@ struct FpState {
 const _: () = assert!(core::mem::offset_of!(FpState, control) == 512);
 const _: () = assert!(core::mem::offset_of!(FpState, status) == 520);
 
-// The supervisor reads and writes frame and fp of a thread blocked in a
-// call, at offsets 0 and 288 of this page, so the layout is fixed.
+// A runnable thread's saved machine state belongs to exactly one CPU.
+// Shared operations use the owning CPU's visitor before touching it.
+// The supervisor can access offsets 0, 280 and 288 while blocked.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Process {
+struct Saved {
     frame: Frame,
-    wait_status: usize, // Shared snapshot for the supervisor, in the frame alignment gap.
+    wait_status: usize,
     fp: FpState,
+    next: usize,     // Queue link, also used while sleeping.
+    slice: usize,    // Ticks left before it counts as busy.
+    cpu_ticks: u64,
+    account: usize,  // Group counter, assigned on first run.
+    local_root: usize, // Nonzero if a local switch may return here.
+    fp_cpu: u8,      // CPU + 1 with the latest register image, or zero.
+    uses_fp: bool,
+    busy: bool,
+}
+const _: () = assert!(core::mem::offset_of!(Saved, wait_status) == 280);
+const _: () = assert!(core::mem::offset_of!(Saved, fp) == 288);
+
+// Process metadata is only accessed with the shared lock held. Keeping
+// this separate avoids aliasing a local switch while walking the list.
+#[derive(Clone, Copy)]
+struct Process {
     waiter: usize,
-    next: usize,
-    slice: usize,    // Counter ticks it may still run before it counts as busy.
-    busy: bool,      // It used a slice up and has not waited since.
-    given: usize,    // Scheduler.given when it last ran.
-    id: usize,       // Zero denotes a free slot.
+    id: usize,
     owner: usize,    // Parent entitled to collect the exit status, or zero.
     exit_status: Option<u16>,
     wait: Option<waits::Wait>,
     inbox_head: usize,
     inbox_len: usize,
-    personality: u8, // Index into calls::PERSONALITIES; children inherit it.
+    personality: u8,
     request: usize,
-    root: usize,     // Translation tables, or zero once the process has exited.
+    root: usize,     // Translation tables, or zero after exit.
     link: usize,     // Next process in Scheduler.processes.
-    // Thread group ID: the leader's ID, shared by every thread on the same
-    // translation tables. A single-threaded process is its own group.
-    group: usize,
-    reserved: usize, // ID set aside for the thread a pending clone creates.
+    group: usize,    // Group leader's ID, shared by all threads on the same tables.
+    reserved: usize, // ID set aside for a pending clone.
     budget: usize,   // Reserved-page first-touch budget (usize::MAX = unlimited).
-    cpu_ticks: u64,  // Virtual counter ticks charged to this thread.
     zombie: bool,    // A group leader that exited while its threads run on.
     call: usize,     // Call number of the pending request.
-    check: bool,     // The supervisor asked to see this thread before it returns to EL0.
-    running_cpu: u8, // 0 if not running on any vCPU, else (cpu_id + 1).
-    // The vCPU (cpu_id + 1) whose FP registers hold this thread's current FP
-    // state, or 0. Zero whenever `fp` in memory changes behind those registers.
-    fp_cpu: u8,
-    // Switches left that load FP state without waiting for a trap
-    // (limits::native::FP_EAGER_SWITCHES).
-    fp_eager: u8,
-    dying: bool,     // Set by another vCPU shooting down this thread/group.
-    hooks: [usize; calls::HOOK_WORDS], // Per-call data of the personality's handlers.
-    account: usize,  // Its group's time counter (kernel/sched/accounts.rs), or zero until it first runs.
+    check: bool,     // Consult the supervisor before returning to EL0.
+    lane: u8,        // CPU + 1 if running or on a local queue, zero otherwise.
+    hooks: [usize; calls::HOOK_WORDS],
 }
-const _: () = assert!(core::mem::offset_of!(Process, wait_status) == 280);
-const _: () = assert!(core::mem::offset_of!(Process, fp) == 288);
 
-fn process(base: usize) -> *mut Process {
-    base as *mut Process
-}
+fn saved(base: usize) -> *mut Saved { base as *mut Saved }
+fn process(base: usize) -> *mut Process { unsafe { saved(base).add(1).cast() } }
 
 // Walks the process list. The successor is read before yielding, so the
 // caller may release the yielded process.
@@ -309,10 +311,11 @@ const _: () = assert!(size_of::<Process>() <= PAGE);
 struct Scheduler {
     device_owners: [usize; device::COUNT],
     processes: usize,
-    woken: ready::Queue,
-    busy: ready::Queue,
-    given: usize,    // Time that busy threads ran, or nobody.
-    sleeping: usize, // Sorted by deadline, using Process.next while asleep.
+    woken: Queue,
+    depth: [usize; limits::native::MAX_CPUS], // Local queue lengths, excluding running threads.
+    ready: usize, // Both kinds, excluding running threads.
+    timer_cpu: usize, // CPU responsible for the head of the sleep list.
+    sleeping: Queue, // Sorted by deadline, using Saved.next while asleep.
     // Threads waiting, by what an idle guest would be waiting on
     // (accounts::IDLE_DEVICE, IDLE_SERVICE, IDLE_TIMER).
     waiting: [usize; 3],
@@ -320,6 +323,7 @@ struct Scheduler {
     // for ready work that have not taken the lock yet, a bit each.
     idle_cpus: u16,
     waking_cpus: u16,
+    handoff: bool,
     retry_host: bool,
     host_pending: bool, // The last host poll stopped before the runner ran dry.
     last_request: usize,
@@ -335,88 +339,77 @@ impl Scheduler {
     #[inline(always)]
     pub(crate) fn set_current(&mut self, base: usize) { smp::this_cpu().current = base; }
 
-    #[inline(always)]
-    fn fp_owner(&self) -> usize { smp::this_cpu().fp_owner }
-
-    #[inline(always)]
-    fn set_fp_owner(&mut self, base: usize) { smp::this_cpu().fp_owner = base; }
-
     fn processes(&self) -> Processes { Processes(self.processes) }
 
-    // Frees a bookkeeping page after the process has exited and its status
+    // Frees a bookkeeping slot after the process has exited and its status
     // is no longer needed.
     fn release(&mut self, base: usize) {
         unsafe {
             (*process(base)).id = 0;
-            (*process(base)).running_cpu = 0;
+            (*process(base)).lane = 0;
             let mut link = &mut self.processes;
             while *link != base { link = &mut (*process(*link)).link; }
             *link = (*process(base)).link;
         }
-        let me = smp::cpu_id();
-        for i in 0..smp::num_cpus() {
-            let c = smp::cpu(i);
-            if c.current == base { c.current = 0; }
-            if c.fp_owner == base {
-                c.fp_owner = 0;
-                if i == me { set_fp_el0(false); }
-            }
-            if c.payer == base { c.payer = 0; }
+        for id in 0..smp::num_cpus() {
+            smp::visit(id, |cpu| {
+                if cpu.current == base { cpu.current = 0; }
+                if cpu.fp_owner == base { cpu.fp_owner = 0; }
+                if cpu.payer == base { cpu.payer = 0; }
+            });
         }
-        memory::free_page(base);
+        records::free(base);
     }
 
-    // Whether this vCPU's FP registers hold `base`'s current FP state.
-    #[inline(always)]
-    fn fp_live(&self, base: usize) -> bool {
-        base != 0 && self.fp_owner() == base && unsafe { (*process(base)).fp_cpu } == (smp::cpu_id() + 1) as u8
-    }
-
-    // Brings `target`'s FP state in memory up to date for a caller that may
-    // read or replace it, and stops any vCPU using its registers afterwards.
+    // A supervisor may read or replace the registers of a blocked caller.
     pub(crate) fn flush_fp(&mut self, target: usize) {
         let _in = accounts::enter(accounts::IN_FP);
-        if self.fp_live(target) {
+        let cpu = smp::this_cpu();
+        if cpu.fp_live(target) {
             set_fp_el0(true);
-            unsafe { save_fp(&raw mut (*process(target)).fp); }
+            unsafe { save_fp(&raw mut (*saved(target)).fp); }
             set_fp_el0(false);
         }
-        if target != 0 { unsafe { (*process(target)).fp_cpu = 0; } }
-        if self.fp_owner() == target { self.set_fp_owner(0); }
-    }
-
-    // On SMP, `prev` leaves this vCPU and may run on another next, so its FP
-    // state goes to memory. The registers keep it too: if `prev` comes back
-    // here before anything else loads them, switch_to enables FP without a
-    // trap or a restore. This keeps a caller's FP state live across a round
-    // trip through a soft-float server, as on one vCPU.
-    fn save_fp_leaving(&mut self, prev: usize) {
-        let _in = accounts::enter(accounts::IN_FP);
-        if smp::num_cpus() > 1 && self.fp_live(prev) {
-            set_fp_el0(true);
-            unsafe { save_fp(&raw mut (*process(prev)).fp); }
-        }
-    }
-
-    // Loads `base`'s FP state into this vCPU's registers and lets EL0 use them.
-    fn load_fp(&mut self, base: usize) {
-        let _in = accounts::enter(accounts::IN_FP);
-        set_fp_el0(true);
-        if self.fp_live(base) { return }
-        unsafe {
-            // One vCPU saves lazily, here; on SMP the owner was saved when it left.
-            let owner = self.fp_owner();
-            if smp::num_cpus() == 1 && self.fp_live(owner) { save_fp(&raw mut (*process(owner)).fp); }
-            restore_fp(&raw const (*process(base)).fp);
-            (*process(base)).fp_cpu = (smp::cpu_id() + 1) as u8;
-        }
-        self.set_fp_owner(base);
+        if target != 0 { unsafe { (*saved(target)).fp_cpu = 0; } }
+        if cpu.fp_owner == target { cpu.fp_owner = 0; }
     }
 
     fn take_fp(&mut self) {
         let cur = self.current();
-        unsafe { (*process(cur)).fp_eager = limits::native::FP_EAGER_SWITCHES; }
-        self.load_fp(cur);
+        unsafe { (*saved(cur)).uses_fp = true; }
+        set_fp_el0(true);
+        smp::this_cpu().load_fp(cur);
+    }
+
+    fn with_owner<T>(&self, base: usize, work: impl FnOnce(&mut Saved) -> T) -> T {
+        let lane = unsafe { (*process(base)).lane };
+        if lane == 0 { return work(unsafe { &mut *saved(base) }) }
+        smp::visit(lane as usize - 1, |_| work(unsafe { &mut *saved(base) }))
+    }
+
+    fn revoke(&self, base: usize) {
+        let lane = unsafe { (*process(base)).lane };
+        if lane != 0 {
+            let id = lane as usize - 1;
+            smp::visit(id, |cpu| {
+                unsafe { (*saved(base)).local_root = 0; }
+                if cpu.current == base && id != smp::cpu_id() {
+                    gic::send_resched(1 << id);
+                }
+            });
+        } else {
+            unsafe { (*saved(base)).local_root = 0; }
+        }
+    }
+
+    fn ticks(&self, base: usize) -> u64 {
+        let lane = unsafe { (*process(base)).lane };
+        if lane == 0 { return unsafe { (*saved(base)).cpu_ticks } }
+        smp::visit(lane as usize - 1, |cpu| {
+            let ticks = unsafe { (*saved(base)).cpu_ticks };
+            if cpu.payer == base { ticks.saturating_add(now().saturating_sub(cpu.charged) as u64) }
+            else { ticks }
+        })
     }
 
     // Shoot down any sibling thread of `group` (other than `keep`) currently
@@ -429,16 +422,22 @@ impl Scheduler {
             for member in self.members(group) {
                 if member == keep { continue }
                 let m = unsafe { &mut *process(member) };
-                if m.running_cpu != 0 && m.running_cpu != me {
-                    m.dying = true;
-                    mask |= 1u16 << (m.running_cpu - 1);
+                if m.lane != 0 && m.lane != me {
+                    let id = m.lane as usize - 1;
+                    smp::visit(id, |cpu| {
+                        unsafe { (*saved(member)).local_root = 0; }
+                        if cpu.current == member {
+                            mask |= 1u16 << id;
+                        }
+                    });
                 }
             }
             if mask == 0 { return }
+            smp::stop(mask);
             gic::send_resched(mask);
-            self.wake_for_ready();
+            let _ = self.wake_for_ready();
             accounts::unlock();
-            core::hint::spin_loop();
+            smp::wait_for_stop(mask);
             accounts::lock(accounts::SITE_SHOOTDOWN);
         }
     }
@@ -447,19 +446,20 @@ impl Scheduler {
         let _in = accounts::enter(accounts::IN_PICK);
         let prev = self.current();
         if prev != 0 {
-            unsafe { (*process(prev)).running_cpu = 0; }
-            self.save_fp_leaving(prev);
+            unsafe { (*process(prev)).lane = 0; }
+            smp::this_cpu().save_leaving(prev);
             self.set_current(0);
         }
+        self.pay(0);
         let next = loop {
             if let Some(next) = self.next_ready() { break next; }
-            self.pay(0); // Nobody pays for the wait.
             self.account_idle();
             memory::kernel_space();
             self.expire_timers();
             // A timer may have made a thread ready: run it here.
             if !self.idle() { continue }
             self.going_idle();
+            self.program_timer(None);
             accounts::unlock();
             unsafe { idle_until_irq(); }
             accounts::lock(accounts::SITE_IDLE);
@@ -476,33 +476,15 @@ impl Scheduler {
         let _in = accounts::enter(accounts::IN_SWITCH);
         let prev = self.current();
         if prev != 0 && prev != next {
-            unsafe { (*process(prev)).running_cpu = 0; }
+            unsafe { (*process(prev)).lane = 0; }
             // On SMP, save FP before prev can ever be picked up by another vCPU.
-            self.save_fp_leaving(prev);
+            smp::this_cpu().save_leaving(prev);
         }
         self.pay(next);
         self.account_run(next);
-        unsafe {
-            // Lazy FP/NEON switching via CPACR_EL1.FPEN: soft-float servers
-            // (files.nano, linux.bin) never trap, keeping the Linux caller's
-            // FP state live in hardware across every syscall.
-            // A thread that trapped for FP lately is likely to again: load
-            // its state now, saving the trap and the lock it takes.
-            let p = &mut *process(next);
-            if !self.fp_live(next) && p.fp_eager > 0 {
-                p.fp_eager -= 1;
-                self.load_fp(next);
-            } else {
-                set_fp_el0(self.fp_live(next));
-            }
-            *frame = (*process(next)).frame;
-            (*process(next)).running_cpu = (smp::cpu_id() + 1) as u8;
-        }
-        self.set_current(next);
+        unsafe { (*process(next)).lane = (smp::cpu_id() + 1) as u8; }
+        smp::this_cpu().restore(next, frame);
         memory::activate(unsafe { (*process(next)).root });
-        if smp::num_cpus() > 1 {
-            arm_timer(now() + self.remaining());
-        }
     }
 
     fn create(&mut self, image: Image, owner: usize, waiter: usize) -> Option<usize> {
@@ -519,9 +501,9 @@ impl Scheduler {
     }
 
     fn allocate_process(image: Image, id: usize, owner: usize, waiter: usize) -> Option<usize> {
-        let base = memory::alloc_page()?;
+        let base = records::alloc()?;
         let Some(root) = load_image(image) else {
-            memory::free_page(base);
+            records::free(base);
             return None;
         };
         let mut frame = Frame::initial();
@@ -532,7 +514,12 @@ impl Scheduler {
         let fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
         accounts::created(id, &image);
         unsafe {
-            process(base).write(Process { frame, wait_status: 0, fp, personality: image.personality, request: 0, waiter, next: 0, slice: ready::slice(), busy: false, given: 0, id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root, link: 0, group: id, reserved: 0, budget: usize::MAX, cpu_ticks: 0, zombie: false, call: 0, check: supervised, running_cpu: 0, fp_cpu: 0, fp_eager: 0, dying: false, hooks: [0; calls::HOOK_WORDS], account: 0 });
+            saved(base).write(Saved { frame, wait_status: 0, fp, next: 0, slice: ready::slice(),
+                busy: false, cpu_ticks: 0, fp_cpu: 0, uses_fp: false, account: 0, local_root: 0 });
+            process(base).write(Process { personality: image.personality, request: 0, waiter,
+                id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root,
+                link: 0, group: id, reserved: 0, budget: usize::MAX, zombie: false, call: 0,
+                check: supervised, lane: 0, hooks: [0; calls::HOOK_WORDS] });
         }
         Some(base)
     }
@@ -572,7 +559,7 @@ impl Scheduler {
             }
             None => {
                 frame.pc -= 4; // ELR points to the instruction after SVC.
-                unsafe { (*process(cur)).frame = *frame; }
+                unsafe { (*saved(cur)).frame = *frame; }
                 self.resume_next(frame);
             }
         }
@@ -587,7 +574,7 @@ impl Scheduler {
             return;
         };
         let cur = self.current();
-        unsafe { (*process(cur)).frame = *frame; }
+        unsafe { (*saved(cur)).frame = *frame; }
         self.wait_for(cur, waits::events::TIMER, deadline, |s, base, _, _| s.enqueue(base));
         self.resume_next(frame);
     }
@@ -606,7 +593,7 @@ impl Scheduler {
                     self.release(base);
                 } else {
                     (*child).waiter = cur;
-                    (*process(cur)).frame = *frame;
+                    (*saved(cur)).frame = *frame;
                     self.resume_next(frame);
                 }
                 return;
@@ -622,7 +609,7 @@ impl Scheduler {
                  out(reg) deadline, out(reg) control, options(nostack));
         }
         // ISTATUS: the deadline has passed, so this interrupt is (also) the timer's.
-        if control & 4 != 0 { profile::record(profile::LATENESS, deadline); }
+        if control & 5 == 5 { profile::record(profile::LATENESS, deadline); }
         // Only the runner's lines need exits, each for its own source. New
         // host datagrams are announced once, so a host poll that stopped
         // early (a full inbox or the per-interrupt budget) resumes on later
@@ -650,29 +637,40 @@ impl Scheduler {
         self.resume_next(frame);
     }
 
-    // Live threads of a thread group, the leader included unless it has
-    // already exited.
-    fn members(&self, group: usize) -> impl Iterator<Item = usize> + use<> {
+    // The leader remains the owner of retired threads' time and the
+    // parent's wait even after its own thread exits.
+    fn group_records(&self, group: usize) -> impl Iterator<Item = usize> + use<> {
         self.processes().filter(move |&base| unsafe {
             let p = &*process(base);
-            p.id != 0 && p.root != 0 && p.group == group && !p.zombie
+            p.id != 0 && p.root != 0 && p.group == group
         })
+    }
+
+    fn members(&self, group: usize) -> impl Iterator<Item = usize> + use<> {
+        self.group_records(group).filter(|&base| !unsafe { (*process(base)).zombie })
     }
 
     // Ends one thread, or with whole set, its entire thread group. The
     // group's status goes to the leader's owner once no thread is left.
     fn exit_thread(&mut self, base: usize, status: usize, whole: bool) {
         let group = unsafe { (*process(base)).group };
+        if smp::this_cpu().payer == base { self.pay(0); }
         let leader = self.processes()
             .find(|&b| unsafe { let p = &*process(b); p.id == group && p.root != 0 })
             .unwrap_or(base);
         if whole {
-            if base == self.current() { unsafe { (*process(base)).running_cpu = 0; } }
+            if base == self.current() { unsafe { (*process(base)).lane = 0; } }
             self.shootdown_group(group, base);
             for member in self.members(group) {
                 if member != leader { self.drop_thread(member); }
             }
         } else {
+            // Keep the group's charged time after a worker is reaped. A
+            // zombie leader retains its account until the last thread exits.
+            if base != leader {
+                let ticks = self.ticks(base);
+                self.with_owner(leader, |p| p.cpu_ticks = p.cpu_ticks.saturating_add(ticks));
+            }
             self.drop_thread(base);
             if self.members(group).next().is_some() { return }
         }
@@ -689,8 +687,8 @@ impl Scheduler {
         unsafe {
             let p = &mut *process(base);
             p.request = 0;
-            p.running_cpu = 0;
             self.dequeue(base);
+            p.lane = 0;
             if p.id == p.group {
                 p.zombie = true;
                 if self.current() == base { self.set_current(0); }
@@ -707,17 +705,18 @@ impl Scheduler {
     fn spawn(&mut self, parent: usize, stack: usize, tls: usize, flags: u32) -> Option<()> {
         let id = core::mem::take(unsafe { &mut (*process(parent)).reserved });
         if id == 0 { return None }
-        let base = memory::alloc_page()?;
+        let base = records::alloc()?;
         self.flush_fp(parent);
         unsafe {
             self.share_slice(parent);
             let mut child = *process(parent);
-            child.frame.regs[0] = 0;
-            if stack != 0 { child.frame.sp = stack; }
-            if flags & supervisor::SET_TLS != 0 { child.frame.thread_pointer = tls; }
-            child.cpu_ticks = 0;
+            let mut state = *saved(parent);
+            state.local_root = 0;
+            state.frame.regs[0] = 0;
+            if stack != 0 { state.frame.sp = stack; }
+            if flags & supervisor::SET_TLS != 0 { state.frame.thread_pointer = tls; }
             child.id = id;
-            child.cpu_ticks = 0;
+            state.cpu_ticks = 0;
             child.owner = 0;
             child.waiter = 0;
             child.exit_status = None;
@@ -725,9 +724,9 @@ impl Scheduler {
             child.inbox_len = 0;
             child.request = 0;
             child.check = false;
-            child.running_cpu = 0;
-            child.dying = false;
+            child.lane = 0;
             child.link = self.processes;
+            saved(base).write(state);
             process(base).write(child);
         }
         self.processes = base;
@@ -743,11 +742,11 @@ impl Scheduler {
         let id = core::mem::take(unsafe { &mut (*process(parent)).reserved });
         if id == 0 { return None }
         let source = unsafe { (*process(parent)).root };
-        let base = memory::alloc_page();
+        let base = records::alloc();
         let root = base.and_then(|_| memory::copy_space(source));
         memory::flush_asid(source);
         let (Some(base), Some(root)) = (base, root) else {
-            if let Some(base) = base { memory::free_page(base); }
+            if let Some(base) = base { records::free(base); }
             supervisor::released(id, supervisor::NOT_STARTED);
             if calls::lifecycle(unsafe { &*process(parent) }).is_some_and(|l| l.server_exits) {
                 self.exit_notice(id, supervisor::NOT_STARTED);
@@ -758,14 +757,15 @@ impl Scheduler {
         unsafe {
             self.share_slice(parent);
             let mut child = *process(parent);
-            child.frame.regs[0] = 0;
-            if stack != 0 { child.frame.sp = stack; }
-            if flags & supervisor::SET_TLS != 0 { child.frame.thread_pointer = tls; }
-            child.cpu_ticks = 0;
+            let mut state = *saved(parent);
+            state.local_root = 0;
+            state.frame.regs[0] = 0;
+            if stack != 0 { state.frame.sp = stack; }
+            if flags & supervisor::SET_TLS != 0 { state.frame.thread_pointer = tls; }
             child.id = id;
-            child.cpu_ticks = 0;
+            state.cpu_ticks = 0;
             child.group = id;
-            child.account = 0;
+            state.account = 0;
             child.root = root;
             child.owner = 0;
             child.waiter = 0;
@@ -775,9 +775,9 @@ impl Scheduler {
             child.request = 0;
             child.check = false;
             child.zombie = false;
-            child.running_cpu = 0;
-            child.dying = false;
+            child.lane = 0;
             child.link = self.processes;
+            saved(base).write(state);
             process(base).write(child);
             if flags & supervisor::VFORK_WAIT != 0 { (*process(parent)).check = true; }
         }
@@ -793,9 +793,12 @@ impl Scheduler {
     fn exec(&mut self, caller: usize, entry: usize, stack: usize) -> Option<()> {
         let group = unsafe { (*process(caller)).group };
         self.shootdown_group(group, caller);
-        for member in self.members(group) {
+        for member in self.group_records(group) {
             if member != caller {
+                let ticks = self.ticks(member);
                 unsafe {
+                    let state = &mut *saved(caller);
+                    state.cpu_ticks = state.cpu_ticks.saturating_add(ticks);
                     let m = &mut *process(member);
                     if m.id == group {
                         let c = &mut *process(caller);
@@ -814,7 +817,8 @@ impl Scheduler {
             let p = &mut *process(caller);
             // Only the program the catalog names gets its devices, not one
             // it runs in its place.
-            if p.frame.pc == Frame::initial().pc { memory::pass_service(p.root, fresh)?; } else { self.release_devices(caller); }
+            let state = &mut *saved(caller);
+            if state.frame.pc == Frame::initial().pc { memory::pass_service(p.root, fresh)?; } else { self.release_devices(caller); }
             p.id = group;
             let old = core::mem::replace(&mut p.root, fresh);
             // Leave the old tables before freeing them if they are active.
@@ -823,10 +827,12 @@ impl Scheduler {
                 memory::kernel_space();
             }
             memory::destroy(old);
-            p.frame = Frame { regs: [0; 31], sp: stack, pc: entry, status: Frame::initial().status, thread_pointer: 0 };
-            p.fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
-            p.fp_cpu = 0;
-            if self.fp_owner() == caller { self.set_fp_owner(0); set_fp_el0(false); }
+            state.frame = Frame { regs: [0; 31], sp: stack, pc: entry, status: Frame::initial().status, thread_pointer: 0 };
+            state.fp = FpState { vectors: [[0; 2]; 32], control: 0, status: 0 };
+            state.fp_cpu = 0;
+            state.uses_fp = false;
+            state.local_root = 0;
+            if smp::this_cpu().fp_owner == caller { smp::this_cpu().fp_owner = 0; set_fp_el0(false); }
         }
         self.lifecycle_notice([group, 2, 0, 0]);
         Some(())
@@ -875,13 +881,13 @@ impl Scheduler {
             }
             if waiter == 0 && (*exiting).owner != 0 {
                 (*exiting).exit_status = Some(status as u16);
-                (*exiting).running_cpu = 0;
+                (*exiting).lane = 0;
                 if exiting_base == self.current() { self.set_current(0); }
             } else {
                 self.release(exiting_base);
             }
             if waiter != 0 {
-                (*process(waiter)).frame.regs[0] = status;
+                (*saved(waiter)).frame.regs[0] = status;
                 self.enqueue(waiter);
             }
         }
@@ -906,15 +912,60 @@ fn deadline_after(ms: usize) -> Option<usize> {
     usize::try_from(ticks).ok().and_then(|t| now().checked_add(t))
 }
 
-fn arm_timer(deadline: usize) {
-    unsafe {
-        asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
-             in(reg) deadline, in(reg) 1usize, options(nostack));
+impl smp::Cpu {
+    // SMP saves state on departure so migration is always safe. On one
+    // CPU defer the save until a different thread uses FP. Soft-float
+    // servers can leave their caller's registers undisturbed.
+    fn fp_live(&self, base: usize) -> bool {
+        base != 0 && self.fp_owner == base && unsafe { (*saved(base)).fp_cpu } == (smp::cpu_id() + 1) as u8
+    }
+
+    fn save_leaving(&mut self, base: usize) {
+        if smp::num_cpus() > 1 && self.fp_live(base) {
+            unsafe { save_fp(&raw mut (*saved(base)).fp); }
+        }
+    }
+
+    fn load_fp(&mut self, base: usize) {
+        if self.fp_live(base) { return }
+        unsafe {
+            if smp::num_cpus() == 1 && self.fp_live(self.fp_owner) {
+                save_fp(&raw mut (*saved(self.fp_owner)).fp);
+            }
+            restore_fp(&raw const (*saved(base)).fp);
+            (*saved(base)).fp_cpu = (smp::cpu_id() + 1) as u8;
+        }
+        self.fp_owner = base;
+    }
+
+    fn restore(&mut self, next: usize, frame: &mut Frame) {
+        let enable = unsafe { (*saved(next)).uses_fp };
+        if self.current == 0 || unsafe { (*saved(self.current)).uses_fp } != enable {
+            set_fp_el0(enable);
+        }
+        if enable { self.load_fp(next); }
+        *frame = unsafe { (*saved(next)).frame };
+        self.current = next;
+    }
+
+    fn arm(&mut self, deadline: Option<usize>) {
+        if self.armed == deadline { return }
+        let enabled = self.armed.is_some();
+        self.armed = deadline;
+        unsafe {
+            match deadline {
+                Some(at) if enabled => asm!("msr cntv_cval_el0, {}", "isb", in(reg) at, options(nostack)),
+                Some(at) => asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+                    in(reg) at, in(reg) 1usize, options(nostack)),
+                None => asm!("msr cntv_ctl_el0, xzr", "isb", options(nostack)),
+            }
+        }
     }
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
+    if linux::local(syndrome, frame) { return }
     let spin = smp::lock();
     accounts::account_spin(spin);
     let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
@@ -926,25 +977,24 @@ extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
         s if s >> 26 == 0x15 => accounts::SITE_APP,
         _ => accounts::SITE_FAULT,
     }, spin);
-    if cur != 0 && unsafe { (*process(cur)).dying } {
+    if cur != 0 && smp::stopping() {
         if syndrome == usize::MAX {
             let id = gic::acknowledge();
             if id != gic::SPURIOUS { gic::complete(id); }
         }
-        unsafe { (*process(cur)).running_cpu = 0; }
+        unsafe { (*process(cur)).lane = 0; }
         scheduler.flush_fp(cur);
         scheduler.set_current(0);
         memory::kernel_space();
+        smp::detached();
         scheduler.resume_next(frame);
-        check_flagged(scheduler, frame);
-        scheduler.wake_for_ready();
-        accounts::unlock();
-        return;
+    } else {
+        handle(scheduler, frame, syndrome);
+        scheduler.reschedule(frame);
     }
-    handle(scheduler, frame, syndrome);
-    scheduler.reschedule(frame);
     check_flagged(scheduler, frame);
-    scheduler.wake_for_ready();
+    let handoff = scheduler.wake_for_ready();
+    scheduler.program_timer(handoff);
     accounts::unlock();
 }
 
@@ -955,7 +1005,11 @@ fn check_flagged(scheduler: &mut Scheduler, frame: &mut Frame) {
     while scheduler.current() != 0 {
         if supervisor::resume_filtered(scheduler, frame) { continue }
         let cur = scheduler.current();
-        if !unsafe { core::mem::take(&mut (*process(cur)).check) } { break }
+        if !unsafe { core::mem::take(&mut (*process(cur)).check) } {
+            let p = unsafe { &*process(cur) };
+            unsafe { (*saved(cur)).local_root = if linux::can_yield(p) { p.root } else { 0 }; }
+            break
+        }
         let call = calls::Call { number: calls::CHECK, args: [frame.regs[0], frame.regs[1]], caller: cur };
         calls::handle(scheduler, frame, call);
     }
@@ -976,12 +1030,13 @@ fn handle(scheduler: &mut Scheduler, frame: &mut Frame, syndrome: usize) {
 #[unsafe(no_mangle)]
 extern "C" fn kernel(num_cpus: usize, cpu_id: usize, redistributor: usize) -> ! {
     if cpu_id == 0 {
+        let started = metrics::now();
         smp::set_num_cpus(num_cpus.max(1));
         memory::enable(catalog_end().next_multiple_of(PAGE));
         gic::init_distributor();
         gic::init_cpu(redistributor);
         profile::init();
-        accounts::init();
+        accounts::init(started);
         let image = find_image(|_, name| !name.is_empty()).unwrap();
         let scheduler = unsafe { &mut *(&raw mut SCHEDULER) };
         assert!(scheduler.create(image, 0, 0).is_some());
@@ -989,7 +1044,7 @@ extern "C" fn kernel(num_cpus: usize, cpu_id: usize, redistributor: usize) -> ! 
         if let Some(driver) = find_image(|kind, name| kind == 0 && name.is_empty()) {
             assert!(driver.devices == 1);
             let base = scheduler.create(driver, 0, 0).unwrap();
-            unsafe { (*process(base)).frame.regs[0] = 1; } // host client
+            unsafe { (*saved(base)).frame.regs[0] = 1; } // host client
         }
         if let Some(image) = find_image(|kind, name| kind == 3 && name.is_empty()) {
             scheduler.start_endpoint(1, image);
@@ -1007,7 +1062,8 @@ extern "C" fn kernel(num_cpus: usize, cpu_id: usize, redistributor: usize) -> ! 
     if cpu_id == 0 { scheduler.expire_timers(); }
     scheduler.resume_next(&mut frame);
     check_flagged(scheduler, &mut frame);
-    scheduler.wake_for_ready();
+    let handoff = scheduler.wake_for_ready();
+    scheduler.program_timer(handoff);
     accounts::unlock();
     unsafe { enter_user(&frame) }
 }

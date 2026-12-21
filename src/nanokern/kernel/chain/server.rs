@@ -21,7 +21,7 @@ pub struct Endpoint {
     pub(super) base: usize,
     serial: usize,
     receiving: bool,
-    queued: usize,
+    queued: Queue,
     revoked: bool,
     notices: [(usize, [usize; 4]); NOTICES],
     first_notice: usize,
@@ -34,13 +34,13 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub const fn new() -> Self {
-        Self { base: 0, serial: 0, receiving: false, queued: 0, revoked: false,
+        Self { base: 0, serial: 0, receiving: false, queued: Queue::EMPTY, revoked: false,
                notices: [(0, [0; 4]); NOTICES], first_notice: 0, pending_notices: 0, lost: false, recent: None }
     }
 
     // Token zero with a kind in x1: a revocation, a notice or a loss.
     fn deliver_tokenless(&mut self, kind: usize, words: [usize; 4]) {
-        let regs = unsafe { &mut (*process(self.base)).frame.regs };
+        let regs = unsafe { &mut (*saved(self.base)).frame.regs };
         regs[0] = 0;
         regs[1] = kind;
         regs[5..9].copy_from_slice(&words);
@@ -63,10 +63,10 @@ impl Endpoint {
 
     fn deliver(&mut self, caller: usize) {
         let p = unsafe { &mut *process(caller) };
-        let regs = unsafe { &mut (*process(self.base)).frame.regs };
+        let regs = unsafe { &mut (*saved(self.base)).frame.regs };
         regs[..7].copy_from_slice(&[p.hooks[TICKET], p.call, p.hooks[CONTEXT], p.id, p.group,
                                     p.hooks[ARG0], p.hooks[ARG1]]);
-        regs[7..11].copy_from_slice(&p.frame.regs[2..6]);
+        regs[7..11].copy_from_slice(unsafe { &(&(*saved(caller)).frame.regs)[2..6] });
         regs[11] = p.reserved;
         regs[12] = core::mem::take(&mut p.hooks[EVENT]);
         regs[13] = core::mem::take(&mut p.hooks[DEADLINE]);
@@ -93,28 +93,22 @@ impl Endpoint {
         if self.recent == Some((p.hooks[TICKET], caller)) { self.recent = None; }
         // A queued wake still has a live token. A standalone reply or
         // cancellation can consume it before the next receive.
-        if p.hooks[DELIVERED] == 0 || p.hooks[EVENT] != 0 { self.queued -= 1; }
+        if p.hooks[DELIVERED] == 0 || p.hooks[EVENT] != 0 { assert!(self.queued.remove(caller)); }
         p.hooks[EVENT] = 0;
         p.hooks[DEADLINE] = 0;
         p.hooks[TICKET] = 0;
         p.hooks[DELIVERED] = 0;
     }
 
-    // Park at the instruction after receive. Revocations come first, then
-    // notices. Only a contended mailbox needs to find the oldest
-    // undelivered request.
-    fn receive(&mut self, frame: &Frame, processes: Processes) {
-        unsafe { (*process(self.base)).frame = *frame; }
+    // The pending caller's queue link is free until we deliver it. A wait
+    // uses the same link, and is unlinked before its wake is put back.
+    fn receive(&mut self, frame: &Frame) {
+        unsafe { (*saved(self.base)).frame = *frame; }
         if core::mem::take(&mut self.revoked) {
             return self.deliver_tokenless(ipc::REVOKED, [0; 4]);
         }
         if self.deliver_notice() { return }
-        if self.queued != 0 {
-            let caller = processes.filter(|&base| {
-                let p = unsafe { &*process(base) };
-                p.hooks[calls::ENDPOINT] == self.base && p.hooks[TICKET] != 0 && (p.hooks[DELIVERED] == 0 || p.hooks[EVENT] != 0)
-            }).min_by_key(|&base| unsafe { (*process(base)).hooks[TICKET] }).unwrap();
-            self.queued -= 1;
+        if let Some(caller) = self.queued.pop() {
             self.deliver(caller);
         } else {
             self.receiving = true;
@@ -134,7 +128,9 @@ fn wake(scheduler: &mut Scheduler, caller: usize, event: usize, deadline: usize)
         let dest = server.base;
         scheduler.enqueue(dest);
     } else {
-        server.queued += 1;
+        // Keep the original ticket order when waking an older call.
+        let ticket = p.hooks[TICKET];
+        server.queued.insert_before(caller, |b| unsafe { (*process(b)).hooks[TICKET] > ticket });
     }
 }
 
@@ -219,14 +215,14 @@ fn submit(scheduler: &mut Scheduler, index: usize, frame: &mut Frame, call: &Cal
     p.hooks[calls::ENDPOINT] = server.base;
     p.hooks[TICKET] = server.serial;
     [p.hooks[ARG0], p.hooks[ARG1]] = call.args;
-    p.frame = *frame;
+    unsafe { (*saved(call.caller)).frame = *frame; }
     p.call = call.number;
     let dest = server.base;
     if server.receiving {
         server.deliver(call.caller);
         scheduler.switch_to(dest, frame);
     } else {
-        server.queued += 1;
+        server.queued.push(call.caller);
         scheduler.resume_next(frame);
     }
 }
@@ -326,7 +322,7 @@ fn context(client: usize, buffer: usize, write: bool) -> bool {
     const FRAME: usize = size_of::<Frame>();
     const FP: usize = 288;
     const _: () = assert!(FP + size_of::<FpState>() == ipc::CONTEXT_BYTES);
-    let p = unsafe { &mut *process(client) };
+    let p = unsafe { &mut *saved(client) };
     let mut bytes = [0u8; ipc::CONTEXT_BYTES];
     if !write {
         unsafe {
@@ -353,6 +349,7 @@ impl Scheduler {
             let p = unsafe { &*process(base) };
             p.id == id && p.root != 0 && !p.zombie && calls::lifecycle(p).is_some_and(|l| l.server_exits)
         }) else { return false };
+        self.revoke(base);
         unsafe { (*process(base)).check = true; }
         self.notify(base, waits::events::CHECK);
         true
@@ -439,7 +436,7 @@ impl Handler for Mailbox {
                 for base in scheduler.processes() {
                     let p = unsafe { &*process(base) };
                     if p.id != 0 && p.group == id && calls::lifecycle(p).is_some() {
-                        ticks = ticks.saturating_add(p.cpu_ticks);
+                        ticks = ticks.saturating_add(scheduler.ticks(base));
                     }
                 }
                 let freq = crate::frequency() as u128;
@@ -484,24 +481,15 @@ impl Handler for Mailbox {
 
         if call.number == ipc::FORWARD {
             if ready.is_none() { return Verdict::Done }
-            unsafe { (*process(call.caller)).frame = *frame; }
+            unsafe { (*saved(call.caller)).frame = *frame; }
             scheduler.enqueue(call.caller);
         } else {
-            scheduler.servers[index].receive(frame, scheduler.processes());
+            scheduler.servers[index].receive(frame);
             if !scheduler.servers[index].receiving {
-                // The server already holds its next request. When an idle vCPU
-                // can take the replied client, keep the server hot here rather
-                // than bouncing it across vCPUs; otherwise (one vCPU, or all
-                // busy) switch to the client as before, which keeps it prompt.
-                // A forwarded call must resume on `ready` at once.
-                match ready {
-                    Some(base) if !forward && scheduler.idle_cpu_available() => {
-                        scheduler.enqueue(base);
-                        unsafe { *frame = (*process(call.caller)).frame; }
-                        return Verdict::Pending;
-                    }
-                    _ => scheduler.enqueue(call.caller),
-                }
+                // The reply can continue on this CPU. Let a short caller
+                // return to the same server without ringing another CPU.
+                scheduler.enqueue(call.caller);
+                if ready.is_some() && !forward { scheduler.handoff = true; }
             } else {
                 for i in 0..device::COUNT {
                     if scheduler.device_owners[i] == call.caller { gic::device_enabled(i, true); }
@@ -509,6 +497,9 @@ impl Handler for Mailbox {
             }
         }
         if let Some(base) = ready {
+            // If another CPU is idle it can take a woken peer. Otherwise
+            // let the normal queue order decide who gets the next turn.
+            if scheduler.idle_cpus != 0 { unsafe { (*saved(base)).busy = false; } }
             scheduler.switch_to(base, frame);
             if forward {
                 let p = unsafe { &*process(base) };

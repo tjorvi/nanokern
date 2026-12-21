@@ -353,10 +353,20 @@ perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --cpus 4 "$build_dir/kernel.bin
 # FP and SIMD registers survive syscalls and moves between vCPUs, at 8 even
 # on a host with fewer performance cores, where moves are only more likely.
 BUILD_DIR="$tmp" ./examples/build-linux linux-fp-smp
-for cpus in 1 4 8; do
-    perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --cpus "$cpus" --oversubscribe "$build_dir/kernel.bin" "$tmp/linux-fp-smp" \
+for cpus in 1 4 6 8; do
+    NANO_METRICS="$tmp/fp-$cpus.jsonl" perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --cpus "$cpus" --oversubscribe "$build_dir/kernel.bin" "$tmp/linux-fp-smp" \
         > "$tmp/fp-smp" 2>&1
     printf '%s\n' 'fp state kept' | diff -u - "$tmp/fp-smp"
+    # Each worker alternates getppid with sched_yield. The per-CPU yield
+    # histograms must add up to the same count as the shared getppid slot.
+    python3 - "$tmp/fp-$cpus.jsonl" <<'PY'
+import json, sys
+sample = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+region = next(r for r in sample["regions"] if r["owner"] == "kernel.calls")
+calls = {e["name"]: e for e in region["entries"]}
+yields = calls["sched_yield"]
+assert sum(yields["buckets"]) == yields["count"] == calls["getppid"]["count"] > 0, yields
+PY
 done
 
 # File syscalls in a NANO_ROOT tree, with arguments and piped stdin. The

@@ -33,17 +33,34 @@ fn decode(syndrome: usize, frame: &Frame) -> Option<(usize, [usize; 2])> {
     (syndrome & 0xffff == 0).then(|| (frame.regs[8] as u32 as usize, [frame.regs[0], frame.regs[1]]))
 }
 
+pub const YIELD: usize = 124;
+
+// The only handlers before Yield are profiling and the optional filter.
+// Local execution records its own sample and is disabled for filtered calls.
+pub fn can_yield(p: &Process) -> bool {
+    let kind = calls::personality(p);
+    (core::ptr::eq(kind, &LINUX) || core::ptr::eq(kind, &LINUX_EL0))
+        && p.hooks[calls::FILTER] == 0 && p.hooks[calls::FILTER_STATE] == 0
+}
+
+#[inline]
+pub fn local(syndrome: usize, frame: &mut Frame) -> bool {
+    if syndrome >> 26 != 0x15 || syndrome & 0xffff != 0 || frame.regs[8] as u32 as usize != YIELD {
+        return false
+    }
+    let start = now();
+    if !ready::local_yield(frame, start) { return false }
+    profile::record(YIELD, start);
+    true
+}
+
 // sched_yield: the kernel's run queue is all it touches.
 struct Yield;
 impl Handler for Yield {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
-        if call.number != 124 { return Verdict::Next }
+        if call.number != YIELD { return Verdict::Next }
         frame.regs[0] = 0;
-        if !scheduler.idle() {
-            unsafe { (*process(call.caller)).frame = *frame; }
-            scheduler.enqueue_last(call.caller);
-            scheduler.resume_next(frame);
-        }
+        if !scheduler.idle() { scheduler.rotate(frame, ready::Turn::Yield); }
         Verdict::Done
     }
 }

@@ -41,10 +41,10 @@ impl Handler for Native {
                 };
                 if let Some(index) = pipe_index {
                     scheduler.pipes.slots[index].writer = child;
-                    unsafe { (*process(child)).frame.regs[0] = writer; }
+                    unsafe { (*saved(child)).frame.regs[0] = writer; }
                 }
                 if call == 2 {
-                    unsafe { (*process(base)).frame = *frame; }
+                    unsafe { (*saved(base)).frame = *frame; }
                     scheduler.resume_next(frame);
                 } else {
                     frame.regs[0] = if owner != 0 { unsafe { (*process(child)).id } } else { 0 };

@@ -121,8 +121,8 @@ fn enable_mmu() {
              sctlr = in(reg) (1usize | (1 << 26) | (1 << 23) | (1 << 15) | (1 << 14)),
              mair = in(reg) 0xffusize, // normal WB at index 0, device nGnRnE at 1
              // T0SZ=17 (47-bit VA), TG0=16 KiB, inner shareable write-back walks,
-             // no TTBR1 walks, 40-bit PA (IPS=2), and 16-bit ASIDs (AS=1).
-             tcr = in(reg) (17usize | (0b10 << 14) | (0b11 << 12) | (1 << 10) | (1 << 8) | (1 << 23) | (2 << 30) | (1 << 32) | (1 << 36)),
+             // no TTBR1 walks, 40-bit PA (IPS=2), and 8-bit ASIDs (AS=0).
+             tcr = in(reg) (17usize | (0b10 << 14) | (0b11 << 12) | (1 << 10) | (1 << 8) | (1 << 23) | (2 << 30) | (1 << 32)),
              root = in(reg) ROOT, tmp = out(reg) _, options(nostack));
     }
 }
@@ -661,9 +661,17 @@ pub fn copy_space(source: usize) -> Option<usize> {
     Some(root)
 }
 
+// The exposed CPU can have only eight ASID bits. Give each root a
+// repeatable tag so edits can invalidate it on all vCPUs, and remember
+// which root last used each tag locally. Tag zero is the kernel's.
+const TAGS: usize = u8::MAX as usize;
+const _: () = assert!(PAGES.div_ceil(TAGS) <= u8::MAX as usize);
+static mut LAST: [[u8; TAGS + 1]; super::limits::native::MAX_CPUS] =
+    [[0; TAGS + 1]; super::limits::native::MAX_CPUS];
+
 #[inline]
 fn asid(root: usize) -> usize {
-    if root == ROOT { 0 } else { ((root - RAM_BASE) / PAGE + 1) & 0xffff }
+    if root == ROOT { 0 } else { 1 + ((root - RAM_BASE) / PAGE) % TAGS }
 }
 
 // Makes page-table edits visible and drops stale translations for one ASID
@@ -673,6 +681,7 @@ pub fn flush_asid(root: usize) {
     let id = asid(root);
     if id != 0 {
         unsafe { asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) id << 48, options(nostack)); }
+        frames::unmapped();
     } else {
         flush();
     }
@@ -682,13 +691,31 @@ pub fn flush_asid(root: usize) {
 pub fn flush() {
     let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) }
+    frames::unmapped();
 }
 
 pub fn activate(root: usize) {
     let _in = super::accounts::enter(super::accounts::IN_MEMORY);
-    let ttbr = (asid(root) << 48) | root;
+    install(root);
+}
+
+// Only this CPU ever reads or writes its row, with interrupts masked.
+// Destruction invalidates the tag on every CPU before a root page can
+// be reused. Distinct live roots with the same tag need this local TLBI.
+#[inline]
+pub fn install(root: usize) {
+    let id = asid(root);
+    let tag = id << 48;
+    let key = (1 + ((root - RAM_BASE) / PAGE) / TAGS) as u8;
     unsafe {
-        asm!("msr ttbr0_el1, {}", "isb", in(reg) ttbr, options(nostack));
+        let owner = &mut (*(&raw mut LAST))[super::smp::cpu_id()][id];
+        asm!("msr ttbr0_el1, {}", "isb", in(reg) tag | root, options(nostack));
+        if *owner != key {
+            if *owner != 0 {
+                asm!("tlbi aside1, {}", "dsb ish", "isb", in(reg) tag, options(nostack));
+            }
+            *owner = key;
+        }
     }
 }
 

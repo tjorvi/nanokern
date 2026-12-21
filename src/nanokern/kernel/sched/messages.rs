@@ -1,4 +1,4 @@
-// The inbox slots occupy the unused tail of each kernel bookkeeping page.
+// The inbox slots occupy the tail of each bookkeeping slot.
 // Only entries counted by Process.inbox_len are ever read.
 use super::*;
 use waits::events::{MESSAGE, TIMER};
@@ -11,18 +11,19 @@ const TIMEOUT: usize = usize::MAX - 1;
 const HOST_SEND: *mut u32 = 0x7000_000c as *mut u32;
 const HOST_POLL: *mut u32 = 0x7000_0010 as *mut u32;
 
-#[repr(C)]
-struct Message {
-    sender: usize,
-    length: usize,
-    data: [u8; LIMIT],
+// Keep lengths together. This avoids a machine word of padding per
+// datagram and fits five complete process records on a page.
+struct Inbox {
+    sender: [usize; DEPTH],
+    length: [u16; DEPTH],
+    data: [[u8; LIMIT]; DEPTH],
 }
 
-const _: () = assert!(size_of::<Process>() + DEPTH * size_of::<Message>() <= PAGE);
-const _: () = assert!(align_of::<Process>() >= align_of::<Message>());
+pub const INBOX: usize = size_of::<Inbox>();
+const _: () = assert!(LIMIT <= u16::MAX as usize && align_of::<Process>() >= align_of::<Inbox>());
 
-fn slot(base: usize, index: usize) -> *mut Message {
-    unsafe { process(base).add(1).cast::<Message>().add(index % DEPTH) }
+fn inbox(base: usize) -> *mut Inbox {
+    unsafe { process(base).add(1).cast() }
 }
 
 // IRQs are masked. The console page is scratch space shared with the runner
@@ -43,10 +44,11 @@ impl Scheduler {
                 let p = &mut *process(base);
                 if p.id != dest || p.exit_status.is_some() { continue }
                 if p.inbox_len == DEPTH { return FULL }
-                let msg = &mut *slot(base, p.inbox_head + p.inbox_len);
-                msg.sender = sender;
-                msg.length = bytes.len();
-                msg.data[..bytes.len()].copy_from_slice(bytes);
+                let i = (p.inbox_head + p.inbox_len) % DEPTH;
+                let messages = &mut *inbox(base);
+                messages.sender[i] = sender;
+                messages.length[i] = bytes.len() as u16;
+                messages.data[i][..bytes.len()].copy_from_slice(bytes);
                 p.inbox_len += 1;
                 self.notify(base, MESSAGE);
                 return 0;
@@ -92,16 +94,18 @@ impl Scheduler {
                 };
                 // A message reruns the call, which then finds it queued.
                 frame.pc -= 4;
-                p.frame = *frame;
+                (*saved(cur)).frame = *frame;
                 let mask = if deadline.is_some() { MESSAGE | TIMER } else { MESSAGE };
                 self.wait_for(cur, mask, deadline.unwrap_or(0), received);
                 self.resume_next(frame);
                 return;
             }
-            let msg = &*slot(cur, p.inbox_head);
-            copy_to_user(dst, &msg.data[..msg.length]);
-            frame.regs[0] = msg.length;
-            frame.regs[1] = msg.sender;
+            let i = p.inbox_head;
+            let messages = &*inbox(cur);
+            let length = messages.length[i] as usize;
+            copy_to_user(dst, &messages.data[i][..length]);
+            frame.regs[0] = length;
+            frame.regs[1] = messages.sender[i];
             p.inbox_head = (p.inbox_head + 1) % DEPTH;
             p.inbox_len -= 1;
         }
@@ -131,7 +135,7 @@ impl Scheduler {
 
 fn received(scheduler: &mut Scheduler, base: usize, event: usize, _: usize) {
     if event == TIMER {
-        let frame = unsafe { &mut (*process(base)).frame };
+        let frame = unsafe { &mut (*saved(base)).frame };
         frame.pc += 4;
         frame.regs[0] = TIMEOUT;
     }

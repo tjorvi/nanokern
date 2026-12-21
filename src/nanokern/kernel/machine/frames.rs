@@ -16,7 +16,7 @@ const FRAMES: usize = (SHARED_MEMORY - HOST_MEMORY) / PAGE;
 pub const STAGING_PAGES: usize = 64;
 pub const STAGING: usize = SHARED_MEMORY - STAGING_PAGES * PAGE;
 const DISCARDS: usize = STAGING - PAGE;
-const DISCARD_CAPACITY: usize = PAGE / 4;
+const DISCARD_CAPACITY: usize = PAGE / size_of::<u32>();
 const STACK: usize = DISCARDS - FRAMES * 4;
 const COUNTS: usize = STACK - FRAMES * 4;
 // Pages from HOST_MEMORY up to here are handed out.
@@ -24,11 +24,11 @@ pub const USABLE: usize = (COUNTS - HOST_MEMORY) / PAGE;
 const _: () = assert!(COUNTS % PAGE == 0);
 
 // Sent with the number of page indices at DISCARDS.
-const DISCARD: *mut u32 = 0x7000_002c as *mut u32;
+const DISCARD: *mut u32 = 0x7000_0038 as *mut u32;
 
 static mut FRESH: usize = 0;   // Pages below this have been handed out at least once.
 static mut FREE: usize = 0;    // Entries on the free stack.
-static mut PENDING: usize = 0; // Entries on the discard list.
+static mut PENDING: usize = 0; // High end of stack, awaiting translation invalidation.
 
 fn counts() -> *mut u32 { COUNTS as *mut u32 }
 fn stack() -> *mut u32 { STACK as *mut u32 }
@@ -41,34 +41,31 @@ fn index(physical: usize) -> Option<usize> {
 pub fn owned(physical: usize) -> bool { index(physical).is_some() }
 
 pub fn available() -> usize {
-    unsafe { FREE + PENDING + (USABLE - FRESH) }
+    unsafe { FREE + (USABLE - FRESH) }
 }
 
-// Has the runner give the freed pages back to macOS, then makes them
-// available again. A page waits here until then, so no discard can reach
-// a page that is in use.
-fn flush() {
+// Notify the runner of every release as soon as the last mapping and
+// any old translations are gone. Only the indices remain on our stack.
+pub fn unmapped() {
     unsafe {
-        if PENDING == 0 { return }
-        messages::exchange(DISCARD, PENDING as u32);
-        for i in 0..PENDING {
-            stack().add(FREE).write(discards().add(i).read());
-            FREE += 1;
+        while PENDING != 0 {
+            let n = PENDING.min(DISCARD_CAPACITY);
+            let here = stack().add(USABLE - PENDING);
+            here.copy_to_nonoverlapping(discards(), n);
+            messages::exchange(DISCARD, n as u32);
+            here.copy_to(stack().add(FREE), n);
+            FREE += n;
+            PENDING -= n;
         }
-        PENDING = 0;
     }
 }
 
 // A zeroed page with a count of one, or None when the window is full.
 pub fn alloc() -> Option<usize> {
     unsafe {
-        if FREE == 0 && FRESH == USABLE { flush(); }
         let page = if FREE > 0 {
             FREE -= 1;
-            let i = stack().add(FREE).read() as usize;
-            let page = HOST_MEMORY + i * PAGE;
-            (page as *mut u8).write_bytes(0, PAGE);
-            i
+            stack().add(FREE).read() as usize
         } else if FRESH < USABLE {
             FRESH += 1;
             FRESH - 1
@@ -98,8 +95,7 @@ pub fn release(physical: usize) {
         if count == 0 { stop_guest(1) }
         counts().add(i).write(count - 1);
         if count > 1 { return }
-        discards().add(PENDING).write(i as u32);
         PENDING += 1;
-        if PENDING == DISCARD_CAPACITY { flush(); }
+        stack().add(USABLE - PENDING).write(i as u32);
     }
 }

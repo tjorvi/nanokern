@@ -72,14 +72,31 @@ final class HostMemory {
     // The host's view of a guest-physical address in the window.
     func at(_ physical: UInt64) -> UnsafeMutableRawPointer { host.advanced(by: Int(physical - hostMemoryBase)) }
 
-    // The kernel freed these pages and will zero them before reuse.
-    func discard(_ count: Int) {
-        guard count <= pageSize / 4 else { fail("discard list too long") }
+    // A new kernel requires clean pages at return (0x38). Older kernels
+    // send 0x2c and clear each page themselves when reusing its index.
+    // MADV_FREE alone can leave old bytes readable until reclamation.
+    func discard(_ count: Int, clear: Bool) {
+        guard count <= pageSize / MemoryLayout<UInt32>.stride else { fail("discard list too long") }
         let list = at(discardBase).assumingMemoryBound(to: UInt32.self)
-        for i in 0..<count {
-            let page = Int(list[i])
-            guard page < Int(discardBase - hostMemoryBase) / pageSize else { fail("discarding outside the private window") }
-            madvise(host.advanced(by: page * pageSize), pageSize, MADV_FREE)
+        let limit = Int(discardBase - hostMemoryBase) / pageSize
+        var i = 0
+        while i < count {
+            // A range of mappings commonly comes back in either order.
+            var first = Int(list[i])
+            var end = first + 1
+            i += 1
+            while i < count {
+                let next = Int(list[i])
+                if next == end { end += 1 }
+                else if next + 1 == first { first = next }
+                else { break }
+                i += 1
+            }
+            guard end <= limit else { fail("discarding outside the private window") }
+            let bytes = (end - first) * pageSize
+            let start = host.advanced(by: first * pageSize)
+            if clear && madvise(start, bytes, MADV_ZERO) != 0 { memset(start, 0, bytes) }
+            madvise(start, bytes, MADV_FREE)
         }
     }
 

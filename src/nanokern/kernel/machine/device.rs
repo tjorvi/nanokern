@@ -40,7 +40,7 @@ impl Scheduler {
             return;
         };
         frame.regs[0] = 0;
-        unsafe { (*process(base)).frame = *frame; }
+        unsafe { (*saved(base)).frame = *frame; }
         self.wait_for(base, waits::events::DEVICE | waits::events::CHECK, 0, |s, b, _, _| s.enqueue(b));
         // A level asserted before registration is still visible on unmask.
         // The driver acknowledges its device before the next wait.

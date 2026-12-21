@@ -28,8 +28,24 @@ pub mod native {
     // in the already-reserved 32 MiB GICv3 redistributor window. Exceeding
     // this fails runner startup.
     pub const MAX_CPUS: usize = 16;
+    // Maximum delay before waking a CPU just for a replying server.
+    // Costs one flag and at most one extra interrupt per long handoff.
+    // Short callers return to the server without waking another CPU.
+    pub const HANDOFF_US: usize = 5;
+    // Aim for one round in ROUND_MS. The ceiling also bounds the time
+    // between checks while others wait. At the floor, longer queues take
+    // longer to drain. One word per CPU and an interrupt per full turn.
+    // No preemption timer is needed when no other work is queued.
+    pub const MAX_US: usize = 2000;
+    pub const MIN_US: usize = 1000;
+    pub const ROUND_MS: usize = 16;
+    // Keep CPU-private writers off each other's Apple silicon cache lines.
+    // Costs at most 127 bytes padding per CPU and per yield histogram.
+    // No objects are allocated on demand. MAX_CPUS bounds both arrays.
+    #[repr(C, align(128))]
+    pub struct PerCpu<T>(pub T);
     // A datagram between native processes, and how many wait in an inbox.
-    // They live in the free end of each process's bookkeeping page.
+    // They live in the tail of each process's bookkeeping slot.
     pub const MESSAGE_BYTES: usize = 256;
     pub const MESSAGES: usize = 8;
     // RAM: about 256 bytes each. Linux pipes are ipc::CHANNELS.
@@ -42,13 +58,6 @@ pub mod native {
     // The most a server copies to or from a caller at once. The kernel does
     // not take interrupts during a copy, so more means longer delays.
     pub const TRANSFER_BYTES: usize = 256 * 1024;
-    // After a thread traps for FP, its next this-many switches onto a vCPU
-    // whose registers don't hold its FP state load them at once instead of
-    // waiting for the trap, which takes the kernel lock. A thread that has
-    // stopped using FP wastes that many loads of 528 bytes, well under a
-    // microsecond each; one that keeps using it traps once per this many
-    // switches. RAM: none, the count is a byte in each thread.
-    pub const FP_EAGER_SWITCHES: u8 = 8;
 }
 
 pub mod processes {

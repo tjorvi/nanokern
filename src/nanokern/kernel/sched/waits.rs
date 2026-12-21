@@ -29,35 +29,24 @@ impl Scheduler {
         p.wait = Some(Wait { mask, deadline, wake, idle });
         // Publish the owner and call together, so readers can reject a
         // recycled page without racing separate reads of the two fields.
-        unsafe { write_volatile(&raw mut p.wait_status, (p.id << 32) | (p.call as u32 as usize)); }
+        unsafe { write_volatile(&raw mut (*saved(base)).wait_status, (p.id << 32) | (p.call as u32 as usize)); }
         if mask & TIMER == 0 { return }
-        let mut link = &mut self.sleeping;
-        unsafe {
-            while *link != 0 && (*process(*link)).wait.unwrap().deadline <= deadline {
-                link = &mut (*process(*link)).next;
-            }
-        }
-        p.next = *link;
-        *link = base;
-        if self.sleeping == base {
-            // Never postpone the current scheduling quantum for a later wait.
-            let armed: usize;
-            unsafe { asm!("mrs {}, cntv_cval_el0", out(reg) armed, options(nostack)); }
-            if deadline < armed { arm_timer(deadline); }
-        }
+        self.sleeping.insert_before(base, |other| {
+            unsafe { (*process(other)).wait.unwrap().deadline > deadline }
+        });
+        // A new earliest wait makes this CPU responsible for the timer.
+        // Its old owner may get one early interrupt. Cancellation can only
+        // move a deadline later, so it never needs a remote rearm.
+        if self.sleeping.head == base { self.timer_cpu = smp::cpu_id(); }
     }
 
     pub fn cancel_wait(&mut self, base: usize) {
         let p = unsafe { &mut *process(base) };
         let Some(wait) = p.wait.take() else { return };
-        unsafe { write_volatile(&raw mut p.wait_status, 0); }
+        unsafe { write_volatile(&raw mut (*saved(base)).wait_status, 0); }
         if wait.idle < accounts::IDLE_NOTHING { self.waiting[wait.idle] -= 1; }
         if wait.mask & TIMER != 0 {
-            let mut link = &mut self.sleeping;
-            while *link != base {
-                link = unsafe { &mut (*process(*link)).next };
-            }
-            *link = p.next;
+            assert!(self.sleeping.remove(base));
         }
     }
 
@@ -71,12 +60,39 @@ impl Scheduler {
     pub fn expire_timers(&mut self) {
         let _in = accounts::enter(accounts::IN_TIMERS);
         let time = now();
-        let quantum = time + self.remaining();
-        while self.sleeping != 0 {
-            let deadline = unsafe { (*process(self.sleeping)).wait.unwrap().deadline };
-            if deadline > time { return arm_timer(quantum.min(deadline)) }
-            self.notify(self.sleeping, TIMER);
+        while !self.sleeping.is_empty() {
+            let deadline = unsafe { (*process(self.sleeping.head)).wait.unwrap().deadline };
+            if deadline > time { break }
+            self.notify(self.sleeping.head, TIMER);
         }
-        arm_timer(quantum);
+    }
+
+    fn next_period(&self) -> usize {
+        let ticks = ready::slice();
+        let load = 1 + self.ready / smp::num_cpus();
+        (frequency() * limits::native::ROUND_MS / (1000 * load))
+            .clamp(frequency() * limits::native::MIN_US / 1_000_000, ticks)
+    }
+
+    // Program once at the boundary to user code or WFI. No periodic tick
+    // on an idle CPU. Keep servicing a pending host poll until drained.
+    pub fn program_timer(&self, handoff: Option<usize>) {
+        let cpu = smp::this_cpu();
+        let mut first = handoff.unwrap_or(usize::MAX);
+        if !self.sleeping.is_empty() && self.timer_cpu == smp::cpu_id() {
+            first = first.min(unsafe { (*process(self.sleeping.head)).wait.unwrap().deadline });
+        }
+        let at = if cpu.current != 0 && !self.idle() {
+            if cpu.period == 0 { cpu.period = self.next_period(); }
+            first.min(cpu.charged + cpu.period)
+        } else {
+            cpu.period = 0;
+            if self.host_pending && smp::cpu_id() == 0 {
+                first.min(now() + ready::slice())
+            } else {
+                first
+            }
+        };
+        cpu.arm((at != usize::MAX).then_some(at));
     }
 }

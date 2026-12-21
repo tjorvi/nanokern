@@ -7,7 +7,7 @@
 // format, at __metrics in kernel/kernel.ld), which the runner reads without
 // stopping the guest. A group's counter is named cpu.<group>.<what it runs>:
 // a native program's catalog name, or its kind. Its threads share it.
-use super::{process, smp, Image, Scheduler};
+use super::{process, saved, smp, Image, Scheduler};
 use super::metrics::now;
 use super::limits::metrics::GROUPS;
 use super::limits::native::MAX_CPUS;
@@ -82,12 +82,11 @@ struct Accounts {
     held: [(usize, u64); MAX_CPUS], // Per vCPU: the site holding the lock, and since when.
     other: usize, // Groups past GROUPS.
     named: usize,
-    running: [usize; MAX_CPUS], // Per-vCPU counter time now goes to, or zero before init.
-    since: [u64; MAX_CPUS],
+    remote: usize,
 }
 
 static mut ACCOUNTS: Accounts = Accounts {
-    ins: [0; PHASES], phase: [(IN_CALL, 0); MAX_CPUS], idle: [0; 4], spin: 0, spins: [0; SITES], holds: [0; SITES], held: [(0, 0); MAX_CPUS], other: 0, named: 0, running: [0; MAX_CPUS], since: [0; MAX_CPUS],
+    ins: [0; PHASES], phase: [(IN_CALL, 0); MAX_CPUS], idle: [0; 4], spin: 0, spins: [0; SITES], holds: [0; SITES], held: [(0, 0); MAX_CPUS], other: 0, named: 0, remote: 0,
 };
 
 fn accounts() -> &'static mut Accounts { unsafe { &mut *(&raw mut ACCOUNTS) } }
@@ -96,23 +95,22 @@ fn counter(name: &[u8]) -> usize {
     REGION.counter(name, TICKS).map_or(0, |c| c.0 as usize)
 }
 
-pub fn init() {
+pub fn init(started: u64) {
     REGION.init(SIZE, b"kernel");
-    unsafe { TABLE.write([(0, 0); 2 * GROUPS]); }
+    // Fresh guest RAM supplies the empty table without touching every page.
     let a = accounts();
     for (i, name) in IDLE_NAMES.iter().enumerate() { a.idle[i] = counter(name); }
     a.spin = counter(b"spin.lock");
+    a.remote = counter(b"lock.remote_wait");
     for s in 0..SITES {
         a.spins[s] = REGION.histogram(SPIN_NAMES[s], TICKS).map_or(0, |h| h.0 as usize);
         a.holds[s] = REGION.histogram(HOLD_NAMES[s], TICKS).map_or(0, |h| h.0 as usize);
     }
     if PHASES_ON { for p in 0..PHASES { a.ins[p] = counter(IN_NAMES[p]); } }
     a.other = counter(b"cpu.other");
-    let t = now();
     let n = smp::num_cpus().min(MAX_CPUS);
     for c in 0..n {
-        a.running[c] = a.idle[IDLE_NOTHING];
-        a.since[c] = t;
+        smp::visit(c, |cpu| { cpu.running = a.idle[IDLE_NOTHING]; cpu.since = started; });
     }
 }
 
@@ -122,12 +120,12 @@ pub fn init() {
 pub fn account_spin(ticks: u64) {
     if ticks == 0 { return }
     let a = accounts();
-    let c = smp::cpu_id();
+    let cpu = smp::this_cpu();
     if a.spin != 0 {
         unsafe { *(a.spin as *mut u64) += ticks; }
     }
-    if a.running[c] != 0 {
-        a.since[c] = a.since[c].wrapping_add(ticks);
+    if cpu.running != 0 {
+        cpu.since = cpu.since.wrapping_add(ticks);
     }
 }
 
@@ -200,29 +198,34 @@ pub fn unlock() {
     super::gic::ring_doorbell();
 }
 
+pub fn remote_wait(ticks: u64) {
+    let ptr = accounts().remote;
+    if ptr != 0 { unsafe { *(ptr as *mut u64) += ticks; } }
+}
+
 pub fn flush_all() {
-    let a = accounts();
-    let time = now();
-    let n = smp::num_cpus().min(MAX_CPUS);
-    for c in 0..n {
-        if a.running[c] != 0 {
-            unsafe { *(a.running[c] as *mut u64) += time.wrapping_sub(a.since[c]); }
-            a.since[c] = time;
-        }
+    for c in 0..smp::num_cpus() {
+        smp::visit(c, |cpu| {
+            if cpu.running != 0 { credit(cpu); }
+        });
     }
 }
 
-// Gives the time since the last change to the account running now, and
-// starts `next`'s.
+// Threads sharing a group can leave it concurrently on different CPUs.
 #[inline(always)]
-fn change(next: usize) {
-    let a = accounts();
-    let c = smp::cpu_id();
-    if a.running[c] == next || a.running[c] == 0 { return }
+fn credit(cpu: &mut smp::Cpu) {
+    use core::sync::atomic::{AtomicU64, Ordering};
     let time = now();
-    unsafe { *(a.running[c] as *mut u64) += time.wrapping_sub(a.since[c]); }
-    a.running[c] = next;
-    a.since[c] = time;
+    let spent = time.wrapping_sub(cpu.since);
+    unsafe { AtomicU64::from_ptr(cpu.running as *mut u64).fetch_add(spent, Ordering::Relaxed); }
+    cpu.since = time;
+}
+
+#[inline(always)]
+pub fn change(cpu: &mut smp::Cpu, next: usize) {
+    if cpu.running == next || cpu.running == 0 { return }
+    credit(cpu);
+    cpu.running = next;
 }
 
 fn slot(group: usize) -> usize { group.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32 & (2 * GROUPS - 1) }
@@ -284,9 +287,10 @@ impl Scheduler {
     // `next` is about to run.
     #[inline(always)]
     pub fn account_run(&self, next: usize) {
-        let p = unsafe { &mut *process(next) };
-        if p.account == 0 { p.account = first_run(p.group, p.personality); }
-        change(p.account);
+        let p = unsafe { &*process(next) };
+        let account = unsafe { &mut (*saved(next)).account };
+        if *account == 0 { *account = first_run(p.group, p.personality); }
+        change(smp::this_cpu(), *account);
     }
 
     // What an idle guest would be waiting on while `base` waits for `mask`,
@@ -311,6 +315,6 @@ impl Scheduler {
     pub fn account_idle(&self) {
         let _in = super::accounts::enter(super::accounts::IN_IDLE);
         let reason = self.waiting.iter().position(|&n| n != 0).unwrap_or(IDLE_NOTHING);
-        change(accounts().idle[reason]);
+        change(smp::this_cpu(), accounts().idle[reason]);
     }
 }
