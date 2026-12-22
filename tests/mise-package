@@ -1,0 +1,5 @@
+#!/bin/sh
+# A clean mise installation must work even on a Mac with both commands in Homebrew.
+set -eu
+cd "$(dirname "$0")/.."
+exec mise exec -- uv run --no-project --offline --python '>=3.11' python tests/mise-release.py

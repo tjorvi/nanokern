@@ -26,8 +26,18 @@ mv "$tmp/$name.tar.gz" "$out/"
 sha=$(awk '{print $1}' "$out/SHA256SUMS")
 url=${NANOKERN_RELEASE_URL:-file://$out}/$name.tar.gz
 # Quote paths containing spaces in a local file URL.
-url=$(printf '%s' "$url" | sed 's/ /%20/g; s/[&|\\]/\\&/g')
-sed -e "s|@URL@|$url|" -e "s/@VERSION@/$version/" -e "s/@SHA256@/$sha/" \
+url=$(printf '%s' "$url" | sed 's/ /%20/g; s/"/%22/g; s/\\/%5C/g')
+cat > "$out/nanokern.mise.toml" <<EOF
+[tools."http:nanokern"]
+version = "$version"
+url = "$url"
+checksum = "sha256:$sha"
+strip_components = 1
+bin_path = "bin"
+EOF
+replacement=$(printf '%s' "$url" | sed 's/[&|]/\\&/g')
+sed -e "s|@URL@|$replacement|" -e "s/@VERSION@/$version/" -e "s/@SHA256@/$sha/" \
     packaging/nanokern.rb.in > "$out/Formula/nanokern.rb"
 echo "$out/$name.tar.gz"
 echo "$out/Formula/nanokern.rb"
+echo "$out/nanokern.mise.toml"

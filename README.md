@@ -282,7 +282,43 @@ build/borderguard/release/nano-borderguard --sessions build/workload-sessions \
 For loose development images keep using `build/nano build/kernel.bin ...`.
 See the [mapping details](SPEC.md#bundled-guest-images).
 
-### Install a local Homebrew build
+### Install with mise on Apple silicon
+
+Install v0.1.0 from GitHub Releases with the
+[GitHub backend](https://mise.jdx.dev/dev-tools/backends/github.html)
+in a project that uses nanokern.
+
+```sh
+mise use github:tjorvi/nanokern@0.1.0
+mise exec -- nanokern hello
+mise which nanoagent
+```
+
+One tool provides both commands from `bin/`. Borderguard stays private in
+`libexec/`. Use `mise use -g` for a user-wide installation.
+
+For a local build, run `just package` in this checkout. Copy the generated
+`build/dist/nanokern.mise.toml` into an empty project as `mise.toml` or merge
+its tool entry into an existing config. Run `mise install` there. This uses
+the [HTTP backend](https://mise.jdx.dev/dev-tools/backends/http.html) with
+a local file URL and a pinned SHA256 digest. Keep the archive in place for
+reinstalls. The same guest data setup below works with either package manager.
+
+`just test-package` checks both mise backends in separate temporary directories.
+It serves a release fixture on loopback and runs the workload and MCP tests
+with the commands installed by mise's GitHub backend.
+
+### Install with Homebrew
+
+```sh
+brew install tjorvi/tap/nanokern
+nanokern hello
+```
+
+The release includes the host runtime. Workloads and agent sessions also
+need the separate guest data described below.
+
+#### Build a local tap for development
 
 On Apple silicon, after the build setup above, run
 
