@@ -116,6 +116,7 @@ Despite being an experimental microkernel with zero Linux code in EL1, unmodifie
 | **`nanolin`** | `src/nanolin/core/`, `src/nanolin/ext/` | Linux personality: compiled EL0 Rust core (supervisor, VFS, vDSO) + programmable Python extension/dispatcher layer. |
 | **`nanofs`** | `src/nanofs/` | Zero-cache, `mmap`-backed microVM filesystem with checkpoints, OCI layer export, multi-VM sharing, and NFSv3. |
 | **`nanogate`** | `src/nanogate/` | Capability-based host service boundary (structured HTTP over shared-memory rings + host TLS endpoint). |
+| **`nanoagent`** | `src/nanoagent/` | [Stdio MCP server](docs/agent-workflows.md) for fresh Claude Code and Codex VMs with per-session egress, read-only mounts and parent-defined tools. |
 | **`borderguard`** | `src/borderguard/` | Pluggable `nanogate` egress provider: declarative policy engine (with multi-authority named policies), host-held credentials, and audit logging. |
 | **`nanostat`** | `src/nanostat/` | Zero-exit external observability reading guest & host counters/histograms directly from RAM. |
 

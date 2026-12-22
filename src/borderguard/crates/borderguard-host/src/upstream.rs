@@ -162,7 +162,7 @@ impl Upstream {
             if matches!(name.as_str(), "host" | "content-length") {
                 continue;
             } // Both were checked.
-            builder = builder.header(name, self.broker.inject(request, value));
+            builder = builder.header(name, self.broker.inject(request, name, value));
         }
         let response = if matches!(request.method.as_str(), "POST" | "PUT" | "PATCH") {
             self.agent.run(builder.body(&request.body[..])?)?
@@ -191,17 +191,19 @@ struct TrustBroker {
 }
 
 impl TrustBroker {
-    fn inject(&self, request: &Request, value: &str) -> String {
-        let mut value = value.to_owned();
+    fn inject(&self, request: &Request, name: &str, value: &str) -> String {
+        if name != "authorization" || request.headers.iter().filter(|(k, _)| k == name).count() > 1 {
+            return value.to_owned();
+        }
         for secret in &self.secrets {
-            if value.contains(&secret.placeholder)
+            if value.strip_prefix("Bearer ") == Some(secret.placeholder.as_str())
                 && request.scheme == "https"
                 && secret.authorities.contains(&request.authority)
             {
-                value = value.replace(&secret.placeholder, &secret.read());
+                return format!("Bearer {}", secret.read());
             }
         }
-        value
+        value.to_owned()
     }
 }
 
@@ -228,8 +230,15 @@ mod tests {
                 url,
                 headers: &[],
             };
-            let request = Request::new(parts, vec![], None).unwrap();
-            assert_eq!(broker.inject(&request, "Bearer placeholder"), expected);
+            let mut request = Request::new(parts, vec![], None).unwrap();
+            let bearer = "Bearer placeholder";
+            assert_eq!(broker.inject(&request, "authorization", bearer), expected);
+            assert_eq!(broker.inject(&request, "x-other", bearer), bearer);
+            let partial = "Bearer placeholder-extra";
+            assert_eq!(broker.inject(&request, "authorization", partial), partial);
+            request.headers.push(("authorization".into(), bearer.into()));
+            request.headers.push(("authorization".into(), bearer.into()));
+            assert_eq!(broker.inject(&request, "authorization", bearer), bearer);
         }
     }
 
