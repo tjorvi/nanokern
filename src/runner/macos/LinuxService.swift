@@ -123,6 +123,7 @@ final class LinuxService: @unchecked Sendable {
     func submit(_ page: UnsafeRawPointer) {
         let request = Data(bytes: page, count: Self.requestSize)
         sends.async {
+            runnerMetrics.pythonHost.pointee += 1
             do { try self.channel.write(contentsOf: request) }
             catch {
                 self.lock.lock()

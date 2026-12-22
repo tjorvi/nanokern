@@ -2,7 +2,7 @@
 // Keep the kernel tokens here. A parent can only answer a selected call
 // from its bound tree, and access only that call's declared input and output buffers.
 use crate::abi::{self, Message, Request, Token, events::{CHECK, TIMER}};
-use crate::{handoff, pids, process::processes, seccomp, signal, standalone::{self, ENOSYS}};
+use crate::{handoff, pids, process::processes, python::{self, Turn}, seccomp, signal, standalone::{self, ENOSYS}};
 
 const PR_SET_NAME: u32 = 15;
 const PR_GET_NAME: u32 = 16;
@@ -66,9 +66,10 @@ struct Link {
     lifecycle: bool,
     service: bool,
     exec_buffer: usize,
+    turn: Turn, // What Python is busy with.
 }
 
-const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false, lifecycle: false, service: false, exec_buffer: 0 };
+const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false, lifecycle: false, service: false, exec_buffer: 0, turn: Turn::NONE };
 use crate::limits::dispatcher::{CALLS as MOST_CALLS, EXEC_RECORD_BYTES as EXEC_BYTES, TASKS, TREES};
 static mut LINKS: [Link; TREES] = [const { EMPTY }; TREES];
 
@@ -182,9 +183,10 @@ struct Pending {
     interrupt: Option<Request>,
     metadata: Option<handoff::Metadata>,
     kind: usize,
+    queued: u64, // When it got here.
     packet: [usize; 10], // sequence, tid, syscall, six argument slots, tgid
 }
-const FREE: Pending = Pending { child: 0, caller: Token::NONE, delivered: false, interrupt: None, metadata: None, kind: CALL, packet: [0; 10] };
+const FREE: Pending = Pending { child: 0, caller: Token::NONE, delivered: false, interrupt: None, metadata: None, kind: CALL, queued: 0, packet: [0; 10] };
 static mut CALLS: [Pending; MOST_CALLS] = [const { FREE }; MOST_CALLS];
 static mut NEXT: usize = 1;
 
@@ -248,6 +250,15 @@ impl Link {
         if !copied || !receiver.write(self.address, words[..count].as_flattened()) {
             receiver.reply(EFAULT, &[]);
         } else if receiver.reply(kind, &[]) {
+            let (what, queued) = match (kind, call.as_deref()) {
+                (CALL, Some(c)) => (python::call(c.packet[2]), Some(c.queued)),
+                (IO_READY | IO_INTERRUPTED, Some(c)) => (python::pass(c.packet[2]), Some(c.queued)),
+                _ => (match kind {
+                    FORK => python::FORK, EXIT => python::EXIT, THREAD => python::THREAD, EXEC => python::EXEC,
+                    THREAD_EXIT => python::THREAD_EXIT, JOB_CHANGE => python::JOB, _ => python::INTERRUPT,
+                }, None),
+            };
+            self.turn = Turn::start(what, queued);
             if matches!(kind, CALL | INTERRUPT | CANCEL | IO_READY | IO_INTERRUPTED) {
                 let slot = call.unwrap();
                 if kind == CANCEL {
@@ -499,7 +510,10 @@ pub fn control(req: Request) -> Message {
     let [_, op, child, address, ..] = req.args;
     let token = req.token;
     if req.event != 0 {
-        for link in links().iter_mut().filter(|l| l.receiver == token) { link.receiver = Token::NONE; }
+        for link in links().iter_mut().filter(|l| l.receiver == token) {
+            link.receiver = Token::NONE;
+            if req.event == TIMER { link.turn = Turn::start(python::TIMER, None); }
+        }
         if req.event == TIMER { return token.reply_and_receive(TIMEOUT, &[]) }
         return signal::interrupted(req, false)
     }
@@ -514,6 +528,7 @@ pub fn control(req: Request) -> Message {
             }
             *link = Link { parent: req.group, child, tree, asynchronous: op == BIND_ASYNC || lifecycle,
                            lifecycle, service: op == BIND_SERVICE, ..EMPTY };
+            python::bound(req.group == 1);
             0
         } else { EAGAIN }
     } else if let Some(link) = links().iter_mut().find(|l| l.parent == req.group && l.child == child) {
@@ -530,6 +545,7 @@ pub fn control(req: Request) -> Message {
             RECEIVE | RECEIVE_IMAGE if link.receiver != Token::NONE => EBUSY,
             RECEIVE if !link.asynchronous && calls().iter().any(|c| c.child == child && c.delivered) => EBUSY,
             RECEIVE | RECEIVE_IMAGE => {
+                link.turn.end();
                 link.receiver = token;
                 link.address = address;
                 link.exec_buffer = if op == RECEIVE_IMAGE { req.args[5] } else { 0 };
@@ -679,6 +695,7 @@ pub fn io(req: Request, ready: bool) -> Message {
     call.child = child;
     call.caller = token;
     call.kind = if ready { IO_READY } else { IO_INTERRUPTED };
+    call.queued = abi::metrics::now();
     call.packet = [sequence(), req.tid, req.number, result, 0, 0, 0, 0, 0, req.group];
     if !ready { call.interrupt = Some(req); }
     link.deliver();
@@ -721,6 +738,7 @@ pub fn forward(req: Request) -> Message {
         call.packet[8] = 1;
     }
     call.child = child;
+    call.queued = abi::metrics::now();
     call.packet[9] = req.group;
     call.caller = token;
     call.packet[0] = sequence();

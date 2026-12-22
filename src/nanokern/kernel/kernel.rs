@@ -180,7 +180,9 @@ fn load_image(image: Image) -> Option<usize> {
                 continue;
             }
             if flags == 8 && image.name_len == 0 && length == 8 {
-                memory::share(root, va, pages, memory::READ | memory::WRITE, read_u64(cursor))?;
+                let physical = read_u64(cursor);
+                if physical >= memory::NANOFS_BASE { memory::share_image(root, va, pages, physical)?; }
+                else { memory::share(root, va, pages, memory::READ | memory::WRITE, physical)?; }
                 cursor += length;
                 continue;
             }

@@ -75,10 +75,32 @@ pub type SignalMask = [u64; 2];
 pub const PIDS: usize = 0x157e_0000;
 pub const MAX_PIDS: usize = crate::limits::processes::PID_RECORDS;
 pub type Pid = [u32; 4];
+// The masks that ppoll, pselect6 and epoll_pwait put in place of a thread's
+// own while they wait in the VFS: how many slots were ever used, then from
+// offset 16 pairs of a thread and its mask. The VFS fills a slot when the wait
+// starts and voids it, with thread zero, when the wait is over. If a signal
+// ends it the supervisor does, which then restores the thread's own mask.
+pub const WAIT_MASKS: usize = 0x157f_0000;
+pub const MAX_WAIT_MASKS: usize = crate::limits::processes::THREADS; // A thread has one call at a time
+pub const NOTE_WAIT_MASK: usize = 0x104; // The thread's new mask may let a pending signal through.
+
+// The slot of a thread, or a free one for thread zero.
+pub fn wait_mask(window: usize, tid: usize) -> Option<&'static [core::sync::atomic::AtomicU64; 2]> {
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    let base = window + WAIT_MASKS;
+    let used = unsafe { &*(base as *const core::sync::atomic::AtomicU64) };
+    let n = (used.load(Acquire) as usize).min(MAX_WAIT_MASKS);
+    let slots = unsafe { core::slice::from_raw_parts((base + 16) as *const [core::sync::atomic::AtomicU64; 2], MAX_WAIT_MASKS) };
+    if let Some(slot) = slots[..n].iter().find(|s| s[0].load(Acquire) == tid as u64) { return Some(slot) }
+    if tid != 0 || n == MAX_WAIT_MASKS { return None }
+    used.store(n as u64 + 1, Release); // Only the VFS takes slots.
+    Some(&slots[n])
+}
 // In word 14 of a staged shared mapping: its descriptor may write.
 pub const MAP_WRITABLE: i64 = 1;
 
 // Each table ends before the next begins (SPEC.md lists the window).
 const _: () = assert!(RELEASED + 4 <= SIGNALS && SIGNALS + MAX_SIGNALS * size_of::<SignalMask>() <= PAGE_INS
     && PAGE_INS + MAX_PAGE_INS * size_of::<PageIn>() <= PIDS
-    && PIDS + 16 + MAX_PIDS * size_of::<Pid>() <= 0x1580_0000);
+    && PIDS + 16 + MAX_PIDS * size_of::<Pid>() <= WAIT_MASKS
+    && WAIT_MASKS + 16 + MAX_WAIT_MASKS * 16 <= 0x1580_0000);

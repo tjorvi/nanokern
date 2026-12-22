@@ -23,7 +23,8 @@ MMAP_BASE = 1 << 36  # Executables load below; mmap without MAP_FIXED stays abov
 BRK_BASE = MMAP_BASE  # The program break grows up from here.
 # Virtual ranges a process cannot map (see SPEC.md).
 RESERVED = [(0x40000000, 0x50000000), (0x70000000, 0x76000000),
-            (0x1_0000_0000, 0x3_0000_0000), (AREA_TOP, STACK_TOP)]
+            (0x1_0000_0000, 0x3_0000_0000), (0xC_0000_0000, 0x10_0000_0000),
+            (AREA_TOP, STACK_TOP)]
 
 PROT_READ, PROT_WRITE, PROT_EXEC = 1, 2, 4
 MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS = 0x1, 0x2, 0x10, 0x20

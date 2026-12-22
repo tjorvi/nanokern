@@ -137,6 +137,38 @@ impl Vfs {
         Ok((self.register_view(view)?,view.top().ino as u64))
     }
 
+    // The NanoFS image below an empty layer on a tmpfs of its own, at startup.
+    pub(super) fn mount_layered(&mut self,target:&[u8])->Result<usize,i64> {
+        let id=self.new_tmpfs(u64::MAX,0o700,0,0)?;
+        let (fs,root)=(Backend::Tmp(id as u16),self.tmp[id].root);
+        let mode=self.node(Backend::NanoFs,1)?.mode;
+        let upper=self.overlay_add(fs,root,b"upper",mode)?;
+        let work=self.overlay_add(fs,root,b"work",DIR|0o700)?;
+        let mut view=View{first:Layer{root:Location{fs,ino:upper},work},lower:false,..View::single(EMPTY_ROOT)};
+        self.layers.append(&mut view,Layer{root:Location{fs:Backend::NanoFs,ino:1},work:0})?;
+        let kind=self.register_view(view)?;
+        self.add_mount(0,target,kind,upper as u64,0)
+    }
+
+    // Directories for a mount below that one, in the upper layer where the
+    // image has none.
+    pub(super) fn layered_mount_point(&mut self,path:&[u8])->Result<(),i64> {
+        let m=self.mount_of(0,b"/").ok_or(EINVAL)?;
+        for end in (1..=path.len()).filter(|&i|i==path.len() || path[i]==b'/') {
+            match self.overlay_walk(m,&path[..end],false) {
+                Ok((node,_)) if node.dir()=>continue,
+                Ok(_)=>return Err(ENOTDIR),
+                Err(ENOENT)=>(),
+                Err(e)=>return Err(e),
+            }
+            let cut=path[..end].iter().rposition(|&b|b==b'/').unwrap_or(0);
+            let (_,parent)=self.overlay_walk(m,&path[..cut.max(1)],true)?;
+            let Location{fs,ino}=parent.upper();
+            self.overlay_add(fs,ino,&path[cut+1..end],DIR|0o755)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn mount_overlay(&mut self,t:usize,r:&Request,target:&[u8])->Reply {
         if target.len()>MOUNT_PATH {return Err(ENAMETOOLONG)}
         if r.args[4]==0 {return Err(EINVAL)}
@@ -280,7 +312,7 @@ impl Vfs {
             (node,view)=self.layer_child(view,part)?;
             if parents && node.dir() && view.lower() {
                 if ino==0 {return Err(EROFS)}
-                let root=Location{fs,ino:self.overlay_add(fs,ino,part,node.mode)?};
+                let root=Location{fs,ino:self.directory_up(view.top(),Location{fs,ino},part)?};
                 let mut merged=View::single(root);
                 merged.lower=false;
                 merged.first.work=upper.work;
@@ -294,14 +326,25 @@ impl Vfs {
         Ok((node,view))
     }
 
+    // An upper directory with the mode and owner of the one below it.
+    fn directory_up(&mut self,src:Location,upper:Location,name:&[u8])->Reply {
+        self.call(src.fs,INFO,src.ino,0,0,0)?;
+        let [mode,uid,gid]=[1,2,3].map(|i|word(&self.buf.0,i));
+        let ino=self.overlay_add(upper.fs,upper.ino,name,mode)?;
+        self.call(upper.fs,ATTR,ino,1,uid,gid)?;
+        Ok(ino)
+    }
+
     fn copy_up(&mut self,src:Location,upper:Location,name:&[u8],node:Node,truncate:bool)->Reply {
         if node.mode&TYPE!=REG {return Err(EOPNOTSUPP)}
         if !truncate {self.prepare_source(src.fs,node.ino)?;}
         else {self.call(src.fs,INFO,node.ino,0,0,0)?;}
         if let Some(e)=self.entry_for(src.fs,node.ino) {self.write_back(e)}
-        if let Some(ino)=self.publish_file(src,upper,name,node.mode,truncate)? {return Ok(ino)}
+        // A looked up node's mode can be its type alone.
+        let mode=self.node_mode(src.fs,node.ino)?;
+        if let Some(ino)=self.publish_file(src,upper,name,mode,truncate)? {return Ok(ino)}
         let fs=upper.fs;
-        let ino=self.overlay_add(fs,upper.ino,name,node.mode)?;
+        let ino=self.overlay_add(fs,upper.ino,name,mode)?;
         let result=(||{
             self.call(src.fs,INFO,node.ino,0,0,0)?;
             self.call(fs,ATTR,ino,1,word(&self.buf.0,2),word(&self.buf.0,3))?;
@@ -400,7 +443,7 @@ impl Vfs {
         } else if view.lower() {
             let ino=if node.dir() {
                 if r.number==56 {return Err(EISDIR)}
-                self.overlay_add(upper.fs,upper.ino,base,node.mode)?
+                self.directory_up(view.top(),upper,base)?
             } else {
                 self.copy_up(view.top(),upper,base,node,r.number==56 && r.args[2]&0o1000!=0)?
             };

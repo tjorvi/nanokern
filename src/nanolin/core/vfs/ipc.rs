@@ -14,11 +14,11 @@
 // waits. A named pipe is a channel that remembers its inode.
 
 use super::*;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicUsize, Ordering, Ordering::{Relaxed, Release, SeqCst}};
 use crate::handoff::{INTERRUPTED, READY};
 use crate::abi::events::TIMER;
 
-use crate::limits::ipc::{BUFFERS_PER_CALL as IOVS, CHANNELS, CHANNEL_MEMORY, EPOLLS, EPOLL_DEPTH as NESTED, EPOLL_INTERESTS as INTERESTS, WAITING_CALLS as PENDING};
+use crate::limits::ipc::{MASKED_POLL_NS,BUFFERS_PER_CALL as IOVS, CHANNELS, CHANNEL_MEMORY, EPOLLS, EPOLL_DEPTH as NESTED, EPOLL_INTERESTS as INTERESTS, WAITING_CALLS as PENDING};
 pub(super) use crate::limits::ipc::CHANNEL_BYTES as CAPACITY;
 // The channels' bytes take the last 8 MiB of the grant, after the cache. A
 // channel holds parts of it only where it has bytes, so idle ones are free.
@@ -314,6 +314,43 @@ fn pending_signals(group:usize)->u64 {
         if g==group { return unsafe { core::ptr::read_volatile(&entry[1]) } }
     }
     0
+}
+
+// The signal mask that a wait for readiness brings for its duration.
+fn wait_mask(r:&Request)->Result<Option<u64>,i64> {
+    let (address,size)=match r.number {
+        22|441=>(r.args[4],r.args[5]),
+        73=>(r.args[3],r.args[4]),
+        72 if r.args[5]!=0=>{
+            let mut raw=[0u8;16];
+            if !r.token.read(r.args[5],&mut raw) { return Err(EFAULT) }
+            (word(&raw,0) as usize,word(&raw,1) as usize)
+        }
+        _=>return Ok(None),
+    };
+    if address==0 { return Ok(None) }
+    if size!=8 { return Err(EINVAL) }
+    let mut raw=[0u8;8];
+    if !r.token.read(address,&mut raw) { return Err(EFAULT) }
+    Ok(Some(u64::from_le_bytes(raw)))
+}
+
+// Tells the supervisor of the mask, then looks for signals it lets through.
+// The supervisor publishes a signal before it looks for masks, so one of the
+// two sees the other. A process's signals may be for another thread or
+// blocked there, so the supervisor decides.
+fn put_mask(r:&Request,mask:u64) {
+    // There are as many slots as threads.
+    let Some(slot)=crate::handoff::wait_mask(GRANT,r.tid).or_else(||crate::handoff::wait_mask(GRANT,0)) else { return };
+    slot[1].store(mask,Relaxed);
+    slot[0].store(r.tid as u64,Release);
+    fence(SeqCst);
+    if pending_signals(r.group)&!mask!=0 { crate::abi::post([0,crate::handoff::NOTE_WAIT_MASK,r.tid,0]); }
+}
+
+fn drop_mask(c:&Call) {
+    if !matches!(c.number,22|441|72|73) { return }
+    if let Some(slot)=crate::handoff::wait_mask(GRANT,c.tid) { slot[0].store(0,Release); }
 }
 
 fn pid_alive(group:usize)->bool {
@@ -634,6 +671,7 @@ impl Vfs {
             (None,Some(i)) if matches!(n,63|65)=>self.pty_timeout(i),
             _=>timeout,
         };
+        let mask=wait_mask(r)?;
         let mut call=Call{token:r.token,t,tid:r.tid,number:n,args:r.args,deadline:deadline(timeout),wake:0,done:0};
         self.ipc.progress=0;
         if matches!(n,64|66|206|211) && self.socket_index(t,a,NETLINK).is_some() {
@@ -685,9 +723,16 @@ impl Vfs {
                 call.done=self.ipc.progress;
             }
         }
+        // A signal that only the call's own mask lets through ends even a
+        // call that does not wait: it gets a moment for the supervisor to act.
+        if let Some(mask)=mask && result==Ok(0) && call.deadline==0 && pending_signals(r.group)&!mask!=0 {
+            call.deadline=deadline(MASKED_POLL_NS);
+            result=Err(BLOCK);
+        }
         match result {
             Err(BLOCK)=>{
                 if self.ipc.npending==PENDING { return Err(ENOMEM) }
+                if let Some(mask)=mask { put_mask(r,mask); }
                 call.wake=self.wake_at(call.deadline);
                 self.ipc.pending[self.ipc.npending]=call;
                 self.ipc.npending+=1;
@@ -719,6 +764,7 @@ impl Vfs {
             return Some(r.token.forward_with(kind))
         }
         self.ipc.progress=w.done;
+        drop_mask(&w);
         // It may be a timer that went off and not the call's time that is up.
         let early=w.deadline!=0 && (counter() as usize)<w.deadline;
         let tried=self.attempt(&Call{deadline:if early {w.deadline} else {0},..w});
@@ -726,6 +772,7 @@ impl Vfs {
             let wake=self.wake_at(w.deadline);
             self.ipc.pending[self.ipc.npending]=Call{wake,done:self.ipc.progress,..w};
             self.ipc.npending+=1;
+            if let Ok(Some(mask))=wait_mask(r) { put_mask(r,mask); }
             return Some(r.token.wait_and_receive(mask(wake),wake))
         }
         let result=match tried {
@@ -756,6 +803,7 @@ impl Vfs {
         let mut kept=0;
         for k in 0..self.ipc.npending {
             if self.ipc.pending[k].token.live() { self.ipc.pending[kept]=self.ipc.pending[k]; kept+=1; }
+            else { drop_mask(&self.ipc.pending[k]); }
         }
         self.ipc.npending=kept;
     }
@@ -781,6 +829,7 @@ impl Vfs {
                     result=>{
                         self.ipc.pending.copy_within(k+1..self.ipc.npending,k);
                         self.ipc.npending-=1;
+                        drop_mask(&w);
                         let result=match result { Ok(v)=>v, Err(e)=>e };
                         if result==BACKGROUND_IO {
                             w.token.forward(crate::handoff::SNAPSHOT | self.background_word(&w));

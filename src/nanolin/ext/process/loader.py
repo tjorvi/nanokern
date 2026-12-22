@@ -64,6 +64,8 @@ def reserved(address):
         return True
     if 0x1_0000_0000 <= address < 0x3_0000_0000:
         return True
+    if 0xC_0000_0000 <= address < 0x10_0000_0000:
+        return True
     return address >= MMAP_BASE
 
 

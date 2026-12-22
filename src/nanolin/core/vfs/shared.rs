@@ -13,7 +13,7 @@ use crate::limits::memory::{LARGE_FILE_PARTS, FAULT_PAGES as GROUP, FIRST_ANONYM
 const MAP: usize = 2; // kernel/chain/supervisor.rs
 const FILL: usize = 7; // kernel/chain/supervisor.rs
 const SHARE: usize = 9; // kernel/chain/supervisor.rs
-const SHARED_BASE: usize = 0x2_8000_0000; // sharedMemoryBase in the runner
+pub(super) const SHARED_BASE: usize = 0x2_8000_0000; // sharedMemoryBase in the runner
 const PC: usize = 32; // In a caller's saved registers (guest/server.rs)
 
 // memfd_create's flags, and what fcntl's F_ADD_SEALS keeps in the flags of
@@ -57,6 +57,11 @@ impl Vfs {
         let held=(self.size(f.backend,f.ino)? as u64).div_ceil(PAGE).saturating_sub(first);
         let count=if !shared && prot&7==0 { 0 } else { pages.min(held).min(FIRST) as u32 };
         let s=self.stage(r)?;
+        if writable {
+            // Stores go to copies, which write_back compares with the file.
+            let e=self.cache(f.backend,f.ino,first as u32,0)?;
+            self.recall(e);
+        }
         let e=self.cache(f.backend,f.ino,first as u32,count)?;
         let staged=self.stage_object(s,e,first as u32,count,writable)
             .and_then(|_|self.stage_identity(s,0,f.backend,f.ino,stored(fd_path(i))));
@@ -107,6 +112,7 @@ impl Vfs {
         let [tid,address,e,index,before,after,access,mode]=*record;
         let mut ops=[[0usize;4];GROUP as usize+1];
         let mut n=0;
+        let mut done=None;
         // Void when the areas changed meanwhile: it just tries again.
         if tid==r.tid && e<ENTRIES && self.entries[e].used {
             record[0]=0;
@@ -129,13 +135,13 @@ impl Vfs {
                         let page=self.page_of(e,i).unwrap();
                         let mut run=1;
                         while i+run<end && self.page_of(e,i+run)==Some(page+run) { run+=1 }
-                        ops[n]=[FILL,address+(i as usize-index)*PAGE_SIZE,run as usize*PAGE_SIZE,GRANT+self.cache_offset(page)];
+                        ops[n]=[FILL,address+(i as usize-index)*PAGE_SIZE,run as usize*PAGE_SIZE,page_address(page)];
                         n+=1;
                         i+=run;
                     }
                 }
                 object(e)[0]=object(e)[0].saturating_sub(1);
-                self.settle(e);
+                done=Some(e);
             } else {
                 let Some((first,count))=self.page_group(e,index as u32,before.min(GROUP as usize) as u32,after.min(GROUP as usize) as u32) else {
                     return r.token.forward_with(handoff::NO_PAGE)
@@ -158,7 +164,11 @@ impl Vfs {
             state[8*PC..8*PC+8].copy_from_slice(&pc.to_le_bytes());
             r.token.set_context(&state);
         }
-        r.token.reply_and_receive(word(&state,0) as usize,&ops[..n])
+        let Some(e)=done else { return r.token.reply_and_receive(word(&state,0) as usize,&ops[..n]) };
+        // The kernel copies the pages at the reply. Only then may they go.
+        r.token.reply(word(&state,0) as usize,&ops[..n]);
+        self.settle(e);
+        abi::receive()
     }
 
     // The cached pages around one page of an entry, as far as the file and

@@ -65,7 +65,30 @@ Current v1 implements **exclusive single-VM mode** (mapped RW into `files.nano`)
 - **4 KiB page pool (`data_offset..end`):**
   - **File data:** `<= 40 B` inline; `41 B–4 KiB` direct single page (`tree_depth = 0`, zero internal nodes); `4 KiB–2 MiB` 1-level radix node (`[u64; 512]`); `2 MiB–1 GiB` 2-level radix tree.
   - **Directories:** linked 4 KiB `DirPage`s with 4-byte FNV hash pre-check (`tree_depth = 0`), auto-promoting to a 512-bucket hash table (`tree_depth = 1`) once a directory exceeds `limits::nanofs::DIR_PROMOTE_PAGES` (1 page, ~80 entries).
+  - **Alignment:** the packer, `nanofs-tool apply` and `nanofs-tool compact` put every whole 16 KiB of a file at a 16 KiB boundary of the image, so that a VM can map it into programs in place (see below). Pages skipped on the way take small files and metadata.
   - **Freelist:** linked stack of 4 KiB pages (`next`, `count`, `[u64; 510]`).
+
+## Programs run from the image
+
+In a private image (not `--nanofs-shared`), a program's file mappings are the image's own pages, read-only, with no copy in guest memory. SPEC.md has the mechanism and how a mapped file can still change safely. Measured on an agent image (Debian, Node, Claude CLI), against copying:
+
+| | Copied | Mapped |
+| --- | --- | --- |
+| `claude --version`, peak VM memory | 129 MB | 25 MB |
+| `claude --version`, whole run | 62 ms | 33 ms |
+| `node -e 1`, peak VM memory | 77 MB | 28 MB |
+| Each of 12 idle Node VMs, whole Mac, one clone per VM | 149 MB | 75 MB |
+| The same on one image with `:overlay` | — | 27–29 MB |
+
+macOS shares cached pages between users of one file but not between clones of it. So many VMs of one image cost least with `--nanofs IMAGE:/:overlay`, which keeps each VM's changes in its memory, bounded by the guest tmpfs pool. A task that writes a lot, or whose result matters, wants a clone.
+
+Images packed before this layout still work, but most of their files are copied. `build/nanofs-tool compact IMAGE` rewrites a stopped image in place, without its checkpoints. `tests/nanofs-mapped` changes files in every way while programs map them.
+
+## Reading ahead
+
+macOS caches pages per file, so every new clone starts cold and each first touch stalls a vCPU for some 40 µs. Reading the same data in order takes about 0.2 s per GiB. Once the runner has taken `PREFETCH_FAULTS` page faults, a thread reads the parts of the image that the superblock says are in use, skipping what is cached already. Programs that start and stop, such as `claude --version`, stay below that and read only what they need.
+
+It reads at most `PREFETCH_BYTES` (1 GiB) from the start of the image and stops when macOS reports memory pressure. The pages are clean file cache outside the VM's footprint. `--nanofs-no-prefetch` turns it off, which suits many busy VMs on clones of a large image. The sizes and what they cost are in `src/nanokern/limits.rs`, and `tests/nanofs-prefetch` checks when it reads and what.
 
 ---
 

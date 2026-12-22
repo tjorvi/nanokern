@@ -48,5 +48,6 @@ EOF
 grep -q '^where the time went' "$tmp/report" && grep -q 'serve.openat' "$tmp/report" || { cat "$tmp/report"; exit 1; }
 grep -q '^host CPU availability (runner PID ' "$tmp/report"
 grep -q 'guest group .*linux-el0-files' "$tmp/report"
+grep -q '^python: not touched$' "$tmp/report"
 "$build_dir/nano-python" tests/test_nanostat.py
 echo 'metrics passed'

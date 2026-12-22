@@ -49,6 +49,10 @@ const COW_WRITE: usize = 1 << 57;
 pub const SHARED_MEMORY: usize = 0x2_8000_0000; // sharedMemoryBase in HostMemory.swift
 pub const NANOFS_BASE: usize = 0x4_0000_0000;   // NanoFsImage.base in NanoFs.swift
 pub const NANOFS_END: usize = 0x8_0000_0000;    // Up to 16 GiB mapped image
+// The same image again, which stage 2 lets nobody write. Programs map its
+// pages from here, and EL1 reads them here on their behalf.
+pub const PROGRAMS: usize = 0xc_0000_0000;      // NanoFsImage.programs in NanoFs.swift
+pub const PROGRAMS_END: usize = 0x10_0000_0000;
 const UXN: usize = 1 << 54;
 // An invalid descriptor that stands for memory reserved and not yet touched:
 // a page in an L3 table, or all 32 MiB of an entry in an L2 table. Its page
@@ -91,6 +95,9 @@ pub fn enable(first_free: usize) {
     entry(LOW, RAM_BASE >> 25, RAM | TABLE);
     for block in (HOST_MEMORY..HOST_MEMORY_END).step_by(1 << 25) {
         entry(LOW, block >> 25, block | ACCESS | SHARED | UXN | PXN | VALID);
+    }
+    for block in (PROGRAMS..PROGRAMS_END).step_by(1 << 25) {
+        entry(LOW, block >> 25, block | ACCESS | SHARED | READ_ONLY | UXN | PXN | VALID);
     }
     // The first 32 MiB hold the image, whose pages alone EL1 may execute.
     for block in (RAM_BASE..RAM_END).step_by(1 << 25).skip(1) {
@@ -185,11 +192,13 @@ pub fn new_space() -> Option<usize> {
     Some(root)
 }
 
+fn program(page: usize) -> bool { (PROGRAMS..PROGRAMS_END).contains(&page) }
+
 fn leaf(page: usize, flags: u32) -> usize {
     let mut descriptor = page | ACCESS | SHARED | OWNED | NG | PXN | TABLE;
     if flags & (READ | WRITE | EXECUTE) == 0 { return descriptor | UXN }
     descriptor |= USER;
-    if flags & WRITE == 0 { descriptor |= READ_ONLY }
+    if flags & WRITE == 0 || program(page) { descriptor |= READ_ONLY }
     if flags & EXECUTE == 0 { descriptor |= UXN }
     descriptor
 }
@@ -274,29 +283,34 @@ pub fn pass_service(from: usize, to: usize) -> Option<()> {
     Some(())
 }
 
+// Gives a server the NanoFS image in 32 MiB blocks: writable where the VFS
+// works on it, read-only where programs map it.
+pub fn share_image(root: usize, va: usize, pages: usize, physical: usize) -> Option<()> {
+    let _in = super::accounts::enter(super::accounts::IN_MEMORY);
+    let len = pages.checked_mul(PAGE)?;
+    let end = physical.checked_add(len)?;
+    let read_only = physical >= PROGRAMS;
+    let inside = if read_only { end <= PROGRAMS_END } else { physical >= NANOFS_BASE && end <= NANOFS_END };
+    if !inside || va % BLOCK != 0 || physical % BLOCK != 0 || len % BLOCK != 0 { return None }
+    let access = if read_only { READ_ONLY } else { 0 };
+    for off in (0..len).step_by(BLOCK) {
+        let v = va.checked_add(off)?;
+        let l1 = (v >> 36) & 2047;
+        let desc = unsafe { table(root).add(l1).read() };
+        let l2 = if private(desc) { desc & ADDRESS } else { descend(root, l1)? };
+        entry(l2, (v >> 25) & 2047, (physical + off) | ACCESS | SHARED | USER | NG | PXN | UXN | VALID | access);
+    }
+    Some(())
+}
+
 // Points pages at consecutive pages of the supervisor's part of the host
-// window, replacing any owned page.
+// window or of the image programs map, replacing any owned page.
 pub fn share(root: usize, va: usize, pages: usize, flags: u32, physical: usize) -> Option<()> {
     let _in = super::accounts::enter(super::accounts::IN_MEMORY);
-    if (NANOFS_BASE..NANOFS_END).contains(&physical) {
-        let len = pages.checked_mul(PAGE)?;
-        if va % BLOCK != 0 || physical % BLOCK != 0 || len % BLOCK != 0
-            || physical.checked_add(len)? > NANOFS_END { return None }
-        let ro = if flags & WRITE == 0 { READ_ONLY } else { 0 };
-        for off in (0..len).step_by(BLOCK) {
-            let v = va.checked_add(off)?;
-            let p = physical + off;
-            let l1 = (v >> 36) & 2047;
-            let desc = unsafe { table(root).add(l1).read() };
-            let l2 = if private(desc) { desc & ADDRESS } else { descend(root, l1)? };
-            entry(l2, (v >> 25) & 2047, p | ACCESS | SHARED | USER | NG | PXN | UXN | VALID | ro);
-        }
-        return Some(());
-    }
     let exec = flags & EXECUTE != 0;
     for i in 0..pages {
         let page = physical.checked_add(i * PAGE)?;
-        if !(SHARED_MEMORY..HOST_MEMORY_END).contains(&page) { return None }
+        if !(SHARED_MEMORY..HOST_MEMORY_END).contains(&page) && !program(page) { return None }
         if exec { clean_dcache(page); }
         replace(root, va.checked_add(i * PAGE)?, leaf(page, flags))?;
     }
@@ -409,7 +423,7 @@ fn private_page(root: usize, va: usize) -> Option<(usize, usize, usize)> {
     if old & RESERVED != 0 { old = back(l3, index, old)?; }
     if old & OWNED == 0 { return None }
     let page = old & ADDRESS;
-    if !frames::shared(page) { return Some((l3, index, old)) }
+    if !frames::shared(page) && !program(page) { return Some((l3, index, old)) }
     let copy = frames::alloc()?;
     unsafe { (copy as *mut u8).copy_from_nonoverlapping(page as *const u8, PAGE); }
     if old & UXN == 0 { clean_for_execution(copy); }
@@ -451,11 +465,7 @@ pub fn read_user(root: usize, va: usize, length: usize, mut sink: impl FnMut(&[u
     let mut at = va;
     while at < end {
         let n = (end - at).min(PAGE - at % PAGE);
-        let (l3, index) = slot(root, at, false)?;
-        let descriptor = unsafe { table(l3).add(index).read() };
-        if descriptor & (VALID | USER) != VALID | USER { return None }
-        let page = descriptor & ADDRESS;
-        if super::device::contains(page) { return None }
+        let page = walk_user(root, at & !(PAGE - 1), false)?;
         sink(unsafe { core::slice::from_raw_parts((page + at % PAGE) as *const u8, n) }, at - va)?;
         at += n;
     }
@@ -494,6 +504,24 @@ pub fn unmap(root: usize, va: usize, pages: usize) {
         release_leaf(descriptor);
         entry(l3, index, 0);
     });
+}
+
+// Takes the image's pages [first, end), as programs map them, out of an
+// address space. The next access faults, as on a page never mapped. The
+// caller flushes.
+pub fn recall(root: usize, first: usize, end: usize) {
+    for i in 0..ENTRIES {
+        let d1 = unsafe { table(root).add(i).read() };
+        if !private(d1) { continue }
+        for j in 0..ENTRIES {
+            let d2 = unsafe { table(d1 & ADDRESS).add(j).read() };
+            if !private(d2) { continue }
+            for k in 0..ENTRIES {
+                let leaf = unsafe { table(d2 & ADDRESS).add(k).read() };
+                if leaf & OWNED != 0 && (first..end).contains(&(leaf & ADDRESS)) { entry(d2 & ADDRESS, k, 0); }
+            }
+        }
+    }
 }
 
 // Moves `pages` user mappings from `from` to `to` without copying frames,

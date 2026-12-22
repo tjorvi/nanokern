@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Programs map files from the NanoFS image itself, and changing those files
+never shows them another file's data. Needs ./boot and src/nanofs/coord/build."""
+import ctypes, hashlib, os, struct, subprocess, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+root = Path(__file__).resolve().parent.parent
+build = Path(os.environ.get("BUILD_DIR", root / "build")).resolve()
+tool = root / "build/nanofs-tool"
+libc = ctypes.CDLL(None, use_errno=True)
+SIZE = 64 * 16384
+
+
+def footprint(pid):
+    info = (ctypes.c_uint64 * 64)()  # As in tests/footprint.
+    if libc.proc_pid_rusage(pid, 0, info):
+        raise OSError(ctypes.get_errno(), "proc_pid_rusage")
+    return info[9] / (1 << 20)
+
+
+def nano(image, mode, *args, options=()):
+    return [build / "nano", *options, "--nanofs", f"{image}:/:{mode}", build / "kernel.bin", "/data/self", "--", *args]
+
+
+def run(label, *command, **options):
+    done = subprocess.run(nano(*command, **options), capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0 and done.stdout.endswith("passed\n"), f"{label}: {done.returncode} {done.stdout}{done.stderr}"
+    print(f"{label}: passed", flush=True)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    subprocess.run([root / "examples/build-linux", "linux-nanofs-mapped"], check=True, env=os.environ | {"BUILD_DIR": str(tmp)})
+    data = tmp / "data"
+    data.mkdir()
+    (tmp / "linux-nanofs-mapped").rename(data / "self")
+    for file in range(1, 8):
+        (data / str(file)).write_bytes(struct.pack(f"<{SIZE // 4}I", *(file << 24 | i << 1 | 1 for i in range(SIZE // 4))))
+    (data / "big").write_bytes(b"\1" * (64 << 20))
+    (data / "private").mkdir()
+    for name, mode in (("private/file", 0o640), ("private/empty", 0o604), ("private", 0o750)):
+        if name != "private":
+            (data / name).write_bytes(b"some text")
+        (data / name).chmod(mode)
+    base = tmp / "base.nfs"
+    subprocess.run(["python3", root / "src/nanofs/pack.py", "create", base, "1", f"{data}:/data"], check=True)
+
+    def copy(name):
+        subprocess.run(["cp", "-c", base, tmp / name], check=True)
+        return tmp / name
+
+    def writable():
+        run("writable image", copy("rw.nfs"), "rw", "all", options=["--cpus", "4", "--oversubscribe"])
+
+    def one_cpu():
+        run("one vCPU", copy("one.nfs"), "rw", "all")
+
+    def checkpointed():
+        image = copy("cow.nfs")
+        subprocess.run([tool, "config", image, "--cow=on"], check=True, capture_output=True)
+        subprocess.run([tool, "checkpoint", image], check=True, capture_output=True)
+        run("image with a checkpoint", image, "rw", "all", options=["--cpus", "4", "--oversubscribe"])
+        subprocess.run([tool, "rollback", image, "1"], check=True, capture_output=True)
+        run("the checkpoint afterwards", image, "ro", "original")
+
+    def compacted():
+        image = copy("compact.nfs")
+        subprocess.run([tool, "compact", image], check=True, capture_output=True)
+        run("compacted image", image, "rw", "all")
+
+    def layered():
+        # Two VMs at once on one image, each with its changes in its memory.
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(lambda i: run(f"layer {i}", base, "overlay", "layered"), (1, 2)))
+        run("the image below them", base, "ro", "original")
+
+    before = hashlib.sha256(base.read_bytes()).digest()
+    with ThreadPoolExecutor(2) as pool:
+        for job in [pool.submit(f) for f in (writable, one_cpu, checkpointed, compacted, layered)]:
+            job.result()
+    assert hashlib.sha256(base.read_bytes()).digest() == before, "a layered VM changed its image"
+
+    vm = subprocess.Popen(nano(copy("hold.nfs"), "rw", "hold"), stdout=subprocess.PIPE)
+    try:
+        sizes = []
+        for name in ("mapped", "copied"):
+            assert vm.stdout.readline().decode().strip() == name
+            time.sleep(.3)
+            sizes.append(footprint(vm.pid))
+        assert vm.wait(10) == 0, "guest failed"
+    finally:
+        vm.kill()
+    print("64 MiB file: %.1f MiB mapped, %.1f MiB once it changed" % tuple(sizes))
+    assert sizes[0] < 32 and sizes[1] - sizes[0] > 48
+print("nanofs-mapped passed")

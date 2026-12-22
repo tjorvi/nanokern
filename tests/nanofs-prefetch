@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""The runner reads a NanoFS image ahead only for a guest that uses much of
+it. Needs ./boot."""
+import os, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+root = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(root / "bench/mac"))
+sys.dont_write_bytecode = True
+import memory
+
+build = Path(os.environ.get("BUILD_DIR", root / "build")).resolve()
+SIZE = 384  # MiB, less than PREFETCH_BYTES. PREFETCH_FAULTS pages are 94.
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    subprocess.run([root / "examples/build-linux", "linux-nanofs-mapped"], check=True, env=os.environ | {"BUILD_DIR": str(tmp)})
+    (tmp / "data").mkdir()
+    (tmp / "linux-nanofs-mapped").rename(tmp / "data/self")
+    (tmp / "data/big").write_bytes(b"\1" * (SIZE << 20))
+    base = tmp / "base.nfs"
+    subprocess.run(["python3", root / "src/nanofs/pack.py", "create", base, "1", f"{tmp}/data:/data"], check=True)
+
+    def cached(name, touch, *options):
+        # A clone starts with nothing in macOS's cache.
+        image = tmp / f"{name}.nfs"
+        subprocess.run(["cp", "-c", base, image], check=True)
+        done = subprocess.run([build / "nano", *options, "--nanofs", f"{image}:/:rw", build / "kernel.bin", "/data/self", "--", "touch", str(touch)],
+                              capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0 and done.stdout == "touch passed\n", (name, done)
+        size = memory.cached(image) >> 20
+        print(f"{name}: {size} of {SIZE} MiB cached", flush=True)
+        return size
+
+    with ThreadPoolExecutor(3) as pool:
+        little = pool.submit(cached, "little", 16)
+        much = pool.submit(cached, "much", 160)
+        off = pool.submit(cached, "off", 160, "--nanofs-no-prefetch")
+    assert little.result() < 100
+    assert SIZE <= much.result() < SIZE + 32  # Not the holes.
+    assert 160 <= off.result() < 260
+print("nanofs-prefetch passed")

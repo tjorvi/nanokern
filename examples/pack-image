@@ -8,8 +8,8 @@ tmp=$(mktemp -d)
 container=$(docker create --platform linux/arm64 "$1")
 trap 'docker rm "$container" >/dev/null; rm -rf "$tmp"' EXIT
 mkdir "$tmp/root"
-docker export "$container" | tar -xf - -C "$tmp/root" --exclude 'dev/*' --exclude 'proc/*' --exclude 'sys/*' \
-    --exclude 'usr/share/doc/*' --exclude 'usr/share/man/*' --exclude .dockerenv
+docker export "$container" | tar -xf - -C "$tmp/root" --exclude '^dev/*' --exclude '^proc/*' --exclude '^sys/*' \
+    --exclude '^usr/share/doc/*' --exclude '^usr/share/man/*' --exclude '^.dockerenv'
 chmod -R u+rw "$tmp/root"
 # The gateway's address (src/nanogate/gateway/main.rs).
 echo 'nameserver 127.0.0.80' > "$tmp/root/etc/resolv.conf"

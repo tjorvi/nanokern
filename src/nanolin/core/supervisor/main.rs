@@ -15,6 +15,7 @@ mod delegate;
 mod futex;
 mod load;
 mod process;
+mod python;
 mod random;
 mod seccomp;
 mod signal;
@@ -82,6 +83,7 @@ fn serve() -> ! {
             }
             abi::Message::Lost => {
                 futexes.wake_all();
+                if standalone::alone() { signal::recheck_masks(); }
                 abi::receive()
             }
         };

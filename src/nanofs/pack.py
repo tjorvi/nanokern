@@ -15,6 +15,7 @@ DEFAULT_SIZE_GB = 4
 MAGIC = b"NANOFS01"
 PAGE = 4096
 PTRS = PAGE // 8  # 512
+GROUP = 4  # Pages in one of the guest's 16 KiB pages.
 INLINE_MAX = 40
 DIR_HDR = 16
 ENT_HDR = 14
@@ -36,6 +37,7 @@ def hash_name(name: bytes) -> int:
 class Image:
     def __init__(self, path: str, create_size: int | None = None, inode_cap: int = 262144):
         self.hardlinks = {}
+        self.spare = []  # Pages skipped to align a group, for whatever needs one.
         if create_size is not None:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
             os.ftruncate(fd, create_size)
@@ -83,7 +85,21 @@ class Image:
     def _pg_off(self, pg: int) -> int:
         return self.data_offset + (pg - 1) * PAGE
 
+    def alloc_group(self) -> int:
+        """The first of GROUP pages that lie in one 16 KiB page of the image,
+        which a VM can map into programs where it is."""
+        while self._pg_off(self.next_page) % (GROUP * PAGE):
+            self.spare.append(self.next_page)
+            self.next_page += 1
+        pg = self.next_page
+        if self._pg_off(pg + GROUP) > self.size:
+            raise ValueError("image full")
+        self.next_page += GROUP
+        return pg
+
     def alloc_page(self) -> int:
+        if self.spare:
+            return self.spare.pop()
         pg = self.next_page
         self.next_page += 1
         if self._pg_off(pg) + PAGE > self.size:
@@ -204,7 +220,15 @@ class Image:
         if n <= INLINE_MAX:
             return 0, 0, FLAG_INLINE, 0, data
         pages = []
-        for off in range(0, n, PAGE):
+        whole = n - n % (GROUP * PAGE)
+        for off in range(0, whole, GROUP * PAGE):
+            chunk = data[off : off + GROUP * PAGE]
+            if any(chunk):
+                pg = self.alloc_group()
+                po = self._pg_off(pg)
+                self.mm[po : po + len(chunk)] = chunk
+                pages.extend((off // PAGE + i, pg + i) for i in range(GROUP))
+        for off in range(whole, n, PAGE):
             chunk = data[off : off + PAGE]
             if any(chunk):
                 pg = self.alloc_page()
@@ -269,6 +293,7 @@ class Image:
         parent = self.mkdir_p(parent_path)
         name_b = leaf.encode()
         if self.dir_lookup(parent, name_b) is not None:
+            print(f"pack.py: kept the {guest_path} already there", file=sys.stderr)
             return
         key = st.st_dev, st.st_ino
         if stat.S_ISREG(st.st_mode) and key in self.hardlinks:

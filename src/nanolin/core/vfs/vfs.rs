@@ -261,8 +261,13 @@ impl Table {
 struct Extent { index: u32, page: u32, count: u32 }
 // The cached pages of one file, shared by its mappings and executions.
 #[derive(Clone,Copy)]
-struct Entry { used: bool, fs: Backend, ino: i64, handle: i64, generation: u32, maps: u32, writable: bool, reach: u32, n: usize, ext: [Extent; EXTENTS] }
-const NO_ENTRY: Entry = Entry { used:false, fs:Backend::None, ino:0, handle:-1, generation:0, maps:0, writable:false, reach:0, n:0, ext:[Extent{index:0,page:0,count:0};EXTENTS] };
+struct Entry {
+    used: bool, fs: Backend, ino: i64, handle: i64, generation: u32, maps: u32, writable: bool, reach: u32,
+    copied: bool,      // The file changed or may be stored to: no DIRECT pages
+    direct: (u32,u32), // What image pages it has had since the last recall
+    recalled: bool,    // A mapping under way when it was recalled may still name them
+    n: usize, ext: [Extent; EXTENTS] }
+const NO_ENTRY: Entry = Entry { used:false, fs:Backend::None, ino:0, handle:-1, generation:0, maps:0, writable:false, reach:0, copied:false, direct:(0,0), recalled:false, n:0, ext:[Extent{index:0,page:0,count:0};EXTENTS] };
 
 const POSIX: u8 = 0;
 const OFD: u8 = 1;
@@ -315,6 +320,7 @@ struct Vfs {
     entry_used:[bool;ENTRIES],
     entry_ino:[i64;ENTRIES],
     max_entry:usize,
+    direct:usize,         // How many entries have image pages
     max_file:usize,
     pages:[u64;LARGE_PAGES/64],
     memory_fs:u16,        // The tmpfs of memfd_create's files
@@ -410,7 +416,15 @@ fn pending(s:usize)->usize { slot_base(s)+3*PATH }
 // Where the cache is, set at startup.
 static mut CACHE: usize = GRANT+CACHE_OFFSET;
 fn cache_bytes(page:u32,len:usize)->&'static mut [u8] { area(unsafe { CACHE }+page as usize*PAGE_SIZE, len) }
-fn page_bytes(page:u32)->&'static mut [u8] { cache_bytes(page, PAGE_SIZE) }
+// An extent whose page has this bit lies in the NanoFS image itself, 16 KiB
+// pages from its start, where nothing can write to it (cache.rs).
+const DIRECT: u32 = 1<<31;
+const PROGRAMS: usize = 0xc_0000_0000; // NanoFsImage.programs in the runner
+fn page_address(page:u32)->usize {
+    if page&DIRECT!=0 { return PROGRAMS+(page&!DIRECT) as usize*PAGE_SIZE }
+    (unsafe { CACHE })+page as usize*PAGE_SIZE
+}
+fn page_bytes(page:u32)->&'static mut [u8] { area(page_address(page), PAGE_SIZE) }
 
 fn root_path(t:usize)->usize { ROOTS+t*PATH }
 

@@ -136,6 +136,12 @@ pub struct NanoFs {
     files: [File; FILES],
     // Exclusive upper bound on live handles, in memory only.
     handle_end: usize,
+    // While any hold lasts, freed pages keep their contents and no file gets
+    // them. `held` is the first page of a list like the freelist's, but never
+    // made of the freed pages themselves. In memory only: a VM that stops
+    // first leaks them, as it does unlinked files still open.
+    holds: usize,
+    held: u64,
 }
 
 impl NanoFs {
@@ -624,9 +630,54 @@ impl NanoFs {
         Some(p)
     }
 
+    pub fn hold(&mut self) { self.holds += 1; }
+
+    pub fn release(&mut self) {
+        self.holds -= 1;
+        if self.holds > 0 { return }
+        let mut p = core::mem::take(&mut self.held);
+        while p != 0 {
+            let Some(&words) = self.page_u64s(p) else { return };
+            for &freed in &words[2..2 + words[1] as usize] { self.free_page(freed); }
+            self.free_page(p);
+            p = words[0];
+        }
+    }
+
+    // Which 16 KiB page of the image holds all of the file's 16 KiB page
+    // `index`, if one does.
+    pub fn whole_page(&self, ino: i64, index: u64) -> Option<u32> {
+        const GROUP: u64 = 4;
+        if self.shared { return None }
+        let slot = self.inode(ino)?;
+        if (index + 1) * GROUP * PAGE as u64 > slot.size { return None }
+        let first = self.file_get_page(slot, index * GROUP);
+        let at = self.page_ptr(first)? as usize - self.base;
+        if at % (GROUP as usize * PAGE) != 0
+            || (1..GROUP).any(|i| self.file_get_page(slot, index * GROUP + i) != first + i) { return None }
+        Some((at / (GROUP as usize * PAGE)) as u32)
+    }
+
+    pub fn opened(&self, handle: i64) -> i64 { self.files.get(handle as usize).map_or(0, |f| f.ino) }
+
     fn free_page(&mut self, p: u64) {
         if p == 0 || p > self.max_data_pages { return }
         if self.sb.flags & SB_FLAG_COW != 0 && p < self.sb.ckpt_next_page { return }
+        if self.holds > 0 {
+            let full = self.page_u64s(self.held).is_none_or(|words| words[1] as usize == PTRS_PER_PAGE - 2);
+            if full {
+                // On a full volume the page is lost until `nanofs-tool compact`,
+                // rather than changed under a program.
+                let Ok(list) = self.alloc_page(true) else { return };
+                let next = core::mem::replace(&mut self.held, list);
+                if let Some(words) = self.page_u64s_mut(list) { words[0] = next; }
+            }
+            if let Some(words) = self.page_u64s_mut(self.held) {
+                words[2 + words[1] as usize] = p;
+                words[1] += 1;
+            }
+            return;
+        }
         if self.sb.free_head != 0 {
             if let Some(words) = self.page_u64s_mut(self.sb.free_head) {
                 let count = words[1] as usize;

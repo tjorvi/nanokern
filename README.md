@@ -115,7 +115,7 @@ General-purpose filesystems (`ext4`, APFS, XFS) are designed for a long-lived ba
 1. **One sparse host file, not a host directory mount**
    Mounting a macOS host directory directly hits a wall: APFS serializes hardlinks (`linkat`) and fires FSEvents, Spotlight, and EndpointSecurity on every file create/rename/close. On a 47,000-file `pnpm install`, a direct synchronous host-dir mount spent **52.5 s** in the VFS (`linkat` averaged 607 µs). Packing the filesystem into a single sparse host file hides all 47,000 files from APFS, clones in ~1 ms with `cp -c`, and lets the guest run metadata operations at memory speed.
 2. **Zero guest page cache — the host cache *is* the page cache**
-   The runner `mmap(MAP_SHARED)`s the sparse image and maps it straight into the EL0 VFS's address space via `hv_vm_map` (32 MiB L2 blocks, costing a single 16 KiB page table in EL1). Pages fault in lazily through macOS's unified buffer cache and are reclaimed automatically under pressure. Reads, `stat`, path walks, `readdir`, and single-VM writes require **zero VM exits** and no `virtio-blk` in the hot path.
+   The runner `mmap(MAP_SHARED)`s the sparse image and maps it straight into the EL0 VFS's address space via `hv_vm_map` (32 MiB L2 blocks, costing a single 16 KiB page table in EL1). Pages fault in lazily through macOS's unified buffer cache and are reclaimed automatically under pressure. Reads, `stat`, path walks, `readdir`, and single-VM writes require **zero VM exits** and no `virtio-blk` in the hot path. Programs [run straight from the image](src/nanofs/DESIGN.md#programs-run-from-the-image) too. Start many VMs on one image with `--nanofs base.nfs:/:overlay`: they share its pages in macOS's cache, and each keeps its changes in its own memory.
 3. **Task-scoped durability (commit-or-abandon)**
    MicroVMs typically run short-lived tasks (an agent session, a build, a test suite) on cheap clones. Nobody wants a half-finished `node_modules` recovered after a crashed VM — you discard the clone and retry. Skipping mid-run `F_FULLFSYNC` barriers and WAL double-writes lets writes fly in host RAM, flipping the double-buffered superblock once on clean exit.
    For a private writable APFS image, add [`--nanofs-durable`](src/nanofs/DESIGN.md#experimental-durable-private-images) to publish a new image on sync and clean exit. This experimental mode pays for host flushes. The benchmark write figures above use the disposable default.
@@ -200,7 +200,7 @@ Because the host already sees guest RAM, the kernel, VFS, supervisor, and runner
 
 **Did the guest get the CPU time it needed?** `nanostat` shows the Mac runner PID, estimated host CPU contention and how much CPU each vCPU thread received. Match the PID to Activity Monitor, then look at the guest process groups below it. The [host and guest figures](SPEC.md#host-cpu-availability) measure different things.
 
-To [profile a VM after it exits](tests/metrics), run `NANO_METRICS=build/run.jsonl ./boot`, then `./src/nanostat/nanostat build/run.jsonl`.
+To [profile a VM after it exits](tests/metrics), run `NANO_METRICS=build/run.jsonl ./boot`, then `./src/nanostat/nanostat build/run.jsonl`. Its `python` line says whether the run touched the Linux service's Python, and how much.
 
 ---
 
@@ -259,6 +259,8 @@ After `./boot`, try the filesystem tests. These run locally without Docker.
 ./src/nanofs/coord/build
 ./tests/nanofs
 ./tests/nanofs-ckpt
+./tests/nanofs-mapped
+./tests/nanofs-prefetch
 ./tests/nanofs-shared
 ```
 

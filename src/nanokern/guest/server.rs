@@ -188,6 +188,16 @@ pub fn cpu_time(group: usize) -> u64 {
     usec
 }
 
+// Takes pages of the NanoFS image out of every program that maps them.
+#[allow(dead_code)]
+pub fn recall(physical: usize, pages: usize) {
+    let status: usize;
+    unsafe {
+        asm!("svc {op}", op = const ipc::RECALL, inlateout("x0") physical => status, in("x1") pages, options(nostack));
+    }
+    assert!(status == 0);
+}
+
 // Posts a notice to the other private server, which receives the words as
 // they are, in order with the notices and requests that reach it.
 #[allow(dead_code)]
