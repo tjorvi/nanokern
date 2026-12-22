@@ -48,11 +48,12 @@ The catalog starts with a little-endian u64 total size including the header. Eac
 
 `just bundle` links `build/nanokern` with a read-only Mach-O `__GUEST` segment
 before `__LINKEDIT`, then signs the executable. Its `__kernel`, `__linux`,
-`__files` and `__gateway` sections are the exact input files aligned to
+`__files`, `__gateway`, `__parent` and `__child` sections are the exact input files aligned to
 16 KiB boundaries. The platform loader maps them with the executable.
 `--bundled` replaces the kernel path and selects the embedded supervisor
 and VFS. The special app name `@gateway` selects the embedded Linux gateway
-with default owner name `gateway`. Missing sections fail at use. The legacy
+with default owner name `gateway`. The `hello` command boots the embedded
+native parent and child. Missing sections fail at use. The legacy
 host Linux service requires loose files because it sees the shared memory
 descriptors without the private mappings.
 

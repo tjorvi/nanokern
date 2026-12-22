@@ -32,6 +32,14 @@ build: boot
 bundle: build
     ./tools/bundle
 
+# Build the relocatable Apple silicon archive and a checksummed tap formula.
+package: bundle
+    ./packaging/package
+
+# Test the extracted commands through Homebrew-style symlinks.
+test-package: package _image
+    ./tests/package
+
 # Run the relocated bundle with only an external test application.
 test-bundle: bundle
     ./tests/bundle

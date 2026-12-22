@@ -1,0 +1,22 @@
+#!/bin/sh
+# Seed an installation from just setup-agents without copying logs or credentials.
+set -eu
+cd "$(dirname "$0")/.."
+data=${NANOKERN_DATA_HOME:-"$HOME/.local/share/nanokern"}
+test -s build/agent.nfs && test -x build/nanoagent/codex && test -x build/nanoagent/codex-code-mode-host ||
+    { echo "Run just setup-agents first" >&2; exit 1; }
+umask 077
+mkdir -p "$data"
+if test -e "$data/agent.nfs" || test -e "$data/nanoagent" || test -L "$data/agent.nfs" || test -L "$data/nanoagent"; then
+    echo "Refusing to replace existing guest data in $data" >&2
+    exit 1
+fi
+tmp=$(mktemp -d "$data/.setup.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/nanoagent"
+# Use copy-on-write clones on APFS for the sparse guest volume and Linux tools.
+cp -c build/agent.nfs "$tmp/agent.nfs"
+cp -c build/nanoagent/codex build/nanoagent/codex-code-mode-host "$tmp/nanoagent/"
+mv "$tmp/nanoagent" "$data/"
+mv "$tmp/agent.nfs" "$data/"
+echo "Installed guest data in $data"

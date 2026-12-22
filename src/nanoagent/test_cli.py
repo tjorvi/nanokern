@@ -1,6 +1,7 @@
 """Exercise the Linux CLI behind Borderguard with only a loopback stand-in."""
 import asyncio
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -92,9 +93,10 @@ async def main():
                                                         stdout=asyncio.subprocess.PIPE)
         try:
             port = int(await upstream.stdout.readline())
-            command = StdioServerParameters(command=str(ROOT / "build/bin/nanoagent"),
+            command = StdioServerParameters(command=os.getenv("NANOAGENT_TEST_BIN", str(ROOT / "build/bin/nanoagent")),
                 args=["mcp", "--stand-in", f"127.0.0.1:{port}"],
-                env={"NANOAGENT_CONFIG": str(config), "BORDERGUARD_AGENTS_DIR": tmp})
+                env={"NANOAGENT_CONFIG": str(config), "BORDERGUARD_AGENTS_DIR": tmp,
+                     "NANOKERN_DATA_HOME": str(ROOT / "build")})
             async with stdio_client(command) as streams, ClientSession(*streams) as client:
                 await client.initialize()
                 for profile in sys.argv[1:] or ["claude", "codex"]:

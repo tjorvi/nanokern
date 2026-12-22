@@ -1,0 +1,33 @@
+#!/bin/sh
+# Produce a relocatable host runtime. Guest data and credentials stay outside.
+set -eu
+cd "$(dirname "$0")/.."
+version=$(awk -F'"' '/^version = / {print $2; exit}' src/borderguard/provider/Cargo.toml)
+out="$PWD/build/dist"
+name=nanokern-$version-darwin-arm64
+mkdir -p "$out/Formula"
+tmp=$(mktemp -d "$out/stage.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+root=$tmp/$name
+resources=$root/share/nanokern
+mkdir -p "$root/bin" "$root/libexec" "$resources/borderguard"
+cp build/nanokern "$root/bin/"
+(cd src/nanoagent && mise exec -- go generate . &&
+    CGO_ENABLED=0 mise exec -- go build -trimpath -ldflags="-s -w -X main.layout=installed" -o "$root/bin/nanoagent" .)
+mise exec -- cargo build --manifest-path src/borderguard/Cargo.toml --release --locked \
+    --target-dir build/packaged-borderguard -p nano-borderguard --features packaged
+cp build/packaged-borderguard/release/nano-borderguard "$root/libexec/"
+cp -R src/borderguard/catalog src/borderguard/schemas "$resources/borderguard/"
+printf '%s\n' "$version" > "$resources/VERSION"
+codesign --verify --strict "$root/bin/nanokern"
+COPYFILE_DISABLE=1 tar -czf "$tmp/$name.tar.gz" -C "$tmp" "$name"
+mv "$tmp/$name.tar.gz" "$out/"
+(cd "$out" && shasum -a 256 "$name.tar.gz" > SHA256SUMS)
+sha=$(awk '{print $1}' "$out/SHA256SUMS")
+url=${NANOKERN_RELEASE_URL:-file://$out}/$name.tar.gz
+# Quote paths containing spaces in a local file URL.
+url=$(printf '%s' "$url" | sed 's/ /%20/g; s/[&|\\]/\\&/g')
+sed -e "s|@URL@|$url|" -e "s/@VERSION@/$version/" -e "s/@SHA256@/$sha/" \
+    packaging/nanokern.rb.in > "$out/Formula/nanokern.rb"
+echo "$out/$name.tar.gz"
+echo "$out/Formula/nanokern.rb"

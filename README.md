@@ -281,11 +281,11 @@ running Docker daemon to build its Alpine root the first time.
 
 ```sh
 just test-bundle
-build/nanokern --bundled parent=build/app.bin child=build/child.bin
+build/nanokern hello
 ```
 
 `just bundle` builds an ad-hoc signed Apple silicon executable containing
-the kernel, Linux supervisor, VFS and gateway. `just test-bundle` also moves
+the kernel, Linux supervisor, VFS, gateway and native smoke test. `just test-bundle` also moves
 a copy away from the build tree and checks native and Linux workloads.
 Applications, filesystem images and host services remain separate. To use
 the built-in gateway behind Borderguard with an existing agent image, run
@@ -298,6 +298,50 @@ build/borderguard/release/nano-borderguard --sessions build/workload-sessions \
 
 For loose development images keep using `build/nano build/kernel.bin ...`.
 See the [mapping details](SPEC.md#bundled-guest-images).
+
+### Install a local Homebrew build
+
+On Apple silicon, after the build setup above, run
+
+```sh
+just package
+./packaging/install-local
+nanokern version
+nanokern hello
+nanokern catalog
+```
+
+This creates a local tap called `nanokern/local` backed by this checkout.
+Homebrew links two commands, the signed Swift runner `nanokern` and the Go
+MCP server `nanoagent`. Both use the same private `libexec/nano-borderguard`
+and `share/nanokern/borderguard/{catalog,schemas}` in the installed keg.
+The archive contains no host Python runtime, credentials or guest filesystem.
+
+For workloads and agent sessions, seed the user data directory once from
+an existing `just setup-agents` build. Stop any sessions writing to the
+source image first.
+
+```sh
+./packaging/install-agent-data
+nanokern workload "$PWD" node --version
+codex mcp add nanoagent -- "$(command -v nanoagent)" mcp
+```
+
+The installer copies only `agent.nfs` and the two Linux Codex binaries into
+`~/.local/share/nanokern` (override with `NANOKERN_DATA_HOME`). It refuses
+to overwrite existing data. Installed nanoagent defaults to
+`~/.config/nanoagent/config.toml`. See the [agent guide](docs/agent-workflows.md)
+for mount aliases, policies and logins.
+
+`just test-package` exercises a relocated archive after `just setup-agents`.
+Run `./tests/package "$(brew --prefix)/bin"` to test the linked commands.
+To remove the local installation, run `brew uninstall nanokern` then
+`brew untap nanokern/local`. User data stays in place.
+
+`just package` writes the arm64 tarball, `SHA256SUMS` and a formula under
+`build/dist/`. The formula installs the prebuilt archive directly. Set
+`NANOKERN_RELEASE_URL` to the HTTPS directory containing the tarball when
+generating a formula for a remote tap. Packaging does not publish anything.
 
 ### Run a real project on another Mac
 

@@ -13,3 +13,7 @@ path = "main.rs"
 borderguard-host = { path = "../crates/borderguard-host" }
 nano-http = { path = "../../nanogate" }
 serde_json = "1"
+
+[features]
+# Resolve the catalog from the installed executable, never a build checkout.
+packaged = []

@@ -17,6 +17,9 @@ import (
 //go:embed guest/bridge.py
 var bridge string
 
+// Set at link time for distribution. Never infer trust paths from a directory name.
+var layout = "development"
+
 type runtimePaths struct {
 	runner, provider, data, config, upstream, driver string
 	replyTimeout, lifetime                           time.Duration
@@ -27,14 +30,15 @@ func paths(exe, upstream string) runtimePaths {
 	rt := runtimePaths{data: prefix, config: os.Getenv("NANOAGENT_CONFIG"), upstream: upstream, driver: bridge, replyTimeout: REPLY_SECONDS * time.Second, lifetime: VM_SECONDS * time.Second}
 	rt.provider = filepath.Join(prefix, "borderguard/release/nano-borderguard")
 	rt.runner = filepath.Join(prefix, "nanokern")
-	if filepath.Base(prefix) != "build" {
+	if layout == "installed" {
 		home, _ := os.UserHomeDir()
-		rt.provider = filepath.Join(prefix, "bin/nano-borderguard")
-		rt.runner = filepath.Join(prefix, "libexec/nanokern")
+		rt.provider = filepath.Join(prefix, "libexec/nano-borderguard")
+		rt.runner = filepath.Join(prefix, "bin/nanokern")
 		rt.data = os.Getenv("NANOKERN_DATA_HOME")
 		if rt.data == "" {
 			rt.data = filepath.Join(home, ".local/share/nanokern")
 		}
+		rt.data, _ = filepath.Abs(rt.data)
 		if rt.config == "" {
 			file := filepath.Join(home, ".config/nanoagent/config.toml")
 			if _, err := os.Stat(file); err == nil {
