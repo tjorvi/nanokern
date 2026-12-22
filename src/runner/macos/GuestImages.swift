@@ -1,5 +1,12 @@
 import Foundation
 
+let traceBundle = getenv("NANO_BUNDLE_TRACE") != nil
+private let copyBundle = ProcessInfo.processInfo.environment["NANO_BUNDLE_COPY"] == "1"
+
+func traceBoot(_ message: @autoclosure () -> String) {
+    if traceBundle { fputs("nano: " + message() + "\n", stderr) }
+}
+
 // dyld maps __GUEST directly from the signed executable. Mach-O section
 // headers are the image directory. Loose development builds have none.
 func guestImage(_ section: String) -> Data {
@@ -19,19 +26,17 @@ func installBytes(_ bytes: Data, at destination: UnsafeMutableRawPointer, payloa
     bytes.withUnsafeBytes { buffer in
         let source = buffer.baseAddress!
         var whole = 0
-        if payload != nil && Int(bitPattern: source) % pageSize == 0 && Int(bitPattern: destination) % pageSize == 0 {
+        if payload != nil && !copyBundle && Int(bitPattern: source) % pageSize == 0 && Int(bitPattern: destination) % pageSize == 0 {
             whole = bytes.count - bytes.count % pageSize
             if whole > 0 {
                 let result = nano_private_pages(destination, source, whole)
                 guard result == KERN_SUCCESS else { fail("mapping bundled pages failed (\(result))") }
             }
         }
-        if let payload, getenv("NANO_BUNDLE_TRACE") != nil {
-            fputs("nano: \(payload) mapped \(whole) of \(bytes.count) guest bytes\n", stderr)
-        }
         if whole < bytes.count {
             destination.advanced(by: whole).copyMemory(from: source.advanced(by: whole), byteCount: bytes.count - whole)
         }
+        if let payload { traceBoot("\(payload) mapped \(whole) of \(bytes.count) guest bytes") }
     }
 }
 

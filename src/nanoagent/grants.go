@@ -101,7 +101,7 @@ func refresh(ctx context.Context) error {
 		}
 		return nil, errors.New("Codex login service failed")
 	}
-	if _, err = rpc("initialize", object{"clientInfo": object{"name": "nanoagent", "version": "0.1.0"}}, 1); err != nil {
+	if _, err = rpc("initialize", object{"clientInfo": object{"name": "nanoagent", "version": "0.1.1"}}, 1); err != nil {
 		return err
 	}
 	if _, err = rpc("initialized", object{}, 0); err != nil {

@@ -66,8 +66,10 @@ region's initialized length into its own zero-filled tail to align the next
 segment. Unaligned segments and partial pages use byte copies. EL1 still
 loads catalog regions into private process pages and the Linux ELF loader
 still loads the gateway. These mappings change no guest addresses or ABI.
-`NANO_BUNDLE_TRACE=1` reports mapped and total bytes for the large payloads
-on stderr.
+`NANO_BUNDLE_TRACE=1` reports mapped and total bytes, VM startup stages and
+the first exit from each virtual CPU on stderr. For comparison, run
+`NANO_BUNDLE_COPY=1 NANO_BUNDLE_TRACE=1 nanokern hello` to copy the embedded
+bytes into guest memory without remapping any pages.
 
 ## Limits
 
