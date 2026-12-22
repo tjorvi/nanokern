@@ -147,8 +147,12 @@ func (rt runtimePaths) plan(in startRequest) (launch, error) {
 		p.exports = append(p.exports, "--mount", rt.data+"/nanoagent:/opt/codex:ro")
 	}
 	for _, file := range files {
-		if info, err := os.Stat(filepath.Join(rt.data, file)); err != nil || !info.Mode().IsRegular() {
-			return p, errors.New("missing " + file + ", run just setup-agents")
+		if info, err := os.Stat(filepath.Join(rt.data, file)); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			hint := "run 'just setup-agents' from the nanokern checkout"
+			if layout == "installed" {
+				hint = "check NANOKERN_DATA_HOME or run 'just setup-agents' then './packaging/install-agent-data' from the nanokern checkout"
+			}
+			return p, errors.New("missing or empty guest file " + file + ". On the host, " + hint)
 		}
 	}
 	return p, nil

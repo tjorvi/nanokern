@@ -22,6 +22,10 @@ for name in ("CAPACITY_SAMPLE_MS", "CAPACITY_SAMPLES"):
 with open(os.path.join(ROOT, "src/runner/macos/Capacity.swift")) as f:
     lease = int(re.search(r"let leaseMs = (\d+)", f.read()).group(1))
 assert rust["CAPACITY_LEASE_MS"] == [lease], (rust["CAPACITY_LEASE_MS"], lease)
+with open(os.path.join(ROOT, "src/runner/macos/Diagnostics.swift")) as f:
+    diagnostics = f.read()
+    for name in ("HELLO_SAMPLE_SECONDS", "HELLO_TIMEOUT_SECONDS"):
+        assert rust[name] == [int(re.search(rf"let {name} = (\d+)", diagnostics).group(1))]
 with open(os.path.join(ROOT, "src/runner/macos/NanoFs.swift")) as f:
     for value, name in re.findall(r"static let \w+ = ([\d <]+) // limits::nanofs::(\w+)", f.read()):
         assert rust[name] == [eval(value)], (name, rust[name], value)

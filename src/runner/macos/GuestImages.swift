@@ -4,7 +4,10 @@ let traceBundle = getenv("NANO_BUNDLE_TRACE") != nil
 private let copyBundle = ProcessInfo.processInfo.environment["NANO_BUNDLE_COPY"] == "1"
 
 func traceBoot(_ message: @autoclosure () -> String) {
-    if traceBundle { fputs("nano: " + message() + "\n", stderr) }
+    guard traceBundle || helloWatch != nil else { return }
+    let stage = message()
+    helloWatch?.record(stage)
+    if traceBundle { fputs("nano: " + stage + "\n", stderr) }
 }
 
 // dyld maps __GUEST directly from the signed executable. Mach-O section

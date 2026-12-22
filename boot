@@ -20,6 +20,7 @@ VDSO="$(cd "$build" && pwd)/vdso.so" build_elf src/nanolin/core/supervisor/serve
 for image in app child; do
     build_image src/nanokern/guest/app.ld "examples/$image.rs" -o "$build/$image.bin"
 done
+build_image src/nanokern/guest/app.ld examples/child.rs --cfg immediate -o "$build/immediate.bin"
 ./src/nanolin/core/vfs/build
 xcrun swiftc -O -module-cache-path "$build/swift-modules" -import-objc-header src/runner/macos/Shim.h src/runner/macos/*.swift -o "$build/nano"
 python=$(mise exec uv -- uv --no-cache python find --offline)

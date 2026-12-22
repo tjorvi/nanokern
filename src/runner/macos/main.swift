@@ -19,7 +19,18 @@ func performanceCores() -> Int {
 }
 
 func check(_ result: hv_return_t, _ operation: String) {
-    if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
+    guard result != HV_SUCCESS else { return }
+    let reason: String
+    switch result {
+    case Int32(truncatingIfNeeded: HV_DENIED): reason = "access denied. Check the runner's hypervisor entitlement and host restrictions"
+    case Int32(truncatingIfNeeded: HV_UNSUPPORTED): reason = "unsupported on this host"
+    case Int32(truncatingIfNeeded: HV_NO_DEVICE): reason = "hypervisor device unavailable"
+    case Int32(truncatingIfNeeded: HV_NO_RESOURCES): reason = "insufficient hypervisor resources"
+    case Int32(truncatingIfNeeded: HV_BUSY): reason = "hypervisor busy"
+    case Int32(truncatingIfNeeded: HV_BAD_ARGUMENT): reason = "invalid hypervisor argument"
+    default: reason = "Hypervisor.framework error"
+    }
+    fail("\(operation) failed: \(reason) (\(result))")
 }
 
 let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... (kernel.bin | --bundled) [name=]app [-- arg ... [--]] ..."
@@ -189,7 +200,8 @@ let image: Data
 if bundled { image = guestImage("__kernel") }
 else {
     guard let path = cliArgs.popFirst(), !cliArgs.isEmpty else { fail(usage) }
-    image = try Data(contentsOf: URL(fileURLWithPath: path))
+    do { image = try Data(contentsOf: URL(fileURLWithPath: path)) }
+    catch { fail("cannot read kernel \(path): \(error.localizedDescription)") }
 }
 let ramBase: UInt64 = 0x4000_0000
 let ramSize = 256 * 1024 * 1024
@@ -250,13 +262,15 @@ for (argument, extra) in specs {
     if gateway {
         app = App(linux: true, regions: [])
         linuxApps.append(LinuxApp(name: label, path: rawPath, arguments: [label] + extra, embedded: guestImage("__gateway")))
-    } else if bundled && (rawPath == "@parent" || rawPath == "@child") {
+    } else if bundled && (rawPath == "@parent" || rawPath == "@child" || rawPath == "@immediate") {
         app = loadApp(guestImage("__" + rawPath.dropFirst()))
     } else if guestPath {
         app = App(linux: true, regions: [])
         linuxApps.append(LinuxApp(name: label, path: rawPath, arguments: [label] + extra, guest: true))
     } else {
-        let file = try Data(contentsOf: url, options: .mappedIfSafe)
+        let file: Data
+        do { file = try Data(contentsOf: url, options: .mappedIfSafe) }
+        catch { fail("cannot read application \(rawPath): \(error.localizedDescription)") }
         app = url.pathExtension == "nano" ? nativeELF(file) : loadApp(file)
         guard app.linux || extra.isEmpty else { fail("arguments are only for Linux apps: " + argument) }
         if app.linux { linuxApps.append(LinuxApp(name: label, path: url.path, arguments: [label] + extra)) }
@@ -498,7 +512,17 @@ var incoming = [UInt8](repeating: 0, count: maxPacket + 1)
 var incomingCount = 0
 
 signal(SIGPIPE, SIG_IGN)
-watchProfileSignal(ram: ram)
+watchProfileSignal(ram: ram) { [bootCPU = cpu] in
+    // Only the thread running a vCPU can inspect its registers. Request an
+    // exit from the signal queue and let the owner take the snapshot below.
+    if traceBundle || helloWatch != nil {
+        var target = bootCPU
+        if traceBundle { fputs("nano: requesting CPU 0 sample\n", stderr) }
+        let result = hv_vcpus_exit(&target, 1)
+        if result != HV_SUCCESS { fputs("nano: sample request failed (\(result))\n", stderr) }
+    }
+}
+helloWatch?.ready()
 // A Linux reply or host datagram raises the runner's interrupt line at once,
 // and the kernel polls for them only then. The line stays up until a poll
 // finds nothing left.
@@ -570,21 +594,43 @@ let messageSource = messageFD.map { fd in
 }
 let consolePage = !hostLinuxService && interactive ? hostMemory?.at(sharedMemoryBase).advanced(by: pageSize) : nil
 if let consolePage { startConsole(consolePage) }
+
+@Sendable
+func traceCPU(_ index: Int, _ vcpu: hv_vcpu_t) {
+    func hex(_ n: UInt64) -> String { "0x" + String(n, radix: 16) }
+    func system(_ reg: hv_sys_reg_t) -> String {
+        var value: UInt64 = 0
+        return hv_vcpu_get_sys_reg(vcpu, reg, &value) == HV_SUCCESS ? hex(value) : "unavailable"
+    }
+    let pc = hex(readRegister(vcpu, HV_REG_PC))
+    let pstate = hex(readRegister(vcpu, HV_REG_CPSR))
+    var offset: UInt64 = 0
+    let counter = hv_vcpu_get_vtimer_offset(vcpu, &offset) == HV_SUCCESS
+        ? hex(mach_absolute_time() &- offset) : "unavailable"
+    fputs("nano: CPU \(index) sample pc=\(pc) pstate=\(pstate) " +
+              "elr=\(system(HV_SYS_REG_ELR_EL1)) esr=\(system(HV_SYS_REG_ESR_EL1)) " +
+              "far=\(system(HV_SYS_REG_FAR_EL1)) sctlr=\(system(HV_SYS_REG_SCTLR_EL1)) " +
+              "mpidr=\(system(HV_SYS_REG_MPIDR_EL1)) " +
+              "timer_ctl=\(system(HV_SYS_REG_CNTV_CTL_EL0)) " +
+              "timer_deadline=\(system(HV_SYS_REG_CNTV_CVAL_EL0)) host_ticks_minus_offset=\(counter)\n", stderr)
+}
+
 func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer<hv_vcpu_exit_t>) -> Never {
     registerMetricsThread(cpuIndex)
     let myWake = wakes[cpuIndex]
-    var firstExit = traceBundle
+    var firstExit = traceBundle || helloWatch != nil
     traceBoot("entering CPU \(cpuIndex)")
     while true {
         check(hv_vcpu_run(vcpu), "run CPU")
         let event = vreport.pointee
+        if event.reason == HV_EXIT_REASON_CANCELED {
+            if traceBundle || helloWatch != nil { traceCPU(cpuIndex, vcpu) }
+            mmioLock.lock(); runnerMetrics.exitCanceled.pointee += 1; mmioLock.unlock()
+            continue
+        }
         if firstExit {
             firstExit = false
             traceBoot("CPU \(cpuIndex) first exit reason=\(event.reason.rawValue) pc=0x\(String(readRegister(vcpu, HV_REG_PC), radix: 16))")
-        }
-        if event.reason == HV_EXIT_REASON_CANCELED {
-            mmioLock.lock(); runnerMetrics.exitCanceled.pointee += 1; mmioLock.unlock()
-            continue
         }
         guard event.reason != HV_EXIT_REASON_VTIMER_ACTIVATED else { fail("virtual timer exit despite the GIC") }
         guard event.reason == HV_EXIT_REASON_EXCEPTION else { fail("unexpected VM exit: \(event.reason)") }

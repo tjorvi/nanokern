@@ -5,9 +5,12 @@ import Foundation
 // Resolve Homebrew's bin symlink before looking for private, version-matched files.
 func publicCommand(_ arguments: ArraySlice<String>) -> ArraySlice<String> {
     let help = """
-    usage: nanokern version | hello | catalog
+    usage: nanokern version | hello [--no-sleep] | doctor [--verbose] | catalog
            nanokern workload DIRECTORY COMMAND [ARG ...]
            nanokern run [OPTIONS] APP [-- ARG ...]
+
+    hello    Boot the embedded parent and child and verify their pipe exchange.
+    doctor   Check VM startup, guest timers and optional agent files.
     """
     let files = FileManager.default
     guard let runner = Bundle.main.executableURL?.resolvingSymlinksInPath() else {
@@ -15,14 +18,17 @@ func publicCommand(_ arguments: ArraySlice<String>) -> ArraySlice<String> {
     }
     let prefix = runner.deletingLastPathComponent().deletingLastPathComponent()
     let share = prefix.appendingPathComponent("share/nanokern")
+    func version() -> String {
+        let file = share.appendingPathComponent("VERSION")
+        let text = try? String(contentsOf: file, encoding: .utf8)
+        return text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "development"
+    }
     switch arguments.first {
     case nil, "help", "--help", "-h":
         print(help)
         exit(0)
     case "version", "--version":
-        let file = share.appendingPathComponent("VERSION")
-        let version = try? String(contentsOf: file, encoding: .utf8)
-        print("nanokern " + (version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "development"))
+        print("nanokern " + version())
         exit(0)
     case "catalog":
         let catalog = share.appendingPathComponent("borderguard/catalog")
@@ -30,7 +36,14 @@ func publicCommand(_ arguments: ArraySlice<String>) -> ArraySlice<String> {
         print(catalog.path)
         exit(0)
     case "hello":
-        return ["--bundled", "parent=@parent", "child=@child"]
+        let options = arguments.dropFirst()
+        guard options.isEmpty || options.elementsEqual(["--no-sleep"]) else { fail(help) }
+        helloWatch?.start()
+        return ["--bundled", "parent=@parent", options.isEmpty ? "child=@child" : "child=@immediate"]
+    case "doctor":
+        let options = arguments.dropFirst()
+        guard options.isEmpty || options.elementsEqual(["--verbose"]) else { fail(help) }
+        doctor(runner: runner, version: version(), verbose: !options.isEmpty)
     case "run":
         return (["--bundled"] + arguments.dropFirst())[...]
     case "workload":
@@ -40,12 +53,12 @@ func publicCommand(_ arguments: ArraySlice<String>) -> ArraySlice<String> {
         var isDirectory: ObjCBool = false
         guard !directory.isEmpty, files.fileExists(atPath: project, isDirectory: &isDirectory),
               isDirectory.boolValue else { fail("expected a project directory") }
-        let home = ProcessInfo.processInfo.environment["NANOKERN_DATA_HOME"] ?? ""
-        let data = home.isEmpty ? files.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/nanokern")
-                                : URL(fileURLWithPath: home)
+        let data = agentHome()
         let image = data.appendingPathComponent("agent.nfs").path
         guard !project.contains(":"), !image.contains(":") else { fail("mount paths cannot contain colons") }
-        guard files.isReadableFile(atPath: image) else { fail("missing agent image at " + image) }
+        guard readableImage(data.appendingPathComponent("agent.nfs")) else {
+            fail("missing, empty or unreadable agent image at " + image + ". " + agentSetupHint)
+        }
         let provider = prefix.appendingPathComponent("libexec/nano-borderguard").path
         let command = [provider, "--capture", "off", "--sessions", data.appendingPathComponent("workload-sessions").path,
                        "gateway", runner.path, "--bundled", "--workload-argv", "--nanofs", image + ":/:overlay",

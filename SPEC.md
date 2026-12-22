@@ -48,12 +48,13 @@ The catalog starts with a little-endian u64 total size including the header. Eac
 
 `just bundle` links `build/nanokern` with a read-only Mach-O `__GUEST` segment
 before `__LINKEDIT`, then signs the executable. Its `__kernel`, `__linux`,
-`__files`, `__gateway`, `__parent` and `__child` sections are the exact input files aligned to
+`__files`, `__gateway`, `__parent`, `__child` and `__immediate` sections are the exact input files aligned to
 16 KiB boundaries. The platform loader maps them with the executable.
 `--bundled` replaces the kernel path and selects the embedded supervisor
 and VFS. The special app name `@gateway` selects the embedded Linux gateway
 with default owner name `gateway`. The `hello` command boots the embedded
-native parent and child. Missing sections fail at use. The legacy
+native parent and child. The `--no-sleep` control substitutes `__immediate`,
+the same child built without its timer wait. Missing sections fail at use. The legacy
 host Linux service requires loose files because it sees the shared memory
 descriptors without the private mappings.
 
@@ -70,6 +71,10 @@ still loads the gateway. These mappings change no guest addresses or ABI.
 the first exit from each virtual CPU on stderr. For comparison, run
 `NANO_BUNDLE_COPY=1 NANO_BUNDLE_TRACE=1 nanokern hello` to copy the embedded
 bytes into guest memory without remapping any pages.
+With tracing enabled, sending SIGUSR1 to the runner also requests a boot
+CPU exit. The vCPU thread prints its PC, processor state and EL1 registers
+on a canceled exit, then resumes the guest. This samples a running CPU.
+A CPU already waiting on a host condition cannot report until it runs again.
 
 ## Limits
 

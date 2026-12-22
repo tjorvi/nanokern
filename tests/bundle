@@ -15,12 +15,44 @@ run() { perl -e 'alarm 30; exec @ARGV or die $!' "$@"; }
 run "$runner" --bundled "parent=$build/app.bin" "child=$build/child.bin" > native
 printf 'hello from child\nchild exited with 42\n' | diff -u - native
 
+# No PATH lookup, checkout or optional agent filesystem required.
+run env NANOKERN_DATA_HOME="$tmp/absent" "$runner" doctor > report 2>&1
+grep -q 'agent.nfs missing' report
+grep -q 'PASS parent and child without sleep' report
+grep -q 'PASS hello with mapped kernel' report
+grep -q 'PASS hello with copied kernel' report
+grep -q 'All native boot checks passed' report
+if run env NANOKERN_DATA_HOME="$tmp/absent" "$runner" workload . true 2> error; then exit 1; fi
+grep -q 'absent/agent.nfs.*install-agent-data' error
+if run "$runner" run missing-app 2> error; then exit 1; fi
+grep -q 'cannot read application missing-app' error
+
 # Boot again with an odd-length catalog name, exercising ELF alignment.
 export NANO_BUNDLE_TRACE=1
 run env NANO_BUNDLE_COPY=1 "$runner" hello > copied 2> copy-trace
 diff -u native copied
 grep -q 'kernel.bin mapped 0 of' copy-trace
 grep -q 'CPU 0 first exit' copy-trace
+
+# A boot CPU spinning on "b ." cannot produce a normal exit. Request a
+# snapshot from the host, then confirm it resumed at the same instruction.
+printf '\000\000\000\024' > spin.bin
+perl -e 'alarm 30; exec @ARGV or die $!' "$runner" spin.bin "parent=$build/app.bin" 2> spin-trace &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || :; rm -rf "$tmp"' EXIT
+until grep -q 'entering CPU 0' spin-trace; do kill -0 "$pid"; sleep 0.05; done
+for n in 1 2; do
+    kill -USR1 "$pid"
+    until [ "$(grep -c 'CPU 0 sample pc=0x40000000 .*esr=0x' spin-trace)" -ge "$n" ]; do
+        kill -0 "$pid"
+        sleep 0.05
+    done
+done
+kill "$pid"
+wait "$pid" 2>/dev/null || :
+trap 'rm -rf "$tmp"' EXIT
+grep -q 'no profile in guest RAM' spin-trace
+
 rc=0
 run "$build/borderguard/release/nano-borderguard" --sessions "$tmp/sessions" gateway \
     "$runner" --bundled --mount "$tmp/programs:/bin:ro" @gateway -- /bin/linux-hello > linux 2> trace || rc=$?

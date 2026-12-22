@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 build=${BUILD_DIR:-build}
 set -- -Xlinker -segprot -Xlinker __GUEST -Xlinker r-- -Xlinker r--
-for pair in kernel:kernel.bin linux:linux.bin files:files.nano gateway:gateway parent:app.bin child:child.bin; do
+for pair in kernel:kernel.bin linux:linux.bin files:files.nano gateway:gateway parent:app.bin child:child.bin immediate:immediate.bin; do
     section=__${pair%:*}
     file=$build/${pair#*:}
     test -s "$file" || { echo "missing $file (run just build)" >&2; exit 1; }

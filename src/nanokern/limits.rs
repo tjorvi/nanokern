@@ -23,6 +23,11 @@
 
 // The kernel's own objects, for native programs and servers.
 pub mod native {
+    // Host hello test only. One watchdog, one stage string, and one requested
+    // vCPU exit per sample. Stop a stuck probe at the deadline (status 124).
+    // Normal workloads have no timer. Mirrored in Diagnostics.swift.
+    pub const HELLO_SAMPLE_SECONDS: usize = 2;
+    pub const HELLO_TIMEOUT_SECONDS: usize = 6;
     // Maximum vCPUs supported by the kernel and runner (--cpus). RAM: 16 KiB
     // EL1 stack per vCPU (256 KiB total at 0x4014_0000) and 128 KiB per vCPU
     // in the already-reserved 32 MiB GICv3 redistributor window. Exceeding
