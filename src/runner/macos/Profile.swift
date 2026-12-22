@@ -102,7 +102,9 @@ func watchProfileSignal(ram: UnsafeMutableRawPointer, sampleCPU: @escaping () ->
     source.setEventHandler {
         sampleCPU()
         // With NANO_METRICS the snapshot has the profile too.
-        if metricsPath == nil || profilePath != nil { writeProfile(ram: ram) }
+        if (metricsPath == nil && (helloWatch == nil || traceBundle)) || profilePath != nil {
+            writeProfile(ram: ram)
+        }
         writeMetrics(ram: ram)
     }
     source.resume()

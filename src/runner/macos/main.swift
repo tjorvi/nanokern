@@ -516,6 +516,7 @@ watchProfileSignal(ram: ram) { [bootCPU = cpu] in
     // Only the thread running a vCPU can inspect its registers. Request an
     // exit from the signal queue and let the owner take the snapshot below.
     if traceBundle || helloWatch != nil {
+        helloWatch?.observe(ram: ram)
         var target = bootCPU
         if traceBundle { fputs("nano: requesting CPU 0 sample\n", stderr) }
         let result = hv_vcpus_exit(&target, 1)
@@ -602,7 +603,10 @@ func traceCPU(_ index: Int, _ vcpu: hv_vcpu_t) {
         var value: UInt64 = 0
         return hv_vcpu_get_sys_reg(vcpu, reg, &value) == HV_SUCCESS ? hex(value) : "unavailable"
     }
-    let pc = hex(readRegister(vcpu, HV_REG_PC))
+    let address = readRegister(vcpu, HV_REG_PC)
+    helloWatch?.sampled(pc: address, kernelBase: ramBase, kernelBytes: image.count)
+    guard traceBundle else { return }
+    let pc = hex(address)
     let pstate = hex(readRegister(vcpu, HV_REG_CPSR))
     var offset: UInt64 = 0
     let counter = hv_vcpu_get_vtimer_offset(vcpu, &offset) == HV_SUCCESS
