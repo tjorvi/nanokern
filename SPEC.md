@@ -538,6 +538,11 @@ For a change the runner raises SPI 36. A 32-bit EL1 load at `0x70000040` takes t
 
 ## Host console
 
+On an unexpected exception EL1 bypasses the stack and accounting. A 64-bit
+store to 0x70000048 supplies ELR_EL1 in x0 with ESR_EL1, FAR_EL1 and the
+handler stack pointer in x1–x3. The runner reports the fault and stops the
+VM with status 1. For asynchronous exceptions the syndrome may be stale.
+
 The kernel copies bytes to the console buffer, orders the writes, then stores a 32-bit byte count (0–4096) at 0x70000004. The runner writes that many bytes to stdout before resuming. The byte console at 0x70000000 and the byte exit register at 0x70000001 also remain available to EL1.
 
 ## Linux without the host service

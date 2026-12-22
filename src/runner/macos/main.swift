@@ -728,6 +728,28 @@ func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer
         // Register 31 in a store supplies zero.
         let value = rt == 31 ? 0 : readRegister(vcpu, hv_reg_t(rawValue: HV_REG_X0.rawValue + rt))
         let width = 1 << Int((esr >> 22) & 3)
+        if fault.physical_address == 0x7000_0048 && width == 8 {
+            let syndrome = readRegister(vcpu, HV_REG_X1)
+            let kind: String
+            switch syndrome >> 26 {
+            case 0x00: kind = "undefined instruction"
+            case 0x18: kind = "system instruction trap"
+            case 0x21: kind = "instruction abort"
+            case 0x22: kind = "PC alignment fault"
+            case 0x25: kind = syndrome & 64 == 0 ? "read fault" : "write fault"
+            case 0x26: kind = "stack alignment fault"
+            case 0x3c: kind = "breakpoint"
+            default: kind = "exception"
+            }
+            let location = value >= ramBase && value - ramBase < UInt64(image.count)
+                ? "K-\(String(value - ramBase, radix: 16))" : "PC-\(String(value, radix: 16))"
+            fputs("nano: guest kernel \(kind) [\(location)] on CPU \(cpuIndex)\n", stderr)
+            if traceBundle {
+                let far = readRegister(vcpu, HV_REG_X2), sp = readRegister(vcpu, HV_REG_X3)
+                fputs("nano: esr=0x\(String(syndrome, radix: 16)) far=0x\(String(far, radix: 16)) sp=0x\(String(sp, radix: 16))\n", stderr)
+            }
+            stop(1)
+        }
         if fault.physical_address == 0x7000_0034 && width == 4 {
             // SGI idle-wake doorbell: wake each targeted vCPU's host thread.
             let mask = UInt32(truncatingIfNeeded: value)

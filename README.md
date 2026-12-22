@@ -317,6 +317,10 @@ the child's status and exits 0. Use `hello --no-sleep` to skip the timer.
 If the test stalls, the runner reports its last stage, requests CPU samples
 and exits 124 after six seconds. The timeout only applies to `hello`.
 
+Starting in v0.1.4, an unexpected guest kernel exception that reaches
+the fatal handler reports the fault and exits with status 1 immediately.
+For synchronous faults, the short code identifies the faulting instruction.
+
 `doctor` runs the no-sleep control and repeats the original test with
 mapped and copied kernel pages. It checks exit status and guest output.
 Starting in v0.1.3, a timeout includes a short location when the CPU
@@ -330,12 +334,12 @@ Linux image. Missing optional data alone leaves the exit status at 0.
 
 ### Install with mise on Apple silicon
 
-Install v0.1.3 from GitHub Releases with the
+Install v0.1.4 from GitHub Releases with the
 [GitHub backend](https://mise.jdx.dev/dev-tools/backends/github.html)
 in a project that uses nanokern.
 
 ```sh
-mise use github:tjorvi/nanokern@0.1.3
+mise use github:tjorvi/nanokern@0.1.4
 mise exec -- nanokern hello
 mise which nanoagent
 ```

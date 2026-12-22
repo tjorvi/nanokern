@@ -49,6 +49,17 @@ diff -u native copied
 grep -q 'kernel.bin mapped 0 of' copy-trace
 grep -q 'CPU 0 first exit' copy-trace
 
+# After installing VBAR, set SP to zero and take a synchronous EL1 fault.
+# The fatal path must report the actual BRK even with no usable stack.
+cp "$build/kernel.bin" fault.bin
+printf '\011\000\200\322\077\001\000\221\000\000\040\324' |
+    dd of=fault.bin bs=1 seek=36 conv=notrunc 2>/dev/null
+rc=0
+run "$runner" fault.bin "parent=$build/app.bin" 2> fault-trace || rc=$?
+test "$rc" = 1
+grep -Fq 'guest kernel breakpoint [K-2c]' fault-trace
+grep -q ' sp=0x0$' fault-trace
+
 # A boot CPU spinning on "b ." cannot produce a normal exit. Request a
 # snapshot from the host, then confirm it resumed at the same instruction.
 printf '\000\000\000\024' > spin.bin
