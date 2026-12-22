@@ -169,23 +169,71 @@ pub fn free_page(page: usize) {
     unsafe { (*(&raw mut USED))[index / 64] &= !(1 << (index % 64)); }
 }
 
+// The address space whose tables lost or changed an entry some CPU may still
+// hold a translation of, or 0. Operations leave it to settle, so that a
+// completion of many costs one invalidation rather than one each.
+static mut STALE: usize = 0;
+
+fn stale(root: usize) {
+    unsafe {
+        if STALE != root { settle_stale(); }
+        STALE = root;
+    }
+}
+
+// Before an entry becomes valid: what was in its place may be cached, and
+// two translations of one address are a conflict abort.
+fn settle_stale() {
+    unsafe { if STALE != 0 { flush_asid(STALE); } }
+}
+
+// Ends a run of operations: their edits are visible to every CPU, and the
+// pages they released are free. Before anything else can depend on either.
+pub fn settle() {
+    settle_stale();
+    // No translation of an invalid entry is cached, so new ones need no more.
+    unsafe { asm!("dsb ishst", "isb", options(nostack)) }
+    frames::unmapped();
+}
+
+// A frame, from those this completion released if there are no others.
+fn frame() -> Option<usize> {
+    frames::alloc().or_else(|| { settle(); frames::alloc() })
+}
+
 fn private(descriptor: usize) -> bool {
     descriptor & 3 == TABLE && !SHARED_TABLES.contains(&(descriptor & ADDRESS))
 }
 
 // Returns the next-level table for index, copying a shared kernel table
 // or allocating an empty one. None if a kernel block already covers it.
-fn descend(parent: usize, index: usize) -> Option<usize> {
+fn descend(root: usize, parent: usize, index: usize) -> Option<usize> {
     let descriptor = unsafe { table(parent).add(index).read() };
     if private(descriptor) { return Some(descriptor & ADDRESS) }
     if descriptor & 3 == VALID { return None }
     let child = alloc_page()?;
     if descriptor & 3 == TABLE {
+        stale(root);
         unsafe { table(child).copy_from_nonoverlapping(table(descriptor & ADDRESS), ENTRIES); }
     }
     if descriptor & RESERVED != 0 { (0..ENTRIES).for_each(|i| entry(child, i, descriptor)); }
     entry(parent, index, child | TABLE);
     Some(child)
+}
+
+// Calls f with the index and value of each entry that is not zero. Most of a
+// table is zero, so eight at a time are passed over.
+#[inline(always)]
+fn each_entry(address: usize, mut f: impl FnMut(usize, usize)) {
+    for start in (0..ENTRIES).step_by(8) {
+        let run = unsafe { table(address).add(start).cast::<[usize; 8]>().read() };
+        // Spelled out: built for size, a loop here made forks 8% slower.
+        let [a, b, c, d, e, f0, g, h] = run;
+        if a | b | c | d | e | f0 | g | h == 0 { continue }
+        for (i, &descriptor) in run.iter().enumerate() {
+            if descriptor != 0 { f(start + i, descriptor) }
+        }
+    }
 }
 
 pub fn new_space() -> Option<usize> {
@@ -220,7 +268,7 @@ fn slot(root: usize, va: usize, create: bool) -> Option<(usize, usize)> {
     let lookup = |parent: usize, index: usize| -> Option<usize> {
         let descriptor = unsafe { table(parent).add(index).read() };
         if private(descriptor) { Some(descriptor & ADDRESS) }
-        else if create || descriptor & RESERVED != 0 { descend(parent, index) }
+        else if create || descriptor & RESERVED != 0 { descend(root, parent, index) }
         else { None }
     };
     let l2 = lookup(root, (va >> 36) & 2047)?;
@@ -300,7 +348,7 @@ pub fn share_image(root: usize, va: usize, pages: usize, physical: usize) -> Opt
         let v = va.checked_add(off)?;
         let l1 = (v >> 36) & 2047;
         let desc = unsafe { table(root).add(l1).read() };
-        let l2 = if private(desc) { desc & ADDRESS } else { descend(root, l1)? };
+        let l2 = if private(desc) { desc & ADDRESS } else { descend(root, root, l1)? };
         entry(l2, (v >> 25) & 2047, (physical + off) | ACCESS | SHARED | USER | NG | PXN | UXN | VALID | access);
     }
     Some(())
@@ -310,14 +358,16 @@ pub fn share_image(root: usize, va: usize, pages: usize, physical: usize) -> Opt
 // window or of the image programs map, replacing any owned page.
 pub fn share(root: usize, va: usize, pages: usize, flags: u32, physical: usize) -> Option<()> {
     let _in = super::accounts::enter(super::accounts::IN_MEMORY);
-    let exec = flags & EXECUTE != 0;
-    for i in 0..pages {
-        let page = physical.checked_add(i * PAGE)?;
-        if !(SHARED_MEMORY..HOST_MEMORY_END).contains(&page) && !program(page) { return None }
-        if exec { clean_dcache(page); }
-        replace(root, va.checked_add(i * PAGE)?, leaf(page, flags))?;
+    let end = pages.checked_mul(PAGE).and_then(|n| n.checked_add(physical))?;
+    let shared = physical >= SHARED_MEMORY && end <= HOST_MEMORY_END;
+    if !shared && !(physical >= PROGRAMS && end <= PROGRAMS_END) { return None }
+    unmap(root, va, pages); // All at once, for one invalidation.
+    if flags & EXECUTE != 0 {
+        let mut cleaned = false;
+        for page in (physical..end).step_by(PAGE) { cleaned |= clean_code(page); }
+        if cleaned { invalidate_icache(); }
     }
-    if exec && pages > 0 { invalidate_icache(); }
+    for i in 0..pages { replace(root, va.checked_add(i * PAGE)?, leaf(physical + i * PAGE, flags))?; }
     Some(())
 }
 
@@ -343,10 +393,11 @@ pub fn share_metrics(root: usize, va: usize, pages: usize, physical: usize) -> O
 // Backs pages with fresh zeroed private window pages, replacing any owned page.
 pub fn map_window(root: usize, va: usize, pages: usize, flags: u32) -> Option<()> {
     let _in = super::accounts::enter(super::accounts::IN_MEMORY);
+    unmap(root, va, pages); // All at once, for one invalidation.
     for i in 0..pages {
         let at = va.checked_add(i * PAGE)?;
         slot(root, at, true)?;
-        let page = frames::alloc()?;
+        let page = frame()?;
         if replace(root, at, leaf(page, flags)).is_none() {
             frames::release(page);
             return None
@@ -364,7 +415,7 @@ pub fn reserve(root: usize, va: usize, pages: usize, flags: u32) -> Option<()> {
     let mut at = va;
     while at < end {
         if at % BLOCK == 0 && end - at >= BLOCK {
-            let l2 = descend(root, at >> 36)?;
+            let l2 = descend(root, root, at >> 36)?;
             let index = (at >> 25) & 2047;
             if unsafe { table(l2).add(index).read() } == 0 {
                 entry(l2, index, reserved(flags));
@@ -412,7 +463,12 @@ fn replace(root: usize, va: usize, new: usize) -> Option<()> {
     let (l3, index) = slot(root, va, true)?;
     let old = unsafe { table(l3).add(index).read() };
     if old != 0 && old & (OWNED | RESERVED) == 0 { return None } // A kernel mapping.
+    if old & VALID != 0 {
+        entry(l3, index, 0);
+        stale(root);
+    }
     release_leaf(old);
+    if new & VALID != 0 { settle_stale(); }
     entry(l3, index, new);
     Some(())
 }
@@ -421,13 +477,14 @@ fn replace(root: usize, va: usize, new: usize) -> Option<()> {
 // shared. Permissions and copy-on-write bits stay. None for a VA without
 // one of the process's pages.
 fn private_page(root: usize, va: usize) -> Option<(usize, usize, usize)> {
+    settle_stale();
     let (l3, index) = slot(root, va, false)?;
     let mut old = unsafe { table(l3).add(index).read() };
     if old & RESERVED != 0 { old = back(l3, index, old)?; }
     if old & OWNED == 0 { return None }
     let page = old & ADDRESS;
     if !frames::shared(page) && !program(page) { return Some((l3, index, old)) }
-    let copy = frames::alloc()?;
+    let copy = frame()?;
     unsafe { (copy as *mut u8).copy_from_nonoverlapping(page as *const u8, PAGE); }
     if old & UXN == 0 { clean_for_execution(copy); }
     frames::release(page);
@@ -504,8 +561,9 @@ fn each_owned(root: usize, va: usize, pages: usize, mut f: impl FnMut(usize, usi
 pub fn unmap(root: usize, va: usize, pages: usize) {
     let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     each_owned(root, va, pages, |l3, index, descriptor| {
-        release_leaf(descriptor);
+        if descriptor & VALID != 0 { stale(root); }
         entry(l3, index, 0);
+        release_leaf(descriptor);
     });
 }
 
@@ -513,18 +571,13 @@ pub fn unmap(root: usize, va: usize, pages: usize) {
 // address space. The next access faults, as on a page never mapped. The
 // caller flushes.
 pub fn recall(root: usize, first: usize, end: usize) {
-    for i in 0..ENTRIES {
-        let d1 = unsafe { table(root).add(i).read() };
-        if !private(d1) { continue }
-        for j in 0..ENTRIES {
-            let d2 = unsafe { table(d1 & ADDRESS).add(j).read() };
-            if !private(d2) { continue }
-            for k in 0..ENTRIES {
-                let leaf = unsafe { table(d2 & ADDRESS).add(k).read() };
+    each_entry(root, |_, d1| if private(d1) {
+        each_entry(d1 & ADDRESS, |_, d2| if private(d2) {
+            each_entry(d2 & ADDRESS, |k, leaf| {
                 if leaf & OWNED != 0 && (first..end).contains(&(leaf & ADDRESS)) { entry(d2 & ADDRESS, k, 0); }
-            }
-        }
-    }
+            });
+        });
+    });
 }
 
 // Moves `pages` user mappings from `from` to `to` without copying frames,
@@ -535,6 +588,7 @@ pub fn remap(root: usize, from: usize, to: usize, pages: usize) -> Option<()> {
     let len = pages.checked_mul(PAGE)?;
     if from.checked_add(len)? >> 47 != 0 || to.checked_add(len)? >> 47 != 0 { return None }
     if from == to || pages == 0 { return Some(()) }
+    settle_stale();
     let reverse = to > from && to < from + len;
     for step in 0..pages {
         let i = if reverse { pages - 1 - step } else { step };
@@ -572,7 +626,8 @@ pub fn protect(root: usize, va: usize, pages: usize, flags: u32) {
     let mut cleaned = false;
     each_owned(root, va, pages, |l3, index, descriptor| {
         if descriptor & RESERVED != 0 { return entry(l3, index, reserved(flags)) }
-        if flags & EXECUTE != 0 { clean_dcache(descriptor & ADDRESS); cleaned = true; }
+        stale(root);
+        if flags & EXECUTE != 0 { cleaned |= clean_code(descriptor & ADDRESS); }
         let new = leaf(descriptor & ADDRESS, flags);
         entry(l3, index, if descriptor & COW != 0 { inherited(new) } else { new });
     });
@@ -582,19 +637,13 @@ pub fn protect(root: usize, va: usize, pages: usize, flags: u32) {
 // Releases every pool page and private table reachable from root.
 pub fn destroy(root: usize) {
     let _in = super::accounts::enter(super::accounts::IN_MEMORY);
-    for i in 0..ENTRIES {
-        let l1 = unsafe { table(root).add(i).read() };
-        if !private(l1) { continue }
-        let l2 = l1 & ADDRESS;
-        for j in 0..ENTRIES {
-            let d2 = unsafe { table(l2).add(j).read() };
-            if !private(d2) { continue }
-            let l3 = d2 & ADDRESS;
-            for k in 0..ENTRIES { release_leaf(unsafe { table(l3).add(k).read() }) }
-            free_page(l3);
-        }
-        free_page(l2);
-    }
+    each_entry(root, |_, d1| if private(d1) {
+        each_entry(d1 & ADDRESS, |_, d2| if private(d2) {
+            each_entry(d2 & ADDRESS, |_, leaf| release_leaf(leaf));
+            free_page(d2 & ADDRESS);
+        });
+        free_page(d1 & ADDRESS);
+    });
     flush_asid(root);
     free_page(root);
 }
@@ -639,6 +688,27 @@ pub fn fill(root: usize, va: usize, flags: u32) -> bool {
     true
 }
 
+// Gives a forked address space's table its entry for one of the parent's pages.
+#[inline(always)]
+fn copy_leaf(from: usize, to: usize, index: usize, leaf: usize) -> Option<()> {
+    if leaf & (OWNED | RESERVED) == 0 { return Some(()) }
+    let page = leaf & ADDRESS;
+    let child = if leaf & RESERVED != 0 {
+        leaf
+    } else if (RAM_BASE..RAM_END).contains(&page) {
+        let copy = alloc_page()?;
+        unsafe { (copy as *mut u8).copy_from_nonoverlapping(page as *const u8, PAGE); }
+        if leaf & UXN == 0 { clean_for_execution(copy); }
+        (leaf & !ADDRESS) | copy
+    } else if frames::owned(page) {
+        frames::retain(page);
+        entry(from, index, inherited(leaf));
+        inherited(leaf)
+    } else { leaf };
+    entry(to, index, child);
+    Some(())
+}
+
 // Supervised images, stacks and private mappings live in the host window.
 // Copy the tables, count the second owner of each private window page, and
 // downgrade both sides before either can resume.
@@ -646,49 +716,24 @@ pub fn fill(root: usize, va: usize, flags: u32) -> bool {
 pub fn copy_space(source: usize) -> Option<usize> {
     let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     let root = new_space()?;
-    let copy = || -> Option<()> {
-        for i in 0..ENTRIES {
-            let d1 = unsafe { table(source).add(i).read() };
-            if !private(d1) { continue }
-            for j in 0..ENTRIES {
-                let d2 = unsafe { table(d1 & ADDRESS).add(j).read() };
-                if d2 & RESERVED != 0 { entry(descend(root, i)?, j, d2); }
-                if !private(d2) { continue }
-                for k in 0..ENTRIES {
-                    let leaf = unsafe { table(d2 & ADDRESS).add(k).read() };
-                    if leaf & RESERVED != 0 {
-                        let (l3, index) = slot(root, i << 36 | j << 25 | k << 14, true)?;
-                        entry(l3, index, leaf);
-                        continue
-                    }
-                    if leaf & OWNED == 0 { continue }
-                    let va = i << 36 | j << 25 | k << 14;
-                    let page = leaf & ADDRESS;
-                    if (RAM_BASE..RAM_END).contains(&page) {
-                        let (l3, index) = slot(root, va, true)?;
-                        let copy = alloc_page()?;
-                        unsafe { (copy as *mut u8).copy_from_nonoverlapping(page as *const u8, PAGE); }
-                        if leaf & UXN == 0 { clean_for_execution(copy); }
-                        entry(l3, index, (leaf & !ADDRESS) | copy);
-                    } else {
-                        let (l3, index) = slot(root, va, true)?;
-                        let child = if frames::owned(page) {
-                            frames::retain(page);
-                            let shared = inherited(leaf);
-                            entry(d2 & ADDRESS, k, shared);
-                            shared
-                        } else { leaf };
-                        entry(l3, index, child);
-                    }
-                }
+    let mut whole = true;
+    each_entry(source, |i, d1| if private(d1) {
+        each_entry(d1 & ADDRESS, |j, d2| {
+            if !whole { return }
+            if d2 & RESERVED != 0 {
+                match descend(root, root, i) { Some(l2) => entry(l2, j, d2), None => whole = false }
             }
-        }
-        Some(())
-    };
-    if copy().is_none() {
+            if !private(d2) { return }
+            let Some((to, _)) = slot(root, i << 36 | j << 25, true) else { whole = false; return };
+            each_entry(d2 & ADDRESS, |k, leaf| whole = whole && copy_leaf(d2 & ADDRESS, to, k, leaf).is_some());
+        });
+    });
+    if !whole {
         destroy(root);
         return None;
     }
+    // No CPU has used the new tables yet.
+    unsafe { if STALE == root { STALE = 0; } }
     Some(root)
 }
 
@@ -711,7 +756,14 @@ pub fn flush_asid(root: usize) {
     let _in = super::accounts::enter(super::accounts::IN_MEMORY);
     let id = asid(root);
     if id != 0 {
-        unsafe { asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) id << 48, options(nostack)); }
+        unsafe {
+            // The frames that follow may come from the stale one as well.
+            let other = if STALE == 0 { id } else { asid(STALE) };
+            asm!("dsb ishst", "tlbi aside1is, {}", in(reg) id << 48, options(nostack));
+            if other != id { asm!("tlbi aside1is, {}", in(reg) other << 48, options(nostack)); }
+            asm!("dsb ish", "isb", options(nostack));
+            STALE = 0;
+        }
         frames::unmapped();
     } else {
         flush();
@@ -721,7 +773,10 @@ pub fn flush_asid(root: usize) {
 // Makes page-table edits visible and drops stale translations across all vCPUs.
 pub fn flush() {
     let _in = super::accounts::enter(super::accounts::IN_MEMORY);
-    unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) }
+    unsafe {
+        asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack));
+        STALE = 0;
+    }
     frames::unmapped();
 }
 
@@ -834,8 +889,74 @@ fn clean_dcache(page: usize) {
     }
 }
 
+// For every CPU: the program may run on any of them next.
 fn invalidate_icache() {
-    unsafe { asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack)); }
+    unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)); }
+}
+
+// Which of the image's pages, as programs map them, need no cleaning before
+// they run: one bit each, in frames that each serve 2 GiB of image and are
+// taken when first needed. Without a frame, pages are cleaned every time.
+const CLEAN_PAGES: usize = PAGE * 8; // Per frame.
+static mut CLEAN: [usize; (PROGRAMS_END - PROGRAMS) / PAGE / CLEAN_PAGES] =
+    [0; (PROGRAMS_END - PROGRAMS) / PAGE / CLEAN_PAGES];
+
+fn clean_bit(page: usize, create: bool) -> Option<(*mut usize, usize)> {
+    let index = (page - PROGRAMS) / PAGE;
+    let frame = unsafe { &mut (*(&raw mut CLEAN))[index / CLEAN_PAGES] };
+    if *frame == 0 && create { *frame = frames::alloc()?; }
+    let within = index % CLEAN_PAGES;
+    (*frame != 0).then(|| (unsafe { (*frame as *mut usize).add(within / 64) }, 1 << (within % 64)))
+}
+
+// Makes a page's bytes visible to instruction fetches, unless they are.
+// True if the caller has to invalidate the instruction caches, in any case
+// before it gives up the kernel's lock.
+fn clean_code(page: usize) -> bool {
+    let bit = if program(page) { clean_bit(page, true) } else { None };
+    if let Some((word, bit)) = bit {
+        unsafe {
+            #[cfg(check_code)] unchanged::check(page, word.read() & bit != 0);
+            if word.read() & bit != 0 { return false }
+            word.write(word.read() | bit);
+        }
+    }
+    clean_dcache(page);
+    true
+}
+
+// Ends the VM when a page's bytes are not those that were cleaned. Tests build
+// the kernel this way (tests/nanofs-mapped): on the CPUs tried so far, code
+// that changed runs as it should without cleaning, though they do not promise
+// it (CTR_EL0). 8 bytes per page, and a read of every page mapped as code.
+#[cfg(check_code)]
+mod unchanged {
+    use super::*;
+    const SUMS: usize = PAGE / 8; // Per frame.
+    static mut FRAMES: [usize; (PROGRAMS_END - PROGRAMS) / PAGE / SUMS] = [0; (PROGRAMS_END - PROGRAMS) / PAGE / SUMS];
+
+    pub fn check(page: usize, clean: bool) {
+        let index = (page - PROGRAMS) / PAGE;
+        let words = unsafe { core::slice::from_raw_parts(page as *const usize, ENTRIES) };
+        let sum = words.iter().fold(7, |sum: usize, w| (sum ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23));
+        unsafe {
+            let frame = &mut (*(&raw mut FRAMES))[index / SUMS];
+            if *frame == 0 { *frame = frames::alloc().unwrap(); }
+            let kept = (*frame as *mut usize).add(index % SUMS);
+            if clean && *kept != sum {
+                crate::log(b"code changed since it was cleaned\n");
+                crate::stop_guest(1);
+            }
+            *kept = sum;
+        }
+    }
+}
+
+// Pages of the image are to change, or may have: they need cleaning again.
+pub fn changed(first: usize, end: usize) {
+    for page in (first..end).step_by(PAGE) {
+        if let Some((word, bit)) = clean_bit(page, false) { unsafe { word.write(word.read() & !bit); } }
+    }
 }
 
 pub fn clean_for_execution(page: usize) {

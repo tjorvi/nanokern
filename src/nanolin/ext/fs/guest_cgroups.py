@@ -154,8 +154,9 @@ def of(tgid):
     return homes.get(tgid, root)
 
 
-def move(tgid, cgroup):
-    """Puts a process in a cgroup, or in none."""
+def move(tgid, cgroup, number=None):
+    """Puts a process in a cgroup, or in none. number is where the
+    supervisor has it already, zero if it has exited there."""
     old = homes.get(tgid)
     if old is cgroup:
         return
@@ -171,7 +172,7 @@ def move(tgid, cgroup):
     if cgroup:
         cgroup.members.add(tgid)
         homes[tgid] = cgroup
-        if enforce is not None:
+        if enforce is not None and number not in (0, cgroup.number):
             enforce(3, tgid, cgroup.number)
     else:
         homes.pop(tgid, None)

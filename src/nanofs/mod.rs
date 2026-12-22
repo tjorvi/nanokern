@@ -142,10 +142,22 @@ pub struct NanoFs {
     // first leaks them, as it does unlinked files still open.
     holds: usize,
     held: u64,
+    // Whether programs have mapped pages of this volume in place (LENT).
+    lends: bool,
 }
 
 // Called before a name comes to be or goes, in any volume.
 pub static mut RENAMED: fn() = || {};
+
+// Called with a 16 KiB page of the image before it changes, once for each
+// time it was lent.
+pub static mut CHANGED: fn(usize) = |_| {};
+
+// Which 16 KiB pages of the image programs have mapped since they last
+// changed, a bit each. Only the volume with an image lends pages. 128 KiB for
+// the 16 GiB an image can have, committed as far as used.
+const LENT_PAGE: usize = 16 * 1024;
+static mut LENT: [u64; (16 << 30) / LENT_PAGE / 64] = [0; (16 << 30) / LENT_PAGE / 64];
 
 impl NanoFs {
     // mode: 0 = exclusive rw, 1 = ro, 2 = shared (RO mmap + host coordinator RPC), 3 = durable private
@@ -549,7 +561,7 @@ impl NanoFs {
         }
         let fresh = self.alloc_page(false)?;
         let src = self.page_ptr(pg).ok_or(EIO)?;
-        let dst = self.page_ptr(fresh).ok_or(EIO)?;
+        let dst = self.page_ptr_mut(fresh).ok_or(EIO)?;
         unsafe { core::ptr::copy_nonoverlapping(src, dst, PAGE); }
         Ok(fresh)
     }
@@ -579,6 +591,30 @@ impl NanoFs {
         Some((self.base + self.sb.data_offset as usize + (page as usize - 1) * PAGE) as *mut u8)
     }
 
+    // The same page, about to be written: whatever writes one comes here, so
+    // that code in it is not run from a stale cache.
+    #[inline]
+    fn page_ptr_mut(&mut self, page: u64) -> Option<*mut u8> {
+        let p = self.page_ptr(page)?;
+        if self.lends {
+            let index = (p as usize - self.base) / LENT_PAGE;
+            let word = unsafe { (*(&raw mut LENT)).get_mut(index / 64) };
+            if let Some(word) = word.filter(|word| **word >> (index % 64) & 1 != 0) {
+                *word &= !(1 << (index % 64));
+                unsafe { CHANGED(index); }
+            }
+        }
+        Some(p)
+    }
+
+    // Programs map 16 KiB pages [first, first + count) of the image.
+    pub fn lend(&mut self, first: u32, count: u32) {
+        self.lends = true;
+        for index in first as usize..(first + count) as usize {
+            unsafe { (*(&raw mut LENT))[index / 64] |= 1 << (index % 64); }
+        }
+    }
+
     #[inline]
     fn page(&self, page: u64) -> Option<&[u8]> {
         self.page_ptr(page).map(|p| unsafe { core::slice::from_raw_parts(p, PAGE) })
@@ -586,7 +622,7 @@ impl NanoFs {
 
     #[inline]
     fn page_mut(&mut self, page: u64) -> Option<&mut [u8]> {
-        self.page_ptr(page).map(|p| unsafe { core::slice::from_raw_parts_mut(p, PAGE) })
+        self.page_ptr_mut(page).map(|p| unsafe { core::slice::from_raw_parts_mut(p, PAGE) })
     }
 
     #[inline]
@@ -596,7 +632,7 @@ impl NanoFs {
 
     #[inline]
     fn page_u64s_mut(&mut self, page: u64) -> Option<&mut [u64; PTRS_PER_PAGE]> {
-        self.page_ptr(page).map(|p| unsafe { &mut *(p as *mut [u64; PTRS_PER_PAGE]) })
+        self.page_ptr_mut(page).map(|p| unsafe { &mut *(p as *mut [u64; PTRS_PER_PAGE]) })
     }
 
     fn alloc_page(&mut self, zero: bool) -> Result<u64, i64> {
@@ -1506,7 +1542,8 @@ impl NanoFs {
                             }
                             self.inode_mut(f.ino).ok_or(EIO)?.blocks += empty_run as u64;
                             let run_bytes = (empty_run * PAGE).min(rem);
-                            let ptr = self.page_ptr(first_pg).ok_or(EIO)?;
+                            let ptr = self.page_ptr_mut(first_pg).ok_or(EIO)?;
+                            for k in 1..empty_run as u64 { self.page_ptr_mut(first_pg + k); }
                             let slice = unsafe { core::slice::from_raw_parts_mut(ptr, run_bytes) };
                             copy_in(done, slice)?;
                             offset += run_bytes as u64;

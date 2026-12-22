@@ -500,8 +500,9 @@ def serve(pid):
     service.control.install = install_filter
     service.root_ns = service.linux_ns.Namespaces(mnt=guest_namespaces.MountNamespace(guest_namespaces.MOUNTS_OF + pid))
     guest_netlink.serve(service)
+    me = os.getpid()
     root = service.groups[pid] = service.Group(pid)
-    root.parent = os.getpid()
+    root.parent = me
     root.pgid, root.sid = os.getpgid(pid), os.getsid(pid)
     global console
     service.init_shared(service)
@@ -512,6 +513,7 @@ def serve(pid):
     status = None
     packet = (ctypes.c_ulong * 10)()
     image = ctypes.create_string_buffer(limits.EXEC_RECORD_BYTES)
+    executable = ctypes.create_string_buffer(36)
     while True:
         try:
             kind = control(RECEIVE_IMAGE, pid, ctypes.addressof(packet), timers.next_deadline(), ctypes.addressof(image))
@@ -587,19 +589,18 @@ def serve(pid):
             # The guest dispatcher is single-threaded. Rust owns the image
             # and mappings, so only reset the Python bookkeeping here.
             intervals = {k: v for k, v in thread.group.timers.items() if k < 0}
-            meta_buf = ctypes.create_string_buffer(12)
-            meta_len = _syscall(25, thread.group.tgid, 0x4e434152, meta_buf, 12)
-            exe_meta = struct.unpack("<3I", meta_buf.raw) if meta_len == 12 else None
-            fcap_buf = ctypes.create_string_buffer(24)
-            fcap_len = _syscall(25, thread.group.tgid, 0x4e434151, fcap_buf, 24)
-            file_caps = fcap_buf.raw[:fcap_len] if fcap_len > 0 else b""
+            expected = service.lifecycle.exec_caps(thread)
+            size = _syscall(25, thread.group.tgid, 0x4e434152, executable, len(executable), ctypes.c_uint64(expected))
+            exe_meta = struct.unpack_from("<3I", executable) if size >= 12 else None
+            file_caps = executable.raw[12:size] if size > 12 else b""
             old_ids = (thread.group.euid, thread.group.egid)
             service.lifecycle.exec_state(thread, bytes(packet)[24:40].rstrip(b"\0"), file_caps=file_caps, exe_meta=exe_meta)
             if (thread.group.euid, thread.group.egid) != old_ids:
                 g = thread.group
                 ids = (ctypes.c_uint * 6)(g.ruid, g.euid, g.suid, g.fsuid, g.rgid, g.fsgid)
                 control(SET_IDS, pid, g.tgid, ctypes.addressof(ids))
-            _syscall(25, thread.group.tgid, 0x4e434150, ctypes.c_uint64(thread.caps[0]))
+            if thread.caps[0] != expected:
+                _syscall(25, thread.group.tgid, 0x4e434150, ctypes.c_uint64(thread.caps[0]))
             path, *items = image.raw[:packet[5]].split(b"\0")
             thread.group.exe = os.fsdecode(path)
             thread.group.argv = items[:packet[6]]
@@ -616,6 +617,8 @@ def serve(pid):
             group.files.close_all()
             group.waiters.clear()
             group.timers.clear()
+            # Whether it, or a child it leaves, is now the dispatcher's to collect.
+            mine = group.parent == me or packet[4] == me and group.children
             process_exit(group, packet[3], packet[4])
             if service.groups and group.ns.net is not service.root_ns.net:
                 guest_netlink.sweep()
@@ -623,7 +626,7 @@ def serve(pid):
             group.children.clear()
             # PID 1 can adopt children that were already zombies at
             # their parent's exit. Drain all waitable statuses each time.
-            while True:
+            while mine:
                 try:
                     child, result = os.waitpid(-1, os.WNOHANG)
                 except ChildProcessError:

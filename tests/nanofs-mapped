@@ -19,8 +19,8 @@ def footprint(pid):
     return info[9] / (1 << 20)
 
 
-def nano(image, mode, *args, options=()):
-    return [build / "nano", *options, "--nanofs", f"{image}:/:{mode}", build / "kernel.bin", "/data/self", "--", *args]
+def nano(image, mode, *args, options=(), kernel=build / "kernel.bin"):
+    return [build / "nano", *options, "--nanofs", f"{image}:/:{mode}", kernel, "/data/self", "--", *args]
 
 
 def run(label, *command, **options):
@@ -37,6 +37,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (tmp / "linux-nanofs-mapped").rename(data / "self")
     for file in range(1, 8):
         (data / str(file)).write_bytes(struct.pack(f"<{SIZE // 4}I", *(file << 24 | i << 1 | 1 for i in range(SIZE // 4))))
+    (data / "code").write_bytes(b"\1" * SIZE)
     (data / "big").write_bytes(b"\1" * (64 << 20))
     (data / "private").mkdir()
     for name, mode in (("private/file", 0o640), ("private/empty", 0o604), ("private", 0o750)):
@@ -55,6 +56,14 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def one_cpu():
         run("one vCPU", copy("one.nfs"), "rw", "all")
+
+    def checked():
+        # A kernel that compares every page of code it does not clean with
+        # what it was when cleaned. The CPU may hide a mistake; this does not.
+        kernel = tmp / "checking.bin"
+        subprocess.run(["sh", "-c", ". ./tools/build-rust.sh; build_image src/nanokern/kernel/kernel.ld "
+                        'src/nanokern/kernel/kernel.rs -C codegen-units=1 --cfg check_code -o "$0"', kernel], cwd=root, check=True)
+        run("code that changes", copy("code.nfs"), "rw", "code", options=["--cpus", "4", "--oversubscribe"], kernel=kernel)
 
     def checkpointed():
         image = copy("cow.nfs")
@@ -77,7 +86,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     before = hashlib.sha256(base.read_bytes()).digest()
     with ThreadPoolExecutor(2) as pool:
-        for job in [pool.submit(f) for f in (writable, one_cpu, checkpointed, compacted, layered)]:
+        for job in [pool.submit(f) for f in (writable, one_cpu, checked, checkpointed, compacted, layered)]:
             job.result()
     assert hashlib.sha256(base.read_bytes()).digest() == before, "a layered VM changed its image"
 

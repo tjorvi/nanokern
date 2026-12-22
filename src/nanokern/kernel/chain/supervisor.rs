@@ -173,19 +173,22 @@ impl Scheduler {
             let flags = (word >> 32) as u32;
             // EXEC replaces the root, so look it up for every operation.
             let root = unsafe { (*process(caller)).root };
-            match word as u32 as usize {
-                UNMAP => { memory::unmap(root, va, pages); memory::flush_asid(root); }
-                MAP => { memory::map_window(root, va, pages, flags)?; memory::flush_asid(root); }
-                RESERVE => { memory::reserve(root, va, pages, flags)?; memory::flush_asid(root); }
-                REMAP => { memory::remap(root, physical, va, pages)?; memory::flush_asid(root); }
-                FILL => { fill(root, va, pages, source, physical, i)?; memory::flush_asid(root); }
-                SHARE => { memory::share(root, va, pages, flags, physical)?; memory::flush_asid(root); }
-                PROTECT => { memory::protect(root, va, pages, flags); memory::flush_asid(root); }
+            let kind = word as u32 as usize;
+            // The rest may let others see or reuse what these changed.
+            if !matches!(kind, UNMAP | MAP | RESERVE | REMAP | FILL | SHARE | PROTECT) { memory::settle(); }
+            match kind {
+                UNMAP => { memory::unmap(root, va, pages); }
+                MAP => { memory::map_window(root, va, pages, flags)?; }
+                RESERVE => { memory::reserve(root, va, pages, flags)?; }
+                REMAP => { memory::remap(root, physical, va, pages)?; }
+                FILL => { fill(root, va, pages, source, physical, i)?; }
+                SHARE => { memory::share(root, va, pages, flags, physical)?; }
+                PROTECT => { memory::protect(root, va, pages, flags); }
                 SPAWN => spawned &= self.spawn(caller, va, pages, flags).is_some(),
                 FORK => spawned &= self.fork(caller, va, pages, flags).is_some(),
                 EXEC => self.exec(caller, va, pages)?,
                 CONTEXT | FILTER => {
-                    let hook = if word as u32 as usize == FILTER { calls::FILTER } else { calls::CONTEXT };
+                    let hook = if kind == FILTER { calls::FILTER } else { calls::CONTEXT };
                     for member in self.members(va) {
                         if hook == calls::FILTER { self.revoke(member); }
                         unsafe { (*process(member)).hooks[hook] = pages; }
@@ -194,7 +197,7 @@ impl Scheduler {
                 NOTIFY | NOTIFY_SECOND => {
                     let group = unsafe { (*process(caller)).group };
                     let words = [group, va, pages, flags as usize];
-                    if word as u32 as usize == NOTIFY { self.post_notice(words); }
+                    if kind == NOTIFY { self.post_notice(words); }
                     else { self.lifecycle_notice(words); }
                 }
                 CHECK => unsafe { (*process(caller)).check = true },
@@ -283,7 +286,7 @@ impl Scheduler {
             }
             let applied = if page.is_null() { Some(Ok(true)) } else {
                 let outcome = self.apply(base, page, source);
-                memory::flush();
+                memory::settle();
                 outcome
             };
             let p = &mut *process(base);

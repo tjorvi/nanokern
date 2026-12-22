@@ -238,6 +238,17 @@ pub fn recall(physical: usize, pages: usize) {
     assert!(status == 0);
 }
 
+// A page of the image that programs have mapped, and none does now, is about
+// to change. Before it does.
+#[allow(dead_code)]
+pub fn changed(physical: usize) {
+    let status: usize;
+    unsafe {
+        asm!("svc {op}", op = const ipc::CHANGED, inlateout("x0") physical => status, in("x1") 1, options(nostack));
+    }
+    assert!(status == 0);
+}
+
 // Posts a notice to the other private server, which receives the words as
 // they are, in order with the notices and requests that reach it.
 #[allow(dead_code)]

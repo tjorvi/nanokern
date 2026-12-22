@@ -1313,7 +1313,10 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
     signal::executed(req.tid, req.group);
     // Alone now, whatever policies other threads had.
     if filtered { ops.list[ops.n - 1] = seccomp::subscribe(req.group, req.group); }
-    token.reply_and_receive(0, &ops.list[..ops.n])
+    if !delegate::follows(req.group) { return token.reply_and_receive(0, &ops.list[..ops.n]) }
+    token.reply(0, &ops.list[..ops.n]);
+    delegate::announce(req.group);
+    abi::receive()
 }
 
 // Adds the path a program was started by. One from a descriptor goes by
