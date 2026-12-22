@@ -62,6 +62,8 @@ const SEED: usize = PAGE - 32;
 const WALL: usize = PAGE - 48;
 // Nanoseconds to add to the counter's to get the wall clock.
 static mut WALL_OFFSET: u64 = 0;
+// The counter's nanoseconds when the machine started.
+static mut STARTED: usize = 0;
 pub fn wall_offset() -> u64 { unsafe { WALL_OFFSET } }
 const STAGE_EXEC: i64 = 4;
 const STAGE_MAP: i64 = 8;
@@ -214,9 +216,9 @@ pub fn handle(req: Request) -> Message {
         FAULTED => return shared_fault(req),
         167 if a == delegate::PR_NANO => return delegate::control(req),
         167 if delegate::thread_name(req.group, a) => return delegate::forward(req),
-        29 | 62 | 80 | 95 | 134 | 135 | 154..=157 | 173..=177 | 260
+        29 | 62 | 80 | 95 | 154..=157 | 173..=177
             if delegate::service(req.group) => return delegate::forward(req),
-        140 | 141 | 160..=165 | 261 if delegate::bound(req.group) => return delegate::forward(req),
+        140 | 141 | 160..=162 | 165 if delegate::bound(req.group) => return delegate::forward(req),
         129..=139 | 240 => return signal::handle(req),
         95 => return processes().waitid(req),
         154 => processes().setpgid(req.group, a, b),
@@ -249,15 +251,19 @@ pub fn handle(req: Request) -> Message {
         278 => return random_turn(req),
         124 => 0, // sched_yield: the kernel switches at the reply anyway.
         123 => sched_getaffinity(&req, b, c),
-        163 => rlimit(&req, a, 0, b),  // getrlimit
-        164 => rlimit(&req, a, b, 0),  // setrlimit
-        261 if a == 0 || a == req.group => rlimit(&req, b, c, d), // prlimit64 on itself
-        261 => ESRCH,
+        163 | 164 if (a as u32) < 16 && b == 0 => EFAULT,
+        163 => rlimit(&req, 0, a, 0, b), // getrlimit
+        164 => rlimit(&req, 0, a, b, 0), // setrlimit
+        261 => rlimit(&req, a, b, c, d), // prlimit64
+        // set_robust_list and rseq: glibc and musl ask at each start and go
+        // on without them.
+        99 | 293 => ENOSYS,
         220 => return clone(req, a, b, c, d, e),
         113 => clock_gettime(&req, a, b),
         114 => clock_getres(&req, a, b),
         169 => gettimeofday(&req, a, b),
         160 => uname(&req, a),
+        179 => sysinfo(&req, a),
         221 => return execve(req, a, b, c),
         281 => return execve(req, b, c, d), // execveat: the VFS resolved dirfd and flags.
         174..=177 => 0, // getuid, geteuid, getgid, getegid
@@ -335,36 +341,31 @@ fn console_stat(req: &Request, _fd: usize, address: usize) -> usize {
     if req.token.write(address, &stat) { 0 } else { EFAULT }
 }
 
-// The flags are GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE: the
-// generator is seeded before any app starts, so none of them changes what
-// comes back. Like Linux, one call returns at most 32 MiB - 1.
-// Linux's default limits, soft and hard, for each resource. Nothing
-// enforces them, and a new limit is checked but not kept. The descriptor
-// limit is the size of the guest VFS's tables.
-const INFINITY: u64 = u64::MAX;
-const DESCRIPTORS: u64 = crate::limits::files::DESCRIPTORS as u64;
-const LIMITS: [[u64; 2]; 16] = [
-    [INFINITY; 2], [INFINITY; 2], [INFINITY; 2], [8 << 20, INFINITY], // CPU, FSIZE, DATA, STACK
-    [0, INFINITY], [INFINITY; 2], [INFINITY; 2], [DESCRIPTORS; 2],         // CORE, RSS, NPROC, NOFILE
-    [8 << 20, 8 << 20], [INFINITY; 2], [INFINITY; 2], [INFINITY; 2],   // MEMLOCK, AS, LOCKS, SIGPENDING
-    [819200, 819200], [0, 0], [0, 0], [INFINITY; 2],                   // MSGQUEUE, NICE, RTPRIO, RTTIME
-];
-
-fn rlimit(req: &Request, resource: usize, new: usize, old: usize) -> usize {
-    let Some(&limit) = LIMITS.get(resource) else { return EINVAL };
-    if new != 0 {
-        let mut bytes = [0u8; 16];
-        if !req.token.read(new, &mut bytes) { return EFAULT }
-        let [soft, hard] = [0, 8].map(|i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()));
-        if soft > hard { return EINVAL }
-        if hard > limit[1] { return EPERM }
-    }
+// getrlimit, setrlimit and prlimit64 of a process, by its number in the
+// caller's namespace or zero for the caller's own.
+fn rlimit(req: &Request, pid: usize, resource: usize, new: usize, old: usize) -> usize {
+    let pid = match pid as i32 {
+        0 => req.group,
+        p if p < 0 => return ESRCH,
+        p => pids::global(pids::of(req.group), p as usize),
+    };
+    let resource = resource as u32 as usize;
+    let Some(limits) = processes().limits(pid, false) else { return ESRCH };
+    let Some(limit) = limits.get_mut(resource) else { return EINVAL };
     let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&limit[0].to_le_bytes());
-    bytes[8..].copy_from_slice(&limit[1].to_le_bytes());
-    if old != 0 && !req.token.write(old, &bytes) { return EFAULT }
+    // Both may be the same address: read the new one before writing the old.
+    let next = if new != 0 {
+        if !req.token.read(new, &mut bytes) { return EFAULT }
+        let next = [0, 8].map(|i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()));
+        if next[0] > next[1] { return EINVAL }
+        if resource == RLIMIT_NOFILE && next[1] > process::DESCRIPTORS { return EPERM }
+        next
+    } else { *limit };
+    if old != 0 && !req.token.write(old, limit.map(u64::to_le_bytes).as_flattened()) { return EFAULT }
+    *limit = next;
     0
 }
+const RLIMIT_NOFILE: usize = 7;
 
 fn cpu_count() -> usize {
     let n = unsafe { ((WINDOW + PAGE - 56) as *const u64).read_volatile() } as usize;
@@ -394,6 +395,9 @@ fn random_turn(req: Request) -> Message {
     req.token.requeue_and_receive(PROGRESS | (done + n))
 }
 
+// The flags are GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE: the
+// generator is seeded before any app starts, so none of them changes what
+// comes back. Like Linux, one call returns at most 32 MiB - 1.
 fn getrandom(req: &Request, address: usize, len: usize, flags: usize) -> usize {
     const _: () = assert!(RANDOM_BATCH > 0 && RANDOM_BATCH.is_multiple_of(64)
         && RANDOM_BATCH <= crate::limits::native::TRANSFER_BYTES
@@ -475,6 +479,21 @@ fn timespec(req: &Request, address: usize, ns: usize) -> usize {
     let out = [ns / 1_000_000_000, ns % 1_000_000_000];
     let bytes = unsafe { core::slice::from_raw_parts(out.as_ptr().cast::<u8>(), 16) };
     if req.token.write(address, bytes) { 0 } else { EFAULT }
+}
+
+// The window's 8 GiB as memory, as /proc/meminfo has it, less the private
+// pages in use, each counted once however many processes share it.
+fn sysinfo(req: &Request, address: usize) -> usize {
+    const TOTAL: usize = 8 << 30;
+    let (free, all) = abi::frames();
+    let mut out = [0u8; 112];
+    let mut put = |at: usize, value: usize| out[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    put(0, now().saturating_sub(unsafe { STARTED }) / 1_000_000_000);
+    put(32, TOTAL);
+    put(40, TOTAL.saturating_sub((all - free) * PAGE));
+    put(80, signal::threads().min(0xffff));
+    put(104, 1); // mem_unit
+    if req.token.write(address, &out) { 0 } else { EFAULT }
 }
 
 // Each field is 65 bytes. Only the bytes up to each terminator are written.
@@ -1154,7 +1173,10 @@ fn launch(req: Request) -> Message {
     let kill = |token: abi::Token| token.reply_and_receive(0, &[[KILL, 9, 0, 0]]);
     if !random::seed(WINDOW + SEED) {
         let [wall, counter] = [word(WINDOW + WALL), word(WINDOW + WALL + 8)];
-        unsafe { WALL_OFFSET = (wall as u64).wrapping_sub(nanoseconds(counter) as u64); }
+        unsafe {
+            STARTED = nanoseconds(counter);
+            WALL_OFFSET = (wall as u64).wrapping_sub(STARTED as u64);
+        }
     }
     let count = word(WINDOW);
     let Some(entry) = (0..count).map(|i| WINDOW + 16 + 80 * i).find(|&e| word(e) == req.args[0]) else {

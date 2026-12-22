@@ -63,9 +63,10 @@ pub struct Personality {
 pub static PERSONALITIES: [&Personality; 5] = [&native::NATIVE, &linux::LINUX, &server::SERVER, &server::SERVER, &linux::LINUX_EL0];
 
 // Words of per-process data handlers may keep, assigned here.
-pub const HOOK_WORDS: usize = 13;
+pub const HOOK_WORDS: usize = 14;
 pub const FILTER: usize = 11;
 pub const FILTER_STATE: usize = 12;
+pub const ANSWERS: usize = 13;
 pub const ENDPOINT: usize = 10;
 pub const PROFILE_STARTED: usize = 0;
 const CONTINUATION: usize = 1;

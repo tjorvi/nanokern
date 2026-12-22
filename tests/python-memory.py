@@ -54,6 +54,37 @@ for start in large:
         byte(start + at).value = 7
 assert 4 * 4 * PAGE <= resident() - before < 2 << 20
 
+# sysinfo and /proc/meminfo count what is touched, once, and get it back.
+def used():
+    info = (ctypes.c_uint64 * 14)()
+    check(libc.syscall(179, info))
+    with open("/proc/meminfo") as rows:
+        rows = {name: int(rest.split()[0]) << 10 for name, rest in (line.split(":") for line in rows)}
+    assert info[4] == rows["MemTotal"] == 8 * GIB and info[13] & 0xffffffff == 1
+    assert info[10] & 0xffff >= 2 and info[0] < 3600
+    assert abs(info[5] - rows["MemFree"]) < 2 << 20
+    return info[4] - info[5]
+
+
+assert libc.syscall(179, 1) == -1 and ctypes.get_errno() == errno.EFAULT
+idle, size = used(), 64 << 20
+start = reserve(size)
+assert used() - idle < 2 << 20
+ctypes.memset(start, 1, size)
+assert size - (2 << 20) < used() - idle < size + (4 << 20)
+ready, done = os.pipe(), os.pipe()
+child = os.fork()
+if not child:
+    os.write(ready[1], b"x")
+    os.read(done[0], 1)
+    os._exit(0)
+os.read(ready[0], 1)
+assert used() - idle < size + (8 << 20)
+os.write(done[1], b"x")
+os.waitpid(child, 0)
+check(libc.munmap(start, size))
+assert used() - idle < 4 << 20
+
 # A mapping that grows in place keeps its pages to itself: what is mapped
 # next goes past its new end.
 libc.mremap.restype = ctypes.c_void_p

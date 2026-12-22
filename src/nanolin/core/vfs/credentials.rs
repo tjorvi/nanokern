@@ -50,6 +50,7 @@ impl Vfs {
             }
         }
         self.drop_groups(t);
+        abi::forget();
         self.tables[t].creds=next;
         Ok(0)
     }
@@ -58,6 +59,7 @@ impl Vfs {
         let [group,_,caps,..]=r.args;
         let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
             x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
+        abi::forget();
         self.tables[t].creds.caps=caps as u64;
         Ok(0)
     }

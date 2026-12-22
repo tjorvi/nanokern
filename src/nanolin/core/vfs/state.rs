@@ -151,6 +151,7 @@ impl Vfs {
     pub(super) fn thread_fs(&mut self,group:usize,tid:usize,create:bool) {
         let key=THREAD_FS|tid;
         if let Some(c)=self.tables.iter().position(|x| x.group==key) {
+            abi::forget();
             self.release_ns(self.tns[c] as usize);
             self.tables[c]=UNUSED;
             self.tns[c]=0;
@@ -353,6 +354,7 @@ impl Vfs {
         if self.alone && op==crate::handoff::NOTE_PASS { self.pty_pass(arg); return }
         if self.alone && matches!(op,crate::handoff::NOTE_UID|crate::handoff::NOTE_GID) {
             let t=self.table(group);
+            abi::forget();
             let creds=&mut self.tables[t].creds;
             let ids=(arg as u32,(arg>>32) as u32);
             if op==crate::handoff::NOTE_UID { (creds.real.0,creds.fs.0)=ids; }
@@ -448,7 +450,7 @@ impl Vfs {
                 if arg<SLOTS {
                     let c=self.fs_of(t,self.slot_tids[arg] as usize);
                     let path=stored(pending(arg));
-                    if path.first()==Some(&b'/') { store(if op==NOTE_CWD {cwd(c)} else {root_path(c)},path); }
+                    if path.first()==Some(&b'/') { abi::forget(); store(if op==NOTE_CWD {cwd(c)} else {root_path(c)},path); }
                 }
             }
             NOTE_FS => self.thread_fs(group,arg,kind!=0),

@@ -68,6 +68,14 @@ pub mod native {
     // server is told: the VFS cannot go on without them, and stops the VM.
     pub const SERVER_NOTICES: usize = 4096;
     pub const EXIT_NOTICES: usize = super::processes::PROCESSES;
+    // Answers of the VFS's that the kernel gives again by itself: that there
+    // is no such file, or that it is no symlink. RAM: 128 bytes each, 128 KiB.
+    // Time: a system call in place of a turn of the VFS, about 1 us alone and
+    // up to 20 with four callers at once. One that hashes to another's place
+    // takes it, and any name that comes or goes drops all of them. In a build
+    // of Redis (1.1 million lookups, 1,714 changes) this many answer 65%;
+    // in a simulation, four times as many in sets of four answered 71%.
+    pub const ANSWERS: usize = 1024;
     // The most a server copies to or from a caller at once. The kernel does
     // not take interrupts during a copy, so more means longer delays.
     pub const TRANSFER_BYTES: usize = 256 * 1024;
@@ -85,8 +93,8 @@ pub mod processes {
     // Check the mailbox after 32 KiB of a getrandom call. Further chunks
     // cost one requeue apiece. Progress fits in the existing handoff word.
     pub const RANDOM_TURN: usize = 32 * 1024;
-    // RAM: 2.3 KB each, of which 2 KB is the descriptor table
-    // (files::DESCRIPTORS). Window: 10 KiB each, at most 1024. fork returns
+    // RAM: 2.6 KB each, of which 2 KB is the descriptor table
+    // (files::DESCRIPTORS) and 256 bytes the resource limits. Window: 10 KiB each, at most 1024. fork returns
     // -EAGAIN past it. In the VFS a thread with its own working directory
     // (unshare CLONE_FS) counts as one more, and running out there ends the
     // VFS, and so the guest.
@@ -137,7 +145,8 @@ pub mod processes {
 pub mod dispatcher {
     // RAM: 170 bytes each. -EAGAIN from the bind.
     pub const TREES: usize = 32;
-    // Processes, threads and their notices not yet delivered, of all trees.
+    // Processes, threads and their notices not yet delivered, of all trees,
+    // and zombies until they are collected.
     // RAM: 4.3 KB each, nearly all EXEC_RECORD_BYTES. Time, per call of the
     // supervisor's that checks for a dispatcher: 1.4 ns each (1.5 µs now),
     // and 11 ns each per fork (11 µs now). -EAGAIN from fork and clone.

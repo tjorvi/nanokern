@@ -324,6 +324,7 @@ struct Vfs {
     max_file:usize,
     pages:[u64;LARGE_PAGES/64],
     memory_fs:u16,        // The tmpfs of memfd_create's files
+    asked:([u8;88],bool), // An absolute path a call named, and whether only our volumes held it
     generation:u32,
     locks:[Lock;LOCKS],
     nlocks:usize,
@@ -471,6 +472,7 @@ pub fn run()->! {
         core::ptr::addr_of_mut!((*ptr).roots).write([&[],&[]]);
         &mut *ptr
     };
+    unsafe { nanofs::RENAMED=abi::forget; }
     let ready=fs.mount();
     send_host(if ready {0} else {-5});
     let mut msg=abi::receive();

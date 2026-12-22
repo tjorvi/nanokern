@@ -11,7 +11,7 @@ use super::{process, saved, smp, Image, Scheduler};
 use super::metrics::now;
 use super::limits::metrics::GROUPS;
 use super::limits::native::MAX_CPUS;
-use super::metrics::{Histogram, Region, TICKS};
+use super::metrics::{Histogram, Region, EVENTS, TICKS};
 use super::waits::events::{DEVICE, TIMER};
 
 const REGION: Region = Region(0x400d_8000); // __metrics in kernel/kernel.ld
@@ -83,10 +83,11 @@ struct Accounts {
     other: usize, // Groups past GROUPS.
     named: usize,
     remote: usize,
+    answers: [usize; 2],
 }
 
 static mut ACCOUNTS: Accounts = Accounts {
-    ins: [0; PHASES], phase: [(IN_CALL, 0); MAX_CPUS], idle: [0; 4], spin: 0, spins: [0; SITES], holds: [0; SITES], held: [(0, 0); MAX_CPUS], other: 0, named: 0, remote: 0,
+    ins: [0; PHASES], phase: [(IN_CALL, 0); MAX_CPUS], idle: [0; 4], spin: 0, spins: [0; SITES], holds: [0; SITES], held: [(0, 0); MAX_CPUS], other: 0, named: 0, remote: 0, answers: [0; 2],
 };
 
 fn accounts() -> &'static mut Accounts { unsafe { &mut *(&raw mut ACCOUNTS) } }
@@ -102,6 +103,9 @@ pub fn init(started: u64) {
     for (i, name) in IDLE_NAMES.iter().enumerate() { a.idle[i] = counter(name); }
     a.spin = counter(b"spin.lock");
     a.remote = counter(b"lock.remote_wait");
+    for (i, name) in [b"answers.given" as &[u8], b"answers.learned"].iter().enumerate() {
+        a.answers[i] = REGION.counter(name, EVENTS).map_or(0, |c| c.0 as usize);
+    }
     for s in 0..SITES {
         a.spins[s] = REGION.histogram(SPIN_NAMES[s], TICKS).map_or(0, |h| h.0 as usize);
         a.holds[s] = REGION.histogram(HOLD_NAMES[s], TICKS).map_or(0, |h| h.0 as usize);
@@ -112,6 +116,15 @@ pub fn init(started: u64) {
     for c in 0..n {
         smp::visit(c, |cpu| { cpu.running = a.idle[IDLE_NOTHING]; cpu.since = started; });
     }
+}
+
+// Calls the kernel answered for a server, and answers it was given for that
+// (kernel/chain/answers.rs). Under the EL1 lock.
+pub const GIVEN: usize = 0;
+pub const LEARNED: usize = 1;
+pub fn answer(which: usize) {
+    let counter = accounts().answers[which];
+    if counter != 0 { unsafe { *(counter as *mut u64) += 1; } }
 }
 
 // Charge ticks spent spinning on the EL1 lock and advance `since` so they

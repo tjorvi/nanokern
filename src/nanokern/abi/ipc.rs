@@ -34,6 +34,17 @@ pub const REQUEUE_RECEIVE: usize = 20;
 // Takes x1 pages of the NanoFS image from physical address x0 on, as programs
 // map them, out of every address space. None is in use once it returns.
 pub const RECALL: usize = 21;
+// How many pages of the host window's private part are free, and in x1 how
+// many there are.
+pub const FRAMES: usize = 22;
+// The answer the server is about to give a caller may be given again, to the
+// callers of one context, without asking it. x1 is ANSWER_BYTES of words:
+// which of the arguments x2 (bit 0) and x3 (bit 1) matter, the call number
+// (32 bits) and the context (16 bits), the result, x2 and x3, then the text
+// at x1, which ends in a zero. FORGET ends all of these.
+pub const REMEMBER: usize = 23;
+pub const ANSWER_BYTES: usize = 128;
+pub const FORGET: usize = 24;
 // With token zero, x1 says what a receive returned instead of a request.
 pub const REVOKED: usize = 0; // Recheck retained tokens.
 pub const NOTICE: usize = 1;  // A supervisor's notice in x5-x8.

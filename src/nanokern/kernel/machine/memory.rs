@@ -96,8 +96,11 @@ pub fn enable(first_free: usize) {
     for block in (HOST_MEMORY..HOST_MEMORY_END).step_by(1 << 25) {
         entry(LOW, block >> 25, block | ACCESS | SHARED | UXN | PXN | VALID);
     }
+    // Not global: the VFS maps the same addresses for itself (share_image). A
+    // global translation left by another address space would match as well,
+    // and two matches are a TLB conflict abort, which ends the VM.
     for block in (PROGRAMS..PROGRAMS_END).step_by(1 << 25) {
-        entry(LOW, block >> 25, block | ACCESS | SHARED | READ_ONLY | UXN | PXN | VALID);
+        entry(LOW, block >> 25, block | ACCESS | SHARED | READ_ONLY | NG | UXN | PXN | VALID);
     }
     // The first 32 MiB hold the image, whose pages alone EL1 may execute.
     for block in (RAM_BASE..RAM_END).step_by(1 << 25).skip(1) {

@@ -31,6 +31,7 @@ use queue::Queue;
 #[path = "chain/calls.rs"] mod calls;
 #[path = "chain/profile.rs"] mod profile;
 #[path = "chain/supervisor.rs"] mod supervisor;
+#[path = "chain/answers.rs"] mod answers;
 #[path = "chain/server.rs"] mod server;
 #[path = "personality/native.rs"] mod native;
 #[path = "personality/linux.rs"] mod linux;

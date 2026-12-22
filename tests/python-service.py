@@ -395,7 +395,41 @@ assert libc.syscall(109, timer_id) == 0 and len(alarms) == 5
 assert libc.syscall(111, timer_id) == 0
 assert libc.syscall(108, timer_id, old) == -1 and ctypes.get_errno() == errno.EINVAL
 
-# Pending signals stay in Rust while Python changes the mask.
+# /proc reports the signal sets the supervisor keeps.
+def signal_sets():
+    with open("/proc/self/status") as status:
+        rows = dict(line.rstrip("\n").split(":\t", 1) for line in status if line.startswith(("Sig", "Shd")))
+    return {name: int(rows[name], 16) for name in ("SigPnd", "ShdPnd", "SigBlk", "SigIgn", "SigCgt")}
+usr1, usr2 = 1 << signal.SIGUSR1 - 1, 1 << signal.SIGUSR2 - 1
+signal.signal(signal.SIGUSR1, lambda *_: None)
+signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+sets = signal_sets()
+assert sets["SigCgt"] & (usr1 | usr2) == usr1 and sets["SigIgn"] & (usr1 | usr2) == usr2
+assert not sets["SigBlk"] & usr1
+saved = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+os.kill(os.getpid(), signal.SIGUSR1)
+sets = signal_sets()
+assert sets["SigBlk"] & usr1 and (sets["ShdPnd"] | sets["SigPnd"]) & usr1
+signal.pthread_sigmask(signal.SIG_SETMASK, saved)
+signal.signal(signal.SIGUSR1, signal.SIG_DFL)
+signal.signal(signal.SIGUSR2, signal.SIG_DFL)
+sets = signal_sets()
+assert not (sets["SigCgt"] | sets["SigIgn"] | sets["SigBlk"] | sets["ShdPnd"]) & (usr1 | usr2)
+
+# A parent that ignores SIGCHLD leaves no zombie.
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+child = os.fork()
+if not child:
+    os._exit(3)
+try:
+    os.waitpid(child, 0)
+    raise AssertionError("an ignored child left a status")
+except ChildProcessError:
+    pass
+assert not os.path.exists(f"/proc/{child}")
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+
+# Pending signals and masks stay in the supervisor.
 saved = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
 os.kill(os.getpid(), signal.SIGALRM)
 assert signal.SIGALRM in signal.sigpending()
@@ -435,7 +469,15 @@ assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND
 assert not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK
 assert libc.syscall(24, fd, alias, 0) == alias and os.get_inheritable(alias)
 assert libc.syscall(24, fd, fd, 0) == -1 and ctypes.get_errno() == errno.EINVAL
-assert libc.syscall(25, os.getpid(), 0x4e464453, fd, 3, 0, 1) == -1 and ctypes.get_errno() == errno.EPERM
+assert libc.syscall(25, fd, 9999, 0) == -1 and ctypes.get_errno() == errno.EINVAL
+# The console's descriptors take the same calls.
+console = fcntl.fcntl(1, fcntl.F_DUPFD_CLOEXEC, 50)
+assert console >= 50 and not os.get_inheritable(console)
+assert fcntl.fcntl(console, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDWR
+fcntl.fcntl(console, fcntl.F_SETFD, 0)
+assert os.get_inheritable(console)
+os.close(console)
+assert libc.syscall(25, console, 1, 0) == -1 and ctypes.get_errno() == errno.EBADF
 os.close(alias)
 os.close(fd)
 os.unlink("/tmp/masked")

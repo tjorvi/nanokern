@@ -103,6 +103,7 @@ impl Vfs {
             return self.woken(t,r)
         }
         if let Err(e)=self.take_redirect(&r) { return r.token.reply_and_receive(e as usize,&[]) }
+        self.asked.0[0]=0;
         self.real_access=r.number==48 || r.number==439 && r.args[3]&0x200==0;
         let result=self.route(t,&r);
         self.real_access=false;
@@ -122,6 +123,7 @@ impl Vfs {
             Ok(Step::Wait)=>r.token.wait_and_receive(CHECK,0),
             Ok(Step::Until(deadline))=>r.token.wait_and_receive(ipc::mask(deadline),deadline),
             Err(e)=>{
+                self.remember(t,&r,e);
                 // It may be that a shared mapping's page is not there yet.
                 if self.alone && e==EFAULT && let Some((address,write))=r.token.missing() {
                     let write=if write {crate::handoff::COPY_WRITE} else {0};
@@ -167,41 +169,44 @@ impl Vfs {
         (!self.files[i].backend.proxy()).then_some(i)
     }
 
-    // Private fcntl operation for the dispatcher. Resolve both slots at
-    // commit time, in one VFS turn, even if another thread closed the fd.
-    fn edit_fd(&mut self,r:&Request)->Reply {
-        let [group,_,fd,op,arg,cloexec]=r.args;
-        let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
-            x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
+    // dup, dup3 and fcntl's calls on descriptors under the dispatcher, for
+    // any descriptor of the table, the console's (1) included. None for the
+    // rest of fcntl.
+    fn edit_fd(&mut self,t:usize,r:&Request)->Result<Option<i64>,i64> {
+        let [fd,b,c,..]=r.args.map(|v|v as u32 as usize);
+        if r.number==25 && !matches!(b,0..=4|1030) { return Ok(None) }
+        if r.number==24 && (fd==b || c&!0o2000000!=0) { return Err(EINVAL) }
         if fd>=FDS { return Err(EBADF) }
         let i=self.tables[t].index(fd)?;
-        let slot=i as u16 | if cloexec!=0 {CLOEXEC} else {0};
-        match op {
-            1|2=>{
-                let new=if op==1 {
-                    if arg>=FDS { return Err(-22) }
-                    self.tables[t].free(arg)?
-                } else {
-                    if arg>=FDS { return Err(EBADF) }
-                    if arg==fd { return Err(-22) }
-                    let _=self.close(t,arg);
-                    arg
-                };
-                if i>2 { self.files[i].refs+=1; }
-                self.tables[t].slots[new]=slot;
-                Ok(new as i64)
-            }
-            3=>{ self.tables[t].slots[fd]=slot; Ok(0) }
-            4=>{
+        let cloexec=match r.number { 24=>c!=0, 25=>b==1030 || b==2 && c&1!=0, _=>false };
+        let slot=i as u16 | if cloexec {CLOEXEC} else {0};
+        Ok(Some(match (r.number,b) {
+            (25,1)=>(self.tables[t].slots[fd]&CLOEXEC!=0) as i64,
+            (25,3)=>if i==1 {2} else {self.files[i].flags as u32 as i64&!0o2001700},
+            (25,2)=>{ self.tables[t].slots[fd]=slot; 0 }
+            (25,4)=>{
                 if i>2 {
                     let flags=&mut self.files[i].flags;
                     if *flags&O_PATH!=0 { return Err(EBADF) }
-                    *flags=(*flags&!0o6000)|(arg&0o6000);
+                    *flags=(*flags&!0o6000)|(c&0o6000);
                 }
-                Ok(0)
+                0
             }
-            _=>Err(-22),
-        }
+            _=>{
+                let new=if r.number==24 {
+                    if b>=FDS { return Err(EBADF) }
+                    let _=self.close(t,b);
+                    b
+                } else {
+                    let from=if r.number==25 {c} else {0};
+                    if from>=FDS { return Err(EINVAL) }
+                    self.tables[t].free(from)?
+                };
+                if i>2 { self.files[i].refs+=1; }
+                self.tables[t].slots[new]=slot;
+                new as i64
+            }
+        }))
     }
 
     pub(super) fn route(&mut self,t:usize,r:&Request)->Result<Step,i64> {
@@ -237,18 +242,8 @@ impl Vfs {
             if n==25 && b==0x4e434152 { return Ok(Step::Reply(self.exe_meta(r)?)) }
             if n==25 && b==0x4e545459 { return Ok(Step::Reply(self.console_control(r)?)) }
             if n==25 && b==0x4e534e53 { return Ok(Step::Reply(self.edit_ns(r)?)) }
-            if n==25 && b==0x4e464453 { return Ok(Step::Reply(self.edit_fd(r)?)) }
-            if self.tables[t].dispatcher!=0 && (matches!(n,23|24) || n==25 && matches!(b,0|2|4|1030)) {
-                return Ok(Step::Snapshot(0))
-            }
-            // Give Python one consistent view of the slot and description.
-            // Never expose an internal file index or mount flags.
-            if self.tables[t].dispatcher!=0 && n==25 && matches!(b,1|3) {
-                let fd=a as u32 as usize;
-                let i=self.tables[t].index(fd)?;
-                let flags=if i==1 {2} else {self.files[i].flags as u32 as usize};
-                let cloexec=(self.tables[t].slots[fd]&CLOEXEC!=0) as usize;
-                return Ok(Step::Snapshot(flags | cloexec<<32))
+            if self.tables[t].dispatcher!=0 && matches!(n,23..=25) {
+                if let Some(v)=self.edit_fd(t,r)? { return Ok(Step::Reply(v)) }
             }
             if matches!(n,29|64|66) && self.tables[t].dispatcher!=0 && self.tables[t].index(a)==Ok(1) {
                 let size=ipc::terminal();
@@ -279,6 +274,7 @@ impl Vfs {
             // descriptor of a symlink, as runc does with /proc/self/fd links.
             let flags=match n { 37|54|281=>e, 79|88|439|452=>d, 291=>c, 78=>AT_EMPTY_PATH, _=>0 };
             // A restarted call's redirect names a path, as for an exec's loader.
+            if n==78 && r.args[3] as i32<=0 { return Err(EINVAL) }
             let redirected=(0..2).any(|k| self.rlen[k]>0 && self.rva[k]==addr);
             if n==88 && addr==0 || flags&AT_EMPTY_PATH!=0 && !redirected && {
                 let mut probe=[0u8;1];

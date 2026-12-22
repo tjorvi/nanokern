@@ -205,6 +205,7 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
         tests/python-inet.py:/inet-test.py tests/python-unix.py:/unix-test.py tests/python-busy.py:/busy-test.py \
         tests/python-namespaces.py:/namespaces-test.py tests/python-networks.py:/networks-test.py tests/python-cgroups.py:/cgroups-test.py \
         tests/python-seccomp.py:/seccomp-test.py \
+        tests/python-lookups.py:/lookups-test.py tests/python-waits.py:/waits-test.py \
         tests/python-scripts.py:/scripts-test.py tests/python-events.py:/events-test.py tests/python-memory.py:/memory-test.py "$tmp/hosts:/etc/hosts"
     perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --nanofs "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
@@ -239,6 +240,26 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
             sed -i '' '/^nano: Linux app faulted$/d' "$tmp/$name"
         fi
         printf '%s\n' "${name%s} checks passed" | diff -u - "$tmp/$name"
+    done
+
+    # Lookups the kernel answers for the VFS, which the metrics count, while
+    # files, mounts, roots and users change: on tmpfs, then on the image too.
+    cp "$tmp/python-volume" "$tmp/lookups-volume"
+    for way in "ro 1" "rw 4"; do
+        rm -f "$tmp/lookups-metrics"
+        NANO_METRICS="$tmp/lookups-metrics" perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --cpus "${way#* }" \
+            --nanofs "$tmp/lookups-volume:/:${way% *}" --guest-tmpfs /tmp "$build_dir/kernel.bin" \
+            "python3=/usr/bin/python3.12" -- /linux/service/guest.py /usr/bin/python3.12 -W ignore /lookups-test.py > "$tmp/lookups"
+        printf '%s\n' 'lookup checks passed' | diff -u - "$tmp/lookups"
+        tail -n 1 "$tmp/lookups-metrics" | grep -Eq '"answers.given","unit":"events","value":[1-9][0-9]{4}'
+    done
+
+    # wait4 and limits in the supervisor beside waitid and /proc in Python.
+    for cpus in 1 4; do
+        perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --cpus "$cpus" --nanofs "$tmp/python-volume:/:ro" \
+            --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
+            /linux/service/guest.py /usr/bin/python3.12 -W ignore /waits-test.py > "$tmp/waits"
+        printf '%s\n' 'wait checks passed' | diff -u - "$tmp/waits"
     done
 
     # Exercise the same asyncio, subprocess and signal workload through

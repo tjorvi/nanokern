@@ -178,6 +178,7 @@ impl Vfs {
                 let node=exists(&res)?;
                 if !node.dir() { return Err(ENOTDIR) }
                 self.check_mode(t,fs,node.ino,1)?;
+                if n==51 { abi::forget(); }
                 store(if n==49 {cwd(self.fx(t))} else {root_path(self.fx(t))},name);
                 Ok(0)
             }

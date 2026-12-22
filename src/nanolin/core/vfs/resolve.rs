@@ -26,6 +26,34 @@ impl Vfs {
         self.resolve_at(t,out,len,false,raw,follow)
     }
 
+    // Whether only calls to this server change what is under a mount.
+    fn steady(&self,m:Option<usize>)->bool {
+        m.is_some_and(|m| self.view(m).is_none() && match kind_backend(rec(m).kind) {
+            Backend::Tmp(_)=>true,
+            Backend::NanoFs=>!self.nanofs.shared,
+            _=>false,
+        })
+    }
+
+    // Lets the kernel answer a call like this one: an absolute path that
+    // leads nowhere, or not to a symlink, in our own volumes. For a caller
+    // with the first root and no checks to pass, so its mounts are all that
+    // sets it apart. Whatever changes a name, a mount or who a caller is
+    // calls abi::forget.
+    pub(super) fn remember(&self,t:usize,r:&Request,e:i64) {
+        let matter=match r.number {
+            56 if r.args[2]&0o100==0 => 1, // openat's flags
+            48 => 1,
+            78|79 => 2, // a size, or flags
+            _=>return,
+        };
+        let creds=&self.tables[t].creds;
+        let fs=self.caller.1;
+        if !(e==ENOENT || e==ENOTDIR || e==EINVAL && r.number==78) || !self.asked.1 || self.asked.0[0]==0
+            || !self.alone || creds.fs.0!=0 || creds.real.0!=0 || stored(root_path(fs))!=b"/" { return }
+        abi::remember(r.token,r.number,self.tns[fs] as usize,matter,[r.args[2],r.args[3]],&self.asked.0,e as usize);
+    }
+
     // Resolves `raw` from the canonical path in out[..len].
     pub(super) fn resolve_at(&mut self,t:usize,out:&mut [u8;PATH],mut len:usize,mut touched:bool,raw:&[u8],follow:bool)->Result<Resolved,i64> {
         let ns=self.tns[self.fx(t)] as usize;
@@ -40,6 +68,7 @@ impl Vfs {
         let bound=self.tables[t].dispatcher!=0;
         let synthetic=|m:Option<usize>| bound && synthetic::mounted(m);
         if self.guest(m) { touched=true; }
+        self.asked.1&=self.trust==0 && self.steady(m);
         let mut view=None;
         let mut node:Option<Node>=None; // Of out[..len], inside a guest mount
         let (mut parent,mut found,mut exact)=(0,None,false);
@@ -99,6 +128,7 @@ impl Vfs {
                 m=self.mount_of(ns,&out[..len]);
                 if self.guest(m) && !self.mount_related(ns,&out[..len]) { leaf_mount=true; }
             }
+            self.asked.1&=self.steady(m);
             if name==b".." || untrusted && (self.guest(m) || m!=prev) {
                 // Python walks the rest from what is known.
                 len=before;
@@ -275,6 +305,10 @@ impl Vfs {
         // Opening, running, inspecting or bind-mounting the program.
         if matches!(r.number,40|48|56|79|221|281|291|439) {
             if let Some(res)=self.magic_exe(t,&raw[..len],follow,out) { return res }
+        }
+        if len<88 && raw[0]==b'/' {
+            self.asked=([0;88],true);
+            self.asked.0[..len].copy_from_slice(&raw[..len]);
         }
         let res=self.resolve(t,dirfd,&raw[..len],follow,out)?;
         if self.tables[t].dispatcher==0 || res.fs!=Backend::Proc { return Ok(res) }

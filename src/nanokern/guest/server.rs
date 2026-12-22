@@ -169,6 +169,44 @@ pub fn resident(group: usize, address: usize, pages: usize) -> usize {
     count
 }
 
+// The free pages of the memory processes are backed from, and all of them.
+#[allow(dead_code)]
+pub fn frames() -> (usize, usize) {
+    let (free, all): (usize, usize);
+    unsafe {
+        asm!("svc {op}", op = const ipc::FRAMES, out("x0") free, out("x1") all, options(nostack));
+    }
+    (free, all)
+}
+
+// Whether the kernel holds any answers, so that forgetting none is free.
+static mut REMEMBERED: bool = false;
+
+// Lets the kernel give `result` again to callers in `context` that make call
+// `number` with this text at x1 and, where `matter` has bits 0 and 1, the
+// same x2 and x3. Only before the caller's reply.
+#[allow(dead_code)]
+pub fn remember(token: Token, number: usize, context: usize, matter: u64, args: [usize; 2], text: &[u8; 88], result: usize) {
+    #[repr(C)]
+    struct Answer { matter: u64, number: u32, context: u32, result: usize, args: [usize; 2], text: [u8; 88] }
+    const _: () = assert!(size_of::<Answer>() == ipc::ANSWER_BYTES);
+    let answer = Answer { matter, number: number as u32, context: context as u32, result, args, text: *text };
+    unsafe {
+        REMEMBERED = true;
+        asm!("svc {op}", op = const ipc::REMEMBER, inlateout("x0") token.0 => _, in("x1") &raw const answer, options(nostack));
+    }
+}
+
+// Ends all of those answers. Before the reply to what makes one wrong.
+#[allow(dead_code)]
+pub fn forget() {
+    unsafe {
+        if core::mem::take(&mut *(&raw mut REMEMBERED)) {
+            asm!("svc {op}", op = const ipc::FORGET, out("x0") _, options(nostack));
+        }
+    }
+}
+
 // Sets a thread group's first-touch page budget; usize::MAX disables the cap.
 #[allow(dead_code)]
 pub fn set_budget(group: usize, pages: usize) -> bool {

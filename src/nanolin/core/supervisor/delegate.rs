@@ -32,6 +32,7 @@ const MOURN: usize = 17; // PR_SET_PDEATHSIG
 const SECCOMP: usize = 18;
 const CGROUP: usize = 19;
 const SET_IDS: usize = 20;
+const LIMITS: usize = 21;
 // RECEIVE results. INTERRUPT completes an already delivered CALL.
 const CALL: usize = 1;
 const FORK: usize = 2;
@@ -45,6 +46,7 @@ const INTERRUPT: usize = 9;
 const IO_READY: usize = 10;
 const IO_INTERRUPTED: usize = 11;
 const JOB_CHANGE: usize = 12;
+const REAPED: usize = 13;
 const EINTR: usize = (-4isize) as usize;
 const ERESTARTSYS: usize = (-512isize) as usize;
 const ECHILD: usize = (-10isize) as usize;
@@ -96,6 +98,10 @@ struct Member {
     transition: usize,
     exit: usize,
     status: usize,
+    // The exit was delivered, and the parent, also in the tree, has yet to
+    // collect the zombie. `gone` is when it did.
+    zombie: bool,
+    gone: usize,
     retired: bool,
     name: [u8; 16],
     // What the fork asked for, and the task's PID namespace and numbers.
@@ -106,7 +112,8 @@ struct Member {
 }
 impl Member {
     fn next(&self) -> usize {
-        if self.start != 0 { self.start } else if self.change != 0 { self.change } else { self.exit }
+        if self.start != 0 { self.start } else if self.change != 0 { self.change }
+        else if self.zombie { self.gone } else { self.exit }
     }
 
     fn notice(&self, lifecycle: bool) -> (usize, [usize; 10]) {
@@ -122,8 +129,11 @@ impl Member {
         if self.kind == FORK {
             if self.start == 0 && self.change != 0 {
                 packet[3] = self.transition;
+                // Whether a wait has taken it already.
+                packet[4] = (processes().transition(self.group) == 0) as usize;
                 return (JOB_CHANGE, packet)
             }
+            if self.zombie { return (REAPED, packet) }
             packet[2] = self.parent;
             if self.start == 0 { packet[3] = self.status; packet[4] = self.heir; } else { packet[4] = self.flags; }
             if lifecycle && self.start != 0 { packet[3] = self.creator; }
@@ -143,7 +153,7 @@ impl Member {
 }
 const UNUSED: Member = Member {
     image: 0, size: 0, argc: 0,
-    root: 0, group: 0, tid: 0, parent: 0, creator: 0, kind: 0, start: 0, change: 0, transition: 0, exit: 0, status: 0, retired: false, name: [0; 16],
+    root: 0, group: 0, tid: 0, parent: 0, creator: 0, kind: 0, start: 0, change: 0, transition: 0, exit: 0, status: 0, zombie: false, gone: 0, retired: false, name: [0; 16],
     flags: 0, space: 0, numbers: [0; pids::LEVELS], heir: 0,
 };
 static mut MEMBERS: [Member; TASKS] = [const { UNUSED }; TASKS];
@@ -276,12 +286,20 @@ impl Link {
                 } else if m.start != 0 && !m.retired {
                     m.start = 0;
                 } else {
-                    *m = UNUSED;
-                    if !members().iter().any(|m| m.root == self.child) { *self = EMPTY; }
+                    if kind == EXIT && self.service && m.status != usize::MAX && parent_lives(m) { m.zombie = true; }
+                    else { *m = UNUSED; }
+                    self.close();
                 }
             }
         }
         true
+    }
+
+    // Ends the binding with its last member.
+    fn close(&mut self) {
+        if members().iter().any(|m| m.root == self.child) { return }
+        let link = core::mem::replace(self, EMPTY);
+        if link.receiver != Token::NONE { link.receiver.reply(ESRCH, &[]); }
     }
 
     fn copy(&self, req: &Request) -> usize {
@@ -293,7 +311,6 @@ impl Link {
             let words = info.map(u64::to_le_bytes);
             return if req.token.write(value, words.as_flattened()) { 0 } else { EFAULT }
         }
-        if op == SIGNAL_STATE { return signal::snapshot(req.token, value, &slot.packet) }
         // Service bindings encode the argument index plus one in the
         // high byte. Never accept a raw child address from the parent.
         let selector = length >> 56;
@@ -320,8 +337,6 @@ impl Link {
             (WRITE, 90) | (READ, 91) if matches!(length, 12 | 24) => (1, length),
             (WRITE, 95) if selector == 3 => (2, 128),
             (WRITE, 95) if selector == 5 => (4, 144),
-            (WRITE, 260) if selector == 2 => (1, 4),
-            (WRITE, 260) if selector == 4 => (3, 144),
             (READ, 101) => (0, 16),
             (WRITE, 102 | 108) | (READ, 103) => (1, 32),
             (WRITE, 103) => (2, 32),
@@ -330,18 +345,11 @@ impl Link {
             (READ, 110) => (2, 32),
             (WRITE, 110) => (3, 32),
             (READ, 115) => (2, 16),
-            (WRITE, 101) if slot.interrupt.is_some() => (1, 16),
-            (WRITE, 115) if slot.interrupt.is_some() && b == 0 => (3, 16),
-            (READ, 134) => (1, 32),
-            (WRITE, 134) => (2, 32),
-            (READ, 135) => (1, 8),
-            (WRITE, 135) => (2, 8),
             (WRITE, 148 | 150) if (1..=3).contains(&selector) => (selector - 1, 4),
             (WRITE, 158) if length % 4 == 0 && length / 4 <= (a as u32 as usize).min(65536) => (1, length),
             (READ, 159) if a <= 65536 => (1, a * 4),
             (WRITE, 160) => (0, 6 * 65),
             (READ, 161 | 162) if b <= 64 => (0, b),
-            (WRITE, 163) | (READ, 164) => (1, 16),
             (WRITE, 165) => (1, 144),
             (READ, 167) if a as u32 == PR_SET_NAME => (1, 15),
             // A filter's struct sock_fprog, or the action to ask about, and
@@ -354,7 +362,6 @@ impl Link {
             (WRITE, 167) if matches!(a as u32, 2 | 37) => (1, 4), // PR_GET_PDEATHSIG, PR_GET_CHILD_SUBREAPER
             (WRITE, 169) if selector == 1 => (0, 16),
             (WRITE, 169) if selector == 2 => (1, 8),
-            (WRITE, 179) => (0, 112),
             // SysV control commands select a fixed ABI record or an array
             // whose count the dispatcher knows from the semaphore set.
             (WRITE, 187) if matches!(b as u32 & !256, 3 | 12) => (2, 32),
@@ -369,8 +376,6 @@ impl Link {
             (READ, 191) if c as u32 & !256 == 17 && length % 2 == 0 && length <= 64000 => (3, length),
             (READ, 192) if length == 16 => (3, 16),
             (READ, 192 | 193) if c <= 500 => (1, c * 6),
-            (READ, 261) => (2, 16),
-            (WRITE, 261) => (3, 16),
             _ => return EINVAL,
         };
         if length != size || (selector != 0 && selector != index + 1) { return EINVAL }
@@ -410,6 +415,45 @@ impl Link {
             }
         }
         0
+    }
+}
+
+// Whether Python keeps this process for its parent to collect.
+fn parent_lives(m: &Member) -> bool {
+    let parent = processes().parent(m.group);
+    members().iter().any(|p| p.kind == FORK && p.group == parent && p.root == m.root && p.exit == 0)
+}
+
+// A process has been collected, or left nothing to collect. Under load
+// Python may not have heard of its exit yet, nor even of its start. Then it
+// need not hear of either, unless it is to hear of a child that inherits
+// from it: short-lived processes do not add to the queue that outlives them.
+pub fn reaped(pid: usize) {
+    let Some(m) = members().iter_mut().find(|m| m.kind == FORK && m.group == pid && m.exit != 0) else { return };
+    let child = m.root;
+    let Some(link) = links().iter_mut().find(|l| l.child == child && l.service) else { return };
+    if m.zombie {
+        m.gone = sequence();
+        link.deliver();
+        return
+    }
+    m.status = usize::MAX;
+    if members().iter().any(|n| n.kind == FORK && n.start != 0 && n.parent == pid) { return }
+    // A namespace it was to start has more to it than the process.
+    let unknown = m.start != 0 && m.flags & crate::process::NAMESPACES == 0;
+    for m in members().iter_mut().filter(|m| m.root == child && m.group == pid) {
+        if unknown || m.kind == EXEC && m.start != 0 { *m = UNUSED; }
+    }
+    link.close();
+}
+
+// A wait took a process's stop or continuation.
+pub fn collected(pid: usize, status: usize) {
+    let Some(m) = members().iter_mut().find(|m| m.kind == FORK && m.group == pid && m.exit == 0) else { return };
+    if let Some(link) = links().iter_mut().find(|l| l.child == m.root && l.service) {
+        m.transition = status;
+        if m.change == 0 { m.change = sequence(); }
+        link.deliver();
     }
 }
 
@@ -562,6 +606,13 @@ pub fn control(req: Request) -> Message {
             REPLY => {
                 let Some(slot) = calls().iter_mut().find(|c| c.accepts(child, address))
                     else { return token.reply_and_receive(ESRCH, &[]) };
+                // Commit a successful waitid only after the dispatcher has
+                // copied every requested output. If a wait4 was quicker the
+                // call goes on, and the dispatcher looks for another child.
+                if slot.packet[2] == 95 && req.args[5] != 0 && (req.args[4] as isize) >= 0 && slot.caller.live()
+                    && !processes().take(slot.packet[9], req.args[5] as u32 as usize, req.args[5] >> 32) {
+                    return token.reply_and_receive(ECHILD, &[])
+                }
                 let call = core::mem::replace(slot, FREE);
                 if !call.caller.live() { return token.reply_and_receive(ESRCH, &[]) }
                 let [_, _, number, a, b, ..] = call.packet;
@@ -576,17 +627,13 @@ pub fn control(req: Request) -> Message {
                 if let Some(interrupted) = call.interrupt {
                     // A completed IPC operation has consumed data or changed
                     // semaphore values. Never replay it after a racing check.
-                    if value == ERESTARTSYS || !matches!(number, 95 | 260 | 188 | 189 | 192 | 193)
+                    if value == ERESTARTSYS || !matches!(number, 95 | 188 | 189 | 192 | 193)
                         || value == EINTR {
                         token.reply(0, &[]);
                         if value == ERESTARTSYS { return signal::interrupted(interrupted, true) }
                         return signal::interrupted_result(interrupted, false, value)
                     }
                 }
-                // A successful wait wins a racing signal. Commit only
-                // after the dispatcher has copied every requested output.
-                if matches!(number, 95 | 260) && req.args[5] != 0 && (value as isize) >= 0
-                    && !processes().reap(group, req.args[5]) { value = ECHILD; }
                 if (value as isize) >= 0 {
                     // Publish the same credential change to both Rust endpoints
                     // on the client's completion. Fork inherits both snapshots.
@@ -607,9 +654,6 @@ pub fn control(req: Request) -> Message {
                         }
                         return token.reply_and_receive(0, &[])
                     }
-                    if matches!(number, 134 | 135) && b != 0 {
-                        value = signal::commit(token, req.args[5], &call.packet);
-                    }
                     // Signals and non-delegated relatives use this table too.
                     let space = pids::of(group);
                     let [a, b] = [a, b].map(|n| pids::global(space, n as u32 as usize));
@@ -629,7 +673,12 @@ pub fn control(req: Request) -> Message {
                 call.caller.reply(value, &[]);
                 if matches!(number, 154 | 157) && (value as isize) < 0 && value != req.args[4] { value } else { 0 }
             }
-            READ | WRITE | SIGNAL_STATE | METADATA => link.copy(&req),
+            READ | WRITE | METADATA => link.copy(&req),
+            // A member thread's signal sets, for /proc/<pid>/status.
+            SIGNAL_STATE if link.service => match signal::sets(address).filter(|&(group, _)| root(group) == child) {
+                Some((_, sets)) => if token.write(req.args[4], sets.map(u64::to_le_bytes).as_flattened()) { 0 } else { EFAULT },
+                None => ESRCH,
+            },
             SECCOMP if !link.service => EINVAL,
             SECCOMP => match calls().iter().find(|c| c.accepts(child, address)) {
                 Some(call) => match seccomp::install(token, req.args[4], req.args[5] as u32 as usize, call.packet[9], call.packet[1], req.args[5] >> 32 != 0) {
@@ -641,6 +690,15 @@ pub fn control(req: Request) -> Message {
             },
             CGROUP if !link.service => EINVAL,
             CGROUP => crate::cgroup::control(&req) as usize,
+            // A member's resource limits, for /proc/<pid>/limits.
+            LIMITS if link.service && members().iter().any(|m| m.root == child && m.kind == FORK && m.group == address) => match processes().limits(address, true) {
+                Some(limits) => {
+                    let bytes = limits.map(|pair| pair.map(u64::to_le_bytes));
+                    if token.write(req.args[4], bytes.as_flattened().as_flattened()) { 0 } else { EFAULT }
+                }
+                None => ESRCH,
+            },
+            LIMITS => ESRCH,
             // A member's memory map, for /proc/<pid>/maps.
             AREAS if link.service && root(address) == child =>
                 standalone::export(address, token, req.args[4], req.args[5]),
@@ -703,7 +761,7 @@ pub fn io(req: Request, ready: bool) -> Message {
 }
 
 fn interruptible(number: usize) -> bool {
-    matches!(number, 95 | 101 | 115 | 188 | 189 | 192 | 193 | 260)
+    matches!(number, 95 | 188 | 189 | 192 | 193)
 }
 
 pub fn forward(req: Request) -> Message {
@@ -726,7 +784,7 @@ pub fn forward(req: Request) -> Message {
             call.cancel(link.asynchronous);
             link.deliver();
         }
-        let restart = matches!(req.number, 95 | 260);
+        let restart = req.number == 95;
         return signal::interrupted(req, restart)
     }
     let Some(call) = calls().iter_mut().find(|c| c.child == 0) else {
@@ -746,14 +804,14 @@ pub fn forward(req: Request) -> Message {
     call.packet[2] = req.number;
     // Never expose unrelated register contents to the parent.
     let count = match req.number {
-        23 | 92 | 97 | 109 | 111 | 144 | 146 | 151 | 152 | 155 | 156 | 160 | 166 | 179 => 1,
+        23 | 92 | 97 | 109 | 111 | 144 | 146 | 151 | 152 | 155 | 156 | 160 | 166 => 1,
         43 | 44 | 80 | 268 | 90 | 91 | 101 | 102 | 108 | 141 | 143 | 145 | 154 | 158..=159 |
-        161..=165 | 169 | 186 => 2,
+        161 | 162 | 165 | 169 | 186 => 2,
         167 if link.service && matches!(req.args[0] as u32, 38 | 39 | 47) => 5,
         167 if req.args[0] as u32 == PR_SET_SECCOMP => 3,
         167 => 2,
         24 | 25 | 27 | 29 | 34 | 35 | 48 | 53 | 62 | 103 | 107 | 140 | 147..=150 | 187 | 190 | 193 | 277 | 283 => 3,
-        56 | 78 | 79 | 110 | 115 | 134 | 135 | 189 | 191 | 192 | 260 | 261 | 439 | 452 => 4,
+        56 | 78 | 79 | 110 | 115 | 189 | 191 | 192 | 439 | 452 => 4,
         54 | 95 | 188 | 291 => 5,
         _ => 0,
     };
@@ -793,6 +851,11 @@ pub fn exited(pid: usize, status: usize, heir: usize) {
             for call in calls().iter_mut().filter(|c| c.packet[9] == pid) {
                 *call = FREE;
             }
+            // Its zombies may have gone to a parent outside the tree.
+            for z in members().iter_mut().filter(|z| z.root == child && z.zombie && z.gone == 0) {
+                if !parent_lives(z) { *z = UNUSED; }
+            }
+            if link.service && !processes().known(pid) { reaped(pid); }
             link.deliver();
         }
     }

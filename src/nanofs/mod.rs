@@ -144,6 +144,9 @@ pub struct NanoFs {
     held: u64,
 }
 
+// Called before a name comes to be or goes, in any volume.
+pub static mut RENAMED: fn() = || {};
+
 impl NanoFs {
     // mode: 0 = exclusive rw, 1 = ro, 2 = shared (RO mmap + host coordinator RPC), 3 = durable private
     pub fn mount(&mut self, base: usize, len: usize, mode: u8) -> bool {
@@ -831,6 +834,7 @@ impl NanoFs {
     }
 
     fn dir_insert(&mut self, parent: i64, name: &[u8], ino: u64, mode: u32) -> Result<(), i64> {
+        unsafe { RENAMED(); }
         self.cow_inode(parent)?;
         let h = hash_name(name);
         let dt = ((mode >> 12) & 15) as u8;
@@ -891,6 +895,7 @@ impl NanoFs {
     }
 
     fn dir_erase(&mut self, parent: i64, mut pg: u64, pos: usize) -> Result<(), i64> {
+        unsafe { RENAMED(); }
         self.cow_inode(parent)?;
         if self.sb.flags & SB_FLAG_COW != 0 && pg < self.sb.ckpt_next_page {
             let (mut root, depth) = {

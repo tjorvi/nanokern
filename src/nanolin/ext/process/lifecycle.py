@@ -591,6 +591,7 @@ def reap(group, waiter):
                 return -EFAULT
             if not (opts & WNOWAIT):
                 if child.status is None:
+                    waiter.call.reaped = child.tgid | child.transition << 32
                     child.transition = None
                 else:
                     waiter.call.reaped = child.tgid
