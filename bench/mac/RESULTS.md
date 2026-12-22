@@ -41,7 +41,7 @@ Mapping programs from the image made the small install 3.6% faster at one vCPU, 
 
 ### Reading the image ahead
 
-A fresh clone of an image has none of its pages in macOS's cache, even when the original has. Profiling the large install with `NANO_METRICS` and `nanostat` put half of the VFS's time in `statx`, whose slow calls were waiting for the SSD: about 22,000 stalls, a second in all. The runner now [reads the image in the background](../../src/nanofs/DESIGN.md#reading-ahead) once a guest shows that it uses much of it. [Eight randomized blocks](results/memory/prefetch.jsonl) of the large install after one warmup, on AC power, in ms. "Off" is the same build with `--nanofs-no-prefetch`.
+*This version read the whole image and has been [replaced by a gentler one](#reading-ahead-less).* A fresh clone of an image has none of its pages in macOS's cache, even when the original has. Profiling the large install with `NANO_METRICS` and `nanostat` put half of the VFS's time in `statx`, whose slow calls were waiting for the SSD: about 22,000 stalls, a second in all. The runner now [reads the image in the background](../../src/nanofs/DESIGN.md#reading-ahead) once a guest shows that it uses much of it. [Eight randomized blocks](results/memory/prefetch.jsonl) of the large install after one warmup, on AC power, in ms. "Off" is the same build with `--nanofs-no-prefetch`.
 
 | Target | Install | Request to result | Through cleanup | Peak VM memory | + file cache |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -270,3 +270,41 @@ For these load tests only, Apple used the cached Ubuntu image (index `353675e2a4
 - Guest mount checks found Linux 6.12.28 with an ext4 root on Apple and Linux 6.8.0-64-generic with an OverlayFS root on Colima. Both exposed the Mac directory through VirtioFS. Two Colima containers share a kernel. The two Apple workers and the two nanokern workers each have separate kernels.
 - Same Linux Node 24.7.0 binary, Git 2.47.3 and Debian root from the local nano-agent image. Native Node 24.7.0 and Apple Git 2.54.0. All targets used pnpm 10.15.1, TypeScript 5.9.2 and a frozen lockfile. Prebuilding images, populating the store and first-time runtime downloads are excluded.
 - The two Linux container runtimes imported the same Docker image. Its root tree also populated nanofs. Docker source image ID `5b1c7604e531c0cd06887da32f9edeb7d1f14080f59c309908994d85b8378788`. Imported Docker image ID `513563c3c63bbef31477da6ac81e06bd2de96596965f748b52c43fd8d51cbc4b`. Linux Node SHA-256 `33d32423bea5f37fec0b851778c6099055bc36ca2d143984d67f98dafcb8a873`.
+
+## Workloads nanokern was never tuned for (2026-12-22)
+
+Settings were frozen before the runs, though two crashes and hangs found on the way were fixed first. Four vCPUs, medians of five shuffled rounds after a warm-up round, each on a fresh clone of its image. All results were correct. The scripts and raw results are in `results/unseen` (the images are not kept).
+
+| Workload | nanokern | no read-ahead | Apple Container | Python turns |
+|---|---|---|---|---|
+| git and ripgrep search | 1.10 s | 1.13 s | 1.42 s | 2,073 |
+| Express tests | 2.07 s | 2.07 s | 2.64 s | 2,636 |
+| Django tests | 6.26 s | 6.22 s | 6.41 s | 2,528 |
+| ripgrep build (Rust) | 8.61 s | 8.59 s | 7.24 s | 28,452 |
+| Redis build (`make -j4`) | 22.55 s | 22.46 s | 17.46 s | 96,045 |
+| esbuild build (Go) | 14.29 s | 14.59 s | 8.91 s | 188,384 |
+| FreeCAD plate | 6.72 s | 7.71 s | not run | 4,521 |
+
+Compiles lose to Apple Container by 19 to 60 %. Several VMs at once, time until the last ends, medians of four rounds:
+
+| VMs | nanokern | no read-ahead | Apple Container | Read-ahead, paired |
+|---|---|---|---|---|
+| 4 mixed (ripgrep build, search, Django, Express) | 9.48 s | 9.23 s | 9.49 s | 2.4 % slower |
+| 8 mixed | 12.34 s | 12.60 s | 14.75 s | 2.9 % faster |
+| 4 FreeCAD | 8.86 s | 8.32 s | not run | 6.5 % slower |
+| 8 FreeCAD | 11.78 s | 9.73 s | not run | 17.2 % slower |
+
+Reading images ahead was to stay the default only if it slowed no workload by over 3 % and no concurrent runs. It fails the second part: it helps one VM and hurts several that read at once.
+
+### Reading ahead less
+
+The runner now [follows the guest](../../src/nanofs/DESIGN.md#reading-ahead) instead: it completes 256 KiB stretches of which the guest used two pages. [Eight shuffled rounds](results/unseen/gentle.jsonl) (whole image: [four or five](results/unseen/gentle-first.jsonl)), four vCPUs, median change in time against `--nanofs-no-prefetch`:
+
+| Workload | Whole image | Following | File cache per VM: off, whole, following |
+|---|---|---|---|
+| Large pnpm install, 1 VM | -12.1 % | -8.7 % | 495, 957, 576 MB |
+| Large pnpm install, 8 VMs | -4.8 % | -5.8 % | 495, 848, 575 MB |
+| FreeCAD, 1 VM | +0.3 % | not run | 524, 1,308 MB |
+| FreeCAD, 8 VMs | +20.2 % | +1.4 % | 524, 739, 641 MB |
+
+Two of the eight FreeCAD rounds were over 5 % slower. [Four more rounds](results/unseen/gentle-final.jsonl) of the finished code gave -9.6 % for one install and +4.9 % for eight FreeCAD VMs, so expect a loss of 1 to 5 % there. The 12 % that reading ahead seemed to save one FreeCAD VM in the first table did not come back in these runs. macOS reported memory pressure (a warning) throughout, which the experiment ignored. The runner now pauses only when it is critical. The tables above predate this version.
