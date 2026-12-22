@@ -29,3 +29,15 @@ NETFILTER_STEPS = 100000  # Rules looked at for one connect or send, which bound
 # With the guest dispatcher only.
 NETWORK_HOPS = 64  # Namespaces a connection's first packet may go through when rules are asked about it; then -EHOSTUNREACH. As HOPS in limits.rs.
 NETLINK_ANSWER_BYTES = 4096  # One datagram of answers, as on Linux: programs read at least that much. Longer ones are cut between messages.
+
+# Host nanoagent Python service. Allocated on demand, never in a guest.
+AGENT_SESSIONS = 32  # One MCP task and mailbox per agent. Constant-time lookup, refuse excess spawns.
+AGENT_MESSAGE_BYTES = 64 * 1024  # Linear JSON scan per payload. Reject larger tasks, catalogs, calls and replies.
+AGENT_BACKLOG = 8  # Per direction per session, up to 512 KiB serialized plus Python overhead. Reject excess sends, backpressure events.
+AGENT_WAIT_SECONDS = 20  # One timer per waiting parent. Return idle on expiry.
+AGENT_REPLY_SECONDS = 300  # Hold a future and arguments per call until timeout, then return an MCP error.
+AGENT_FRAME_BYTES = 256 * 1024  # Same as limits.rs agent::FRAME_BYTES. Linear JSON decode per socket, close on overflow.
+AGENT_IO_SECONDS = 330  # One timer per bridge request. Close stalled connections after the reply deadline.
+AGENT_VM_SECONDS = 3600  # Per VM, one timer. Kill the process group and release the overlay on expiry.
+AGENT_START_SECONDS = 30  # One timer until guest handshake, then tear down an unresponsive launch.
+AGENT_REFRESH_SECONDS = 86400  # Stat the Codex grant at launch. Older files need a host refresh before startup.

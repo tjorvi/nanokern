@@ -552,3 +552,13 @@ pub mod nanofs {
     pub const PREFETCH_POLL_MS: usize = 20;
     pub const PREFETCH_IDLE_MS: usize = 200;
 }
+
+// Host nanoagent bridge. Each live HTTP slot can hold one frame in each
+// direction. Linear copy, reject oversized frames and time out stalled peers.
+pub mod agent {
+    // One OS random read and twice this many hex digits per Codex launch.
+    // If randomness is unavailable, fail before starting the VM.
+    pub const PLACEHOLDER_BYTES: usize = 32;
+    pub const FRAME_BYTES: u64 = 256 * 1024;
+    pub const IO_SECONDS: u64 = 330;
+}

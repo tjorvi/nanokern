@@ -5,6 +5,7 @@
 // that request. This only carries them between its Session and the window. The
 // VM starts after the session does, and a session that cannot start its audit
 // or read its policy starts no VM.
+mod agent;
 use borderguard_host::claude::{self, Claude};
 use borderguard_host::journal::Capture;
 use borderguard_host::session::{configuration, named_configuration};
@@ -23,7 +24,8 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "usage: nano-borderguard [option...] OWNER nano [option...] kernel.bin app...
   --egress FILE         what may leave; repeatable (unioned). Without one nothing may
   --policy NAME=FILE    named authority policy; same NAME unions, distinct NAMEs intersect
-  --agent claude        Claude Code's policy, and its credential outside the VM.
+  --agent-socket PATH   private nanoagent mailbox for this VM
+  --agent claude|codex  Agent policy, with the credential outside the VM.
                         OWNER is nanogate/gateway, which gives Claude a placeholder
   --catalog DIR         more mappings and actions than Borderguard's own
   --sessions DIR        where the audit goes (default: .borderguard/sessions)
@@ -47,8 +49,13 @@ impl Reply for Guest<'_> {
 
 // An error drops the exchange, which tells the guest that the reply is not
 // whole.
-fn answer(session: &Session, exchange: Exchange) -> io::Result<()> {
+fn answer(session: &Session, socket: Option<&Path>, exchange: Exchange) -> io::Result<()> {
     let Some((exchange, request)) = exchange.gateway_request()? else { return Ok(()) };
+    if let Some(path) = socket {
+        if request.method == "POST" && request.url == "http://nanoagent.invalid/rpc" {
+            return agent::relay(path, exchange);
+        }
+    }
     let parts = Parts { method: &request.method, url: &request.url, headers: &request.headers };
     session.handle(parts, &exchange, &mut Guest(&exchange))?;
     exchange.finish();
@@ -75,6 +82,8 @@ fn main() {
 
 fn run() -> io::Result<i32> {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().canonicalize()?;
+    let mut codex = None;
+    let mut socket = None;
     let mut policies = Vec::new();
     let mut named_policies: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let mut catalogs = vec![base.join("catalog")];
@@ -86,6 +95,7 @@ fn run() -> io::Result<i32> {
         if !word.starts_with("--") { break word }
         let Some(value) = words.next() else { usage() };
         match (&word[..], &value[..]) {
+            ("--agent-socket", _) => socket = Some(PathBuf::from(value)),
             ("--egress", _) => policies.push(value.into()),
             ("--policy", _) => {
                 let Some((name, path)) = value.split_once('=') else { usage() };
@@ -94,7 +104,12 @@ fn run() -> io::Result<i32> {
             }
             ("--catalog", _) => catalogs.push(value.into()),
             ("--sessions", _) => output = value.into(),
-            ("--agent", "claude") => {
+            ("--agent", "codex") if agent.is_none() && codex.is_none() => {
+                let agents = claude::agents_directory().ok_or_else(|| io::Error::other("no home directory"))?;
+                policies.push(base.join("catalog/openai/codex.egress.bg"));
+                codex = Some(agent::codex(&agents)?);
+            }
+            ("--agent", "claude") if agent.is_none() && codex.is_none() => {
                 let agents = claude::agents_directory().ok_or_else(|| io::Error::other("no home directory"))?;
                 policies.push(base.join(claude::POLICY));
                 agent = Some(Claude::load(&agents)?);
@@ -112,6 +127,13 @@ fn run() -> io::Result<i32> {
         return Err(io::Error::other("a stand-in may not see a real login"))
     }
     let mut words: Vec<String> = words.collect();
+    if let Some(secret) = &codex {
+        if stand_in.is_some() && !secret.read().starts_with(STAND_IN_TOKEN) {
+            return Err(io::Error::other("a stand-in may not see a real login"))
+        }
+        let after = arguments_of(&words, &owner).ok_or_else(|| io::Error::other("missing gateway"))?;
+        words.insert(after, format!("NANO_CODEX_TOKEN={}", secret.placeholder));
+    }
     if let Some(agent) = &agent {
         let after = arguments_of(&words, &owner).ok_or_else(|| io::Error::other(format!("--agent needs `{owner} -- program`")))?;
         words.splice(after..after, agent.environment().into_iter().map(|(name, value)| format!("{name}={value}")));
@@ -133,8 +155,8 @@ fn run() -> io::Result<i32> {
         principal: None,
         versions: serde_json::json!({"nano-borderguard": env!("CARGO_PKG_VERSION")}),
         capture,
-        secrets: agent.iter().map(Claude::secret).collect(),
-        redact: agent.iter().flat_map(|agent| agent.tokens().to_vec()).collect(),
+        secrets: agent.iter().map(Claude::secret).chain(codex.clone()).collect(),
+        redact: agent.iter().flat_map(|agent| agent.tokens().to_vec()).chain(codex.iter().map(|s| s.read())).collect(),
         stand_in,
     })?);
     let learner = session.clone();
@@ -162,7 +184,7 @@ fn run() -> io::Result<i32> {
         impl Drop for Leave<'_> { fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); } }
         handling.fetch_add(1, SeqCst);
         let _leave = Leave(&handling);
-        let _ = answer(&judge, exchange); // The audit has what went wrong, and the guest sees it.
+        let _ = answer(&judge, socket.as_deref(), exchange); // The audit has what went wrong, and the guest sees it.
     });
     let status = child.wait()?;
     session.gate().stop_admission();

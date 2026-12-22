@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+mkdir -p build/nanoagent
+cd build/nanoagent
+archive=$(mise exec node@24.12.0 -- npm pack @openai/codex@0.153.4-linux-arm64 --ignore-scripts --silent)
+tar -xOf "$archive" package/vendor/aarch64-unknown-linux-musl/bin/codex > codex.tmp
+chmod +x codex.tmp
+mv codex.tmp codex
+tar -xOf "$archive" package/vendor/aarch64-unknown-linux-musl/bin/codex-code-mode-host > host.tmp
+chmod +x host.tmp
+mv host.tmp codex-code-mode-host

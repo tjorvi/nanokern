@@ -20,7 +20,7 @@ This document states what `nanokern` protects, what adversary it assumes, which 
 
 | Layer | Trust level | Runs as | What it can access |
 | --- | --- | --- | --- |
-| **Host services** (`runner`, `nanofs-coord`, `borderguard`, `nanostat`, optional `share-cpus`) | Trusted (TCB) | macOS host processes | Host OS, real credentials (`borderguard` only), backing sparse image files, audit logs. |
+| **Host services** (`runner`, `nanofs-coord`, `borderguard`, `nanostat`, optional `share-cpus`, `nanoagent`) | Trusted (TCB) | macOS host processes | Host OS, provider credentials (Borderguard and the host login clients), backing sparse image files, audit logs. |
 | **EL1 microkernel** (`src/nanokern/kernel/`) | Trusted inside VM | Guest EL1 | VM RAM, page tables, GICv3, trap/syscall chains. Zero Linux semantics. |
 | **EL0 Linux personality** (`nanolin`, `nanogate/gateway`) | Semi-trusted (defense-in-depth) | Guest EL0 | Guest VFS, `nanofs` image mapping, `nanogate` HTTP ring (gateway only). Compromise should not breach the host boundary. |
 | **Guest workload / AI agent** | **Untrusted** | Guest EL0 | Only its own address space, explicitly mounted files, and whatever host service is attached. |
@@ -40,6 +40,18 @@ We assume the **host OS, `Hypervisor.framework`, runner binary, `nanofs-coord`, 
 ### Hardware & default-deny VM boundary
 - **Stage-2 memory isolation:** Guest execution runs inside `Hypervisor.framework` (`src/runner/macos/`). The guest cannot read or write host memory outside explicitly mapped regions.
 - **Zero host access by default:** Unless explicitly configured on the CLI, a VM has no network interface, no host filesystem mounts, and no host service channels.
+
+### Agent sessions
+
+The optional nanoagent server trusts its stdio spawner with every policy and
+mount alias in its host configuration. Use separate server processes and
+configurations for mutually untrusted spawners. The guest CLI runs unattended.
+Treat the whole VM as one principal, including every program it launches.
+Any of them can issue a declared parent tool call or report a message through
+that VM's mailbox. The spawner decides how to respond. Never treat a guest
+message as approval to execute a host action. Read-only mounts protect against
+writes but their contents can reach an allowed model provider. See the
+[session protocol](docs/agent-workflows.md) for the lifecycle and limitations.
 
 ### Structured egress & host-held credentials (`nanogate` + `borderguard`)
 - **HTTP is a service, not a raw socket:** When `nanogate` is attached, only structured HTTP requests and responses cross a dedicated shared-memory ring (`src/nanogate/window.rs`). Raw TCP/UDP/ICMP packets cannot leave the VM.

@@ -8,6 +8,36 @@ import sys
 
 COMMAND = "echo $((6 * 7)) > made-by-claude; cat made-by-claude"
 
+if "--nanoagent-files" in sys.argv:
+    # Run inside the real Claude Code guest via its Bash tool.
+    COMMAND = """python3 - <<'PYTHON'
+import errno
+from pathlib import Path
+root = Path("/work/sample")
+scratch = Path("/work/private")
+assert not scratch.exists()
+scratch.write_text("local")
+assert scratch.read_text() == "local"
+if not root.exists():
+    assert not Path("/mnt/sample").exists()
+    print("isolated")
+else:
+    source = root / "notes.txt"
+    assert source.read_text() == "from host"
+    assert not (root / "escape").exists()
+    assert not (root / "../outside.txt").exists()
+    assert {p.name for p in root.iterdir()} == {"notes.txt", "escape"}
+    for change in (lambda: source.write_text("changed"), lambda: (root / "new").touch(),
+                   lambda: source.rename(root / "moved"), source.unlink):
+        try:
+            change()
+        except OSError as exc:
+            assert exc.errno == errno.EROFS, exc
+        else:
+            raise AssertionError("host mount was writable")
+    print("read only")
+PYTHON"""
+
 BLOCK = bytes(i % 251 for i in range(251 * 1024))
 
 
@@ -36,6 +66,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["content-length"]))
         host, token = self.headers["host"], self.headers["authorization"]
+        if host == "chatgpt.com" and self.path == "/backend-api/codex/responses" and token == "Bearer stand-in-access":
+            turns = json.loads(body)["input"]
+            outputs = [i["output"] for i in turns if "output" in i]
+            if outputs:
+                item = {"type": "message", "role": "assistant", "id": "msg_test",
+                        "content": [{"type": "output_text", "text": "codex replied" if "main" in str(outputs) else "failed"}]}
+            else:
+                item = {"type": "custom_tool_call", "id": "ctc_test", "call_id": "call_test", "name": "exec",
+                        "input": 'text(await tools.mcp__parent__ask({question:"Which branch?"}))'}
+            events = [{"type": "response.created", "response": {"id": "resp_test"}},
+                      {"type": "response.output_item.done", "item": item},
+                      {"type": "response.completed", "response": {"id": "resp_test", "status": "completed"}}]
+            return self.answer("text/event-stream", "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode())
         if host != "api.anthropic.com" or token != "Bearer stand-in-access" or b"borderguardPlaceholder" in body:
             print("breach", self.path, host, file=sys.stderr, flush=True)
         path = self.path.split("?")[0]
@@ -50,6 +93,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             text = results[-1]["content"]
             text = text if isinstance(text, str) else "".join(part.get("text", "") for part in text)
             block, delta, stop = {"type": "text", "text": ""}, {"type": "text_delta", "text": f"it printed {text.strip()}"}, "end_turn"
+        elif any(tool["name"] == "mcp__parent__ask" for tool in asked.get("tools", [])):
+            block = {"type": "tool_use", "id": "toolu_parent", "name": "mcp__parent__ask", "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": json.dumps({"question": "Which branch?"})}
+            stop = "tool_use"
         elif any(tool["name"] == "Bash" for tool in asked.get("tools", [])):
             block = {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}
             delta = {"type": "input_json_delta", "partial_json": json.dumps({"command": COMMAND, "description": "Multiply"})}
