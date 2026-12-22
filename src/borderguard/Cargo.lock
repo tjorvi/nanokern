@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "nano-borderguard"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "borderguard-host",
  "nano-http",

@@ -635,6 +635,12 @@ func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer
         if firstExit {
             firstExit = false
             traceBoot("CPU \(cpuIndex) first exit reason=\(event.reason.rawValue) pc=0x\(String(readRegister(vcpu, HV_REG_PC), radix: 16))")
+            if traceBundle {
+                var control: UInt64 = 0
+                if hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SCTLR_EL1, &control) == HV_SUCCESS {
+                    fputs("nano: CPU \(cpuIndex) sctlr=0x\(String(control, radix: 16))\n", stderr)
+                }
+            }
         }
         guard event.reason != HV_EXIT_REASON_VTIMER_ACTIVATED else { fail("virtual timer exit despite the GIC") }
         guard event.reason == HV_EXIT_REASON_EXCEPTION else { fail("unexpected VM exit: \(event.reason)") }

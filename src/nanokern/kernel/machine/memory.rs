@@ -124,11 +124,14 @@ fn enable_mmu() {
              "msr ttbr0_el1, {root}", "isb", "tlbi vmalle1", "dsb sy", "isb",
              "mrs {tmp}, sctlr_el1", "orr {tmp}, {tmp}, {sctlr}",
              "msr sctlr_el1, {tmp}", "isb",
-             // The MMU on, and as on Linux, EL0 may run cache maintenance
+             // Enable the MMU and data cache (M and C). With C clear even
+             // write-back RAM can be treated as non-cacheable, so exclusive
+             // accesses such as the scheduler lock can fault on some CPUs.
+             // As on Linux, EL0 may run cache maintenance
              // (UCI), read CTR_EL0 (UCT), and zero with DC ZVA (DZE).
              // SPAN (bit 23) lets EL1 transfer() copy directly through
              // 1:1 user-mapped regions like NANOFS_BASE.
-             sctlr = in(reg) (1usize | (1 << 26) | (1 << 23) | (1 << 15) | (1 << 14)),
+             sctlr = in(reg) (1usize | (1 << 2) | (1 << 26) | (1 << 23) | (1 << 15) | (1 << 14)),
              mair = in(reg) 0xffusize, // normal WB at index 0, device nGnRnE at 1
              // T0SZ=17 (47-bit VA), TG0=16 KiB, inner shareable write-back walks,
              // no TTBR1 walks, 40-bit PA (IPS=2), and 8-bit ASIDs (AS=0).
