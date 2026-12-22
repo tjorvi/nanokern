@@ -8,6 +8,7 @@ cd "$(dirname "$0")/.."
 build_dir=${BUILD_DIR:-build}
 image=$build_dir/agent.nfs
 tmp=$(mktemp -d)
+sessions=$tmp/sessions
 upstream=
 trap '[ -z "$upstream" ] || { kill "$upstream"; wait "$upstream" 2>/dev/null || true; }; rm -rf "$tmp"' EXIT
 cp -c "$image" "$tmp/vm.nfs"
@@ -20,16 +21,19 @@ END2
 vm() {
     seconds=$1 script=$2
     shift 2
-    perl -e 'alarm shift; exec @ARGV or die $!' "$seconds" build/borderguard/release/nano-borderguard "$@" --sessions "$tmp/sessions" \
+    perl -e 'alarm shift; exec @ARGV or die $!' "$seconds" build/borderguard/release/nano-borderguard "$@" --sessions "$sessions" \
         gateway "$build_dir/nano" --nanofs "$tmp/vm.nfs:/:${root_mode:-rw}" --guest-tmpfs /tmp "$build_dir/kernel.bin" "$build_dir/gateway" -- \
         HOME=/root IS_SANDBOX=1 "NANO_PASSTHROUGH=${passthrough:-0}" /usr/bin/python3 /linux/service/guest.py /bin/bash -c "$script"
 }
 
 if [ "${1:-}" = install ]; then
+    sessions=$build_dir/workload-sessions
+    # pnpm checks signed package provenance during a frozen install.
+    echo 'allow provenance { action npm.registry.attestation.read where { resource.service == "npm" } }' >> "$tmp/npm.egress.bg"
     mkdir "$tmp/project"
     for file in package.json pnpm-lock.yaml pnpm-workspace.yaml; do [ ! -f "$2/$file" ] || cp "$2/$file" "$tmp/project"; done
     python3 src/nanofs/pack.py add "$tmp/vm.nfs" "$tmp/project:/work/project"
-    vm 600 'cd /work/project && pnpm install --frozen-lockfile --ignore-scripts' --egress "$tmp/npm.egress.bg"
+    vm 600 'cd /work/project && pnpm install --frozen-lockfile --ignore-scripts' --capture off --egress "$tmp/npm.egress.bg"
     exit
 fi
 

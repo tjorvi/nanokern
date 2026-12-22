@@ -246,50 +246,66 @@ Once you only have to target a microVM — no ACPI, no PCI zoo, no GPUs, no 35 y
 Requires **macOS on Apple Silicon**, Xcode Command Line Tools, and [`mise`](https://mise.jdx.dev/). The runner uses `Hypervisor.framework` with one vCPU by default and experimental SMP via `--cpus N`.
 
 ```sh
-mise install rust@1.98.1 uv zig@0.17.0
-mise exec rust@1.98.1 -- rustup target add --toolchain 1.98.1 aarch64-unknown-none-softfloat
-./boot
+mise install
+mise exec -- just setup
+mise exec -- just test
 ```
 
-`./boot` compiles the EL1 Rust kernel and example apps, builds and signs the Swift `Hypervisor.framework` runner with the hypervisor entitlement, and boots the default native parent/child pipe example:
+[.tool-versions](.tool-versions) pins the tools. Setup installs the Rust targets
+and prepares a host Python environment with uv. With mise activated in your
+shell you can use `just` directly. Otherwise prefix the commands below with
+`mise exec --`. Run `just` to list the [recipes](Justfile).
+
+`just boot` runs `./boot` to build the kernel and sign the Swift runner. It
+checks the exit status and the output of the parent/child example.
 
 ```text
 hello from child
 child exited with 42
 ```
 
-### Run an interactive Linux shell (no host Linux service)
+| Command | What it does |
+| --- | --- |
+| `just build` | Boot and build NanoFS tools, nanogate and Borderguard |
+| `just check` | Run host Python checks without a VM |
+| `just test` | Build, check, and run filesystem, HTTP, Borderguard and metrics tests |
+| `just test-fs` / `just test-network` | Run a focused group of VM tests |
+| `just bench` | Run the NanoFS microbenchmark |
+| `just shell` | Open Alpine Bash with the Linux dispatcher in guest CPython |
 
-Building the Alpine root requires a running Docker daemon on the host.
+The main suite needs neither Docker nor provider accounts. Initial tool and
+dependency downloads require network access. The interactive shell needs a
+running Docker daemon to build its Alpine root the first time.
 
-```sh
-./examples/build-python
-./examples/guest-shell
-```
+### Run a real project on another Mac
 
-This boots Alpine's Bash, BusyBox, and the EL0 Python dispatcher inside the VM with a writable `tmpfs` at `/tmp`, full Unix98 PTY job control (Ctrl-Z, `bg`, `fg`, Ctrl-C, resize), `/proc`, and loopback TCP/UDP — with zero host network access.
-
-### Run tests & benchmarks
-
-After `./boot`, try the filesystem tests. These run locally without Docker.
-
-```sh
-./src/nanofs/coord/build
-./tests/nanofs
-./tests/nanofs-ckpt
-./tests/nanofs-mapped
-./tests/nanofs-prefetch
-./tests/nanofs-shared
-```
-
-For the HTTP and policy tests and the filesystem benchmark, run
+Start Docker for the initial Debian image build. Run from the checkout root.
 
 ```sh
-./src/borderguard/provider/build
-./tests/http-service
-./tests/borderguard
-./bench/fs/run
+just setup-agents test-agents
+just workload /path/to/project node --version
+just workload /path/to/project python3 -m unittest discover
+just workload /path/to/project bash -c 'cp -R . /work/project && cd /work/project && node --test'
 ```
+
+`setup-agents` prepares the MCP server environment, Linux Codex binaries and
+the image containing Node, Python and Claude Code. It reuses existing assets.
+`test-agents` uses local stand-ins with test credentials. See the
+[agent setup guide](docs/agent-workflows.md) for live logins and `just mcp`.
+
+Each `workload` invocation runs the supplied command in a new VM at
+`/workspace`. The selected Mac directory is read-only. Use a dedicated
+directory without secrets. The guest can write to `/work` and `/tmp`, and
+those changes disappear on exit. External HTTP is denied by default.
+The command's exit status propagates to the recipe.
+
+For an actual npm registry fetch, run `just pnpm-install /path/to/project`.
+This copies the project's manifest, lockfile and optional workspace file
+into a disposable image and runs a frozen install with lifecycle scripts
+disabled. Its egress policy permits npm package metadata, tarballs and signed
+provenance reads. It leaves the host's dependencies untouched. Both workload
+recipes retain Borderguard audits in `build/workload-sessions/` with body
+capture disabled.
 
 More examples (Nix, Alpine, Ubuntu, Go, Claude Code + `borderguard`, and Kubernetes) live in [`examples/`](examples/), and reproducible benchmarks live in [`bench/`](bench/).
 
