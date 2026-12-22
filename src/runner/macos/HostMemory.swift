@@ -66,6 +66,10 @@ final class HostMemory {
         let memory = mmap(nil, hostMemorySize, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0)!
         guard memory != MAP_FAILED else { fail("reserving host memory failed") }
         host = memory
+    }
+
+    // Finish installing file-backed app pages before registering the window.
+    func mapIntoVM() {
         check(hv_vm_map(host, hostMemoryBase, hostMemorySize,
                         hostMemoryAccess), "map host memory")
     }

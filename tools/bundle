@@ -1,0 +1,18 @@
+#!/bin/sh
+# Link the four already built guest images into the last data segment.
+set -eu
+cd "$(dirname "$0")/.."
+build=${BUILD_DIR:-build}
+set -- -Xlinker -segprot -Xlinker __GUEST -Xlinker r-- -Xlinker r--
+for pair in kernel:kernel.bin linux:linux.bin files:files.nano gateway:gateway; do
+    section=__${pair%:*}
+    file=$build/${pair#*:}
+    test -s "$file" || { echo "missing $file (run just build)" >&2; exit 1; }
+    # ld expects a hexadecimal alignment. 4000 is the arm64 guest page.
+    set -- "$@" -Xlinker -sectcreate -Xlinker __GUEST -Xlinker "$section" -Xlinker "$file" \
+        -Xlinker -sectalign -Xlinker __GUEST -Xlinker "$section" -Xlinker 4000
+done
+xcrun swiftc -O -module-cache-path "$build/swift-modules" -import-objc-header src/runner/macos/Shim.h \
+    src/runner/macos/*.swift "$@" -o "$build/nanokern"
+codesign --force --sign - --entitlements src/runner/macos/hypervisor.plist "$build/nanokern"
+codesign --verify --strict "$build/nanokern"

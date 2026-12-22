@@ -7,6 +7,7 @@ struct LinuxApp {
     var path: String
     var arguments: [String]
     var guest: Bool = false
+    var embedded: Data? = nil
 }
 
 struct MountSpec {

@@ -25,10 +25,10 @@ func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, a
     // Reserve the second page for the console input mailbox.
     let limit = guestFiles ? 256 << 20 : el0WindowPages * pageSize
     var offset = 2 * pageSize
-    func place(_ bytes: Data) -> (UInt64, UInt64) {
+    func place(_ bytes: Data, mapped: Bool = false) -> (UInt64, UInt64) {
         let start = offset
         guard start + bytes.count <= limit else { fail("Linux apps exceed the EL0 window") }
-        bytes.copyBytes(to: window.advanced(by: start).assumingMemoryBound(to: UInt8.self), count: bytes.count)
+        installBytes(bytes, at: window.advanced(by: start), payload: mapped ? "gateway" : nil)
         offset = (start + bytes.count + pageSize - 1) / pageSize * pageSize
         return (UInt64(start), UInt64(bytes.count))
     }
@@ -39,7 +39,9 @@ func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, a
         // The owner of the HTTP service learns that it is.
         let environment = el0Environment + (interactive ? ["TERM=xterm"] : []) + (entry.app.name == service?.owner ? ["NANO_HTTP=1"] : [])
         let file: Data
-        if entry.app.guest {
+        if let embedded = entry.app.embedded {
+            file = embedded
+        } else if entry.app.guest {
             file = Data(entry.app.path.utf8)
         } else {
             guard let bytes = try? Data(contentsOf: URL(fileURLWithPath: entry.app.path)) else {
@@ -47,7 +49,7 @@ func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, a
             }
             file = bytes
         }
-        let (fileOffset, fileSize) = place(file)
+        let (fileOffset, fileSize) = place(file, mapped: entry.app.embedded != nil)
         let (argsOffset, argsSize) = strings(entry.app.arguments)
         let (envOffset, envSize) = strings(environment)
         let fields = [entry.name, fileOffset, fileSize, argsOffset, argsSize, UInt64(entry.app.arguments.count),

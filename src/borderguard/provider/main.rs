@@ -66,6 +66,7 @@ fn answer(session: &Session, socket: Option<&Path>, exchange: Exchange) -> io::R
 fn arguments_of(words: &[String], app: &str) -> Option<usize> {
     let named = |word: &str| match word.split_once('=') {
         Some((name, _)) => name == app,
+        None if word == "@gateway" => app == "gateway",
         None => Path::new(word).file_name().is_some_and(|file| file == app),
     };
     words.windows(2).position(|pair| named(&pair[0]) && pair[1] == "--").map(|at| at + 2)

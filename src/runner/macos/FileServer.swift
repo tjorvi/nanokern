@@ -3,10 +3,7 @@ import Foundation
 // An optional second mailbox with its own address space and backing memory.
 // The worker receives guest mount points and modes. Host paths stay here.
 func fileServer(tmp: MountSpec?, nanofs: (MountSpec, Int, Bool, Bool)?, other: [MountSpec]) -> App {
-    let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-    guard let bytes = try? Data(contentsOf: directory.appendingPathComponent("files.nano")) else {
-        fail("run ./boot (or ./src/nanolin/core/vfs/build) before using guest mounts")
-    }
+    let bytes = serverImage("files.nano", section: "__files")
     var server = nativeELF(bytes)
     var config = Data()
     func put(_ value: UInt64) {

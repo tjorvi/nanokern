@@ -116,3 +116,26 @@ static inline int nano_clone_at(int src, int dir, const char *name) {
 static inline int nano_open_clone(int dir, const char *name) {
     return openat(dir, name, O_RDWR | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK | O_CLOEXEC);
 }
+
+// dyld has already mapped these signed, page-aligned sections from the
+// running executable. Do not reopen argv[0], which can change after exec.
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <mach/mach_vm.h>
+static inline void *nano_payload(const char *name, unsigned long *size) {
+    const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    return getsectiondata(header, "__GUEST", name, size);
+}
+
+// Replace only whole pages in a fresh reservation, before stage-2 mapping.
+// VM_PROT_COPY permits private writes without changing the signed mapping.
+static inline kern_return_t nano_private_pages(void *dst, const void *src, size_t size) {
+    mach_vm_address_t address = (mach_vm_address_t)dst;
+    vm_prot_t current, maximum;
+    kern_return_t result = mach_vm_remap(mach_task_self(), &address, size, 0,
+        VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (mach_vm_address_t)src,
+        TRUE, &current, &maximum, VM_INHERIT_NONE);
+    if (result != KERN_SUCCESS) return result;
+    return mach_vm_protect(mach_task_self(), address, size, FALSE,
+                           VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+}

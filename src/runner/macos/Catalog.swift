@@ -68,7 +68,7 @@ func nativeELF(_ file: Data) -> App {
         let pages = (Int(memory) + pageSize - 1) / pageSize
         end = address + UInt64(pages * pageSize)
         regions.append(Region(address: address, pages: pages, flags: flags,
-                              bytes: file.subdata(in: Int(offset)..<Int(offset + size))))
+                              bytes: file[Int(offset)..<Int(offset + size)]))
     }
     guard let first = regions.first, first.address == nativeBase, first.flags == 5,
           !first.bytes.isEmpty else { fail("missing native entry") }
