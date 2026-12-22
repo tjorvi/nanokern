@@ -2,7 +2,9 @@ const fs=require('fs'), cp=require('child_process'), path=require('path'), {perf
 const [mode,project,rounds='1',strategy='auto']=process.argv.slice(2)
 const root=__dirname
 process.chdir(project)
-const run=(cmd,...args)=>cp.execFileSync(cmd,args,{encoding:'utf8',env:{...process.env,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_OPTIONAL_LOCKS:'0',CI:'true',UV_THREADPOOL_SIZE:'1'}})
+// One file I/O thread everywhere unless IO_THREADS=default leaves it to Node.
+const threads=process.env.IO_THREADS==='default'?{}:{UV_THREADPOOL_SIZE:'1'}
+const run=(cmd,...args)=>cp.execFileSync(cmd,args,{encoding:'utf8',env:{...process.env,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_OPTIONAL_LOCKS:'0',CI:'true',...threads}})
 const node=(...args)=>run(process.execPath,...args)
 const write=fs.writeFileSync
 const n=128

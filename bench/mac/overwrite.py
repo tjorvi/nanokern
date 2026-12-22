@@ -2,13 +2,16 @@
 import json, os, random, subprocess, tempfile
 from pathlib import Path
 
+import python_use
+
 root = Path(os.environ["D"]).resolve()
 tool = root / "nanofs-tool"
 rng = random.Random(421)
+touched = []
 
 
-def run(*args):
-    p = subprocess.run(args, capture_output=True, text=True, timeout=60)
+def run(*args, env=None):
+    p = subprocess.run(args, capture_output=True, text=True, timeout=60, env=env)
     if p.returncode:
         raise RuntimeError((args, p.returncode, p.stdout, p.stderr))
     return p.stdout.strip()
@@ -23,8 +26,11 @@ def workload(path, native, stage):
     if native:
         return run(root / "overwrite-mac", path, str(stage))
     mode = "ro" if stage < 0 else "rw"
-    return run(root / "nano", "--nanofs", f"{path}:/data:{mode}", root / "kernel.bin",
-               root / "overwrite", "--", "/data/file", str(stage))
+    with python_use.count() as (env, python):
+        out = run(root / "nano", "--nanofs", f"{path}:/data:{mode}", root / "kernel.bin",
+                  root / "overwrite", "--", "/data/file", str(stage), env=env)
+        touched.append(python())
+    return out
 
 
 def trial(method, directory):
@@ -60,5 +66,7 @@ for block in range(-2, 10):
     rng.shuffle(jobs)
     for method in jobs:
         with tempfile.TemporaryDirectory(dir=root) as tmp:
+            touched.clear()
             first, repeat = trial(method, Path(tmp))
-            print(json.dumps(dict(block=block, method=method, first=first, repeat=repeat)), flush=True)
+            use = {"target": "nano", "python": touched[-1]} if touched else {}
+            print(json.dumps(dict(block=block, method=method, first=first, repeat=repeat, **use)), flush=True)

@@ -5,6 +5,8 @@ from collections import defaultdict, Counter
 from statistics import median
 import json, math, random, os
 
+import python_use
+
 root = Path(os.environ.get("RESULT_DIR", Path(__file__).parent / "results"))
 
 
@@ -146,6 +148,32 @@ if http:
     print("HTTP guest to local stand-in, n, MiB/s, mean us per request (median run)",
           len(http), round(median(256*r["hz"]/r["bulk"] for r in http), 1),
           round(median(1000*r["chatty"]/r["hz"] for r in http), 1))
+
+memories = defaultdict(list)
+for source in ["clean", "native", "loops", "large", "load", "split"]:
+    for r in records(source):
+        if r["block"] >= 0 and "error" not in r and "memory" in r:
+            kind = source if source in ("load", "split", "large") else r["kind"]
+            memories[kind, r["target"], r.get("cpu", r.get("workers"))].append(r["memory"])
+if memories:
+    print("Peak memory (MB, see memory.py): workload target CPU n footprint [lowest-highest] | macOS file cache | Docker: container, VM before")
+for key, rows in sorted(memories.items()):
+    def middle(field):
+        values = [r[field] for r in rows if field in r]
+        return round(median(values)) if values else "-"
+
+    print(*key, len(rows), middle("footprint"), [round(f(r["footprint"] for r in rows)) for f in (min, max)],
+          "|", middle("file_cache"), "|", middle("container_peak"), middle("vm_before"))
+
+print("Python in nanokern's runs (median run): workload target CPU n")
+touched = defaultdict(list)
+for source in sorted(p.stem for p in root.glob("*.jsonl")):
+    for r in records(source):
+        if r.get("target") in ("nano", "before") and r["block"] >= 0 and "error" not in r:
+            touched[source, r["target"], r.get("cpu", r.get("workers", "-"))].append(r.get("python"))
+for key, uses in sorted(touched.items(), key=str):
+    known = sorted((u for u in uses if u), key=lambda u: u["ms"])
+    print(*key, len(uses), python_use.line(known[len(known) // 2] if known else None))
 
 large = defaultdict(list)
 for trial in records("large"):

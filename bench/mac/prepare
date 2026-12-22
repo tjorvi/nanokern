@@ -7,7 +7,7 @@ mkdir -p base/project root
 export npm_config_cache="$D/cache" XDG_CACHE_HOME="$D/cache" XDG_CONFIG_HOME="$D/config" XDG_DATA_HOME="$D/share" PNPM_HOME="$D/pnpm"
 id=$(docker create --network none nano-agent:latest)
 trap 'docker rm "$id" >/dev/null' EXIT
-docker export "$id" | tar -xf - -C root --exclude 'dev/*' --exclude 'proc/*' --exclude 'sys/*' --exclude 'usr/share/doc/*' --exclude 'usr/share/man/*' --exclude 'usr/local/lib/node_modules/*' --exclude '.dockerenv' --exclude 'etc/resolv.conf' --exclude 'etc/hosts' --exclude 'etc/hostname'
+docker export "$id" | tar -xf - -C root --exclude '^dev/*' --exclude '^proc/*' --exclude '^sys/*' --exclude '^usr/share/doc/*' --exclude '^usr/share/man/*' --exclude 'usr/local/lib/node_modules/*' --exclude '.dockerenv' --exclude 'etc/resolv.conf' --exclude 'etc/hosts' --exclude 'etc/hostname'
 curl -fsSL https://registry.npmjs.org/node-linux-arm64/-/node-linux-arm64-24.7.0.tgz |tar -xzO -f - package/bin/node >root/usr/local/bin/node
 chmod +x root/usr/local/bin/node
 mkdir base/tool

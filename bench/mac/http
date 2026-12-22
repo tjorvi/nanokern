@@ -10,10 +10,12 @@ pid=$!
 trap 'kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :' EXIT
 until test -s "$D/port"; do kill -0 "$pid"; sleep 0.05; done
 for block in $(seq -2 9); do
-    perl -e 'alarm 40; exec @ARGV' build/borderguard/release/nano-borderguard \
+    rm -f "$D/metrics"
+    NANO_METRICS="$D/metrics" perl -e 'alarm 40; exec @ARGV' build/borderguard/release/nano-borderguard \
         --egress "$D/bench.bg" --sessions "$D/sessions" --stand-in "127.0.0.1:$(cat "$D/port")" \
         app "$D/nano" "$D/kernel.bin" "$D/app.nano" > "$D/http.log"
     grep -q 'provider passed' "$D/http.log"
     test ! -s "$D/breaches"
+    python3 src/nanostat/nanostat "$D/metrics" | grep '^python: '
     awk -v b="$block" '/^times / {printf "{\"block\":%d,\"hz\":%s,\"bulk\":%s,\"chatty\":%s}\n", b,$2,$3,$4; found=1} END {if(!found) exit 1}' "$D/http.log" >> "$RESULTS"
 done

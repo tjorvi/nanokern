@@ -4,11 +4,19 @@ import json, os, random, shutil, subprocess as sp, sys, time, uuid
 from pathlib import Path
 from contextlib import contextmanager
 
+import memory
+import python_use
+
 D = Path(os.environ["D"]).resolve()
 tag = (D / "tag").read_text().strip()
 out = Path(os.environ["RESULTS"])
 clock = time.monotonic
 rng = random.Random(195)
+# Runners and kernels of nanokern to measure. Set BEFORE to the build directory
+# of another version to compare it as the target "before".
+runners = {"nano": D}
+if "BEFORE" in os.environ:
+    runners["before"] = Path(os.environ["BEFORE"]).resolve()
 
 
 def call(*args):
@@ -43,7 +51,7 @@ def coord(image, directory, port=20591, mount=True):
                     mnt,
                 )
                 mounted = True
-            yield sock, mnt
+            yield sock, mnt, p.pid
         finally:
             if mounted:
                 try:
@@ -73,10 +81,10 @@ def cli(target, cpu, name, bind=None):
     return args + [tag]
 
 
-def run(kind, target, cpu, block, rounds=1, strategy="auto"):
+def run(kind, target, cpu, block, rounds=1, strategy="auto", threads="1"):
     from contextlib import ExitStack
 
-    key = dict(kind=kind, target=target, cpu=cpu, block=block, strategy=strategy)
+    key = dict(kind=kind, target=target, cpu=cpu, block=block, strategy=strategy, threads=threads)
     tmp = D / "run"
     name = tag + "-job-" + uuid.uuid4().hex[:8]
     tmp.mkdir()
@@ -86,6 +94,9 @@ def run(kind, target, cpu, block, rounds=1, strategy="auto"):
     results = []
     try:
         with ExitStack() as stack:
+            meter = stack.enter_context(memory.measure(target))
+            if target in runners or target in ("mac", "native"):
+                meter.files = trial
             start = clock()
             if target in ("mac", "native"):
                 if target == "native":
@@ -102,8 +113,8 @@ def run(kind, target, cpu, block, rounds=1, strategy="auto"):
                 args = ["node", trial / "job.cjs", mode, project, str(rounds), strategy]
             else:
                 root = "/work/base"
-                project = "/edit" if live and target != "nano" else root + "/project"
-                env = f"export PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0={project}; "
+                project = "/edit" if live and target not in runners else root + "/project"
+                env = f"export PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp IO_THREADS={threads} GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0={project}; "
                 setup = (
                     f"node {root}/job.cjs setup {root}/project && "
                     if mode == "loop"
@@ -112,23 +123,28 @@ def run(kind, target, cpu, block, rounds=1, strategy="auto"):
                 cmd = (
                     env
                     + setup
-                    + f"exec node {root}/job.cjs {mode} {project} {rounds} {strategy}"
+                    + ("" if target == "docker" else "exec ")
+                    + f"node {root}/job.cjs {mode} {project} {rounds} {strategy}"
                 )
-                if target == "nano":
+                if target == "docker":
+                    cmd += f" && echo MEMORY $(cat {memory.CGROUP})"
+                if target in runners:
+                    runner = runners[target]
                     call("cp", "-c", D / "base.nfs", trial)
                     mount = ["--nanofs", str(trial) + ":/:rw"]
                     if live:
-                        sock, mnt = stack.enter_context(coord(trial, tmp))
+                        sock, mnt, helper = stack.enter_context(coord(trial, tmp))
+                        meter.watch(helper)
                         assert (mnt / "work/base/project/index.ts").exists()
                         mount = ["--nanofs-shared", f"{trial}:/:{sock}"]
                     args = [
-                        D / "nano",
+                        runner / "nano",
                         "--cpus",
                         str(cpu),
                         *mount,
                         "--guest-tmpfs",
                         "/tmp",
-                        D / "kernel.bin",
+                        runner / "kernel.bin",
                         "/usr/bin/python3",
                         "--",
                         "/linux/service/guest.py",
@@ -144,6 +160,7 @@ def run(kind, target, cpu, block, rounds=1, strategy="auto"):
                         "-c",
                         cmd,
                     ]
+            counting, python = stack.enter_context(python_use.count())
             launched = clock()
             with (
                 (D / "stderr").open("w") as err,
@@ -153,13 +170,17 @@ def run(kind, target, cpu, block, rounds=1, strategy="auto"):
                     stderr=err,
                     text=True,
                     env={
-                        **os.environ,
+                        **counting,
+                        "IO_THREADS": threads,
                         **({"HOME": str(tmp)} if target in ("mac", "native") else {}),
                     },
                 ) as p,
             ):
+                meter.watch(p.pid)
                 try:
                     for line in p.stdout:
+                        if line.startswith("MEMORY "):
+                            meter.container_peak = int(line[7:])
                         if line.startswith("RESULT "):
                             results.append(
                                 dict(
@@ -175,32 +196,40 @@ def run(kind, target, cpu, block, rounds=1, strategy="auto"):
                     f"rc={rc} results={len(results)} "
                     + (D / "stderr").read_text()[-900:]
                 )
+            python_result = python()
             if live:
-                path = mnt / "work/base/project" if target == "nano" else trial
+                path = mnt / "work/base/project" if target in runners else trial
                 assert f"= {321 if rounds % 2 else 0};" in (path / "m0.ts").read_text()
+        done = clock()
+        used = meter.result()
+        cleanup = clock()
+        touched = python_result if target in runners else None
     finally:
         if not (tmp / "mnt").is_mount():
             shutil.rmtree(tmp)
     record(
         **key,
         prepare=(launched - start) * 1000,
-        total=(clock() - start) * 1000,
+        total=(done - start + clock() - cleanup) * 1000,
+        memory=used,
+        **({"python": touched} if target in runners else {}),
         rows=results,
     )
-    print(kind, target, cpu, block, round(results[0]["wall"]), flush=True)
+    print(kind, target, cpu, threads, block, round(results[0]["wall"]), used, python_use.line(touched) if target in runners else "", flush=True)
 
 
 if __name__ == "__main__":
     kind = sys.argv[1]
     for block in range(int(sys.argv[2]), int(sys.argv[3])):
         jobs = [
-            (t, c)
+            (t, c, n)
+            for n in os.getenv("IO_THREADS", "1").split(",")
             for c in map(int, sys.argv[4].split(","))
             for t in sys.argv[5:]
             if (t not in ("mac", "native") or c == 1) and (t != "docker" or c <= 2)
         ]
         rng.shuffle(jobs)
-        for target, cpu in jobs:
+        for target, cpu, threads in jobs:
             try:
                 run(
                     kind,
@@ -209,7 +238,8 @@ if __name__ == "__main__":
                     block,
                     1 if kind == "clean" else 12,
                     os.getenv("STRATEGY", "auto"),
+                    threads,
                 )
             except Exception as e:
-                record(kind=kind, target=target, cpu=cpu, block=block, error=str(e))
+                record(kind=kind, target=target, cpu=cpu, block=block, threads=threads, error=str(e))
                 print("FAIL", target, cpu, str(e), flush=True)
