@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+awk '
+BEGIN { print "// Code generated from src/nanokern/limits.rs by go generate. DO NOT EDIT.\npackage main\n\nconst (" }
+/^pub mod agent \{/ { agent=1; next }
+/^}/ { agent=0 }
+agent && /pub const / && !/PLACEHOLDER_BYTES/ {
+    sub(/^.*pub const /,""); sub(/: [a-z0-9]+/,""); sub(/;.*/,"")
+    print
+}
+END {print ")"}
+' ../nanokern/limits.rs | gofmt > limits_gen.go

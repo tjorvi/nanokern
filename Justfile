@@ -64,21 +64,25 @@ test-network: build
     ./tests/http-service
     ./tests/borderguard
 
+# Build the host MCP server with its guest adapter embedded.
+nanoagent:
+    cd src/nanoagent && mise exec -- go generate . && CGO_ENABLED=0 mise exec -- go build -trimpath -o ../../build/bin/nanoagent .
+
 # Prepare the agent image and CLIs once. Docker is needed only for a missing image.
-setup-agents: build
-    mise exec -- uv sync --locked --project src/nanoagent
+setup-agents: bundle nanoagent
     test -s build/agent.nfs || ./examples/build-agent
     if ! test -x build/nanoagent/codex || ! test -x build/nanoagent/codex-code-mode-host; then ./src/nanoagent/build-codex; fi
 
 # Run the gateway and both agent CLIs against local stand-ins after setup-agents.
-test-agents: build _image
+test-agents: bundle nanoagent _image
+    cd src/nanoagent && NANOAGENT_INTEGRATION=1 mise exec -- go test -count=1 -race ./...
     ./tests/gateway
     mise exec -- uv run --locked --project src/nanoagent src/nanoagent/test_server.py
     mise exec -- uv run --locked --project src/nanoagent src/nanoagent/test_cli.py
 
 # Serve nanoagent over stdio. Keep build and setup output off the protocol stream.
 mcp: _image
-    @exec src/nanoagent/.venv/bin/python src/nanoagent/server.py
+    @exec build/bin/nanoagent mcp
 
 # Run Linux argv in a read-only project with a private overlay and no external egress.
 [positional-arguments]

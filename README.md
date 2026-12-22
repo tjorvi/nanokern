@@ -99,7 +99,7 @@ Despite being an experimental microkernel with zero Linux code in EL1, unmodifie
 | **`nanolin`** | `src/nanolin/core/`, `src/nanolin/ext/` | Linux personality: compiled EL0 Rust core (supervisor, VFS, vDSO) + programmable Python extension/dispatcher layer. |
 | **`nanofs`** | `src/nanofs/` | Zero-cache, `mmap`-backed microVM filesystem with checkpoints, OCI layer export, multi-VM sharing, and NFSv3. |
 | **`nanogate`** | `src/nanogate/` | Capability-based host service boundary (structured HTTP over shared-memory rings + host TLS endpoint). |
-| **`nanoagent`** | `src/nanoagent/` | [Stdio MCP server](docs/agent-workflows.md) for fresh Claude Code and Codex VMs with per-session egress, read-only mounts and parent-defined tools. |
+| **`nanoagent`** | `src/nanoagent/` | [Go stdio MCP server](docs/agent-workflows.md) for fresh Claude Code and Codex VMs with per-session egress, read-only mounts and parent-defined tools. |
 | **`borderguard`** | `src/borderguard/` | Pluggable `nanogate` egress provider: declarative policy engine (with multi-authority named policies), host-held credentials, and audit logging. |
 | **`nanostat`** | `src/nanostat/` | Zero-exit external observability reading guest & host counters/histograms directly from RAM. |
 
@@ -293,7 +293,7 @@ just workload /path/to/project python3 -m unittest discover
 just workload /path/to/project bash -c 'cp -R . /work/project && cd /work/project && node --test'
 ```
 
-`setup-agents` prepares the MCP server environment, Linux Codex binaries and
+`setup-agents` builds the Go MCP server and prepares the Linux Codex binaries and
 the image containing Node, Python and Claude Code. It reuses existing assets.
 `test-agents` uses local stand-ins with test credentials. See the
 [agent setup guide](docs/agent-workflows.md) for live logins and `just mcp`.

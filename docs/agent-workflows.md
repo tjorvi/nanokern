@@ -1,6 +1,6 @@
 # Sandboxed agent sessions
 
-[Nanoagent](../src/nanoagent/server.py) is a host stdio MCP server. Every
+[Nanoagent](../src/nanoagent/main.go) is a Go stdio MCP server on the host. Every
 `start_session` boots a new nanokern VM with its own writable NanoFS overlay,
 temporary storage, Borderguard instance, private mailbox and custom tools.
 `send` continues the conversation in that VM. Cancel it to discard the
@@ -85,8 +85,8 @@ A turn ending leaves the VM available for follow-ups. A host-reported
 Keep polling during an active desktop turn. Nothing wakes a sleeping chat.
 An unanswered call expires with an error. One stdio process serves one
 trusted spawner. Closing it normally cancels all its sessions. There is no
-durable replay or reconnect. See [Python limits](../src/nanolin/ext/limits.py)
-and [bridge limits](../src/nanokern/limits.rs) for deadlines and bounds.
+durable replay or reconnect. See the agent module in [limits.rs](../src/nanokern/limits.rs)
+for deadlines and bounds. `just nanoagent` regenerates the Go constants.
 
 ## Host configuration
 
@@ -137,6 +137,12 @@ mise exec -- just setup
 mise exec -- just setup-agents test-agents
 ```
 
+`just setup-agents` builds the signed runner and `build/bin/nanoagent`.
+Run `just nanoagent` after editing the server or its embedded guest bridge.
+The host server runs without Python. Each VM gets a private read-only copy
+of the bridge and runs it with the image's Python interpreter. The directory
+`build/nanoagent/` contains the Linux Codex binaries only.
+
 The [Justfile](../Justfile) reuses an existing `build/agent.nfs`. To refresh
 the image after changing the guest Linux dispatcher, stop sessions using it
 before running `./examples/build-agent`. Run `./src/nanoagent/build-codex` to
@@ -166,7 +172,7 @@ global server executing the current checkout, so keep that checkout trusted.
 codex mcp add nanoagent \
   --env NANOAGENT_CONFIG="$HOME/.config/nanoagent/config.toml" \
   --env NANOAGENT_CODEX="$(command -v codex)" \
-  -- "$PWD/src/nanoagent/.venv/bin/python" "$PWD/src/nanoagent/server.py"
+  -- "$PWD/build/bin/nanoagent" mcp
 codex mcp get nanoagent
 ```
 
@@ -186,14 +192,10 @@ attached. This mailbox works even with egress denied. The socket selects
 the session. Guest messages cannot choose a host path, session ID, policy
 or executable. All processes in the same VM can use that mailbox.
 
-Run the tests below without real model traffic. The first exercises the
-parent stdio API and concurrent VMs. The second runs both Linux CLIs through
-Borderguard against a loopback stand-in with temporary grants.
-
-```sh
-src/nanoagent/.venv/bin/python src/nanoagent/test_server.py
-src/nanoagent/.venv/bin/python src/nanoagent/test_cli.py
-```
+Run `mise exec -- just test-agents` for the Go race detector, VM lifecycle
+and gateway checks, and Python MCP clients managed by uv. The clients test
+concurrent VMs and both Linux CLIs through the Go server. The CLI tests use
+temporary grants and a loopback stand-in with no real model traffic.
 
 Borderguard records external decisions under `build/agent-sessions` with
 body capture disabled. Cancellation kills the process group and can leave

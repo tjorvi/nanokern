@@ -561,4 +561,22 @@ pub mod agent {
     pub const PLACEHOLDER_BYTES: usize = 32;
     pub const FRAME_BYTES: u64 = 256 * 1024;
     pub const IO_SECONDS: u64 = 330;
+    // Per stdio spawner, allocate one VM and mailbox pair on demand. Reject
+    // excess launches. Event selection scans at most this many mailboxes.
+    pub const SESSIONS: usize = 32;
+    // Linear JSON scan, reject larger tasks, catalogs, calls and replies.
+    pub const MESSAGE_BYTES: usize = 64 * 1024;
+    // Per direction and pending call table per VM. Up to 512 KiB serialized
+    // per queue plus object overhead. Reject excess sends, backpressure events.
+    pub const BACKLOG: usize = 8;
+    // One timer per parent poll or guest task request. Return idle on expiry.
+    pub const WAIT_SECONDS: u64 = 20;
+    // Hold one reply channel per call, then return a guest MCP error.
+    pub const REPLY_SECONDS: u64 = 300;
+    // One lifetime timer per VM. Kill the group and discard its overlay on expiry.
+    pub const VM_SECONDS: u64 = 3600;
+    // One timer per launch. Cancel an unresponsive login or guest handshake.
+    pub const START_SECONDS: u64 = 30;
+    // One stat on launch. Older Codex grants require a host refresh first.
+    pub const REFRESH_SECONDS: u64 = 86400;
 }

@@ -1,5 +1,5 @@
 [project]
-name = "nanoagent"
+name = "nanoagent-tests"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["mcp>=1.12,<2", "jsonschema>=4.20"]
+dependencies = ["mcp>=1.12,<2"]
