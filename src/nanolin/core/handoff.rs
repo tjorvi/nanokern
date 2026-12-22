@@ -46,6 +46,17 @@ pub const OBJECTS: usize = 0x157c_0000;
 pub const MAX_OBJECTS: usize = crate::limits::memory::CACHED_FILES;
 pub const RELEASED: usize = OBJECTS + MAX_OBJECTS * 8;
 pub const NOTE_OBJECTS: usize = 18;
+// Beside it, whether a NOTE_SIGNAL_WAKE is on its way.
+pub const SIGNAL_WOKEN: usize = RELEASED + 4;
+
+// Sets one of these two flags, or clears it, and says what it was. Whoever
+// sets a clear one posts its notice, so the kernel holds one at most: a
+// process group that ends at once would fill its queue otherwise. The reader
+// clears it before it looks, so what comes later has a notice of its own.
+pub fn flag(address: usize, set: bool) -> bool {
+    use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    unsafe { &*(address as *const AtomicU32) }.swap(set as u32, SeqCst) != 0
+}
 // Requests for a page: thread, address, object, page in the object, pages of
 // the area before and after it, and access in the kernel's bits. The record
 // is void once its thread is zero, as after any shared area changed.
@@ -100,7 +111,7 @@ pub fn wait_mask(window: usize, tid: usize) -> Option<&'static [core::sync::atom
 pub const MAP_WRITABLE: i64 = 1;
 
 // Each table ends before the next begins (SPEC.md lists the window).
-const _: () = assert!(RELEASED + 4 <= SIGNALS && SIGNALS + MAX_SIGNALS * size_of::<SignalMask>() <= PAGE_INS
+const _: () = assert!(SIGNAL_WOKEN + 4 <= SIGNALS && SIGNALS + MAX_SIGNALS * size_of::<SignalMask>() <= PAGE_INS
     && PAGE_INS + MAX_PAGE_INS * size_of::<PageIn>() <= PIDS
     && PIDS + 16 + MAX_PIDS * size_of::<Pid>() <= WAIT_MASKS
     && WAIT_MASKS + 16 + MAX_WAIT_MASKS * 16 <= 0x1580_0000);

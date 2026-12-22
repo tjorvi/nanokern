@@ -35,6 +35,8 @@ use queue::Queue;
 #[path = "personality/native.rs"] mod native;
 #[path = "personality/linux.rs"] mod linux;
 use memory::{CATALOG, PAGE};
+#[path = "../guest/panic.rs"]
+mod panic;
 
 global_asm!(include_str!("entry.S"));
 
@@ -87,7 +89,7 @@ static mut SCHEDULER: Scheduler = Scheduler {
     sleeping: Queue::EMPTY, timer_cpu: 0, capacity: capacity::Capacity::INITIAL,
     waiting: [0; 3], idle_cpus: 0, waking_cpus: 0, handoff: false,
     retry_host: false, host_pending: false, last_request: 0, last_id: 0,
-    servers: [const { server::Endpoint::new() }; 2], pipes: pipes::Table::new(),
+    servers: [server::Endpoint::new(0), server::Endpoint::new(1)], pipes: pipes::Table::new(),
 };
 
 #[inline]
@@ -759,7 +761,7 @@ impl Scheduler {
         let id = core::mem::take(unsafe { &mut (*process(parent)).reserved });
         if id == 0 { return None }
         let source = unsafe { (*process(parent)).root };
-        let base = records::alloc();
+        let base = if self.notices_full() { None } else { records::alloc() };
         let root = base.and_then(|_| memory::copy_space(source));
         memory::flush_asid(source);
         let (Some(base), Some(root)) = (base, root) else {
@@ -1088,4 +1090,7 @@ extern "C" fn kernel(num_cpus: usize, cpu_id: usize, redistributor: usize, contr
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo<'_>) -> ! { stop_guest(1) }
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    panic::report(b"kernel", info, log);
+    stop_guest(1)
+}

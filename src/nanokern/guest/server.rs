@@ -5,6 +5,8 @@ use core::arch::asm;
 mod ipc;
 #[path = "../abi/events.rs"]
 pub mod events;
+#[path = "panic.rs"]
+mod panic;
 #[path = "metrics.rs"]
 pub mod metrics;
 
@@ -339,6 +341,7 @@ fn completion(ops: &[[usize; 4]]) -> usize {
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    panic::report(b"server", info, log);
     unsafe { asm!("brk #0", options(noreturn)) }
 }

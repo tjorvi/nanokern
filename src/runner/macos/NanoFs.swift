@@ -18,10 +18,12 @@ final class NanoFsImage {
     static let maxSize: Int = 16 * 1024 * 1024 * 1024 // 16 GiB
     static let blockSize: Int = 32 * 1024 * 1024     // 32 MiB L2 block
     static let rpcWindowSize: Int = 8 * pageSize     // 128 KiB
-    static let prefetchFaults = 6000 // limits::nanofs::PREFETCH_FAULTS
-    static let prefetchBytes = 1 << 30 // limits::nanofs::PREFETCH_BYTES
+    static let prefetchFaults = 500 // limits::nanofs::PREFETCH_FAULTS
+    static let prefetchBytes = 256 << 10 // limits::nanofs::PREFETCH_BYTES
+    static let prefetchPages = 2 // limits::nanofs::PREFETCH_PAGES
+    static let prefetchShare = 20 // limits::nanofs::PREFETCH_SHARE
     static let prefetchPollMs = 20 // limits::nanofs::PREFETCH_POLL_MS
-    static let prefetchIdleMs = 1000 // limits::nanofs::PREFETCH_IDLE_MS
+    static let prefetchIdleMs = 200 // limits::nanofs::PREFETCH_IDLE_MS
     static let shmReqSeqOff: Int = rpcWindowSize - 128
     static let shmRepSeqOff: Int = rpcWindowSize - 120
     static let shmCoordSleepOff: Int = rpcWindowSize - 112
@@ -153,42 +155,47 @@ final class NanoFsImage {
         }
     }
 
-    // Reads the image into macOS's cache once the guest shows that it needs
-    // much of it. A clone starts with none of its pages there, whatever its
-    // original has, and reading in order is far quicker than fault by fault.
+    // Reads the rest of a stretch of the image into macOS's cache once the
+    // guest has used some of it. macOS stops a vCPU at every page of a
+    // mapped file that is not cached, even when it is read in order, and a
+    // clone starts with none of its pages there, whatever its original has.
     func prefetch() {
-        // The parts in use, by the superblock: inodes, then pages. macOS does
-        // not tell the holes of a file that is mapped for writing.
+        // The data in use, by the superblock. macOS does not tell the holes
+        // of a file that is mapped for writing.
         let superblock = memory + activeSuperblockOffset()
-        func used(_ offset: Int, _ count: Int, _ bytes: Int) -> Range<Int> {
-            let start = min(superblock.load(fromByteOffset: offset, as: UInt64.self), UInt64(size))
-            let items = min(superblock.load(fromByteOffset: count, as: UInt64.self), UInt64(size / bytes))
-            return Int(start) ..< min(Int(start) + Int(items) * bytes, size)
-        }
-        let parts = [used(40, 56, 128), used(48, 64, 4096)]
-        let thread = Thread { [self, parts] in
+        let stretch = Self.prefetchBytes
+        let first = Int(min(superblock.load(fromByteOffset: 48, as: UInt64.self), UInt64(size))) / stretch * stretch
+        let blocks = Int(min(superblock.load(fromByteOffset: 64, as: UInt64.self), UInt64(size / 4096)))
+        let count = (min(blocks * 4096, size - first)) / stretch
+        let thread = Thread { [self] in
+            let buffer = UnsafeMutableRawPointer.allocate(byteCount: stretch, alignment: pageSize)
+            defer { buffer.deallocate() }
+            let pages = stretch / pageSize
+            var resident = [CChar](repeating: 0, count: count * pages)
+            var done = [Bool](repeating: false, count: count)
             var pause = Self.prefetchPollMs
             var last = 0
             while true {
                 usleep(UInt32(pause * 1000))
                 var usage = rusage()
                 guard getrusage(RUSAGE_SELF, &usage) == 0 else { return }
-                if usage.ru_majflt >= Self.prefetchFaults { break }
-                pause = usage.ru_majflt > last ? Self.prefetchPollMs : min(pause * 2, Self.prefetchIdleMs)
-                last = usage.ru_majflt
-            }
-            let chunk = 1 << 20
-            let buffer = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: pageSize)
-            defer { buffer.deallocate() }
-            var resident = [CChar](repeating: 0, count: chunk / pageSize)
-            var left = Self.prefetchBytes
-            for part in parts {
-                for at in stride(from: part.lowerBound / chunk * chunk, to: part.upperBound, by: chunk) {
-                    if left == 0 || Self.shortOfMemory() { return }
-                    left -= chunk
-                    if mincore(memory + at, chunk, &resident) == 0, resident.allSatisfy({ $0 & 1 != 0 }) { continue }
-                    guard pread(fd, buffer, chunk, off_t(at)) > 0 else { return }
+                if usage.ru_majflt - last < Self.prefetchFaults {
+                    pause = min(pause * 2, Self.prefetchIdleMs)
+                    continue
                 }
+                last = usage.ru_majflt
+                pause = Self.prefetchPollMs
+                if Self.shortOfMemory() { continue }
+                let start = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+                guard mincore(memory + first, count * stretch, &resident) == 0 else { return }
+                for i in 0 ..< count where !done[i] {
+                    let used = resident[i * pages ..< (i + 1) * pages].reduce(0) { $0 + Int($1 & 1) }
+                    if used < Self.prefetchPages { continue }
+                    done[i] = true
+                    if used < pages, pread(fd, buffer, stretch, off_t(first + i * stretch)) < 0 { return }
+                }
+                // Many VMs may be looking at once.
+                pause = max(pause, Int(clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1_000_000 * Self.prefetchShare)
             }
         }
         thread.qualityOfService = .userInitiated
@@ -198,7 +205,7 @@ final class NanoFsImage {
     private static func shortOfMemory() -> Bool {
         var level: Int32 = 1 // Normal. Warning is 2, critical 4.
         var length = MemoryLayout<Int32>.size
-        return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &length, nil, 0) == 0 && level > 1
+        return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &length, nil, 0) == 0 && level > 2
     }
 
     func rpcDoorbell() {

@@ -4,7 +4,7 @@
 // per process out of one pool, and one record per mapped file. Every change
 // asks for room first, so none stops halfway.
 use crate::load::PAGE;
-use crate::handoff::{MAX_OBJECTS, MAX_PAGE_INS, OBJECTS, PAGE_INS, PageIn, RELEASED};
+use crate::handoff::{MAX_OBJECTS, MAX_PAGE_INS, OBJECTS, PAGE_INS, PageIn};
 use crate::standalone::WINDOW;
 
 use crate::limits::memory::{MAPPED_FILES as FILES, MAPPINGS as AREAS};
@@ -155,7 +155,7 @@ fn release(i: u16) {
     if area.object != 0 {
         let object = &mut objects()[area.object as usize - 1];
         object[0] -= 1;
-        if object[0] == 0 { unsafe { UNUSED = true; *((WINDOW + RELEASED) as *mut u32) = 1; } }
+        if object[0] == 0 { unsafe { UNUSED = true; } }
         area.object = 0;
         void_page_ins();
     }

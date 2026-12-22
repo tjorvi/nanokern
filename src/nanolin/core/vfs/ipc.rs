@@ -1099,6 +1099,7 @@ impl Vfs {
     }
 
     pub(super) fn signal_wake(&mut self) {
+        crate::handoff::flag(GRANT+crate::handoff::SIGNAL_WOKEN,false);
         self.ipc.signal_gen=self.ipc.signal_gen.wrapping_add(1);
         self.ipc.changed=true;
         self.ipc_wake();

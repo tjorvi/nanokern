@@ -136,7 +136,7 @@ pub fn release(physical: usize) {
     let Some(i) = index(physical) else { return };
     unsafe {
         let count = counts().add(i).read();
-        if count == 0 { stop_guest(1) }
+        assert!(count != 0);
         counts().add(i).write(count - 1);
         if count > 1 { return }
         PENDING += 1;
