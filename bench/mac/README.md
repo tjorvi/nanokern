@@ -22,6 +22,31 @@ mise exec uv -- uv run --offline bench/mac/report.py
 
 Set `RESULT_DIR` for a different set of measurements. [run.py](run.py) times the request from macOS through receipt of the checked result. [job.cjs](job.cjs) measures stages inside each worker. [notify.py](notify.py) starts the two peers in [save.c](save.c). Save samples are triples of sequence number, write duration in microseconds and total round trip in microseconds. The total includes the write.
 
+## I/O threads
+
+The job limits Node to one file I/O thread on every target. Set `IO_THREADS=1,default` to also run with Node's default, in the same blocks.
+
+## Python
+
+Every nanokern trial records how much of it went through the Linux service's Python: how long that took to start, how many messages it handled, how long it was busy and how long calls waited for it. The scripts print it with each result and [report.py](report.py) prints the median run's. [python_use.py](python_use.py) gets it from `NANO_METRICS`, as `nanostat` shows it in full. "Not touched" means no Python at all, and "not counted" a result from before this was recorded. In 20 pairs of a 1.1 s git and ripgrep job, recording it made no measurable difference (0.9%, within the noise).
+
+## Memory
+
+[run.py](run.py) and [load.py](load.py) record the peak memory of each trial, sampled every 10 ms from outside by [memory.py](memory.py).
+
+| Target | `footprint` counts | Also recorded |
+| --- | --- | --- |
+| Native | The job and its descendants | `file_cache`: pages of the trial's workspace in macOS's cache |
+| nanokern | The runner, so the whole VM, and the file coordinator if any | `file_cache`: pages of the trial's image in macOS's cache |
+| Apple Container | The trial's VM, its runtime helper and the CLI, without the shared daemons | |
+| Docker | The whole Colima VM | `container_peak`: the container's own peak from its cgroup. `vm_before`: the VM before the trial |
+
+Footprint is what Activity Monitor shows as Memory. It leaves out macOS's cache of files. Apple's and Docker's guests cache files in their own RAM, so their page cache is inside the footprint. Add `file_cache` to nanokern's footprint for the closest comparison. On this setup macOS did not cache Apple's disk image. Checked with a program that touches 400 MB and writes 300 MB, the four targets gave 401 + 300, 413 + 300, 935 and 710 MB.
+
+Docker has no fair single number. Its VM is shared, starts before the trial and does not shrink, so the footprint says what a developer pays for having Docker and `container_peak` roughly what the job added.
+
+Run one trial at a time: an Apple VM is recognized by being new. Set `BEFORE` to the build directory of another nanokern version (`BUILD_DIR=... ./boot` in its checkout) to measure it as the target `before` in the same blocks. `load.py` adds it by itself, `run.py` takes it as an argument. For the data of this run, set `RESULT_DIR=bench/mac/results/memory` when running `report.py`.
+
 ## Fixture and validation
 
 The [lockfile](pnpm-lock.yaml) pins 70 packages. [job.cjs](job.cjs) generates 128 numbered TypeScript modules and a program that imports them. The clean case installs from the prepopulated local store, edits one module, compiles and executes the generated JavaScript. The sum must change from 8128 to 8449. The loop alternates this edit and its inverse, verifies Git's changed file list and 128 search hits, runs incremental TypeScript and checks the sum each time. Only the compiler uses the installed dependencies during the build. This controlled fixture is smaller and simpler than a real application.

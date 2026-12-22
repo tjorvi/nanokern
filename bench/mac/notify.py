@@ -6,6 +6,8 @@ from contextlib import ExitStack
 import subprocess as sp
 import shutil, sys, random, uuid
 
+import python_use
+
 
 def session(target, peer, style, method, n, block):
     key = dict(
@@ -32,7 +34,7 @@ def session(target, peer, style, method, n, block):
                     "1",
                     str(D / "save-linux") + ":/bin/save",
                 )
-                sock, work = stack.enter_context(
+                sock, work, _ = stack.enter_context(
                     coord(image, tmp, 20592, peer == "mac")
                 )
             elif target != "mac":
@@ -57,12 +59,14 @@ def session(target, peer, style, method, n, block):
                 return prefix + [role, style, method, str(n)]
 
             # Allow time for the second VM to start before arming the reader.
+            sending, sent = stack.enter_context(python_use.count())
+            watching, watched = stack.enter_context(python_use.count())
             with sp.Popen(
-                cmd(peer, "send"), stdout=sp.PIPE, stderr=sp.PIPE, text=True
+                cmd(peer, "send"), stdout=sp.PIPE, stderr=sp.PIPE, text=True, env=sending
             ) as sender:
                 try:
                     with sp.Popen(
-                        cmd(target, "watch"), stdout=sp.PIPE, stderr=sp.PIPE, text=True
+                        cmd(target, "watch"), stdout=sp.PIPE, stderr=sp.PIPE, text=True, env=watching
                     ) as reader:
                         try:
                             stdout, stderr = sender.communicate(timeout=40)
@@ -86,11 +90,14 @@ def session(target, peer, style, method, n, block):
                 writer=sender.returncode,
                 reader=reader.returncode,
                 samples=samples,
+                **({"python": watched()} if target == "nano" else {}),
+                **({"python_sender": sent()} if peer == "nano" else {}),
                 error=(stderr + " " + err)[-350:]
                 if len(samples) != n or sender.returncode or reader.returncode
                 else "",
             )
-            print(key, len(samples), sender.returncode, reader.returncode, flush=True)
+            print(key, len(samples), sender.returncode, reader.returncode,
+                  python_use.line(watched()) if target == "nano" else "", flush=True)
             return len(samples) == n and not reader.returncode and not sender.returncode
     finally:
         if not (tmp / "mnt").is_mount():

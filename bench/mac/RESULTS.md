@@ -4,6 +4,78 @@
 
 [Reproduce the tests](README.md) · [Raw data](results/) · [Summary script](report.py)
 
+## Memory, and programs mapped from the image
+
+Run on 22 December 2026 with the working tree on top of `fc5bbc0` that maps programs straight from the NanoFS image. "Before" is `fc5bbc0` itself, run in the same randomized blocks. No trial failed. [Raw data](results/memory/) · [How memory is measured](README.md#memory)
+
+Peak memory in MB, medians.
+
+| Workload | vCPUs | nanokern VM | + image pages in macOS's cache | Before | Apple Container VM | Native processes | Docker container |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Small install, compile, test | 1 | **189** | 128 | 274 + 134 | 457 | 259 | 201 |
+| Same | 4 | **181** | 128 | 263 + 134 | 485 | — | — |
+| Edit loop, private | 1 | **190** | 132 | 272 + 139 | 478 | 169 | 198 |
+| Same | 4 | **181** | 132 | 264 + 139 | 498 | — | — |
+| Large install, compile, test | 1 | **257** | 496 | 362 + 502 | 719 | 445 | 426 |
+| CPU, 512 MiB of files, TCP | 1 | **18** | 514 | 17 + 514 | 760 | 1 | 358 |
+| CPU and TCP only | 4 | **18** | — | 18 | 191 | 1 | — |
+| 4,096 small files | 1 | **16** | 17 | 16 + 17 | 245 | 1 | 27 |
+
+- **Compare the sum of nanokern's two columns with Apple's one.** Apple's guest caches files in its own RAM. nanokern leaves that to macOS, which can drop clean pages when memory is short. On the large install the sum, 753 MB, is no lower than Apple's 719 MB. On the small one it is 317 MB against 457 MB.
+- **Docker's container column is not what Docker costs.** All containers share the Colima VM, which stood at its full 2,062 MB before and during every trial. The column is what Linux charged to the container, including page cache it was first to fill, but not the kernel, the daemon or image files cached by earlier trials.
+- **The native column is a floor for the processes alone.** It leaves out cached files, including the Node binary, which all Node processes on the Mac share.
+
+Time from request to verified result in ms, medians.
+
+| Workload | vCPUs | nanokern | Before | Apple Container | Docker | Native, existing store |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Small install, compile, test | 1 | 1,720\* | 1,784\* | 2,186 | 2,521 | 1,218 |
+| Same | 4 | 1,388\* | 1,407\* | 1,795 | — | — |
+| Large install, compile, test | 1 | 4,180\* | 4,294\* | 5,462 | 14,886 | 5,381 |
+| Edit loop iteration, private | 1 | 583\* | 586\* | 595 | 612 | 346 |
+| Same | 4 | 396\* | 397\* | 314 | — | — |
+
+\* Disposable NanoFS, no flush barriers.
+
+Mapping programs from the image made the small install 3.6% faster at one vCPU, the large one 2.3% (medians of paired ratios), and changed nothing measurable in the loop, CPU, storage or TCP tests. Its effect is on memory: 85 MB less for the small install, 105 MB less for the large one. Apple stayed faster in the loop at four vCPUs, in bulk TCP (2,183 against 1,624 MiB/s) and on warm small reads (1.98 against 4.15 µs).
+
+### Reading the image ahead
+
+A fresh clone of an image has none of its pages in macOS's cache, even when the original has. Profiling the large install with `NANO_METRICS` and `nanostat` put half of the VFS's time in `statx`, whose slow calls were waiting for the SSD: about 22,000 stalls, a second in all. The runner now [reads the image in the background](../../src/nanofs/DESIGN.md#reading-ahead) once a guest shows that it uses much of it. [Eight randomized blocks](results/memory/prefetch.jsonl) of the large install after one warmup, on AC power, in ms. "Off" is the same build with `--nanofs-no-prefetch`.
+
+| Target | Install | Request to result | Through cleanup | Peak VM memory | + file cache |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| nanokern, 1 vCPU\* | 2,424 | **3,530** | 3,591 | 278 | 958 |
+| Off, 1 vCPU\* | 2,988 | 4,120 | 4,174 | 268 | 496 |
+| Apple Container, 1 vCPU | 3,540 | 5,088 | 5,351 | 722 | — |
+| nanokern, 4 vCPUs\* | 2,185 | **3,033** | 3,096 | 303 | 958 |
+| Off, 4 vCPUs\* | 2,696 | 3,584 | 3,650 | 302 | 496 |
+| Apple Container, 4 vCPUs | 1,991 | 3,280 | 3,525 | 771 | — |
+| Native macOS | 4,496 | 5,124 | 9,225 | 480 | 19 |
+
+Paired, reading ahead saves 14.5% at one vCPU and 15.3% at four. nanokern then takes 30.7% and 7.7% less time than Apple Container, and was faster in every block. Apple's install step itself is still faster at four vCPUs. The price is 460 MB more file cache, which macOS can drop. The sections above predate this.
+
+What is left at four vCPUs is the way to the VFS: with the image cached, a file call kept the program waiting 12.6 µs against 2.2 µs at one vCPU, for about 2 µs of work, while the VFS was busy 24% of the time. Four vCPUs shorten a cached install step by only 8%.
+
+### Is native macOS held back by the I/O thread limit?
+
+No. The job gives Node one file I/O thread on every target. [Eight more randomized blocks](results/memory/threads.jsonl) of the large install, after one warmup, compare that with Node's default. pnpm also starts its own workers, one fewer than the CPUs, which the limit never affected. Medians in ms.
+
+| Target | I/O threads | Install | Request to result | Through cleanup |
+| --- | --- | ---: | ---: | ---: |
+| Native macOS | 1 | 4,607 | 5,241 | 9,491 |
+| Native macOS | default | 4,851 | 5,471 | 9,711 |
+| Native macOS, forced hard links | default | 7,929 | 8,569 | 12,511 |
+| nanokern, 1 vCPU\* | 1 | 3,035 | 4,178 | 4,237 |
+| nanokern, 1 vCPU\* | default | 3,192 | 4,361 | 4,427 |
+| nanokern, 4 vCPUs\* | default | 2,771 | 3,650 | 3,709 |
+| Apple Container, 1 vCPU | default | 3,703 | 5,266 | 5,528 |
+| Apple Container, 4 vCPUs | default | 2,167 | 3,458 | 3,693 |
+
+With default threads nanokern took 20.6% less time than native at one vCPU and 33.1% less at four, in every block. **Apple Container beat native too, and at four vCPUs it was also about 5% faster than nanokern.** So the gap to native is the cost of tens of thousands of files on APFS, which any private guest filesystem avoids. nanokern's own advantage is at one vCPU and in launching. Its install gains 13% from four vCPUs, Apple's 41%. Native cleanup deletes the workspace's files one by one; nanokern's deletes one image.
+
+Same M1 Pro and versions as below, except that it ran **on battery** with Low Power Mode off, and the Mac had about 1 GB free with 12 GB in the compressor. Swap use did not change. Ten blocks after two warmups for the small install, CPU, storage and TCP tests, five after one for the large install, and three sessions of ten iterations for the loop. Not rerun: the live-workspace loop and the save round trips, because the session could not write to the NFS mount, and the HTTP, checkpoint and overwrite tests.
+
 ## Follow-up after the VFS and NanoFS fixes
 
 The numbered sections below preserve the original measurements. The follow-up uses the same Mac. All timings here used disposable storage. Asterisks mark NanoFS writes that skip host flush barriers. The experimental durable mode is excluded.
