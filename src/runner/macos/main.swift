@@ -206,6 +206,7 @@ let ram = mmap(nil, ramSize, PROT_READ | PROT_WRITE, MAP_SHARED, ramFD, 0)!
 guard ram != MAP_FAILED else { fail("mmap failed") }
 installBytes(image, at: ram, payload: bundled ? "kernel.bin" : nil)
 sys_icache_invalidate(ram, image.count)
+traceBoot("kernel installed, building catalog")
 
 var initialLinux = false
 var linuxApps: [LinuxApp] = []
@@ -400,13 +401,17 @@ func appendImage(_ name: Data, _ app: App, kind: UInt32) {
     }
 }
 ram.storeBytes(of: UInt64(cursor - catalogOffset).littleEndian, toByteOffset: catalogOffset, as: UInt64.self)
+traceBoot("creating VM")
 check(hv_vm_create(nil), "create VM")
+traceBoot("mapping RAM")
 check(hv_vm_map(ram, ramBase, ramSize, UInt64(HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC)), "map RAM")
 mapMetrics()
 let capacityText = ProcessInfo.processInfo.environment["NANO_CAPACITY_FD"]
+traceBoot("creating interrupt controller")
 createInterruptController(capacity: capacityText != nil)
 var cpu: hv_vcpu_t = 0
 var report: UnsafeMutablePointer<hv_vcpu_exit_t>?
+traceBoot("creating boot CPU")
 check(hv_vcpu_create(&cpu, &report, nil), "create CPU")
 // The GIC finds a vCPU's redistributor by the affinity in MPIDR_EL1, which
 // starts out zero; bit 31 is RES1.
@@ -568,9 +573,15 @@ if let consolePage { startConsole(consolePage) }
 func runVcpu(_ cpuIndex: Int, _ vcpu: hv_vcpu_t, _ vreport: UnsafeMutablePointer<hv_vcpu_exit_t>) -> Never {
     registerMetricsThread(cpuIndex)
     let myWake = wakes[cpuIndex]
+    var firstExit = traceBundle
+    traceBoot("entering CPU \(cpuIndex)")
     while true {
         check(hv_vcpu_run(vcpu), "run CPU")
         let event = vreport.pointee
+        if firstExit {
+            firstExit = false
+            traceBoot("CPU \(cpuIndex) first exit reason=\(event.reason.rawValue) pc=0x\(String(readRegister(vcpu, HV_REG_PC), radix: 16))")
+        }
         if event.reason == HV_EXIT_REASON_CANCELED {
             mmioLock.lock(); runnerMetrics.exitCanceled.pointee += 1; mmioLock.unlock()
             continue

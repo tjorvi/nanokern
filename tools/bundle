@@ -12,7 +12,8 @@ for pair in kernel:kernel.bin linux:linux.bin files:files.nano gateway:gateway p
     set -- "$@" -Xlinker -sectcreate -Xlinker __GUEST -Xlinker "$section" -Xlinker "$file" \
         -Xlinker -sectalign -Xlinker __GUEST -Xlinker "$section" -Xlinker 4000
 done
-xcrun swiftc -O -D BUNDLED -module-cache-path "$build/swift-modules" -import-objc-header src/runner/macos/Shim.h \
+# Hypervisor.framework's GIC API requires macOS 15. Do not inherit the build Mac's OS.
+xcrun swiftc -target arm64-apple-macosx15.0 -O -D BUNDLED -module-cache-path "$build/swift-modules" -import-objc-header src/runner/macos/Shim.h \
     src/runner/macos/*.swift "$@" -o "$build/nanokern"
 codesign --force --sign - --entitlements src/runner/macos/hypervisor.plist "$build/nanokern"
 codesign --verify --strict "$build/nanokern"

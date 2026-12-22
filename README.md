@@ -301,12 +301,12 @@ See the [mapping details](SPEC.md#bundled-guest-images).
 
 ### Install with mise on Apple silicon
 
-Install v0.1.0 from GitHub Releases with the
+Install v0.1.1 from GitHub Releases with the
 [GitHub backend](https://mise.jdx.dev/dev-tools/backends/github.html)
 in a project that uses nanokern.
 
 ```sh
-mise use github:tjorvi/nanokern@0.1.0
+mise use github:tjorvi/nanokern@0.1.1
 mise exec -- nanokern hello
 mise which nanoagent
 ```
