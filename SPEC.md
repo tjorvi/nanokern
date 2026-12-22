@@ -1,6 +1,6 @@
 # Machine
 
-Each AArch64 vCPU boots in EL1h with interrupts masked. The default is one vCPU. With `--cpus N`, vCPU 0 initializes the scheduler before releasing the other vCPUs. The runner supplies 256 MiB of zeroed guest RAM, committed by macOS as it is used, starting at physical address 0x40000000. RAM is an anonymous POSIX shared memory object, so the Linux service can map it too. It copies the flat kernel image, up to 512 KiB, to the start of RAM and enters at byte zero. The kernel enables stage-1 address translation with 16 KiB pages and a 47-bit virtual address space before entering EL0. It stops the VM with status 1 if the CPU lacks the 16 KiB granule.
+Each AArch64 vCPU boots in EL1h with interrupts masked. The default is one vCPU. With `--cpus N`, vCPU 0 initializes the scheduler before releasing the other vCPUs. The runner supplies 256 MiB of zeroed guest RAM, committed by macOS as it is used, starting at physical address 0x40000000. RAM is an anonymous POSIX shared memory object, so the Linux service can map it too. The runner loads the flat kernel image, up to 512 KiB, at the start of RAM and enters at byte zero. The kernel enables stage-1 address translation with 16 KiB pages and a 47-bit virtual address space before entering EL0. It stops the VM with status 1 if the CPU lacks the 16 KiB granule.
 
 | Address | Use |
 | --- | --- |
@@ -43,6 +43,30 @@ Each AArch64 vCPU boots in EL1h with interrupts masked. The default is one vCPU.
 | 0x7FFFFF800000–0x7FFFFFFFFFFF | Linux process's non-executable stack, mapped on demand |
 
 The catalog starts with a little-endian u64 total size including the header. Each consecutive record contains a little-endian u32 UTF-8 name length, a u32 region count, a u32 kind naming the app's personality (0 for a native app, 1 for a Linux app, 2 for the private EL0 server, 3 for the guest VFS, 4 for a Linux app with no host service), the name bytes, and the regions, without padding. Linux records have no regions: the Linux service builds their images. Bit 8 of the kind word grants the block device's slot to a native app, and bit 9 the host service's, whose window is a region with flags 8 and its physical address as the bytes. The runner gives every native app other than a Linux one its metrics region the same way, at 0x38000000 with 8 pages; the kernel maps it without making it the process's own. Each region has a u64 page-aligned virtual address, a u32 page count, u32 flags (ELF PF_X = 1, PF_W = 2, PF_R = 4), a u32 byte count of at most the region's size, and those bytes. The rest of the region starts zeroed. The first entry is the initial process. For a catalog containing Linux apps, the runner appends an anonymous server record from `linux.bin`. Its empty name excludes it from app launches. The built server is a static ELF whose load segments become the record's regions, as for a `.nano` file (`src/nanolin/core/supervisor/server.ld`): a read-execute entry page at 0x20000000 holding only the entry point, a zeroed read-write completion page at 0x20004000, eight zeroed read-write pages of state at 0x20010000 for its `.data` and `.bss`, and its code and constants from 0x20030000, below 0x30000000. It also gets the usual native stack. A flat binary of at most one page is accepted instead, as one read-execute page at 0x20000000 with the same completion and state pages. The runner rejects empty or duplicate names, invalid image sizes, and catalogs that leave insufficient room for the first process.
+
+## Bundled guest images
+
+`just bundle` links `build/nanokern` with a read-only Mach-O `__GUEST` segment
+before `__LINKEDIT`, then signs the executable. Its `__kernel`, `__linux`,
+`__files` and `__gateway` sections are the exact input files aligned to
+16 KiB boundaries. The platform loader maps them with the executable.
+`--bundled` replaces the kernel path and selects the embedded supervisor
+and VFS. The special app name `@gateway` selects the embedded Linux gateway
+with default owner name `gateway`. Missing sections fail at use. The legacy
+host Linux service requires loose files because it sees the shared memory
+descriptors without the private mappings.
+
+Before registering RAM and the host window with Hypervisor.framework, the
+runner uses `mach_vm_remap` with copy-on-write for whole aligned pages from
+the loaded executable. The kernel starts at the usual RAM base. The gateway
+file goes into the EL0 app window. For the supervisor and VFS, load segments
+go into the existing packed catalog. The runner may extend a preceding
+region's initialized length into its own zero-filled tail to align the next
+segment. Unaligned segments and partial pages use byte copies. EL1 still
+loads catalog regions into private process pages and the Linux ELF loader
+still loads the gateway. These mappings change no guest addresses or ABI.
+`NANO_BUNDLE_TRACE=1` reports mapped and total bytes for the large payloads
+on stderr.
 
 ## Limits
 

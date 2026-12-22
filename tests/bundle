@@ -1,0 +1,33 @@
+#!/bin/sh
+# The runner has no loose guest images alongside it or in its working directory.
+set -eu
+cd "$(dirname "$0")/.."
+build=$(cd "${BUILD_DIR:-build}" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/programs"
+BUILD_DIR="$tmp/programs" ./examples/build-linux-hello
+cp "$build/nanokern" "$tmp/relocated"
+cd "$tmp"
+runner=$tmp/relocated
+codesign --verify --strict "$runner"
+run() { perl -e 'alarm 30; exec @ARGV or die $!' "$@"; }
+run "$runner" --bundled "parent=$build/app.bin" "child=$build/child.bin" > native
+printf 'hello from child\nchild exited with 42\n' | diff -u - native
+
+# Boot again with an odd-length catalog name, exercising ELF alignment.
+export NANO_BUNDLE_TRACE=1
+rc=0
+run "$build/borderguard/release/nano-borderguard" --sessions "$tmp/sessions" gateway \
+    "$runner" --bundled --mount "$tmp/programs:/bin:ro" @gateway -- /bin/linux-hello > linux 2> trace || rc=$?
+cat trace
+test "$rc" = 42
+printf 'hello\n' | diff -u - linux
+for payload in kernel.bin files.nano linux.bin gateway; do
+    grep -F "nano: $payload mapped " trace | grep -Eq 'mapped [1-9][0-9]* of'
+done
+# A runner built without __GUEST must fail closed in bundled mode.
+if run "$build/nano" --bundled "parent=$build/app.bin" 2> error; then exit 1; fi
+grep -q 'missing or unaligned bundled image __kernel' error
+codesign --verify --strict "$runner"
+echo 'bundle passed'

@@ -22,9 +22,10 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... (kernel.bin | --bundled) [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
+var bundled = false
 var interactive = false
 var cpuCount = 1
 let maxCpus = 16 // limits::native::MAX_CPUS
@@ -96,6 +97,7 @@ func parseTmpfs(_ spec: String) -> MountSpec {
 
 while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     cliArgs.removeFirst()
+    if arg == "--bundled" { bundled = true; continue }
     if arg == "-it" {
         interactive = true
         continue
@@ -175,9 +177,15 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     }
 }
 
-guard let kernelPath = cliArgs.popFirst(), !cliArgs.isEmpty else { fail(usage) }
+guard !cliArgs.isEmpty else { fail(usage) }
 if interactive { enableInteractiveTerminal() }
-let image = try Data(contentsOf: URL(fileURLWithPath: kernelPath))
+if bundled && hostLinuxService { fail("--bundled requires the in-guest Linux service") }
+let image: Data
+if bundled { image = guestImage("__kernel") }
+else {
+    guard let path = cliArgs.popFirst(), !cliArgs.isEmpty else { fail(usage) }
+    image = try Data(contentsOf: URL(fileURLWithPath: path))
+}
 let ramBase: UInt64 = 0x4000_0000
 let ramSize = 256 * 1024 * 1024
 let catalogOffset = 2 * 1024 * 1024
@@ -191,7 +199,7 @@ let ramFD = nano_shared_memory(ramSize)
 guard ramFD >= 0 else { fail("creating guest RAM failed") }
 let ram = mmap(nil, ramSize, PROT_READ | PROT_WRITE, MAP_SHARED, ramFD, 0)!
 guard ram != MAP_FAILED else { fail("mmap failed") }
-image.copyBytes(to: ram.assumingMemoryBound(to: UInt8.self), count: image.count)
+installBytes(image, at: ram, payload: bundled ? "kernel.bin" : nil)
 sys_icache_invalidate(ram, image.count)
 
 var initialLinux = false
@@ -218,8 +226,9 @@ while let argument = rest.popFirst() {
 for (argument, extra) in specs {
     let parts = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
     let rawPath = String(parts.last!)
+    let gateway = bundled && rawPath == "@gateway"
     let url = URL(fileURLWithPath: rawPath)
-    let label = parts.count == 2 ? String(parts[0]) : url.deletingPathExtension().lastPathComponent
+    let label = parts.count == 2 ? String(parts[0]) : (gateway ? "gateway" : url.deletingPathExtension().lastPathComponent)
     let name = Data(label.utf8)
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
     // With host mounts, or in default in-guest mode with a guest volume at
@@ -227,7 +236,10 @@ for (argument, extra) in specs {
     let guestRoot = !hostLinuxService && (guestTmp?.target == "/" || nanofsSpec?.target == "/")
     let guestPath = (!mounts.isEmpty || guestRoot) && rawPath.hasPrefix("/")
     let app: App
-    if guestPath {
+    if gateway {
+        app = App(linux: true, regions: [])
+        linuxApps.append(LinuxApp(name: label, path: rawPath, arguments: [label] + extra, embedded: guestImage("__gateway")))
+    } else if guestPath {
         app = App(linux: true, regions: [])
         linuxApps.append(LinuxApp(name: label, path: rawPath, arguments: [label] + extra, guest: true))
     } else {
@@ -295,8 +307,7 @@ if guestFiles {
 // Anonymous records are private to kernel endpoints. They cannot be
 // selected by a native app's launch-by-name calls.
 if !linuxApps.isEmpty {
-    let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-    let server = try Data(contentsOf: directory.appendingPathComponent("linux.bin"))
+    let server = serverImage("linux.bin", section: "__linux")
     var regions: [Region]
     if server.starts(with: [0x7f, 69, 76, 70]) {
         // The built server places its own completion page, state and code
@@ -339,24 +350,41 @@ func appendImage(_ name: Data, _ app: App, kind: UInt32) {
         withUnsafeBytes(of: value.littleEndian) { ram.advanced(by: cursor).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         cursor += MemoryLayout<T>.size
     }
-    func put(_ bytes: Data) {
-        bytes.copyBytes(to: ram.advanced(by: cursor).assumingMemoryBound(to: UInt8.self), count: bytes.count)
-        cursor += bytes.count
+    // A native region may explicitly store zeros in its unused tail.
+    // Use that space to align the next ELF segment after its header. The
+    // RAM reservation is already zeroed. No padding outside records and
+    // no change to the catalog reader. If it cannot fit, copy as usual.
+    let payload: String? = bundled ? (personality == 2 ? "linux.bin" : personality == 3 ? "files.nano" : nil) : nil
+    var size = 12 + name.count
+    var lengths = [Int]()
+    for (i, region) in app.regions.enumerated() {
+        var length = region.bytes.count
+        size += 20 + length
+        if payload != nil && region.flags != 8 && i + 1 < app.regions.count &&
+           app.regions[i + 1].bytes.count >= pageSize {
+            let padding = (pageSize - (cursor + size + 20) % pageSize) % pageSize
+            if padding <= region.pages * pageSize - length {
+                length += padding
+                size += padding
+            }
+        }
+        lengths.append(length)
     }
-    let size = 12 + name.count + app.regions.reduce(0) { $0 + 20 + $1.bytes.count }
     // Leave the first process room for its pages, stack, tables, and bookkeeping.
     let firstProcess = cursor == catalogOffset + 8 ? (app.pages + 16) * pageSize : 0
     guard name.count <= UInt32.max, size + firstProcess <= ramSize - pageSize - cursor else { fail("app catalog exceeds RAM") }
     put(UInt32(name.count))
     put(UInt32(app.regions.count))
     put(kind)
-    put(name)
-    for region in app.regions {
+    installBytes(name, at: ram.advanced(by: cursor))
+    cursor += name.count
+    for (region, length) in zip(app.regions, lengths) {
         put(region.address)
         put(UInt32(region.pages))
         put(region.flags)
-        put(UInt32(region.bytes.count))
-        put(region.bytes)
+        put(UInt32(length))
+        installBytes(region.bytes, at: ram.advanced(by: cursor), payload: region.bytes.count >= pageSize ? payload : nil)
+        cursor += length
     }
 }
 ram.storeBytes(of: UInt64(cursor - catalogOffset).littleEndian, toByteOffset: catalogOffset, as: UInt64.self)
@@ -461,6 +489,7 @@ let wake = wakes[0]
 let hostMemory = linuxApps.isEmpty ? nil : HostMemory()
 if let hostMemory, !hostLinuxService { writeEL0Window(hostMemory.at(sharedMemoryBase), el0Apps,
                                                       wallNs: initialWallNs, counter: initialMach &- initialVtimerOffset, cpus: cpuCount) }
+hostMemory?.mapIntoVM()
 let linuxService = linuxApps.isEmpty || !hostLinuxService ? nil : LinuxService(
     ram: ramFD, memory: hostMemory!, port: port, guestFiles: guestFiles, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)

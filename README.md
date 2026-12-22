@@ -260,6 +260,28 @@ The main suite needs neither Docker nor provider accounts. Initial tool and
 dependency downloads require network access. The interactive shell needs a
 running Docker daemon to build its Alpine root the first time.
 
+### Bundle the guest runtime
+
+```sh
+just test-bundle
+build/nanokern --bundled parent=build/app.bin child=build/child.bin
+```
+
+`just bundle` builds an ad-hoc signed Apple silicon executable containing
+the kernel, Linux supervisor, VFS and gateway. `just test-bundle` also moves
+a copy away from the build tree and checks native and Linux workloads.
+Applications, filesystem images and host services remain separate. To use
+the built-in gateway behind Borderguard with an existing agent image, run
+
+```sh
+build/borderguard/release/nano-borderguard --sessions build/workload-sessions \
+  gateway build/nanokern --bundled --nanofs build/agent.nfs:/:overlay \
+  --guest-tmpfs /tmp @gateway -- /usr/bin/python3 /linux/service/guest.py /bin/bash -c 'node --version'
+```
+
+For loose development images keep using `build/nano build/kernel.bin ...`.
+See the [mapping details](SPEC.md#bundled-guest-images).
+
 ### Run a real project on another Mac
 
 Start Docker for the initial Debian image build. Run from the checkout root.

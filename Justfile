@@ -28,6 +28,14 @@ build: boot
     ./src/nanogate/gateway/build --locked
     ./src/borderguard/provider/build --locked
 
+# Link guest images into a single signed runner at build/nanokern.
+bundle: build
+    ./tools/bundle
+
+# Run the relocated bundle with only an external test application.
+test-bundle: bundle
+    ./tests/bundle
+
 # Run the host-side Python checks without booting a VM.
 check:
     #!/bin/sh
