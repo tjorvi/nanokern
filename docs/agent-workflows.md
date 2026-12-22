@@ -128,18 +128,20 @@ are deferred. Unknown sources, writes and extra mount options are rejected.
 
 ## Setup on Apple silicon
 
-From the repository root build the runner, gateway, provider and image.
-The image build requires Docker and can be skipped for an existing
-`build/agent.nfs` containing Claude Code and the Linux personality.
+Install mise and Xcode Command Line Tools. From the repository root,
+run the following with Docker available for the initial image build.
 
 ```sh
-./boot
-src/nanogate/gateway/build
-src/borderguard/provider/build
-examples/build-agent
-src/nanoagent/build-codex
-mise exec uv@0.12.3 -- uv sync --locked --project src/nanoagent
+mise install
+mise exec -- just setup
+mise exec -- just setup-agents test-agents
 ```
+
+The [Justfile](../Justfile) reuses an existing `build/agent.nfs`. To refresh
+the image after changing the guest Linux dispatcher, stop sessions using it
+before running `./examples/build-agent`. Run `./src/nanoagent/build-codex` to
+replace the guest Codex binaries. Keep host logins on the machine that uses
+them.
 
 The host provider uses the existing Borderguard agents directory, normally
 `~/.config/borderguard/agents`. Claude uses the existing `borderguard login claude`
@@ -168,7 +170,8 @@ codex mcp add nanoagent \
 codex mcp get nanoagent
 ```
 
-Other MCP clients can launch the same command and environment over stdio.
+Other MCP clients can launch the same command and environment over stdio,
+or run `just mcp` from the repository with those environment variables set.
 Remove the registration with `codex mcp remove nanoagent`.
 
 ## Boundary and tests

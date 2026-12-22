@@ -1,0 +1,104 @@
+# Existing scripts invoke python3 directly. Keep the SDK's Python out of those calls.
+export PATH := justfile_directory() + "/build/host-python/bin:" + env("PATH")
+
+# List commands. Use "mise install" on a fresh checkout.
+default:
+    @just --list
+
+# Check the host and install Rust targets and a Python interpreter if missing.
+setup:
+    @test "$(uname -sm)" = "Darwin arm64" || { echo "Requires Apple silicon macOS and a native arm64 shell" >&2; exit 1; }
+    xcrun --find clang
+    xcrun --find swiftc
+    mise exec -- rustup target add --toolchain 1.98.1 aarch64-unknown-none-softfloat aarch64-unknown-linux-musl
+    mise exec -- uv venv --allow-existing --python '>=3.11' build/host-python
+
+# Build and sign the runner, boot the guest and check the parent/child exchange.
+boot:
+    #!/bin/sh
+    set -eu
+    output=$(./boot)
+    printf '%s\n' "$output"
+    expected=$(printf 'hello from child\nchild exited with 42')
+    test "$output" = "$expected"
+
+# Build the VM, NanoFS tools, guest gateway and Borderguard.
+build: boot
+    ./src/nanofs/coord/build
+    ./src/nanogate/gateway/build --locked
+    ./src/borderguard/provider/build --locked
+
+# Run the host-side Python checks without booting a VM.
+check:
+    #!/bin/sh
+    set -eu
+    python=$(mise exec -- uv --no-cache python find --offline '>=3.11')
+    for test in tests/test_*.py; do
+        echo "==> $test"
+        "$python" "$test"
+    done
+
+# Build and run local checks and VM suites. No Docker or provider account required.
+test: build check test-fs test-network
+    ./tests/metrics
+
+# Exercise host mounts, persistence, checkpoints, mapping and sharing.
+test-fs: build
+    ./tests/host-mount
+    ./tests/nanofs
+    ./tests/nanofs-ckpt
+    ./tests/nanofs-mapped
+    ./tests/nanofs-prefetch
+    ./tests/nanofs-shared
+
+# Exercise the HTTP service and Borderguard with loopback stand-ins.
+test-network: build
+    ./tests/http-service
+    ./tests/borderguard
+
+# Prepare the agent image and CLIs once. Docker is needed only for a missing image.
+setup-agents: build
+    mise exec -- uv sync --locked --project src/nanoagent
+    test -s build/agent.nfs || ./examples/build-agent
+    if ! test -x build/nanoagent/codex || ! test -x build/nanoagent/codex-code-mode-host; then ./src/nanoagent/build-codex; fi
+
+# Run the gateway and both agent CLIs against local stand-ins after setup-agents.
+test-agents: build _image
+    ./tests/gateway
+    mise exec -- uv run --locked --project src/nanoagent src/nanoagent/test_server.py
+    mise exec -- uv run --locked --project src/nanoagent src/nanoagent/test_cli.py
+
+# Serve nanoagent over stdio. Keep build and setup output off the protocol stream.
+mcp: _image
+    @exec src/nanoagent/.venv/bin/python src/nanoagent/server.py
+
+# Run Linux argv in a read-only project with a private overlay and no external egress.
+[positional-arguments]
+workload directory +command: _image
+    #!/bin/sh
+    set -eu
+    project=$(CDPATH= cd -- "$1" && pwd -P)
+    case "$project" in *:*) echo "Mount paths cannot contain a colon" >&2; exit 1;; esac
+    shift
+    exec build/borderguard/release/nano-borderguard --capture off --sessions build/workload-sessions \
+        gateway build/nano --nanofs build/agent.nfs:/:overlay --guest-tmpfs /tmp \
+        --mount "$project:/workspace:ro" build/kernel.bin build/gateway -- HOME=/root IS_SANDBOX=1 \
+        /usr/bin/python3 /linux/service/guest.py /bin/bash -c 'cd /workspace && exec "$@"' workload "$@"
+
+# Fetch real npm dependencies from a project's lockfile inside a disposable VM.
+[positional-arguments]
+pnpm-install directory: _image
+    @test -f "$1/package.json" && test -f "$1/pnpm-lock.yaml" || { echo "Expected package.json and pnpm-lock.yaml" >&2; exit 1; }
+    ./tests/gateway install "$1"
+
+# Run the NanoFS benchmark without Docker.
+bench: build
+    ./bench/fs/run
+
+# Start the interactive Alpine guest, building its root with Docker if needed.
+shell: boot
+    test -x build/python-root/usr/bin/python3.12 || ./examples/build-python
+    ./examples/guest-shell
+
+_image:
+    @test -s build/agent.nfs && test -x build/gateway && test -x build/nano && test -x build/borderguard/release/nano-borderguard || { echo "Run just setup-agents first" >&2; exit 1; }

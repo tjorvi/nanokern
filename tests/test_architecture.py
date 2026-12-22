@@ -201,8 +201,13 @@ def verify_dependencies():
             dst_comp = component_of(target)
             if dst_comp and dst_comp != src_comp:
                 allowed = ALLOWED_EDGES.get(src_comp, set())
+                # The gateway launches Linux programs with the public trust
+                # bundle. Only its entry point imports the two guest adapters.
+                trust_adapter = rs == SRC / "nanogate/gateway/main.rs" and target in {
+                    SRC / "nanokern/guest/trust.rs", SRC / "nanolin/guest/trust.rs",
+                }
                 check(
-                    dst_comp in allowed,
+                    dst_comp in allowed or trust_adapter,
                     f"forbidden dependency {src_comp} -> {dst_comp} via {rs.relative_to(ROOT)} (#[path = \"{m.group(1)}\"])",
                 )
             if src_comp == "nanokern/kernel/personality/linux":
