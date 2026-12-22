@@ -51,7 +51,7 @@ func tool[T any](s *mcp.Server, name, description string, fn func(context.Contex
 func serve(ctx context.Context, rt runtimePaths) error {
 	h := newHost(ctx, rt)
 	defer h.close()
-	s := mcp.NewServer(&mcp.Implementation{Name: "nanoagent", Version: "0.1.3"}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "nanoagent", Version: "0.1.4"}, nil)
 	tool(s, "capabilities", "List network policies and read-only mount names without host paths.", func(context.Context, struct{}) (object, error) { return rt.capabilities() })
 	tool(s, "start_session", "Start a fresh VM with a named network policy, read-only mounts under /work and parent tools. Use probe with offline for tests.", h.start)
 	tool(s, "wait", fmt.Sprintf("Take the next event from any agent. Handle tool_call manually via respond. Maximum and default wait is %d seconds.", WAIT_SECONDS), func(ctx context.Context, in struct {

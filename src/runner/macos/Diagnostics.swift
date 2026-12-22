@@ -136,7 +136,7 @@ func doctor(runner: URL, version: String, verbose: Bool) -> Never {
         return readableImage(url) && files.isExecutableFile(atPath: url.path)
     }
     report("Optional Linux data: agent.nfs \(image ? "present" : "missing or unreadable"), Codex binaries \(codex ? "present" : "missing or not executable")")
-    if !image || !codex { report("Native boot checks work without Linux data. " + agentSetupHint) }
+    if (!image || !codex) && verbose { report(agentSetupHint) }
 
     func probe(_ label: String, immediate: Bool = false, copy: Bool = false) -> Bool {
         if verbose { report("\nTesting \(label)") }

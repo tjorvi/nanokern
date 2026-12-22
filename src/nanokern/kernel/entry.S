@@ -127,8 +127,15 @@ enter_user:
     eret
 
 bad_exception:
-    mov x0, #1
-    b stop_guest
+    // The stack or accounting state may itself have caused the exception.
+    // Preserve the first fault without entering Rust or touching guest RAM.
+    mrs x0, elr_el1
+    mrs x1, esr_el1
+    mrs x2, far_el1
+    mov x3, sp
+    mov x4, #0x70000000
+    str x0, [x4, #0x48]
+    b .
 
 // Rust is built with the soft-float ABI. Only these routines use FP in EL1.
     .arch_extension simd
