@@ -87,6 +87,8 @@ What remains:
 
 In a `kind` node run, clock_gettime made 3.8M of 6.0M calls. The Linux loader now maps a vDSO (`src/nanolin/core/vdso/`) that answers clock_gettime and gettimeofday at EL0 using the virtual counter. Explicit syscalls still go to the supervisor. Copy-on-write fault handling is page-table mechanism rather than Linux, so it stays in the kernel. So is giving a reserved page its memory on the first touch: system calls' copies and fork have to see reserved pages too, and only the page tables know them all. Before it, `kubectl` spent 1.3 of its 1.5 seconds clearing 4 GiB it never touched.
 
+Lookups that find nothing are the next such case. A build of Redis makes 1.1 million file lookups, nine in ten answered "not a symlink" or "no such file", and a hundred of the questions make up 72% of those. With four processes asking, most of each lookup was waiting for the one VFS. EL1 now repeats those answers (`src/nanokern/kernel/chain/answers.rs`), but does not know what they mean: the VFS supplies the bytes to match and the number to return, and says when to forget them. Which calls, for whom and until when is decided in `src/nanolin/core/vfs/resolve.rs`. With four processes a lookup went from 7–21 µs to 1–2, and the build of Redis from 21.2 s to 20.5. Builds of esbuild and ripgrep, which look up far less, did not change.
+
 ## Plan
 
 In order:
@@ -118,7 +120,7 @@ In order:
    - process lifecycle and credentials.
 
 6. **Run the rest of the personality in guest Python.** Port the remaining host handlers, including job control and synthetic filesystems. Expose host mounts and external networking through narrow backend interfaces.
-7. **Optimize measured hot paths.** Move performance-critical guest Python modules into EL0 Rust over time.
+7. **Optimize measured hot paths.** Move performance-critical guest Python modules into EL0 Rust over time. The calls every program makes at start and exit (wait4, prlimit64, rseq, set_robust_list) are done: the supervisor's process table decides who collects a child, and Python, which keeps waitid for its pidfds and zombies for procfs, hears of it by notice and gives way when a wait4 was quicker.
 
 ### Services from the host
 

@@ -68,12 +68,14 @@ impl Vfs {
 
     pub(super) fn changing(&self,ns:usize) {
         let g=&mut nsrec(ns).generation;
+        abi::forget();
         unsafe { core::ptr::write_volatile(g,*g+1); }
         barrier();
     }
 
     pub(super) fn add_mount(&mut self,ns:usize,path:&[u8],kind:u32,backend:u64,flags:u32)->Result<usize,i64> {
         if path.len()>MOUNT_PATH { return Err(ENAMETOOLONG) }
+        abi::forget();
         let m=(0..MOUNTS).find(|&i| rec(i).ns==0).ok_or(ENOMEM)?;
         self.mount_id+=1;
         let r=rec(m);
@@ -95,6 +97,7 @@ impl Vfs {
     }
 
     pub(super) fn drop_mount(&mut self,ns:usize,m:usize) {
+        abi::forget();
         let next=self.mnext[m];
         if self.nshead[ns]==m as u16+1 { self.nshead[ns]=next; }
         else {
@@ -124,6 +127,7 @@ impl Vfs {
 
     pub(super) fn rename_mount(&mut self,m:usize,path:&[u8])->Result<(),i64> {
         if path.len()>MOUNT_PATH { return Err(ENAMETOOLONG) }
+        abi::forget();
         let r=rec(m);
         r.path[..path.len()].copy_from_slice(path);
         r.len=path.len() as u32;
@@ -172,6 +176,7 @@ impl Vfs {
     // namespace (5). Whether the process has other threads only the
     // dispatcher knows.
     pub(super) fn edit_ns(&mut self,r:&Request)->Reply {
+        abi::forget();
         let [group,_,op,tid,id,alone]=r.args;
         let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
             x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
@@ -197,6 +202,7 @@ impl Vfs {
 
     // Group `arg` moves to mount namespace `id`, or a copy of t's under it.
     pub(super) fn notice_ns(&mut self,arg:usize,t:usize,id:usize) {
+        abi::forget();
         let (target,id)=(self.table(arg),id as u64);
         let n=match self.ns_index(id) {
             Some(n)=>Some(n),

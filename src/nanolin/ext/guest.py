@@ -25,10 +25,10 @@ from process import guest_namespaces
 _syscall = ctypes.CDLL(None, use_errno=True).syscall
 _syscall.restype = ctypes.c_long
 TIMER_SIGNAL, SIGNAL_STATE, METADATA, RECEIVE_IMAGE, AREAS = 10, 11, 12, 13, 14
-ADOPT, MOURN, SECCOMP, CGROUP, SET_IDS = 16, 17, 18, 19, 20
+ADOPT, MOURN, SECCOMP, CGROUP, SET_IDS, LIMITS = 16, 17, 18, 19, 20, 21
 PR_NANO = 0x4e414e4f
 BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC, BIND_LIFECYCLE, BIND_SERVICE = range(1, 10)
-CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC, INTERRUPT, IO_READY, IO_INTERRUPTED, JOB_CHANGE = range(1, 13)
+CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC, INTERRUPT, IO_READY, IO_INTERRUPTED, JOB_CHANGE, REAPED = range(1, 14)
 
 
 def control(op, pid, *args):
@@ -78,6 +78,29 @@ class CallMemory:
     internet_sockets = staticmethod(guest_nodes.internet_sockets)
     terminal = staticmethod(guest_nodes.terminal)
 
+    def used_memory(self):
+        """Bytes of private memory in use, as the supervisor's own sysinfo has it."""
+        info = (ctypes.c_uint64 * 14)()
+        if _syscall(179, info):
+            raise OSError(ctypes.get_errno(), "sysinfo")
+        return info[4] - info[5]
+
+    def signal_sets(self, tid):
+        """A thread's (pending, shared pending, blocked, ignored, caught), from
+        the supervisor, which keeps them."""
+        sets = (ctypes.c_uint64 * 5)()
+        try:
+            control(SIGNAL_STATE, self.pid, tid, ctypes.addressof(sets))
+        except ProcessLookupError:
+            pass  # A zombie has none.
+        return tuple(sets)
+
+    def limits(self, tgid):
+        """A process's (soft, hard) resource limits, which the supervisor keeps."""
+        words = (ctypes.c_uint64 * 32)()
+        control(LIMITS, self.pid, tgid, ctypes.addressof(words))
+        return dict(enumerate(zip(words[::2], words[1::2])))
+
     def waiting_call(self, thread):
         # Only delegated waits are visible to the dispatcher.
         return None
@@ -91,8 +114,8 @@ class CallMemory:
     def copy(self, op, root, address, buffer):
         sequence, number, args = root
         size = len(buffer)
-        if number in (95, 260):
-            index = (2 if number == 95 else 1) + (2 if size == 144 else 0)
+        if number == 95:
+            index = 4 if size == 144 else 2
             if args[index] != address:
                 return False
             size |= (index + 1) << 56
@@ -154,15 +177,11 @@ class GuestCall(service.Call):
                 _syscall(25, group.tgid, 0x4e434150, ctypes.c_uint64(thread.caps[0]))
             if self.number in (91, 167) and result >= 0 and thread is not None:
                 _syscall(25, thread.group.tgid, 0x4e434150, ctypes.c_uint64(thread.caps[0]))
-            if self.number in (134, 135) and result == 0 and self.args[1]:
-                signals = thread.signals
-                if self.number == 134:
-                    action = ctypes.create_string_buffer(signals.actions[self.args[0]], 32)
-                    extra = ctypes.addressof(action)
-                else:
-                    extra = signals.mask
             control(REPLY, self.pid, self.request, result, extra)
         except OSError as error:
+            if self.number == 95 and error.errno == errno.ECHILD:
+                self.wait_again()
+                return
             if self.number in (154, 157):
                 # The supervisor checks session membership against processes
                 # outside the binding too. Roll back a rejected change.
@@ -170,6 +189,20 @@ class GuestCall(service.Call):
                 target.pgid, target.sid, target.ctty = pgid, sid, ctty
             elif error.errno != errno.ESRCH:
                 raise
+
+
+    def wait_again(self):
+        # The supervisor gave this child, or its stop, to a wait4 whose
+        # notice is still on its way. The call is as before it was tried.
+        group = service.groups[self.tgid]
+        tgid, transition = self.reaped & 0xffffffff, self.reaped >> 32
+        self.done, self.reaped = False, 0
+        if not transition:
+            zombies.pop(tgid, None)
+        service.threads[self.tid].call = self
+        result = service.waitid(self, group)
+        if result is not None:
+            self.reply(result)
 
 
 class GuestTimers:
@@ -222,6 +255,10 @@ class GuestTimers:
                 del self.pending[sequence]
 
 
+# Exited processes that their parents have yet to collect, by PID.
+zombies = {}
+
+
 def process_exit(group, status, heir):
     # The supervisor already posted SIGCHLD and chose who adopts orphans.
     # An auto-reaped child carries the same sentinel as a failed fork.
@@ -233,6 +270,8 @@ def process_exit(group, status, heir):
         child.parent = heir
         if adopter:
             adopter.children[tgid] = child
+        else:
+            zombies.pop(tgid, None)
     if adopter:
         wake_waiters(adopter)
     parent = service.groups.get(group.parent)
@@ -244,6 +283,7 @@ def process_exit(group, status, heir):
         group.ns.pid.unregister(group.tgid)
     else:
         group.status = service.lifecycle.wait_status(status)
+        zombies[group.tgid] = group
     wake_waiters(parent)
 
 
@@ -341,32 +381,6 @@ class Console(service.linux_tty.Pty):
             self.active = False
 
 
-def descriptor(call, group):
-    files = service.linux_files
-    fd, cmd, arg = (v & 0xffffffff for v in call.args[:3])
-    flags = call.args[5]
-    if call.number == 23:
-        op, value, cloexec = 1, 0, False
-    elif call.number == 24:
-        if fd == cmd or arg & ~files.O_CLOEXEC:
-            return -errno.EINVAL
-        op, value, cloexec = 2, cmd, bool(arg)
-    elif cmd == files.F_GETFD:
-        return flags >> 32
-    elif cmd == files.F_GETFL:
-        return (flags & 0xffffffff) & ~0o2001700
-    elif cmd in (files.F_DUPFD, files.F_DUPFD_CLOEXEC):
-        op, value, cloexec = 1, arg, cmd == files.F_DUPFD_CLOEXEC
-    elif cmd == files.F_SETFD:
-        op, value, cloexec = 3, 0, arg & 1
-    elif cmd == files.F_SETFL:
-        op, value, cloexec = 4, arg & (os.O_NONBLOCK | os.O_APPEND), False
-    else:
-        return -errno.EINVAL
-    result = _syscall(25, group.tgid, 0x4e464453, ctypes.c_long(fd), op, ctypes.c_long(value), cloexec)
-    return -ctypes.get_errno() if result == -1 else result
-
-
 def guest_backend(call, thread):
     """Handle VFS snapshots using guest state and the Rust descriptor table."""
     group = thread.group
@@ -376,8 +390,6 @@ def guest_backend(call, thread):
         # File creation and mask replacement are serialized by the VFS.
         group.files.umask = call.args[5]
         return service.linux_files.handle(call, group.files, ns=group.ns)
-    if call.number in (23, 24, 25):
-        return descriptor(call, group)
     if call.number in (48, 439):
         requested = call.args[2] & 0xffffffff
         if requested & ~7 or call.number == 439 and call.args[3] & ~0x1300:
@@ -446,18 +458,6 @@ def dispatch(call):
                 group.groups = previous
                 return -ctypes.get_errno()
         return result
-    if call.number in (134, 135):
-        state = ctypes.create_string_buffer(32 if call.number == 134 else 8)
-        try:
-            control(SIGNAL_STATE, call.pid, call.request, ctypes.addressof(state))
-        except ProcessLookupError:
-            return -errno.ESRCH
-        signals = service.threads[call.tid].signals
-        if call.number == 134:
-            if 1 <= call.args[0] <= 64:
-                signals.actions[call.args[0]] = state.raw
-        else:
-            signals.mask = int.from_bytes(state.raw, "little")
     if call.number == 173:
         return group.ns.pid.to_local(group.parent)
     if call.number in (154, 155, 156, 157):
@@ -534,9 +534,18 @@ def serve(pid):
             group = service.groups[packet[1]]
             group.transition = packet[3]
             group.stopped = group.transition != 0xffff
+            if packet[4]:
+                group.transition = None  # A wait4 has taken it.
             parent = service.groups.get(group.parent)
             if parent:
                 wake_waiters(parent)
+            continue
+        if kind == REAPED:
+            group = zombies.pop(packet[1], None)
+            parent = group and service.groups.get(group.parent)
+            if parent and parent.children.pop(group.tgid, None):
+                group.ns.pid.unregister(group.tgid)
+                wake_waiters(parent)  # One may have no children left.
             continue
         if kind == FORK:
             guest_namespaces.forked(packet[:])

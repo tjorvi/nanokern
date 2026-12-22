@@ -65,6 +65,7 @@ impl Vfs {
         let result=self.add_mount(0,b"/certs",1|(id as u32)<<8,certs as u64,MOUNT_RO|BACKEND_RO);
         self.changing(0);
         result?;
+        abi::forget();
         self.trust=id as u16;
         Ok(0)
     }

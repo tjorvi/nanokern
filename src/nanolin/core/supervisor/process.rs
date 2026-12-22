@@ -6,7 +6,7 @@
 // (Message::Exited).
 use crate::abi::{Message, Request, Token};
 use crate::abi::events::CHECK;
-use crate::{pids, signal};
+use crate::{delegate, pids, signal};
 
 const EPERM: usize = (-1isize) as usize;
 const ESRCH: usize = (-3isize) as usize;
@@ -65,10 +65,24 @@ const NO_VFORK: Vfork = Vfork { child: 0, tid: 0, group: 0, token: Token::NONE, 
 
 use crate::limits::processes::{PROCESSES, VFORKS, WAITING_PARENTS as WAITERS};
 
+// Soft and hard limits by resource. Reported and inherited, not enforced.
+pub type Limits = [[u64; 2]; 16];
+const INFINITY: u64 = u64::MAX;
+pub const DESCRIPTORS: u64 = crate::limits::files::DESCRIPTORS as u64;
+// Linux's defaults for an init process, as DEFAULT_LIMITS in
+// ext/process/resources.py. NOFILE is the size of the VFS's tables.
+const DEFAULT_LIMITS: Limits = [
+    [INFINITY; 2], [INFINITY; 2], [INFINITY; 2], [8 << 20, INFINITY], // CPU, FSIZE, DATA, STACK
+    [0, INFINITY], [INFINITY; 2], [4096; 2], [DESCRIPTORS; 2],        // CORE, RSS, NPROC, NOFILE
+    [8 << 20; 2], [INFINITY; 2], [INFINITY; 2], [4096; 2],            // MEMLOCK, AS, LOCKS, SIGPENDING
+    [819200; 2], [0; 2], [0; 2], [INFINITY; 2],                       // MSGQUEUE, NICE, RTPRIO, RTTIME
+];
+
 pub struct Processes {
     table: [Process; PROCESSES],
     waiters: [Waiter; WAITERS],
     vforks: [Vfork; VFORKS],
+    limits: [Limits; PROCESSES], // Of the process in the same place in `table`.
 }
 
 // Zero-initialized, so it lives in the server's state region.
@@ -76,6 +90,7 @@ pub static mut PROCESSES_STATE: Processes = Processes {
     table: [NO_PROCESS; PROCESSES],
     waiters: [NO_WAITER; WAITERS],
     vforks: [NO_VFORK; VFORKS],
+    limits: [[[0; 2]; 16]; PROCESSES],
 };
 
 pub fn processes() -> &'static mut Processes { unsafe { &mut *(&raw mut PROCESSES_STATE) } }
@@ -106,8 +121,9 @@ impl Processes {
     // The process the kernel launched: its own group and session.
     pub fn launched(&mut self, pid: usize) -> bool {
         if self.find(pid).is_some() { return true }
-        let Some(p) = self.table.iter_mut().find(|p| p.pid == 0) else { return false };
-        *p = Process { pid, pgid: pid, sid: pid, ..NO_PROCESS };
+        let Some(i) = self.table.iter().position(|p| p.pid == 0) else { return false };
+        self.table[i] = Process { pid, pgid: pid, sid: pid, ..NO_PROCESS };
+        self.limits[i] = DEFAULT_LIMITS;
         true
     }
 
@@ -115,9 +131,11 @@ impl Processes {
     // Its parent is another with CLONE_PARENT. False if the table is full.
     pub fn add(&mut self, pid: usize, maker: usize, parent: usize, nested: u32) -> bool {
         let ids = self.ids(maker);
-        let (pgid, sid) = self.find(maker).map_or((maker, maker), |i| (self.table[i].pgid, self.table[i].sid));
-        let Some(p) = self.table.iter_mut().find(|p| p.pid == 0) else { return false };
-        *p = Process { pid, parent, pgid, sid, ids, nested, ..NO_PROCESS };
+        let from = self.find(maker);
+        let (pgid, sid) = from.map_or((maker, maker), |i| (self.table[i].pgid, self.table[i].sid));
+        let Some(i) = self.table.iter().position(|p| p.pid == 0) else { return false };
+        self.table[i] = Process { pid, parent, pgid, sid, ids, nested, ..NO_PROCESS };
+        self.limits[i] = from.map_or(DEFAULT_LIMITS, |from| self.limits[from]);
         true
     }
 
@@ -128,6 +146,7 @@ impl Processes {
         for id in [gone.pid, gone.pgid, gone.sid] {
             if !self.table.iter().any(|p| p.pid != 0 && [p.pid, p.pgid, p.sid].contains(&id)) { pids::forget(id); }
         }
+        delegate::reaped(gone.pid);
     }
 
     // The PID namespace a process's children start in.
@@ -184,14 +203,29 @@ impl Processes {
     // Whether the process is alive or waits to be collected.
     pub fn known(&self, pid: usize) -> bool { self.find(pid).is_some() }
 
-    // The dispatcher selected this zombie and copied both outputs.
-    // Keep the same parent and lifetime checks as a local wait.
-    pub fn reap(&mut self, parent: usize, pid: usize) -> bool {
-        let Some(i) = self.find(pid) else { return false };
-        if self.table[i].parent != parent || !self.table[i].exited { return false }
+    // The dispatcher selected this zombie for a waitid, or with `transition`
+    // this stop or continuation, and copied both outputs. False if a wait4
+    // here has taken it since the dispatcher last heard.
+    pub fn take(&mut self, parent: usize, pid: usize, transition: usize) -> bool {
+        let Some(i) = self.find(pid).filter(|&i| self.table[i].parent == parent) else { return false };
+        if transition != 0 {
+            if self.table[i].exited || self.table[i].transition != transition { return false }
+            self.table[i].transition = 0;
+            return true
+        }
+        if !self.table[i].exited { return false }
         self.drop(i);
         self.settle(parent);
         true
+    }
+
+    // A stop or continuation that no wait has taken yet, or zero.
+    pub fn transition(&self, pid: usize) -> usize { self.find(pid).map_or(0, |i| self.table[i].transition) }
+
+    // The limits of a process that is alive, or also of a zombie.
+    pub fn limits(&mut self, pid: usize, zombie: bool) -> Option<&mut Limits> {
+        let i = self.find(pid).filter(|&i| zombie || !self.table[i].exited)?;
+        Some(&mut self.limits[i])
     }
 
     // The processes of a process group, or with zero all of them.
@@ -352,12 +386,15 @@ impl Processes {
     // caller's process group (0), or a process group (below -1).
     pub fn wait4(&mut self, req: Request) -> Message {
         let [pid, status, options, rusage, ..] = req.args;
+        let options = options as u32 as usize;
         if options & !WAIT4_FLAGS != 0 { return req.token.reply_and_receive(EINVAL, &[]) }
+        // A number that its namespace has not given out matches no child.
+        let space = pids::of(req.group);
         let wanted = match pid as i32 {
             -1 => Wanted::Any,
             0 => Wanted::Group(self.pgid(req.group).unwrap_or(req.group)),
-            p if p < 0 => Wanted::Group(p.unsigned_abs() as usize),
-            p => Wanted::Pid(p as usize),
+            p if p < 0 => Wanted::Group(pids::global(space, p.unsigned_abs() as usize)),
+            p => Wanted::Pid(pids::global(space, p as usize)),
         };
         let waiter = Waiter { token: req.token, group: req.group, wanted, options: options | WEXITED, waitid: false, keep: false, out: status, rusage };
         self.wait(req, waiter, options & WNOHANG != 0)
@@ -415,6 +452,8 @@ impl Processes {
             event & w.options != 0 && c.parent == w.group && self.wants(w.wanted, c.pid)
         })?;
         let c = self.table[i];
+        // Collecting the child may free its number.
+        let number = pids::local(pids::of(w.group), c.pid);
         let status = if c.exited { wait_status(c.status) } else { c.transition as u32 };
         if w.waitid {
             if w.out != 0 {
@@ -424,7 +463,7 @@ impl Processes {
                 let mut info = [0u8; 32];
                 info[0..4].copy_from_slice(&(signal::SIGCHLD as i32).to_le_bytes());
                 info[8..12].copy_from_slice(&code.to_le_bytes());
-                info[16..20].copy_from_slice(&(c.pid as i32).to_le_bytes());
+                info[16..20].copy_from_slice(&(number as i32).to_le_bytes());
                 info[20..24].copy_from_slice(&c.ids[0].to_le_bytes());
                 info[24..28].copy_from_slice(&(value as i32).to_le_bytes());
                 if !w.token.write(w.out, &info) { return Some(EFAULT) }
@@ -434,9 +473,12 @@ impl Processes {
         }
         if w.rusage != 0 && !w.token.write(w.rusage, &[0; RUSAGE]) { return Some(EFAULT) }
         if !w.keep {
-            if c.exited { self.drop(i); } else { self.table[i].transition = 0; }
+            if c.exited { self.drop(i); } else {
+                self.table[i].transition = 0;
+                delegate::collected(c.pid, c.transition);
+            }
         }
-        Some(if w.waitid { 0 } else { c.pid })
+        Some(if w.waitid { 0 } else { number })
     }
 
     // setpgid(pid, pgid): the caller or a child of it, not a session

@@ -3,7 +3,7 @@
 // personality can exercise a reply token.
 use super::*;
 #[path = "../../abi/ipc.rs"]
-mod ipc;
+pub mod ipc;
 use calls::{Call, Handler, Personality, Verdict, ARG0, ARG1, CONTEXT, DEADLINE, DELIVERED, EVENT, HANDOFF, TICKET};
 
 pub static SERVER: Personality = Personality {
@@ -31,6 +31,7 @@ pub struct Endpoint {
     pub(super) own_turn: bool,
     queued: Queue,
     revoked: bool,
+    noticed: bool, // Dealing with something that came without a token.
     first_notice: usize,
     pending_notices: usize,
     lost: bool,
@@ -41,13 +42,14 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub const fn new(index: usize) -> Self {
-        Self { base: 0, index, serial: 0, receiving: false, own_turn: false, queued: Queue::EMPTY, revoked: false,
+        Self { base: 0, index, serial: 0, receiving: false, own_turn: false, queued: Queue::EMPTY, revoked: false, noticed: false,
                first_notice: 0, pending_notices: 0, lost: false, recent: None }
     }
 
     // Token zero with a kind in x1: a revocation, a notice or a loss.
     fn deliver_tokenless(&mut self, kind: usize, words: [usize; 4]) {
         let regs = unsafe { &mut (*saved(self.base)).frame.regs };
+        self.noticed = true;
         regs[0] = 0;
         regs[1] = kind;
         regs[5..9].copy_from_slice(&words);
@@ -117,6 +119,7 @@ impl Endpoint {
     // uses the same link, and is unlinked before its wake is put back.
     fn receive(&mut self, frame: &Frame, requeued: bool) {
         self.own_turn = false;
+        self.noticed = false;
         unsafe { (*saved(self.base)).frame = *frame; }
         if core::mem::take(&mut self.revoked) {
             return self.deliver_tokenless(ipc::REVOKED, [0; 4]);
@@ -252,6 +255,13 @@ impl Handler for Forward {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
         if self.0 != 0 && scheduler.servers[self.0].base == 0 { return Verdict::Next }
         if let Routes::Listed(numbers) = self.1 && !numbers.contains(&call.number) { return Verdict::Next }
+        let server = &scheduler.servers[self.0];
+        if self.0 == 1 && server.pending_notices == 0 && !server.noticed && !server.lost
+            && let Some(result) = answers::find(call.caller, call.number, &frame.regs) {
+            frame.regs[0] = result;
+            accounts::answer(accounts::GIVEN);
+            return Verdict::Done
+        }
         scheduler.reserve_child(call.number);
         if scheduler.servers[self.0].base == 0 {
             let image = find_image(|kind, name| kind == 2 && name.is_empty()).unwrap();
@@ -434,6 +444,24 @@ impl Handler for Mailbox {
                     p.id != 0 && p.group == id && p.root != 0 && calls::lifecycle(p).is_some()
                 });
                 frame.regs[0] = found.map_or(0, |base| memory::resident(unsafe { (*process(base)).root }, from, pages));
+                return Verdict::Done;
+            }
+            ipc::FRAMES => {
+                frame.regs[0] = frames::available();
+                frame.regs[1] = frames::USABLE;
+                return Verdict::Done;
+            }
+            ipc::REMEMBER => {
+                let mut bytes = [0u8; ipc::ANSWER_BYTES];
+                frame.regs[0] = match client {
+                    Some(base) if index == 1 && copy_from_user(&mut bytes, result) =>
+                        !answers::remember(base, unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) }) as usize,
+                    _ => usize::MAX,
+                };
+                return Verdict::Done;
+            }
+            ipc::FORGET => {
+                if index == 1 { answers::forget(); }
                 return Verdict::Done;
             }
             ipc::BUDGET => {

@@ -360,6 +360,8 @@ class Memory:
 
 def signal_sets(group, thread):
     """(pending, shared pending, blocked, ignored, caught) as bit masks."""
+    if hasattr(service.memory, "signal_sets"):
+        return service.memory.signal_sets(thread.tid if thread else group.tgid)
     with service.records_lock:
         ignored = caught = 0
         for sig, action in group.actions.items():
@@ -396,7 +398,7 @@ def stat_line(group, tid):
     device, foreground = (tty.device if hasattr(tty, "device") else 136 << 8 | tty.number, fg) if tty and tty.sid == group.sid else (0, -1)
     fields = [local_tid, f"({comm(group, tid)})", state(thread)[0], local_ppid, local_pgid, local_sid, device, foreground,
               0x400040, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, len(members(group)), 0, started, used.size,
-              used.rss // service.PAGE, group.limits[5][0], 0, 0, 0, 0, 0, pending | shared, blocked,
+              used.rss // service.PAGE, limits_of(group)[5][0], 0, 0, 0, 0, 0, pending | shared, blocked,
               ignored, caught, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, service.BRK_BASE, 0, 0, 0, 0, 0]
     return " ".join(map(str, fields)) + "\n"
 
@@ -436,7 +438,7 @@ def status(group, tid):
             ("RssFile", kb(used.rss - used.anon)), ("RssShmem", kb(0)), ("VmData", kb(used.data)),
             ("VmStk", kb(used.stack)), ("VmExe", kb(used.text)), ("VmLib", kb(0)), ("VmPTE", kb(0)),
             ("VmSwap", kb(0)), ("Threads", len(members(group))),
-            ("SigQ", f"0/{group.limits[11][0]}"), ("SigPnd", f"{pending:016x}"), ("ShdPnd", f"{shared:016x}"),
+            ("SigQ", f"0/{limits_of(group)[11][0]}"), ("SigPnd", f"{pending:016x}"), ("ShdPnd", f"{shared:016x}"),
             ("SigBlk", f"{blocked:016x}"), ("SigIgn", f"{ignored:016x}"), ("SigCgt", f"{caught:016x}"),
             ("CapInh", f"{inh:016x}"), ("CapPrm", f"{perm:016x}"), ("CapEff", f"{eff:016x}"),
             ("CapBnd", f"{service.ALL_CAPS:016x}"), ("CapAmb", "0" * 16),
@@ -447,11 +449,18 @@ def status(group, tid):
     return "".join(f"{name}:\t{value}\n" for name, value in rows)
 
 
+def limits_of(group):
+    """In the guest the supervisor keeps them."""
+    if hasattr(service.memory, "limits"):
+        return service.memory.limits(group.tgid)
+    with service.records_lock:
+        return dict(group.limits)
+
+
 def limits(group):
     def shown(value):
         return "unlimited" if value == service.RLIM_INFINITY else str(value)
-    with service.records_lock:
-        values = dict(group.limits)
+    values = limits_of(group)
     lines = [f"{'Limit':<25} {'Soft Limit':<20} {'Hard Limit':<20} {'Units':<10}"]
     for resource, (name, units) in enumerate(LIMIT_NAMES):
         soft, hard = values[resource]
@@ -888,6 +897,8 @@ def uptime_seconds():
 
 
 def used_memory():
+    if hasattr(service.memory, "used_memory"):
+        return service.memory.used_memory()
     with service.records_lock:
         groups = list(service.groups.values())
     return sum(Memory(group).rss for group in groups)

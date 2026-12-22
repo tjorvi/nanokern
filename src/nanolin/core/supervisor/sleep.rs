@@ -14,13 +14,13 @@ fn now() -> usize {
 }
 
 pub fn handle(req: Request) -> Message {
-    // Older dispatchers cannot finish the copy on interruption.
-    let service = crate::standalone::alone() && crate::delegate::service(req.group);
+    // A bare asynchronous binding (tests/python-delegate.py) sees the sleeps
+    // whose remainder it need not write. The Linux service leaves them here.
     let eligible = if req.number == CLOCK_NANOSLEEP {
         matches!(req.args[0], 0 | 1 | 7)
-            && (req.args[1] == TIMER_ABSTIME || (req.args[1] == 0 && (service || req.args[3] == 0)))
-    } else { service || req.args[1] == 0 };
-    if eligible && crate::standalone::alone() && crate::delegate::asynchronous(req.group) {
+            && (req.args[1] == TIMER_ABSTIME || (req.args[1] == 0 && req.args[3] == 0))
+    } else { req.args[1] == 0 };
+    if eligible && crate::standalone::alone() && crate::delegate::asynchronous(req.group) && !crate::delegate::service(req.group) {
         return crate::delegate::forward(req)
     }
     let token = req.token;
@@ -40,7 +40,7 @@ pub fn handle(req: Request) -> Message {
             let ns = ((left as u128 * SECOND as u128).div_ceil(hz as u128)).min(i64::MAX as u128) as usize;
             let out = [ns / SECOND, ns % SECOND];
             let bytes = unsafe { core::slice::from_raw_parts(out.as_ptr().cast::<u8>(), 16) };
-            token.write(remainder, bytes);
+            if !token.write(remainder, bytes) { return crate::signal::interrupted_result(req, false, EFAULT) }
         }
         return crate::signal::interrupted(req, false)
     }

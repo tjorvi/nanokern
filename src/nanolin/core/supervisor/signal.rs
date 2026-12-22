@@ -1010,27 +1010,23 @@ fn install_mask(tid: usize, mask: u64) -> usize {
     0
 }
 
-// Handlers, sigreturn and exec also change this state. Give Python a
-// fresh snapshot before each update and apply the reply before resuming.
-pub fn snapshot(token: Token, address: usize, packet: &[usize; 10]) -> usize {
-    let ok = match packet[2] {
-        134 => token.write(address, &action_bytes(packet[9], packet[3])),
-        135 => {
-            let Some(t) = state().thread(packet[1]) else { return ESRCH };
-            token.write(address, &t.mask.to_le_bytes())
-        }
-        _ => return EINVAL,
-    };
-    if ok { 0 } else { EFAULT }
-}
+pub fn threads() -> usize { state().threads.iter().filter(|t| t.tid != 0).count() }
 
-pub fn commit(token: Token, value: usize, packet: &[usize; 10]) -> usize {
-    if packet[2] == 135 { return install_mask(packet[1], value as u64) }
-    let sig = packet[3];
-    if !valid(sig) || matches!(sig, 0 | SIGKILL | SIGSTOP) { return EINVAL }
-    let mut new = [0; 32];
-    if !token.read(value, &mut new) { return EFAULT }
-    install_action(packet[9], sig, new)
+// A thread's group, and what /proc/<pid>/status says of its signals: those
+// pending for it and for its group, blocked, ignored and caught.
+pub fn sets(tid: usize) -> Option<(usize, [u64; 5])> {
+    let s = state();
+    let t = s.thread(tid).copied()?;
+    let shared = s.group(t.group).map_or(0, |g| g.pending);
+    let (mut ignored, mut caught) = (0, 0);
+    for a in s.actions.iter().filter(|a| a.group == t.group) {
+        match a.handler {
+            SIG_IGN => ignored |= bit(a.sig),
+            SIG_DFL => {}
+            _ => caught |= bit(a.sig),
+        }
+    }
+    Some((t.group, [t.pending, shared, Signals::mask(&t), ignored, caught]))
 }
 
 fn sigpending(req: &Request, set: usize, size: usize) -> usize {
