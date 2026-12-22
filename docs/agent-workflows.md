@@ -91,7 +91,8 @@ for deadlines and bounds. `just nanoagent` regenerates the Go constants.
 ## Host configuration
 
 Set `NANOAGENT_CONFIG` to an absolute host TOML path outside guest mounts.
-Without it only the offline probe is enabled. For example, save this in
+The Homebrew build also checks the default path below when the variable
+is unset. Without a config only the offline probe is enabled. Save this in
 `~/.config/nanoagent/config.toml` after adjusting the directory.
 
 ```toml

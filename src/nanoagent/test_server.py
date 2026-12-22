@@ -2,6 +2,7 @@
 import asyncio
 from pathlib import Path
 import json
+import os
 import unittest
 import tempfile
 
@@ -16,8 +17,8 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
         config = Path(tmp.name) / "grants.toml"
         config.write_text(f'[mounts]\nexample = "{tmp.name}"\n')
         command = StdioServerParameters(
-            env={"NANOAGENT_CONFIG": str(config)},
-            command=str(Path(__file__).resolve().parents[2] / "build/bin/nanoagent"), args=["mcp"])
+            env={"NANOAGENT_CONFIG": str(config), "NANOKERN_DATA_HOME": str(Path(__file__).resolve().parents[2] / "build")},
+            command=os.getenv("NANOAGENT_TEST_BIN", str(Path(__file__).resolve().parents[2] / "build/bin/nanoagent")), args=["mcp"])
         async with asyncio.timeout(60), stdio_client(command) as streams, ClientSession(*streams) as client:
             await client.initialize()
             self.assertEqual({t.name for t in (await client.list_tools()).tools},

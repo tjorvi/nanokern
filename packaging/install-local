@@ -1,0 +1,28 @@
+#!/bin/sh
+# Homebrew installs third-party formulae from a tap. Keep this one local.
+set -eu
+cd "$(dirname "$0")/.."
+tap="$PWD/build/homebrew-local"
+mkdir -p "$tap/Formula"
+if ! test -d "$tap/.git"; then git init -q "$tap"; fi
+cp build/dist/Formula/nanokern.rb "$tap/Formula/"
+git -C "$tap" add Formula/nanokern.rb
+if ! git -C "$tap" diff --cached --quiet; then
+    git -C "$tap" -c user.name=nanokern -c user.email=build@localhost commit -qm 'Update local nanokern formula'
+fi
+export HOMEBREW_NO_AUTO_UPDATE=1
+export HOMEBREW_NO_INSTALL_CLEANUP=1
+name=nanokern/local
+if brew tap | grep -qx "$name"; then
+    repo=$(brew --repository "$name")
+    test "$(git -C "$repo" remote get-url origin)" = "$tap" || { echo "Unrelated tap $name" >&2; exit 1; }
+    git -C "$repo" pull --ff-only
+else
+    brew tap "$name" "$tap"
+fi
+if brew list --formula --versions nanokern >/dev/null 2>&1; then
+    echo "Already installed. To replace the current version run brew reinstall $name/nanokern" >&2
+    exit 1
+fi
+brew install "$name/nanokern"
+HOMEBREW_DEVELOPER=1 brew test "$name/nanokern"

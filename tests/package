@@ -1,0 +1,45 @@
+#!/bin/sh
+# With no arguments use an extracted keg. Also accepts an actual Homebrew bin.
+set -eu
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+dist="$PWD/build/dist"
+(cd "$dist" && shasum -a 256 -c SHA256SUMS)
+archive=$(awk '{print $2}' "$dist/SHA256SUMS")
+if [ "$#" = 0 ]; then
+    tar xzf "$dist/$archive" -C "$tmp"
+    prefix="$tmp/${archive%.tar.gz}"
+    test "$(ls "$prefix/bin")" = "$(printf 'nanoagent\nnanokern')"
+    test "$(ls "$prefix/libexec")" = nano-borderguard
+    mkdir "$tmp/bin"
+    ln -s "$prefix/bin/nanokern" "$tmp/bin/nanokern"
+    ln -s "$prefix/bin/nanoagent" "$tmp/bin/nanoagent"
+    bin=$tmp/bin
+else
+    bin=$1
+fi
+export NANOAGENT_TEST_BIN="$bin/nanoagent"
+export NANOKERN_DATA_HOME="$PWD/build"
+mkdir "$tmp/project dir"
+echo sample > "$tmp/project dir/fixture"
+(
+    cd "$tmp"
+    "$bin/nanokern" version
+    catalog=$("$bin/nanokern" catalog)
+    test -s "$catalog/openai/codex.egress.bg"
+    test -d "$catalog/../schemas"
+    "$bin/nanokern" hello > hello
+    printf 'hello from child\nchild exited with 42\n' | diff -u - hello
+    status=0
+    "$bin/nanokern" workload 'project dir' /bin/bash -c '
+        test "$1" = -- && test "$2" = "two words" && cat fixture || exit 1
+        if (echo changed > fixture) 2>/dev/null; then exit 1; fi
+        exit 42' test -- 'two words' > result || status=$?
+    test "$status" = 42
+    test "$(cat result)" = sample
+    test "$(cat 'project dir/fixture')" = sample
+)
+mise exec -- uv run --locked --project src/nanoagent src/nanoagent/test_server.py
+mise exec -- uv run --locked --project src/nanoagent src/nanoagent/test_cli.py
+echo 'package passed'

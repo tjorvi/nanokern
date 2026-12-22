@@ -82,6 +82,10 @@ fn main() {
 }
 
 fn run() -> io::Result<i32> {
+    #[cfg(feature = "packaged")]
+    let base = std::env::current_exe()?.canonicalize()?.parent().unwrap()
+        .join("../share/nanokern/borderguard").canonicalize()?;
+    #[cfg(not(feature = "packaged"))]
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().canonicalize()?;
     let mut codex = None;
     let mut socket = None;

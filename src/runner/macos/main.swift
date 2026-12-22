@@ -24,8 +24,12 @@ func check(_ result: hv_return_t, _ operation: String) {
 
 let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... (kernel.bin | --bundled) [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
+#if BUNDLED
+cliArgs = publicCommand(cliArgs)
+#endif
 var mounts: [MountSpec] = []
 var bundled = false
+var workloadArgv = false
 var interactive = false
 var cpuCount = 1
 let maxCpus = 16 // limits::native::MAX_CPUS
@@ -98,6 +102,7 @@ func parseTmpfs(_ spec: String) -> MountSpec {
 while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     cliArgs.removeFirst()
     if arg == "--bundled" { bundled = true; continue }
+    if arg == "--workload-argv" { workloadArgv = true; continue }
     if arg == "-it" {
         interactive = true
         continue
@@ -218,6 +223,11 @@ while let argument = rest.popFirst() {
     var extra: [String] = []
     if rest.first == "--" {
         rest.removeFirst()
+        if workloadArgv && bundled && argument == "@gateway" {
+            // A workload's argv can itself contain a literal "--".
+            specs.append((argument, Array(rest)))
+            break
+        }
         while let word = rest.first, word != "--" { extra.append(word); rest.removeFirst() }
         if rest.first == "--" { rest.removeFirst() }
     }
@@ -239,6 +249,8 @@ for (argument, extra) in specs {
     if gateway {
         app = App(linux: true, regions: [])
         linuxApps.append(LinuxApp(name: label, path: rawPath, arguments: [label] + extra, embedded: guestImage("__gateway")))
+    } else if bundled && (rawPath == "@parent" || rawPath == "@child") {
+        app = loadApp(guestImage("__" + rawPath.dropFirst()))
     } else if guestPath {
         app = App(linux: true, regions: [])
         linuxApps.append(LinuxApp(name: label, path: rawPath, arguments: [label] + extra, guest: true))
