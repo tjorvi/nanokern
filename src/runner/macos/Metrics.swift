@@ -232,6 +232,7 @@ final class RunnerMetrics: @unchecked Sendable {
         exitWake = counter("exit.wake")
         exitOther = counter("exit.kernel")
         blockHost = histogram("block.host")
+        pythonHost = counter("python.host")
     }
 
     private func add(_ name: String, kind: UInt32, unit: UInt32, words: Int) -> UnsafeMutablePointer<UInt64> {
@@ -268,6 +269,8 @@ final class RunnerMetrics: @unchecked Sendable {
     private(set) var exitOther: UnsafeMutablePointer<UInt64>!
     // The block device's requests on the host, on its queue.
     private(set) var blockHost: UnsafeMutablePointer<UInt64>!
+    // Calls sent to the Linux service on the host, which is Python.
+    private(set) var pythonHost: UnsafeMutablePointer<UInt64>!
 }
 
 let runnerMetrics = RunnerMetrics()

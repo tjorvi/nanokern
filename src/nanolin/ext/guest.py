@@ -6,6 +6,7 @@ own syscalls. Calls left by the Rust endpoints reach this loop for the entire ch
 import ctypes
 import errno
 import os
+import signal
 import stat
 import struct
 import sys
@@ -652,6 +653,7 @@ def run(argv):
         if not os.read(read, 1):
             os._exit(1)
         os.close(read)
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # Python ignores it, and that would pass on.
         os.execvp(argv[0], argv)
     os.close(read)
     try:

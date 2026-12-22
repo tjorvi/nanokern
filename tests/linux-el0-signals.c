@@ -3,13 +3,17 @@
 // blocked calls, deaths by signal, SIGCHLD, SIGPIPE, caught faults, the
 // alternate stack, waitid, and process groups and sessions. It runs as PID
 // 1 from a guest volume, so default actions are tried on children.
+#define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -102,6 +106,91 @@ static void *blocked_reader(void *arg) {
     char c;
     long n = read(fd, &c, 1);
     return (void *)(n == -1 && errno == EINTR ? 1L : 0L);
+}
+
+// ppoll, pselect6 and epoll_pwait wait with a mask of their own: a signal it
+// lets through ends the wait, whether it came before or during, and the
+// thread's mask is back in the handler's return and after the call.
+static int masked_wait(int kind, int fd, int epoll, long ms, const sigset_t *mask) {
+    struct timespec t = {ms / 1000, ms % 1000 * 1000000};
+    struct pollfd p = {fd, POLLIN, 0};
+    struct epoll_event event;
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    if (kind == 0) return ppoll(&p, 1, &t, mask);
+    if (kind == 1) return pselect(fd + 1, &set, 0, 0, &t, mask);
+    return epoll_pwait(epoll, &event, 1, ms, mask);
+}
+
+static void masked_waits(void) {
+    int fds[2], epoll = epoll_create1(0);
+    CHECK(pipe(fds) == 0);
+    struct epoll_event event = {.events = EPOLLIN};
+    CHECK(epoll_ctl(epoll, EPOLL_CTL_ADD, fds[0], &event) == 0);
+    sigset_t blocked, open, now;
+    sigemptyset(&open);
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGCHLD);
+    sigaddset(&blocked, SIGUSR1);
+    CHECK(sigprocmask(SIG_BLOCK, &blocked, 0) == 0);
+    struct sigaction action = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO | SA_RESTART};
+    CHECK(sigaction(SIGCHLD, &action, 0) == 0 && sigaction(SIGUSR1, &action, 0) == 0);
+    for (int kind = 0; kind < 3; kind++) {
+        // A child's exit before the wait, during it, and with no timeout.
+        for (int when = 0; when < 3; when++) {
+            hits = 0;
+            pid_t pid = fork();
+            if (pid == 0) { if (when == 1) usleep(30000); _exit(0); }
+            if (when != 1) usleep(30000);
+            CHECK(hits == 0);
+            errno = 0;
+            CHECK(masked_wait(kind, fds[0], epoll, when == 2 ? 0 : 5000, &open) == -1 && errno == EINTR);
+            CHECK(hits == 1 && last_sig == SIGCHLD);
+            CHECK(sigprocmask(0, 0, &now) == 0 && sigismember(&now, SIGCHLD) == 1 && sigismember(&now, SIGUSR1) == 1);
+            CHECK(waitpid(pid, 0, 0) == pid);
+        }
+        // Blocked by the call's mask too, it stays pending past the wait.
+        hits = 0;
+        raise(SIGUSR1);
+        CHECK(masked_wait(kind, fds[0], epoll, 20, &blocked) == 0 && hits == 0);
+        CHECK(sigpending(&now) == 0 && sigismember(&now, SIGUSR1) == 1);
+        // A descriptor that is ready comes first, and the signal stays.
+        CHECK(write(fds[1], "x", 1) == 1);
+        CHECK(masked_wait(kind, fds[0], epoll, 5000, &open) == 1 && hits == 0);
+        char c;
+        CHECK(read(fds[0], &c, 1) == 1);
+        CHECK(masked_wait(kind, fds[0], epoll, 5000, &open) == -1 && errno == EINTR && hits == 1 && last_sig == SIGUSR1);
+        // An ignored signal does not end the wait, and the mask goes back.
+        signal(SIGUSR2, SIG_IGN);
+        pid_t parent = getpid(), pid = fork();
+        if (pid == 0) { usleep(10000); kill(parent, SIGUSR2); usleep(20000); if (write(fds[1], "y", 1) != 1) _exit(1); _exit(0); }
+        sigset_t child;
+        sigemptyset(&child);
+        sigaddset(&child, SIGCHLD);
+        CHECK(masked_wait(kind, fds[0], epoll, 5000, &child) == 1);
+        CHECK(read(fds[0], &c, 1) == 1 && waitpid(pid, 0, 0) == pid);
+        CHECK(sigprocmask(0, 0, &now) == 0 && sigismember(&now, SIGUSR1) == 1);
+        // Leave no SIGCHLD behind.
+        while (sigpending(&now) == 0 && sigismember(&now, SIGCHLD)) sigsuspend(&open);
+    }
+    // As make -j does it: blocked, then only open while it waits.
+    for (int i = 0; i < 200; i++) {
+        hits = 0;
+        pid_t pid = fork();
+        if (pid == 0) _exit(0);
+        CHECK(masked_wait(i % 3, fds[0], epoll, 5000, &open) == -1 && errno == EINTR && hits == 1);
+        CHECK(waitpid(pid, 0, 0) == pid);
+    }
+    CHECK(syscall(SYS_ppoll, 0, 0, 0, &open, 4) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_ppoll, 0, 0, 0, (void *)8, 8) == -1 && errno == EFAULT);
+    close(epoll);
+    close(fds[0]);
+    close(fds[1]);
+    signal(SIGCHLD, SIG_DFL);
+    signal(SIGUSR1, SIG_DFL);
+    signal(SIGUSR2, SIG_DFL);
+    CHECK(sigprocmask(SIG_UNBLOCK, &blocked, 0) == 0);
 }
 
 int main(void) {
@@ -299,6 +388,8 @@ int main(void) {
     if (pid == 0) _exit(0);
     CHECK(waitpid(pid, &status, 0) == -1 && errno == ECHILD);
     reset(SIGCHLD);
+
+    masked_waits();
 
     // SIGPIPE ends a writer whose pipe has no reader, unless ignored.
     for (int ignore = 0; ignore < 2; ignore++) {

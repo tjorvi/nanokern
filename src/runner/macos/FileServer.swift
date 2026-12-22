@@ -46,7 +46,7 @@ func fileServer(tmp: MountSpec?, nanofs: (MountSpec, Int, Bool, Bool)?, other: [
         config.append(contentsOf: target.utf8)
         put(NanoFsImage.base)
         put(UInt64(nfSize))
-        put(durable ? 3 : (nfShared ? 2 : (nf.readOnly ? 1 : 0)))
+        put(nanofsOverlay ? 4 : (durable ? 3 : (nfShared ? 2 : (nf.readOnly ? 1 : 0))))
     } else {
         put(0); put(0); put(0); put(0)
     }
@@ -83,9 +83,11 @@ func fileServer(tmp: MountSpec?, nanofs: (MountSpec, Int, Bool, Bool)?, other: [
     } else {
         grant(0x8000_0000, 0, 32768)
     }
-    if let (_, nfSize, _, _) = nanofs {
-        let bytes = withUnsafeBytes(of: NanoFsImage.base.littleEndian) { Data($0) }
-        server.regions.append(Region(address: NanoFsImage.base, pages: nfSize / pageSize, flags: 8, bytes: bytes))
+    if let (_, nfSize, nfShared, _) = nanofs {
+        for base in nfShared ? [NanoFsImage.base] : [NanoFsImage.base, NanoFsImage.programs] {
+            let bytes = withUnsafeBytes(of: base.littleEndian) { Data($0) }
+            server.regions.append(Region(address: base, pages: nfSize / pageSize, flags: 8, bytes: bytes))
+        }
     }
     return server
 }

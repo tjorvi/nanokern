@@ -345,6 +345,12 @@ pub mod ipc {
     // Each change to a channel tries every waiting call again, so time grows
     // with how many wait.
     pub const WAITING_CALLS: usize = super::processes::THREADS;
+    // How long a ppoll, pselect6 or epoll_pwait with no timeout waits when a
+    // signal is pending that its mask might let through. The supervisor ends
+    // the wait within microseconds if so. Time: a call takes this long if
+    // the signal is for another thread. Past it the call returns 0 and the
+    // signal stays pending for the next one.
+    pub const MASKED_POLL_NS: i128 = 1_000_000;
     // Counting connections not yet accepted. RAM: 392 bytes each. Time, per
     // close of one: 1.6 ns each (3.3 µs now). At most 65534. -ENFILE.
     pub const UNIX_SOCKETS: usize = 2048;
@@ -506,4 +512,20 @@ pub mod nanofs {
     // 31 * 128 = 4096). Allocated only when FLAG_COW is enabled and a
     // pre-checkpoint inode is mutated for the first time since the checkpoint.
     pub const UNDO_PER_PAGE: usize = 31;
+    // Once the runner has taken this many page faults, it reads the image's
+    // data into macOS's cache in the background, as each fault on a page that
+    // is not there stalls a vCPU for some 40 µs. Starting Node or the Claude
+    // CLI takes up to 4,500, a pnpm install of 1,237 packages 25,000. Lower
+    // reads whole images for programs that need little of them.
+    pub const PREFETCH_FAULTS: usize = 6000;
+    // How much of the image it reads, from the start. Time: about 0.2 s per
+    // GiB of one host core and the SSD. Memory: as much file cache, which
+    // macOS can drop, and the read stops if macOS is short of memory. Data
+    // beyond it is read as the guest touches it.
+    pub const PREFETCH_BYTES: usize = 1 << 30;
+    // How often it looks at the faults: at first and while they rise, and
+    // at most, after doubling each time they do not. Each look costs a few
+    // microseconds. A longer pause starts the read later.
+    pub const PREFETCH_POLL_MS: usize = 20;
+    pub const PREFETCH_IDLE_MS: usize = 1000;
 }

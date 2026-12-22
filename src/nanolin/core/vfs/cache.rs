@@ -22,7 +22,52 @@ impl Vfs {
     }
 
     pub(super) fn cache_limit(&self)->usize { if self.alone {LARGE_PAGES} else {CACHE_PAGES} }
-    pub(super) fn cache_offset(&self,page:u32)->usize { (if self.alone {LARGE_OFFSET} else {CACHE_OFFSET})+page as usize*PAGE_SIZE }
+    pub(super) fn cache_offset(&self,page:u32)->usize {
+        if page&DIRECT!=0 { return page_address(page)-shared::SHARED_BASE }
+        (if self.alone {LARGE_OFFSET} else {CACHE_OFFSET})+page as usize*PAGE_SIZE
+    }
+
+    // Page i of an entry's file where it lies in the NanoFS image, if it can
+    // be mapped from there.
+    fn direct(&self,e:usize,i:u32)->Option<u32> {
+        let en=&self.entries[e];
+        if !self.alone || en.fs!=Backend::NanoFs || en.copied { return None }
+        self.nanofs.whole_page(en.ino,i as u64).map(|p| p|DIRECT)
+    }
+
+    // To call before a file changes: programs that map its pages in the image
+    // lose them, and get copies when they next touch them.
+    pub(super) fn unshare(&mut self,fs:Backend,ino:i64) {
+        if self.direct==0 || fs!=Backend::NanoFs { return }
+        if let Some(e)=self.entry_for(fs,ino) { self.recall(e); }
+    }
+
+    pub(super) fn recall(&mut self,e:usize) {
+        let en=&mut self.entries[e];
+        en.copied=true;
+        if en.direct.0==en.direct.1 || en.recalled { return }
+        let mut n=0;
+        for k in 0..en.n {
+            if en.ext[k].page&DIRECT==0 { en.ext[n]=en.ext[k]; n+=1; }
+        }
+        en.n=n;
+        let (first,end)=en.direct;
+        abi::recall(PROGRAMS+first as usize*PAGE_SIZE,(end-first) as usize);
+        if en.maps>0 {
+            // The supervisor has yet to finish an mmap or exec of these
+            // pages. Until it has, no other file may get them.
+            en.recalled=true;
+            self.nanofs.hold();
+        } else { self.forget_direct(e); }
+        self.publish(e);
+    }
+
+    fn forget_direct(&mut self,e:usize) {
+        let en=&mut self.entries[e];
+        if en.direct.0!=en.direct.1 { self.direct-=1; }
+        en.direct=(0,0);
+        if core::mem::take(&mut en.recalled) { self.nanofs.release(); }
+    }
 
     pub(super) fn taken(&self,p:usize)->bool { self.pages[p/64]>>(p%64)&1!=0 }
     pub(super) fn mark(&mut self,p:usize,on:bool) { if on {self.pages[p/64]|=1<<(p%64)} else {self.pages[p/64]&=!(1<<(p%64))} }
@@ -101,7 +146,15 @@ impl Vfs {
             if self.page_of(e,i).is_some() { i+=1; continue }
             let mut run=1;
             while i+run<first+count && self.page_of(e,i+run).is_none() { run+=1 }
-            let Some((page,k))=self.take(run) else { self.settle(e); return Err(ENOMEM) };
+            let mut k=1;
+            let found=if let Some(page)=self.direct(e,i) {
+                while k<run && self.direct(e,i+k)==Some(page+k) { k+=1 }
+                Some((page,k))
+            } else {
+                while k<run && self.direct(e,i+k).is_none() { k+=1 }
+                self.take(k)
+            };
+            let Some((page,k))=found else { self.settle(e); return Err(ENOMEM) };
             // Python's copy of the list (MAP_TABLE) has room for fewer.
             let most=if self.alone {EXTENTS} else {32};
             let en=&mut self.entries[e];
@@ -111,9 +164,16 @@ impl Vfs {
                 en.ext[en.n]=Extent{index:i,page,count:k};
                 en.n+=1;
             } else {
-                for q in page..page+k { self.mark(q as usize,false); }
+                if page&DIRECT==0 { for q in page..page+k { self.mark(q as usize,false); } }
                 self.settle(e);
                 return Err(ENOMEM)
+            }
+            if page&DIRECT!=0 {
+                let (first,en)=(page&!DIRECT,&mut self.entries[e]);
+                if en.direct.0==en.direct.1 { en.direct=(first,first+k); self.direct+=1; }
+                else { en.direct=(en.direct.0.min(first),en.direct.1.max(first+k)); }
+                i+=k;
+                continue
             }
             if let Err(x)=self.fill(e,i,page,k) { self.settle(e); return Err(x) }
             i+=k;
@@ -176,6 +236,7 @@ impl Vfs {
         };
         for k in 0..extents {
             let x=self.entries[e].ext[k];
+            if x.page&DIRECT!=0 { continue } // Never stored to.
             for q in 0..x.count {
                 let off=(x.index+q) as i64*PAGE as i64;
                 if off>=size { continue }
@@ -204,8 +265,10 @@ impl Vfs {
         self.write_back(e);
         for k in 0..n {
             let x=self.entries[e].ext[k];
+            if x.page&DIRECT!=0 { continue }
             for q in x.page..x.page+x.count { self.mark(q as usize,false); }
         }
+        self.forget_direct(e);
         if fs!=Backend::Memory { let _=self.call(fs,CLOSE,handle,0,0,0); }
         self.entries[e]=NO_ENTRY;
         self.entry_used[e]=false;
@@ -220,6 +283,11 @@ impl Vfs {
         let (e,generation)=(key&0xffff_ffff,(key>>32) as u32);
         if e>=ENTRIES || !self.entries[e].used || self.entries[e].generation!=generation { return }
         self.entries[e].maps=self.entries[e].maps.saturating_sub(count);
+        if self.entries[e].recalled {
+            let (first,end)=self.entries[e].direct;
+            abi::recall(PROGRAMS+first as usize*PAGE_SIZE,(end-first) as usize);
+            if self.entries[e].maps==0 { self.forget_direct(e); }
+        }
         self.settle(e);
     }
 

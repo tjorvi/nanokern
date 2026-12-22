@@ -13,6 +13,7 @@ use crate::process::processes;
 use crate::pids;
 use crate::abi::events::{CHECK, TIMER};
 use core::arch::asm;
+use core::sync::atomic::{fence, Ordering::{Acquire, Release, SeqCst}};
 
 const EPERM: usize = (-1isize) as usize;
 const ESRCH: usize = (-3isize) as usize;
@@ -191,7 +192,24 @@ impl Signals {
     }
 
     // The signals a thread may act on now.
-    fn open(t: &Thread) -> u64 { !(t.mask & !t.waiting) }
+    fn open(t: &Thread) -> u64 { !(Self::mask(t) & !t.waiting) }
+
+    // The mask in force: a wait for readiness in the VFS may bring its own.
+    fn mask(t: &Thread) -> u64 {
+        let slot = crate::handoff::wait_mask(crate::standalone::WINDOW, t.tid);
+        slot.map_or(t.mask, |s| s[1].load(Acquire) & !UNBLOCKABLE)
+    }
+
+    // A signal ends such a wait: its mask becomes the thread's, whose own
+    // goes in the handler's frame or back if there is no handler.
+    fn adopt_mask(&mut self, tid: usize) {
+        let Some(slot) = crate::handoff::wait_mask(crate::standalone::WINDOW, tid) else { return };
+        let mask = slot[1].load(Acquire) & !UNBLOCKABLE;
+        slot[0].store(0, Release);
+        let Some(t) = self.thread(tid) else { return };
+        if !t.has_saved { t.saved = t.mask; t.has_saved = true; }
+        t.mask = mask;
+    }
 
     fn deliverable(&mut self, tid: usize) -> bool {
         let Some(t) = self.thread(tid).copied() else { return false };
@@ -313,10 +331,11 @@ impl Signals {
         let Some(t) = self.thread(tid).copied() else { return false };
         if sig == 0 { return true }
         self.generated(t.group, sig);
-        if t.mask & bit(sig) == 0 && (self.ignores(t.group, sig) || self.shielded(t.group, sig)) { return true }
+        if Self::mask(&t) & bit(sig) == 0 && (self.ignores(t.group, sig) || self.shielded(t.group, sig)) { return true }
         self.thread(tid).unwrap().pending |= bit(sig);
         self.record(tid, sig, info);
         self.publish(t.group);
+        fence(SeqCst); // A wait's mask set before this is seen below.
         abi::post([0, crate::handoff::NOTE_SIGNAL_WAKE, t.group, 0]);
         if Self::open(&t) & bit(sig) != 0 { abi::nudge(tid); }
         true
@@ -333,14 +352,16 @@ impl Signals {
         if self.group(group).is_none() { return false }
         if sig == 0 { return true }
         self.generated(group, sig);
-        let open = self.threads.iter().find(|t| t.tid != 0 && t.group == group && Self::open(t) & bit(sig) != 0).map(|t| t.tid);
+        let find = |s: &Self| s.threads.iter().find(|t| t.tid != 0 && t.group == group && Self::open(t) & bit(sig) != 0).map(|t| t.tid);
+        let open = find(self);
         let awaited = self.threads.iter().any(|t| t.tid != 0 && t.group == group && t.waiting & bit(sig) != 0);
         if open.is_some() && !awaited && (self.ignores(group, sig) || self.shielded(group, sig)) { return true }
         self.group(group).unwrap().pending |= bit(sig);
         self.record(group | GROUP, sig, info);
         self.publish(group);
+        fence(SeqCst); // A wait's mask set before this is seen below.
         abi::post([0, crate::handoff::NOTE_SIGNAL_WAKE, group, 0]);
-        if let Some(tid) = open { abi::nudge(tid); }
+        if let Some(tid) = find(self) { abi::nudge(tid); }
         true
     }
 }
@@ -371,6 +392,7 @@ pub fn one_policy(group: usize) -> bool {
 
 // The first thread of a process the kernel launched.
 pub fn launched(group: usize) -> bool {
+    crate::python::launched();
     let s = state();
     if s.group(group).is_none() {
         let Some(g) = s.groups.iter_mut().find(|g| g.id == 0) else { return false };
@@ -519,9 +541,19 @@ pub fn notice([_group, sig, tid, number]: [usize; 4]) {
     }
     // A timer is due before the thread's call in the VFS looks again.
     if sig == crate::handoff::NOTE_RETRY { abi::nudge(tid); }
+    if sig == crate::handoff::NOTE_WAIT_MASK && state().deliverable(tid) { abi::nudge(tid); }
     if sig == SIGPIPE {
         let group = state().thread(tid).map_or(0, |t| t.group);
         state().send_thread(tid, SIGPIPE, Info::from(SI_USER, group, group));
+    }
+}
+
+// Notices were lost, perhaps of waits' masks.
+pub fn recheck_masks() {
+    let s = state();
+    for i in 0..THREADS {
+        let tid = s.threads[i].tid;
+        if tid != 0 && crate::handoff::wait_mask(crate::standalone::WINDOW, tid).is_some() && s.deliverable(tid) { abi::nudge(tid); }
     }
 }
 
@@ -652,6 +684,7 @@ pub fn restart(token: Token, ops: &[[usize; 4]]) -> bool {
 }
 
 pub fn interrupted_result(req: Request, restartable: bool, result: usize) -> Message {
+    state().adopt_mask(req.tid);
     let act = next(req.tid);
     let s = state();
     match act {

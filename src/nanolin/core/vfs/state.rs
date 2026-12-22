@@ -25,6 +25,8 @@ impl Vfs {
         let nf_base=word(&mut p) as usize;
         let nf_size=word(&mut p) as usize;
         let nf_mode=word(&mut p) as u8;
+        let nf_overlay=nf_mode==4; // Read-only, below a layer in memory.
+        let nf_mode=if nf_overlay {1} else {nf_mode};
         let nf_ro=nf_mode==1;
         if self.alone {
             unsafe { CACHE=LARGE_CACHE; PATHS=(LARGE_PATHS,LARGE_NAMES); }
@@ -47,7 +49,8 @@ impl Vfs {
         }
         if !nf_root.is_empty() {
             let ro=if nf_ro {BACKEND_RO|MOUNT_RO} else {0};
-            if self.add_mount(0,nf_root,0,1,ro).is_err() { return false }
+            let added=if nf_overlay { self.mount_layered(nf_root) } else { self.add_mount(0,nf_root,0,1,ro) };
+            if added.is_err() { return false }
         }
         for id in 0..word(&mut p) {
             let flags=if word(&mut p)!=0 {BACKEND_RO|MOUNT_RO} else {0};
@@ -58,6 +61,9 @@ impl Vfs {
         self.changing(0);
         if nf_root==b"/" && !self.roots[1].is_empty() && !nf_ro {
             if self.mount_point(Backend::NanoFs, self.roots[1]).is_err() { return false }
+        }
+        if nf_root==b"/" && nf_overlay && !self.roots[1].is_empty() {
+            if self.layered_mount_point(self.roots[1]).is_err() { return false }
         }
         true
     }
@@ -92,6 +98,10 @@ impl Vfs {
             Backend::Directory(id)=>directory::request(id,op,key,a,b,c,&mut self.buf.0),
             Backend::Remote(id)=>self.remote(id,op,key,a,b),
             Backend::NanoFs=>{
+                if self.direct>0 && matches!(op,WRITE|RESIZE) {
+                    let ino=if op==WRITE { self.nanofs.opened(key) } else { key };
+                    self.unshare(fs,ino);
+                }
                 let words=[op,key,a,b,c,now];
                 let n=self.nanofs.request_as(words,&mut self.buf.0,owner)?;
                 if n<0 { Err(n) } else { Ok(n) }

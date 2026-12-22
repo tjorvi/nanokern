@@ -20,6 +20,7 @@ use std::sync::atomic::{Ordering, fence};
 const PAGE: usize = 4096;
 const MAGIC: [u8; 8] = *b"NANOFS01";
 const PTRS_PER_PAGE: usize = PAGE / 8;
+const GROUP: usize = 4; // Pages in one of the guest's 16 KiB pages.
 const INLINE_MAX: usize = 40;
 const DIR_HDR: usize = 16;
 const ENT_HDR: usize = 14;
@@ -169,6 +170,9 @@ struct Image {
     writable: bool,
     sb: Superblock,
     max_data_pages: u64,
+    // Pages skipped to align a group since the last checkpoint, for whatever
+    // needs one page. Lost if none does before the tool exits.
+    spare: Vec<u64>,
 }
 
 impl Drop for Image {
@@ -205,7 +209,7 @@ impl Image {
             }
         };
         let max_data_pages = (size as u64 - sb.data_offset) / PAGE as u64;
-        Ok(Self { base, size, writable, sb, max_data_pages })
+        Ok(Self { base, size, writable, sb, max_data_pages, spare: Vec::new() })
     }
 
     fn checkpoints(&self) -> Vec<CheckpointEntry> {
@@ -272,7 +276,26 @@ impl Image {
         Some(unsafe { &mut *((self.base + off) as *mut [u64; PTRS_PER_PAGE]) })
     }
 
+    // The first of GROUP pages that lie in one 16 KiB page of the image, which
+    // a VM can map into programs where it is.
+    fn alloc_group(&mut self) -> io::Result<u64> {
+        let offset = |p: u64| self.sb.data_offset + (p - 1) * PAGE as u64;
+        let mut p = self.sb.next_page;
+        if p == 0 { return Err(io::Error::other("invalid NanoFS allocation")) }
+        while offset(p) % (GROUP * PAGE) as u64 != 0 { p += 1; }
+        if p + GROUP as u64 - 1 > self.max_data_pages {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, "NanoFS out of pages"));
+        }
+        self.spare.extend(self.sb.next_page..p);
+        self.sb.next_page = p + GROUP as u64;
+        Ok(p)
+    }
+
     fn alloc_page(&mut self) -> io::Result<u64> {
+        if let Some(p) = self.spare.pop() {
+            self.page_mut(p).ok_or(io::Error::other("invalid NanoFS allocation"))?.fill(0);
+            return Ok(p);
+        }
         let p = self.sb.next_page;
         if p == 0 || p > self.max_data_pages {
             return Err(io::Error::new(io::ErrorKind::StorageFull, "NanoFS out of pages"));
@@ -394,6 +417,7 @@ impl Image {
         self.sb.checkpoint_id = new_id;
         self.sb.ckpt_next_ino = self.sb.next_ino;
         self.sb.ckpt_next_page = self.sb.next_page;
+        self.spare.clear(); // Now the checkpoint's.
         self.sb.undo_head = 0;
         self.sb.undo_used = 0;
         if self.sb.flags & SB_FLAG_COW != 0 {
@@ -662,8 +686,11 @@ impl Image {
         }
         let npages = bytes.len().div_ceil(PAGE);
         let mut pages = Vec::with_capacity(npages);
-        for chunk in bytes.chunks(PAGE) {
-            let pg = self.alloc_page()?;
+        let whole = bytes.len() / (GROUP * PAGE) * GROUP;
+        let mut group = 0;
+        for (i, chunk) in bytes.chunks(PAGE).enumerate() {
+            if i < whole && i % GROUP == 0 { group = self.alloc_group()?; }
+            let pg = if i < whole { group + (i % GROUP) as u64 } else { self.alloc_page()? };
             let dst = self.page_mut(pg).unwrap();
             dst[..chunk.len()].copy_from_slice(chunk);
             if chunk.len() < PAGE { dst[chunk.len()..].fill(0); }
@@ -891,6 +918,7 @@ fn rewind(img: &mut Image, target_id: u32) -> io::Result<usize> {
     img.sb.checkpoint_id = target.id;
     img.sb.ckpt_next_ino = target.next_ino;
     img.sb.ckpt_next_page = target.next_page;
+    img.spare.clear();
     img.sb.undo_head = 0;
     img.sb.undo_used = 0;
     img.sb.free_head = 0;

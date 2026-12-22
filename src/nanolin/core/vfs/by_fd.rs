@@ -160,6 +160,7 @@ impl Vfs {
     // mappings see, so reads come from it and writes go through to both.
     pub(super) fn cached_io(&mut self,e:usize,f:Description,token:Token,addr:usize,len:usize,pos:i64,write:bool)->Reply {
         let fs=f.backend;
+        if write { self.unshare(fs,f.ino); }
         let start=match pos { -1=>self.call(fs,SEEK,f.handle,0,1,0)?, -2=>self.size(fs,f.ino)?, n=>n } as u64;
         let size=if write {0} else {self.size(fs,f.ino)? as u64};
         let len=len.min(0x7ffff000);

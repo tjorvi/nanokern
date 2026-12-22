@@ -26,8 +26,8 @@ const _: () = assert!(include_bytes!(env!("VDSO")).len() <= PAGE);
 pub const PIE_BASE: usize = 0x4_0000_0000;
 pub const INTERP_BASE: usize = 0x8_0000_0000;
 // Ranges no process can map (SPEC.md): MMIO, the kernel's RAM, the host window.
-pub const RESERVED: [(usize, usize); 3] = [(0x4000_0000, 0x5000_0000), (0x7000_0000, 0x7600_0000),
-                                           (0x1_0000_0000, 0x3_0000_0000)];
+pub const RESERVED: [(usize, usize); 4] = [(0x4000_0000, 0x5000_0000), (0x7000_0000, 0x7600_0000),
+                                           (0x1_0000_0000, 0x3_0000_0000), (0xc_0000_0000, 0x10_0000_0000)];
 
 // Completion operations (kernel/chain/supervisor.rs).
 pub const UNMAP: usize = 1;

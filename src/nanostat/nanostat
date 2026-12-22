@@ -14,6 +14,12 @@ elapsed vCPU time, which can include time waiting for macOS.
 Histograms are times unless their unit says otherwise. Percentiles are the
 upper bounds of their buckets. A server's `serve.*` rows are its time per
 message, by call; `receive` is its time waiting for the next one.
+
+The `python` line says whether the run touched the Linux service's Python, and
+how much: its turns, each a message it handled. `call` rows are calls it
+answered, `pass` rows results of Rust's that only went through it, and the rest
+what it was told of. `queue` is how long calls waited for it, and `start` the
+time from the guest's first process to when it was ready.
 """
 import json
 import os
@@ -41,8 +47,8 @@ NAMES = call_names()
 
 
 def label(name):
-    match = re.fullmatch(r"serve\.(\d+)", name)
-    return f"serve.{NAMES.get(int(match.group(1)), match.group(1))}" if match else name
+    match = re.fullmatch(r"(serve|python\.call|python\.pass)\.(\d+)", name)
+    return f"{match.group(1)}.{NAMES.get(int(match.group(2)), match.group(2))}" if match else name
 
 
 def upper(bucket):
@@ -114,13 +120,86 @@ def host_cpu(new, old, span, out):
             print(f"  vCPU {cpu:<3} received {used / 1e9:8.3f} s ({100 * used / 1e9 / span:.1f}% of one core)", file=out)
 
 
+def python_use(new, old=None):
+    """How much of a run went through the Python Linux service, for reports and
+    benchmarks: turns, each a message it handled; ms it was busy with them;
+    queued_ms calls waited for it; start_ms from the first process's launch
+    until it was ready; host_calls to one on the host; and by, turns and ms of
+    each kind. All zero if Python was not touched. None if the snapshot cannot
+    tell, from a runner that did not count."""
+    before = entries(old) if old else {}
+    rows = {}
+    counted = False
+    for (owner, name), e in entries(new).items():
+        if owner == "runner" and name == "python.host":
+            counted = True
+        if name.startswith("python."):
+            rows[name] = minus(e, before.get((owner, name)))
+    if not counted:
+        return None
+
+    def total(name):
+        e = rows.get(name)
+        return (e["count"], 1000 * e["total"] / e["hz"]) if e else (0, 0)
+
+    apart = "python.all", "python.queue", "python.start", "python.host"
+    by = {label(n)[7:]: total(n) for n in rows if n not in apart and rows[n]["count"]}
+    turns, ms = total("python.all")
+    return dict(turns=turns, ms=ms, queued_ms=total("python.queue")[1], start_ms=total("python.start")[1],
+                host_calls=rows["python.host"]["value"], by=dict(sorted(by.items(), key=lambda item: -item[1][1])))
+
+
+def python_line(use):
+    """One line for a benchmark's result."""
+    if use is None:
+        return "python: not counted"
+    if not any(use[k] for k in ("turns", "start_ms", "host_calls")):
+        return "python: not touched"
+    line = f"python: {use['turns']} turns, {use['ms']:.0f} ms busy, {use['queued_ms']:.0f} ms queued, {use['start_ms']:.0f} ms to start"
+    if use["host_calls"]:
+        line += f", {use['host_calls']} calls to the host's"
+    top = ", ".join(f"{name} {n}" for name, (n, _) in list(use["by"].items())[:3])
+    return line + (f" ({top})" if top else "")
+
+
+def python(new, old, span, out):
+    """Always printed, so that it shows when a run touched Python and when not."""
+    use = python_use(new, old)
+    print("\n" + python_line(use), file=out)
+    if not use or not use["turns"]:
+        return
+    if span:
+        print(f"  busy {100 * use['ms'] / 1000 / span:.1f}% of the time. call: answered by Python; pass: by Rust, and only passed on", file=out)
+    before = entries(old) if old else {}
+    rows = [minus(e, before.get(key)) for key, e in entries(new).items() if key[0] != "runner" and key[1].startswith("python.")]
+    histograms([e for e in rows if e["count"]], None, out)
+
+
+def histograms(hist, top, out):
+    hist.sort(key=lambda e: -e["total"])
+    if top:
+        hist = hist[:top]
+    if hist:
+        print(f"  {'':24}{'count':>10}{'total ms':>11}{'mean µs':>10}{'p50':>9}{'p95':>9}{'p99':>9}{'max':>10}", file=out)
+    for e in hist:
+        scale = 1e6 / e["hz"] if e["unit"] == "ticks" else 1
+        us = lambda v: f"{v * scale:9.1f}" if v * scale < 1000 else f"{v * scale:9.0f}"
+        total = e["total"] * scale / 1000 if e["unit"] == "ticks" else e["total"]
+        print(f"  {label(e['name']):24}{e['count']:10}{total:11.1f}{us(e['total'] / e['count']):>10}"
+              f"{us(quantile(e['buckets'], .5))}{us(quantile(e['buckets'], .95))}{us(quantile(e['buckets'], .99))}"
+              f"{us(min(e['max'], 2 ** 64)):>10}", file=out)
+
+
 def report(new, old=None, top=None, out=sys.stdout):
     span = new["seconds"] - (old["seconds"] if old else 0)
     print(f"{span:.2f} s" + (f" from {old['seconds']:.2f} s to {new['seconds']:.2f} s" if old else " since the start"), file=out)
     host_cpu(new, old, span, out)
+    python(new, old, span, out)
     before = entries(old) if old else {}
     rows = {}
     for key, e in entries(new).items():
+        if key[1].startswith("python."):
+            continue
         rows.setdefault(key[0], []).append(minus(e, before.get(key)))
     if "kernel" in rows:
         times(rows["kernel"], out)
@@ -137,18 +216,7 @@ def report(new, old=None, top=None, out=sys.stdout):
         waiting = sum(e["total"] for e in hist if e["name"] == "receive") / hist[0]["hz"] if hist else 0
         if serving and span:
             print(f"  busy {100 * serving / span:.0f}% of the time ({serving:.2f} s serving, {waiting:.2f} s waiting for messages)", file=out)
-        hist.sort(key=lambda e: -e["total"])
-        if top:
-            hist = hist[:top]
-        if hist:
-            print(f"  {'':24}{'count':>10}{'total ms':>11}{'mean µs':>10}{'p50':>9}{'p95':>9}{'p99':>9}{'max':>10}", file=out)
-        for e in hist:
-            scale = 1e6 / e["hz"] if e["unit"] == "ticks" else 1
-            us = lambda v: f"{v * scale:9.1f}" if v * scale < 1000 else f"{v * scale:9.0f}"
-            total = e["total"] * scale / 1000 if e["unit"] == "ticks" else e["total"]
-            print(f"  {label(e['name']):24}{e['count']:10}{total:11.1f}{us(e['total'] / e['count']):>10}"
-                  f"{us(quantile(e['buckets'], .5))}{us(quantile(e['buckets'], .95))}{us(quantile(e['buckets'], .99))}"
-                  f"{us(min(e['max'], 2 ** 64)):>10}", file=out)
+        histograms(hist, top, out)
         for e in rest:
             value = f"{e['value'] / e['hz']:10.3f} s" if e["unit"] == "ticks" else f"{e['value']:10} {e['unit']}"
             print(f"  {label(e['name']):24}{value}", file=out)

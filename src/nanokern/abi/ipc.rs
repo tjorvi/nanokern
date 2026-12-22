@@ -31,6 +31,9 @@ pub const CPU_TIME: usize = 19;
 // Return a delivered call to this endpoint's FIFO with a continuation
 // in x1. Invalidate the token and receive the next message.
 pub const REQUEUE_RECEIVE: usize = 20;
+// Takes x1 pages of the NanoFS image from physical address x0 on, as programs
+// map them, out of every address space. None is in use once it returns.
+pub const RECALL: usize = 21;
 // With token zero, x1 says what a receive returned instead of a request.
 pub const REVOKED: usize = 0; // Recheck retained tokens.
 pub const NOTICE: usize = 1;  // A supervisor's notice in x5-x8.

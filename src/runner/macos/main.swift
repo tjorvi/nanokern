@@ -22,7 +22,7 @@ func check(_ result: hv_return_t, _ operation: String) {
     if result != HV_SUCCESS { fail("\(operation) failed (\(result))") }
 }
 
-let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw]] [--nanofs-durable] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... kernel.bin [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 var mounts: [MountSpec] = []
 var interactive = false
@@ -37,6 +37,8 @@ var nanofsAutoCkpt = false
 var nanofsCkptLabel: String?
 var nanofsCow = false
 var nanofsDurable = false
+var nanofsOverlay = false
+var nanofsPrefetch = true
 var hostLinuxService = false
 var service: ServiceSlot?
 
@@ -140,7 +142,11 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
         guestTmp = parseTmpfs(takeValue(flag, inline))
     case "--nanofs":
         guard nanofsSpec == nil else { fail("only one nanofs mount") }
-        nanofsSpec = parseMount("nanofs", takeValue(flag, inline), alwaysReadOnly: false)
+        var spec = takeValue(flag, inline)
+        // The image stays as it is, and the guest's changes live in its memory.
+        nanofsOverlay = spec.hasSuffix(":overlay")
+        if nanofsOverlay { spec = spec.dropLast(8) + ":ro" }
+        nanofsSpec = parseMount("nanofs", spec, alwaysReadOnly: false)
     case "--nanofs-shared":
         guard nanofsSpec == nil else { fail("only one nanofs mount") }
         guard blockSpec == nil else { fail("only one device slot") }
@@ -156,6 +162,8 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
         if let inline { nanofsCkptLabel = String(inline) }
     case "--nanofs-durable":
         nanofsDurable = true
+    case "--nanofs-no-prefetch":
+        nanofsPrefetch = false
     case "--nanofs-cow":
         nanofsCow = true
     case "--hole":
@@ -274,6 +282,7 @@ if let blockSpec, !names.contains(Data(blockSpec.driver.utf8)) { fail("unknown b
 if nanofsDurable && (nanofsSpec?.readOnly != false || nanofsCoord != nil || blockSpec != nil || nanofsAutoCkpt) {
     fail("--nanofs-durable requires a private rw image without a block device or automatic checkpoints")
 }
+if nanofsOverlay && hostLinuxService { fail("--nanofs with :overlay is not supported with --host-linux-service") }
 let nanofsImage = nanofsSpec.map { NanoFsImage($0, coordSocket: nanofsCoord, durable: nanofsDurable) }
 if guestFiles {
     guard initialLinux else { fail("guest mounts require a Linux initial application") }
@@ -306,6 +315,13 @@ if !linuxApps.isEmpty {
         // table and files (runner/LinuxEL0.swift).
         let grant = withUnsafeBytes(of: sharedMemoryBase.littleEndian) { Data($0) }
         regions.append(Region(address: el0WindowAddress, pages: el0WindowPages, flags: 8, bytes: grant))
+        // Program files the VFS stages from the image itself, at the same
+        // distance from the window as in physical memory.
+        if let nf = nanofsImage, !nf.isShared {
+            let image = withUnsafeBytes(of: NanoFsImage.programs.littleEndian) { Data($0) }
+            regions.append(Region(address: el0WindowAddress + NanoFsImage.programs - sharedMemoryBase,
+                                  pages: nf.size / pageSize, flags: 8, bytes: image))
+        }
     }
     appendImage(Data(), App(linux: false, regions: regions), kind: 2)
 }
@@ -466,6 +482,7 @@ if let nf = nanofsImage {
         nf.takeCheckpoint(trigger: 1, label: nanofsCkptLabel ?? "vm-start")
     }
     nf.map()
+    if nanofsPrefetch { nf.prefetch() }
     nf.startEvents { asserted in
         runnerLines.setDevice(asserted)
         if asserted { wake.signal() }
