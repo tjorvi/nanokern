@@ -10,6 +10,8 @@ final class HelloWatch: @unchecked Sendable {
     private let lock = NSLock()
     private var stage = "loading the embedded kernel"
     private var canSample = false
+    private var sample: String?
+    private var progress: String?
 
     func record(_ message: String) {
         lock.withLock { stage = message }
@@ -17,6 +19,47 @@ final class HelloWatch: @unchecked Sendable {
 
     func ready() {
         lock.withLock { canSample = true }
+    }
+
+    // Keep the last sampled instruction identifiable without asking someone
+    // to transcribe registers. Offsets are specific to the reported version.
+    func sampled(pc: UInt64, kernelBase: UInt64, kernelBytes: Int) {
+        let location: String
+        if pc >= kernelBase && pc - kernelBase < UInt64(kernelBytes) {
+            location = "guest kernel [K-\(String(pc - kernelBase, radix: 16))]"
+        } else if pc >= nativeBase && pc - nativeBase < UInt64(nativeCapacity) {
+            location = "guest program [P-\(String(pc - nativeBase, radix: 16))]"
+        } else {
+            location = "guest CPU [PC-\(String(pc, radix: 16))]"
+        }
+        lock.withLock { sample = location }
+    }
+
+    func observe(ram: UnsafeMutableRawPointer) {
+        let entries = kernelMetricsRegion(ram: ram)?["entries"] as? [[String: Any]]
+        let ranApp = entries?.contains {
+            ($0["name"] as? String) == "lock.spin.app" && ($0["count"] as? UInt64 ?? 0) > 0
+        } ?? false
+        let evidence: String
+        if ranApp {
+            evidence = "The guest program made a system call."
+        } else if CallProfile(ram) != nil {
+            evidence = "The kernel initialized memory and interrupts."
+        } else {
+            evidence = "Kernel initialization could not be confirmed."
+        }
+        lock.withLock { progress = evidence }
+    }
+
+    private func finding() -> String {
+        lock.withLock {
+            let detail = progress.map { " " + $0 } ?? ""
+            if let sample { return "Last sample in the \(sample)." + detail }
+            if stage == "entering CPU 0" {
+                return "The VM started but the CPU did not return a sample." + detail
+            }
+            return "Last stage: \(stage)." + detail
+        }
     }
 
     func start() {
@@ -29,9 +72,9 @@ final class HelloWatch: @unchecked Sendable {
             }
         }
         DispatchQueue.global().asyncAfter(deadline: start + .seconds(HELLO_TIMEOUT_SECONDS)) { [self] in
-            let step = lock.withLock { stage }
-            let hint = traceBundle ? "" : " Run nanokern doctor."
-            fputs("nano: hello timed out after \(HELLO_TIMEOUT_SECONDS)s at \(step).\(hint)\n", stderr)
+            let detail = finding()
+            let hint = traceBundle ? "" : "\nRun nanokern doctor."
+            fputs("nano: hello timed out after \(HELLO_TIMEOUT_SECONDS)s. \(detail)\(hint)\n", stderr)
             _exit(124)
         }
     }
@@ -100,7 +143,8 @@ func doctor(runner: URL, version: String, verbose: Bool) -> Never {
         let child = Process()
         child.executableURL = runner
         child.arguments = immediate ? ["hello", "--no-sleep"] : ["hello"]
-        child.environment = ["NANO_BUNDLE_TRACE": "1", "NANO_BUNDLE_COPY": copy ? "1" : "0"]
+        child.environment = ["NANO_BUNDLE_COPY": copy ? "1" : "0"]
+        if verbose { child.environment?["NANO_BUNDLE_TRACE"] = "1" }
         child.standardInput = FileHandle.nullDevice
         let output = Pipe()
         let trace = Pipe()
@@ -115,8 +159,14 @@ func doctor(runner: URL, version: String, verbose: Bool) -> Never {
         let bytes = output.fileHandleForReading.readDataToEndOfFile()
         child.waitUntilExit()
         let expected = Data("hello from child\nchild exited with 42\n".utf8)
-        if verbose || child.terminationReason != .exit || child.terminationStatus != 0 || bytes != expected ||
-            log.range(of: Data("CPU 0 sample".utf8)) != nil {
+        if child.terminationReason == .exit && child.terminationStatus == 124 {
+            if verbose { FileHandle.standardOutput.write(log) }
+            let prefix = "nano: hello timed out "
+            let line = String(decoding: log, as: UTF8.self).split(separator: "\n").last { $0.hasPrefix(prefix) }
+            report("FAIL \(label): timed out " + (line.map { String($0.dropFirst(prefix.count)) } ?? "during boot."))
+            return false
+        }
+        if !log.isEmpty {
             FileHandle.standardOutput.write(log)
         }
         guard child.terminationReason == .exit else {
@@ -147,7 +197,7 @@ func doctor(runner: URL, version: String, verbose: Bool) -> Never {
     } else if !normal && copied {
         report("\nCopied kernel passed. Retry with NANO_BUNDLE_COPY=1 nanokern hello.")
     } else {
-        report("\nNative boot checks failed. Include the stage and CPU samples above in the report.")
+        report("\nNative boot failed. These checks use built-in programs and need no Linux image.")
     }
     exit(1)
 }

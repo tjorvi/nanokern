@@ -152,16 +152,18 @@ func registerMetricsThread(_ id: Int) {
     if nano_thread_cpu(port, &start) != 0 { vcpuThreads[id] = (port, start) }
 }
 
+// The kernel prepares this region itself (__metrics in kernel/kernel.ld).
+func kernelMetricsRegion(ram: UnsafeMutableRawPointer) -> [String: Any]? {
+    readMetricsRegion(UnsafeRawPointer(ram.advanced(by: 0xd_8000)), size: 0x1_0000, owner: "kernel")
+}
+
 func metricsSnapshot(ram: UnsafeMutableRawPointer) -> Data? {
     // Timestamp the sample before walking potentially large regions.
     let seconds = Double(DispatchTime.now().uptimeNanoseconds &- metricsStarted) / 1e9
     let host = initialHostCPU.flatMap { HostCPU()?.since($0) }
     var regions: [[String: Any]] = []
     if let calls = callProfileRegion(ram: ram) { regions.append(calls) }
-    // The kernel's own region, which it prepares itself (__metrics in kernel/kernel.ld).
-    if let kernel = readMetricsRegion(UnsafeRawPointer(ram.advanced(by: 0xd_8000)), size: 0x1_0000, owner: "kernel") {
-        regions.append(kernel)
-    }
+    if let kernel = kernelMetricsRegion(ram: ram) { regions.append(kernel) }
     if let runner = readMetricsRegion(runnerMetrics.base, size: RunnerMetrics.size, owner: "runner") { regions.append(runner) }
     for (index, owner) in metricsOwners.enumerated() {
         let base = UnsafeRawPointer(metricsMemory.advanced(by: index * metricsRegionSize))

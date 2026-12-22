@@ -302,19 +302,23 @@ and exits 124 after six seconds. The timeout only applies to `hello`.
 
 `doctor` runs the no-sleep control and repeats the original test with
 mapped and copied kernel pages. It checks exit status and guest output.
-Failures include startup traces. Use `--verbose` to see all traces. The
+Starting in v0.1.3, a timeout includes a short location when the CPU
+responds. `K-` identifies an instruction in the guest kernel and `P-` one
+in a guest program. The offset is specific to the build. It tells you
+where the CPU was sampled, which may differ from the cause of the stall.
+Use `--verbose` to include raw registers and startup traces. The
 report includes the host OS and chip, checks installed helpers and flags
 missing optional guest data separately. It needs no login, network or
 Linux image. Missing optional data alone leaves the exit status at 0.
 
 ### Install with mise on Apple silicon
 
-Install v0.1.2 from GitHub Releases with the
+Install v0.1.3 from GitHub Releases with the
 [GitHub backend](https://mise.jdx.dev/dev-tools/backends/github.html)
 in a project that uses nanokern.
 
 ```sh
-mise use github:tjorvi/nanokern@0.1.2
+mise use github:tjorvi/nanokern@0.1.3
 mise exec -- nanokern hello
 mise which nanoagent
 ```

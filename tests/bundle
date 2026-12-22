@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 build=$(cd "${BUILD_DIR:-build}" && pwd)
 tmp=$(mktemp -d)
+entitlements=$PWD/src/runner/macos/hypervisor.plist
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/programs"
 BUILD_DIR="$tmp/programs" ./examples/build-linux-hello
@@ -22,6 +23,20 @@ grep -q 'PASS parent and child without sleep' report
 grep -q 'PASS hello with mapped kernel' report
 grep -q 'PASS hello with copied kernel' report
 grep -q 'All native boot checks passed' report
+
+# Stall just the no-sleep child at its entry point (AArch64 "b .").
+cp "$runner" stalled
+offset=$(otool -l stalled | awk '$1=="sectname" && $2=="__immediate"{found=1} found && $1=="offset"{print $2;exit}')
+test -n "$offset"
+printf '\000\000\000\024' | dd of=stalled bs=1 seek="$offset" conv=notrunc 2>/dev/null
+codesign --force --sign - --entitlements "$entitlements" stalled
+rc=0
+run ./stalled doctor > timeout-report 2>&1 || rc=$?
+test "$rc" = 1
+grep -F 'FAIL parent and child without sleep: timed out' timeout-report | grep -Fq 'guest program [P-0]'
+grep -q 'PASS hello with copied kernel' timeout-report
+if grep -Eq 'Run nanokern doctor|sample pc=|exit 124' timeout-report; then exit 1; fi
+
 if run env NANOKERN_DATA_HOME="$tmp/absent" "$runner" workload . true 2> error; then exit 1; fi
 grep -q 'absent/agent.nfs.*install-agent-data' error
 if run "$runner" run missing-app 2> error; then exit 1; fi
