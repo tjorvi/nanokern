@@ -170,6 +170,7 @@ impl Vfs {
             }
             if page&DIRECT!=0 {
                 let (first,en)=(page&!DIRECT,&mut self.entries[e]);
+                self.nanofs.lend(first,k);
                 if en.direct.0==en.direct.1 { en.direct=(first,first+k); self.direct+=1; }
                 else { en.direct=(en.direct.0.min(first),en.direct.1.max(first+k)); }
                 i+=k;

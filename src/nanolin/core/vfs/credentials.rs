@@ -59,46 +59,45 @@ impl Vfs {
         let [group,_,caps,..]=r.args;
         let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
             x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
-        abi::forget();
-        self.tables[t].creds.caps=caps as u64;
+        self.replace_caps(t,caps as u64);
         Ok(0)
     }
 
-    // Reads security.capability from the process's current executable inode.
-    pub(super) fn exe_caps(&mut self,r:&Request)->Reply {
-        let [group,_,addr,cap,..]=r.args;
-        let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
-            x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
-        let (fs,ino,_)=self.exe[t];
-        if ino==0 || fs.proxy() { return Ok(0) }
-        let name=b"security.capability";
-        self.buf.0[..name.len()].copy_from_slice(name);
-        let limit=cap.min(24);
-        match self.call(fs,XATTR_GET,ino,name.len() as i64,limit as i64,0) {
-            Ok(n)=>{
-                let n=n as usize;
-                if limit>0 && n>0 { copy_out(r.token,addr,&self.buf.0[..n])?; }
-                Ok(n as i64)
-            }
-            Err(-61)=>Ok(0),
-            Err(e)=>Err(e),
-        }
+    fn replace_caps(&mut self,t:usize,caps:u64) {
+        if self.tables[t].creds.caps==caps { return }
+        abi::forget();
+        self.tables[t].creds.caps=caps;
     }
 
-    // Reads [mode, uid, gid] of the process's current executable inode for set-ID exec.
+    // What an exec's new IDs and capabilities depend on: the mode, owner and
+    // group of the process's executable, then its security.capability if it
+    // has one. The caller also says which capabilities the process has if
+    // neither changes them, so that most execs take one call.
     pub(super) fn exe_meta(&mut self,r:&Request)->Reply {
-        let [group,_,addr,cap,..]=r.args;
+        let [group,_,addr,cap,caps,..]=r.args;
         let t=self.tables.iter().position(|x|x.group==group && group!=0 &&
             x.dispatcher==r.group && r.group!=0).ok_or(EPERM)?;
+        let mut out=[0u8;36];
+        let whole=cap>=out.len();
+        if whole { self.replace_caps(t,caps as u64); }
         let (fs,ino,_)=self.exe[t];
         if ino==0 || fs.proxy() || cap<12 { return Ok(0) }
         let (mode,uid,gid)=self.ownership(fs,ino)?;
-        let mut out=[0u8;12];
         out[0..4].copy_from_slice(&(mode as u32).to_le_bytes());
         out[4..8].copy_from_slice(&uid.to_le_bytes());
         out[8..12].copy_from_slice(&gid.to_le_bytes());
-        copy_out(r.token,addr,&out)?;
-        Ok(12)
+        let mut len=12;
+        if whole {
+            let name=b"security.capability";
+            self.buf.0[..name.len()].copy_from_slice(name);
+            match self.call(fs,XATTR_GET,ino,name.len() as i64,24,0) {
+                Ok(n)=>{ let n=n as usize; out[12..12+n].copy_from_slice(&self.buf.0[..n]); len+=n; }
+                Err(-61|-95)=>{} // None, or none on this file system.
+                Err(e)=>return Err(e),
+            }
+        }
+        copy_out(r.token,addr,&out[..len])?;
+        Ok(len as i64)
     }
 
     pub(super) fn ownership(&mut self,fs:Backend,ino:i64)->Result<(i64,u32,u32),i64> {

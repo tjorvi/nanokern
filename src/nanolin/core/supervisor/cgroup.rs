@@ -178,6 +178,12 @@ pub fn forked(parent: usize, child: usize) {
     if s.effective_frozen(slot as usize) { signal::set_frozen(child, true); }
 }
 
+// The ID of a process's cgroup, or zero once it has exited.
+pub fn of(group: usize) -> u32 {
+    let s = state();
+    s.members.iter().find(|m| m.group == group).map_or(0, |m| s.nodes[m.cgroup as usize].id)
+}
+
 pub fn exited(group: usize) {
     let s = state();
     if let Some(m) = s.members.iter_mut().find(|m| m.group == group) { *m = NO_MEMBER; }
@@ -288,8 +294,8 @@ pub fn control(req: &Request) -> isize {
             let slot = s.find(b as u32).unwrap_or(0) as u16;
             if let Some(m) = s.members.iter_mut().find(|m| m.group == group && group != 0) {
                 m.cgroup = slot;
-            } else if let Some(m) = s.members.iter_mut().find(|m| m.group == 0) {
-                *m = Member { group, cgroup: slot };
+            } else {
+                return 0 // It has exited since.
             }
             let budget = if s.has_mem_limit(slot as usize) { 0 } else { usize::MAX };
             abi::set_budget(group, budget);

@@ -100,7 +100,7 @@ def forked(packet):
             group.ns.cgroup.root = guest_cgroups.of(maker).path
     else:
         group.ns = thread.ns
-    guest_cgroups.move(pid, guest_cgroups.of(maker))
+    guest_cgroups.move(pid, guest_cgroups.of(maker), packet[8])
     number(group.ns.pid, pid, unpack(packet))
     family = service.groups.get(parent.parent) if flags & service.lifecycle.CLONE_PARENT else parent
     if family is not parent:

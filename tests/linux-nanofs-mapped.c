@@ -181,6 +181,44 @@ static void race(void) {
     for (int i = 0; i < 2; i++) pthread_join(threads[i], 0);
 }
 
+// Code in a file runs as it was last written, on every CPU, however often its
+// pages ran before with other code in them.
+static unsigned *code;
+static int expected;
+static void *call(void *arg) {
+    (void)arg;
+    for (int page = 0; page < PAGES; page++) {
+        int got = ((int (*)(void))(code + page * (PAGE / 4 + 32)))() /* each in a cache set of its own */;
+        if (got != expected) { printf("code: page %d returns %d, not %d\n", page, got, expected); exit(1); }
+    }
+    return 0;
+}
+
+static void runs(void) {
+    static unsigned text[SIZE / 4];
+    for (int round = 1; round <= 150; round++) {
+        for (long i = 0; i < SIZE / 4; i += 2) {
+            text[i] = 0x52800000 | round << 5; // mov w0, #round
+            text[i + 1] = 0xd65f03c0;          // ret
+        }
+        // In place, or in pages that another file gives up.
+        if (round % 10 == 0) check(!unlink("/data/code"));
+        int fd = open("/data/code", O_RDWR | O_CREAT, 0755);
+        check(fd >= 0 && pwrite(fd, text, SIZE, 0) == SIZE);
+        // Executable at once, or later.
+        int later = round & 1 ? PROT_EXEC : 0;
+        code = mmap(0, SIZE, PROT_READ | (PROT_EXEC ^ later), MAP_PRIVATE, fd, 0);
+        check(code != MAP_FAILED && !close(fd));
+        if (later) check(!mprotect(code, SIZE, PROT_READ | PROT_EXEC));
+        expected = round;
+        pthread_t threads[4];
+        for (int i = 0; i < 4; i++) check(!pthread_create(&threads[i], 0, call, 0));
+        for (int i = 0; i < 4; i++) pthread_join(threads[i], 0);
+        check(!munmap(code, SIZE));
+        usleep(1000); // The page cache lets go of the file: the next write is in place.
+    }
+}
+
 // Programs start from a file that others replace the pages of.
 static void execs(void) {
     for (int i = 0; i < 60; i++) {
@@ -231,6 +269,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (argc < 2) return 2;
     if (!strcmp(argv[1], "hello")) return 0;
+    if (!strcmp(argv[1], "code")) { runs(); execs(); puts("code passed"); return 0; }
     if (!strcmp(argv[1], "original")) {
         // What a checkpoint kept, whatever the mappings' files went through.
         for (int i = 1; i <= 7; i++) map(i, MAP_PRIVATE);
@@ -274,6 +313,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(argv[1], "layered")) layered();
     else changes();
+    runs();
     race();
     execs();
     puts("mapped passed");

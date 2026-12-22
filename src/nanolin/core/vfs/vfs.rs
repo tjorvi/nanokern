@@ -472,7 +472,10 @@ pub fn run()->! {
         core::ptr::addr_of_mut!((*ptr).roots).write([&[],&[]]);
         &mut *ptr
     };
-    unsafe { nanofs::RENAMED=abi::forget; }
+    unsafe {
+        nanofs::RENAMED=abi::forget;
+        nanofs::CHANGED=|page| abi::changed(PROGRAMS+page*PAGE_SIZE);
+    }
     let ready=fs.mount();
     send_host(if ready {0} else {-5});
     let mut msg=abi::receive();

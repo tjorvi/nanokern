@@ -336,6 +336,13 @@ def exec_threads(thread, call=None):
             thread.call = thread.cancel = None
 
 
+def exec_caps(thread):
+    """The capabilities a program without its own starts with."""
+    if thread.group.ns.user.view_uid(thread.group.euid) == 0:
+        return thread.cap_bset & ALL_CAPS
+    return thread.cap_ambient & thread.caps[2]
+
+
 def exec_state(thread, path_bytes, file_caps=b"", exe_meta=None):
     """Reset image-specific state with the group, shared memory and records locked."""
     group = thread.group
@@ -372,12 +379,8 @@ def exec_state(thread, path_bytes, file_caps=b"", exe_meta=None):
             thread.cap_ambient = 0
             applied_file_caps = True
     if not applied_file_caps:
-        if group.ns.user.view_uid(group.euid) == 0:
-            eff = thread.cap_bset & ALL_CAPS
-            thread.caps = (eff, eff, thread.caps[2])
-        else:
-            perm = thread.cap_ambient & thread.caps[2]
-            thread.caps = (perm, perm, thread.caps[2])
+        kept = exec_caps(thread)
+        thread.caps = (kept, kept, thread.caps[2])
     thread.keepcaps = False
     group.dumpable = 0 if (group.euid != group.ruid or group.egid != group.rgid) else 1
     group.ns = thread.ns

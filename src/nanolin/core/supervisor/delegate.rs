@@ -136,7 +136,10 @@ impl Member {
             if self.zombie { return (REAPED, packet) }
             packet[2] = self.parent;
             if self.start == 0 { packet[3] = self.status; packet[4] = self.heir; } else { packet[4] = self.flags; }
-            if lifecycle && self.start != 0 { packet[3] = self.creator; }
+            if lifecycle && self.start != 0 {
+                packet[3] = self.creator;
+                packet[8] = crate::cgroup::of(self.group) as usize;
+            }
             (if self.start != 0 { FORK } else { EXIT }, packet)
         } else {
             packet[9] = self.group;
@@ -538,8 +541,21 @@ pub fn executed(group: usize, creator: usize, strings: &crate::load::Strings, ar
     }
     // EXEC supersedes any outstanding work for the old address space.
     for call in calls().iter_mut().filter(|c| c.packet[9] == group) { *call = FREE; }
-    link.deliver();
     true
+}
+
+// Whether a dispatcher is to hear of what became of the group.
+pub fn follows(group: usize) -> bool {
+    let child = root(group);
+    child != 0 && links().iter().any(|l| l.child == child && l.lifecycle)
+}
+
+// The dispatcher hears of an exec once the kernel has made it, and so told
+// the VFS. It asks the VFS at once for the owner and mode of the program,
+// and before that would get those of the one the process ran until now.
+pub fn announce(group: usize) {
+    let child = root(group);
+    if let Some(link) = links().iter_mut().find(|l| l.child == child) { link.deliver(); }
 }
 
 // Fork copies the VFS table. Publish subsequent group changes before

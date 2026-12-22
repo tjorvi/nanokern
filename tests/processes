@@ -205,7 +205,7 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
         tests/python-inet.py:/inet-test.py tests/python-unix.py:/unix-test.py tests/python-busy.py:/busy-test.py \
         tests/python-namespaces.py:/namespaces-test.py tests/python-networks.py:/networks-test.py tests/python-cgroups.py:/cgroups-test.py \
         tests/python-seccomp.py:/seccomp-test.py \
-        tests/python-lookups.py:/lookups-test.py tests/python-waits.py:/waits-test.py \
+        tests/python-lookups.py:/lookups-test.py tests/python-waits.py:/waits-test.py tests/python-execs.py:/execs-test.py \
         tests/python-scripts.py:/scripts-test.py tests/python-events.py:/events-test.py tests/python-memory.py:/memory-test.py "$tmp/hosts:/etc/hosts"
     perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --nanofs "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
@@ -254,13 +254,14 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
         tail -n 1 "$tmp/lookups-metrics" | grep -Eq '"answers.given","unit":"events","value":[1-9][0-9]{4}'
     done
 
-    # wait4 and limits in the supervisor beside waitid and /proc in Python.
-    for cpus in 1 4; do
+    # wait4 and limits in the supervisor beside waitid and /proc in Python,
+    # then what programs start as, bursts of processes and orphans.
+    for name in waits execs; do for cpus in 1 4; do
         perl -e 'alarm 60; exec @ARGV' "$build_dir/nano" --cpus "$cpus" --nanofs "$tmp/python-volume:/:ro" \
             --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
-            /linux/service/guest.py /usr/bin/python3.12 -W ignore /waits-test.py > "$tmp/waits"
-        printf '%s\n' 'wait checks passed' | diff -u - "$tmp/waits"
-    done
+            /linux/service/guest.py /usr/bin/python3.12 -W ignore "/$name-test.py" > "$tmp/$name"
+        printf '%s\n' "${name%s} checks passed" | diff -u - "$tmp/$name"
+    done; done
 
     # Exercise the same asyncio, subprocess and signal workload through
     # the guest dispatcher. Both paths should give identical results.
@@ -373,6 +374,11 @@ diff -u "$tmp/expected" "$tmp/threads-smp"
 BUILD_DIR="$tmp" ./examples/build-linux linux-smp
 perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --cpus 4 "$build_dir/kernel.bin" "$tmp/linux-smp" \
     | grep -q '^cpus=4 '
+# No CPU goes on using a mapping after a call took it away or replaced it.
+BUILD_DIR="$tmp" ./examples/build-linux linux-stale
+perl -e 'alarm 20; exec @ARGV' "$build_dir/nano" --cpus 4 --oversubscribe --guest-tmpfs /ram "$build_dir/kernel.bin" \
+    "$tmp/linux-stale" -- /ram/file > "$tmp/stale" 2>&1
+printf '%s\n' 'stale passed' | diff -u - "$tmp/stale"
 # FP and SIMD registers survive syscalls and moves between vCPUs, at 8 even
 # on a host with fewer performance cores, where moves are only more likely.
 BUILD_DIR="$tmp" ./examples/build-linux linux-fp-smp

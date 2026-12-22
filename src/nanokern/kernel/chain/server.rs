@@ -477,13 +477,18 @@ impl Handler for Mailbox {
                 frame.regs[0] = if found { 0 } else { usize::MAX };
                 return Verdict::Done;
             }
-            ipc::RECALL => {
+            ipc::RECALL | ipc::CHANGED => {
                 let [first, pages, ..] = frame.regs;
                 let end = pages.checked_mul(PAGE).and_then(|n| n.checked_add(first));
                 let Some(end) = end.filter(|&end| first >= memory::PROGRAMS && end <= memory::PROGRAMS_END) else {
                     frame.regs[0] = usize::MAX;
                     return Verdict::Done;
                 };
+                memory::changed(first, end);
+                if call.number == ipc::CHANGED {
+                    frame.regs[0] = 0;
+                    return Verdict::Done;
+                }
                 // Threads share a root, and usually follow one another here.
                 let mut last = 0;
                 for base in scheduler.processes() {
