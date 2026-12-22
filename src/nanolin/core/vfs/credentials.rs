@@ -100,6 +100,22 @@ impl Vfs {
         Ok(len as i64)
     }
 
+    // Whether the staged program may start with other IDs or capabilities than
+    // the process has: a set-ID program, one with capabilities of its own, or
+    // any if the process has some without being root. exec_state in Python
+    // decides what they are.
+    pub(super) fn exec_changes(&mut self,t:usize)->bool {
+        let table=&self.tables[t];
+        if table.dispatcher==0 { return false }
+        if table.creds.fs.0!=0 && table.creds.caps!=0 { return true }
+        let (fs,ino,_)=self.next_exe[t];
+        if ino==0 || fs.proxy() { return false }
+        if self.ownership(fs,ino).is_ok_and(|(mode,..)| mode&0o6000!=0) { return true }
+        let name=b"security.capability";
+        self.buf.0[..name.len()].copy_from_slice(name);
+        self.call(fs,XATTR_GET,ino,name.len() as i64,24,0).is_ok_and(|n| n>0)
+    }
+
     pub(super) fn ownership(&mut self,fs:Backend,ino:i64)->Result<(i64,u32,u32),i64> {
         self.call(fs,INFO,ino,0,0,0)?;
         let get=|i|word(&self.buf.0,i);

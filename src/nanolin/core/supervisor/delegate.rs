@@ -69,9 +69,10 @@ struct Link {
     service: bool,
     exec_buffer: usize,
     turn: Turn, // What Python is busy with.
+    starting: usize, // The process whose exec it heard of last
 }
 
-const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false, lifecycle: false, service: false, exec_buffer: 0, turn: Turn::NONE };
+const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false, lifecycle: false, service: false, exec_buffer: 0, turn: Turn::NONE, starting: 0 };
 use crate::limits::dispatcher::{CALLS as MOST_CALLS, EXEC_RECORD_BYTES as EXEC_BYTES, TASKS, TREES};
 static mut LINKS: [Link; TREES] = [const { EMPTY }; TREES];
 
@@ -284,6 +285,7 @@ impl Link {
                     slot.delivered = true;
                 }
             } else if let Some(m) = notice {
+                if kind == EXEC { self.starting = m.group; }
                 if kind == JOB_CHANGE {
                     m.change = 0;
                 } else if m.start != 0 && !m.retired {
@@ -606,6 +608,11 @@ pub fn control(req: Request) -> Message {
             RECEIVE if !link.asynchronous && calls().iter().any(|c| c.child == child && c.delivered) => EBUSY,
             RECEIVE | RECEIVE_IMAGE => {
                 link.turn.end();
+                // The dispatcher is done with what it heard of before.
+                let started = core::mem::take(&mut link.starting);
+                if started != 0 && !members().iter().any(|m| m.group == started && m.kind == EXEC && m.start != 0) {
+                    signal::start(started);
+                }
                 link.receiver = token;
                 link.address = address;
                 link.exec_buffer = if op == RECEIVE_IMAGE { req.args[5] } else { 0 };
@@ -876,7 +883,10 @@ pub fn exited(pid: usize, status: usize, heir: usize) {
         }
     }
     for link in links().iter_mut().filter(|l| (!l.tree && l.child == pid) || l.parent == pid) {
-        for m in members().iter_mut().filter(|m| m.root == link.child) { *m = UNUSED; }
+        for m in members().iter_mut().filter(|m| m.root == link.child) {
+            if m.kind == FORK { signal::start(m.group); }
+            *m = UNUSED;
+        }
         if link.receiver != Token::NONE { link.receiver.reply(0, &[]); }
         for call in calls().iter_mut().filter(|c| c.child == link.child) {
             if call.caller != Token::NONE {

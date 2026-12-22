@@ -30,6 +30,9 @@ pub const INTERRUPTED: usize = 0x5349 << 48;
 // or zero to look for the thread's. The host's service uses the same word.
 pub const SECCOMP: usize = 0x5343 << 48;
 pub const STAGE_STAT: i64 = 1 << 20;
+// The exec changes the IDs or capabilities the VFS goes by, which only the
+// dispatcher can work out.
+pub const STAGE_RIGHTS: i64 = 1 << 21;
 
 // Inode information in words 16..29 of the calling thread's staging
 // page. Device, special device, page size, then the INFO fields used by
