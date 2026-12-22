@@ -5,6 +5,7 @@ import ctypes
 import os
 import shutil
 import signal
+import struct
 import sys
 import time
 import traceback
@@ -87,6 +88,69 @@ def identities():
     shutil.rmtree(here)
 
 
+def mov(register, value): return 0xD2800000 | value << 5 | register
+
+
+def program(path, data, *code):
+    """A static program without a start of its own. x1 is the data's address,
+    and it exits with 1 if its last call fails."""
+    code = [*code, 0xD37FFC00, mov(8, 93), 0xD4000001]  # exit(x0 >> 63)
+    code.insert(0, 0x10000001 | (len(code) + 1) << 5)   # adr x1, data
+    body = struct.pack(f"<{len(code)}I", *code) + data
+    size = 120 + len(body)
+    with open(path, "wb") as f:
+        f.write(b"\x7fELF\2\1\1".ljust(16, b"\0"))
+        f.write(struct.pack("<2HI3QI6H", 2, 183, 1, 0x400078, 64, 0, 0, 64, 56, 1, 0, 0, 0))
+        f.write(struct.pack("<2I6Q", 1, 5, 0, 0x400000, 0x400000, size, size, 0x4000))
+        f.write(body)
+    os.chmod(path, 0o755)
+
+
+def first_calls():
+    """Not even its first call finds a program with the rights of the one
+    before, though the dispatcher is busy."""
+    here = "/tmp/first"
+    os.mkdir(here)
+    os.chmod(here, 0o755)
+    secret, reads, binds = f"{here}/secret", f"{here}/reads", f"{here}/binds"
+    open(secret, "w").close()
+    os.chmod(secret, 0o600)
+    # openat(AT_FDCWD, secret, O_RDONLY)
+    program(reads, secret.encode() + b"\0", 0x92800C60, mov(2, 0), mov(8, 56), 0xD4000001)
+    # bind(socket(AF_INET, SOCK_STREAM, 0), 127.0.0.1:81, 16)
+    program(binds, struct.pack("<H", 2) + bytes([0, 81, 127, 0, 0, 1]) + bytes(8),
+            0xAA0103E9, mov(0, 2), mov(1, 1), mov(2, 0), mov(8, 198), 0xD4000001,
+            0xAA0903E1, mov(2, 16), mov(8, 200), 0xD4000001)
+    def run(path, before):
+        def work():
+            before()
+            os.execv(path, [path])
+        return os.waitstatus_to_exitcode(os.waitpid(child(work), 0)[1])
+    def capable():
+        assert libc.prctl(8, 1, 0, 0, 0) == 0  # PR_SET_KEEPCAPS
+        user()
+        header = struct.pack("<Ii", 0x20080522, 0)
+        assert libc.capset(header, struct.pack("<6I", 1 << 10, 1 << 10, 0, 0, 0, 0)) == 0
+    def ask():
+        while True: os.getppid()
+    askers = [child(ask) for _ in range(6)]
+    try:
+        assert run(reads, user) == 1 and run(binds, user) == 1
+        assert run(reads, lambda: None) == 0 and run(binds, lambda: None) == 0
+        os.chmod(reads, 0o4755)
+        got = [(run(reads, user), run(binds, capable)) for _ in range(60)]
+        assert got == [(0, 1)] * 60, got
+        # A held program can be killed all the same.
+        for _ in range(30):
+            pid = child(lambda: (user(), os.execv(reads, [reads])))
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+    finally:
+        for pid in askers: os.kill(pid, signal.SIGKILL)
+        for pid in askers: os.waitpid(pid, 0)
+    shutil.rmtree(here)
+
+
 def orphans():
     """More than the process table holds, some of them zombies already."""
     me = os.getpid()
@@ -132,5 +196,5 @@ def cgroups():
     libc.umount(base.encode())
 
 
-for check in (identities, orphans, cgroups): check()
+for check in (identities, first_calls, orphans, cgroups): check()
 print("exec checks passed")

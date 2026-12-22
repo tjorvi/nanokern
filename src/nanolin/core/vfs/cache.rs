@@ -621,6 +621,7 @@ impl Vfs {
                 return Err(x)
             }
             self.stage_interpreter(t,s,e,size);
+            if self.exec_changes(t) { head(s)[0]|=crate::handoff::STAGE_RIGHTS; }
             return Ok(Step::Proxy(Backend::Host,Some(s)))
         }
         let count=size.div_ceil(PAGE) as u32;

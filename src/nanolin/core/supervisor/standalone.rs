@@ -1305,6 +1305,9 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
     if releases.iter().any(|&r| ops.push(r).is_err()) { return fail(ENOEXEC) }
     let filtered = signal::policy(req.tid) != 0;
     if filtered && ops.push([0; 4]).is_err() { return fail(ENOEXEC) }
+    // The kernel brings the thread back here before the program runs.
+    let held = word(slot) as i64 & handoff::STAGE_RIGHTS != 0 && delegate::follows(req.group);
+    if held && ops.push([CHECK_IN, 0, 0, 0]).is_err() { return fail(ENOEXEC) }
     if let Err(error) = begin(req.group, entry, program.end, stack.sp, Some((req.tid, strings, argc, mapped_path(slot, 0)))) {
         return fail(error)
     }
@@ -1312,7 +1315,8 @@ fn execve(req: Request, path: usize, argv: usize, envp: usize) -> Message {
     processes().released(req.group);
     signal::executed(req.tid, req.group);
     // Alone now, whatever policies other threads had.
-    if filtered { ops.list[ops.n - 1] = seccomp::subscribe(req.group, req.group); }
+    if held { signal::hold(req.group); }
+    if filtered { ops.list[ops.n - 1 - held as usize] = seccomp::subscribe(req.group, req.group); }
     if !delegate::follows(req.group) { return token.reply_and_receive(0, &ops.list[..ops.n]) }
     token.reply(0, &ops.list[..ops.n]);
     delegate::announce(req.group);

@@ -85,8 +85,8 @@ struct Action { group: usize, sig: usize, handler: usize, flags: usize, restorer
 const NO_ACTION: Action = Action { group: 0, sig: 0, handler: 0, flags: 0, restorer: 0, mask: 0 };
 
 #[derive(Clone, Copy)]
-struct Group { id: usize, pending: u64, stopped: bool, frozen: bool }
-const NO_GROUP: Group = Group { id: 0, pending: 0, stopped: false, frozen: false };
+struct Group { id: usize, pending: u64, stopped: bool, frozen: bool, starting: bool }
+const NO_GROUP: Group = Group { id: 0, pending: 0, stopped: false, frozen: false, starting: false };
 
 // waiting is the set an rt_sigtimedwait takes, which it unblocks while it
 // waits. saved is the mask an rt_sigsuspend replaced, for its handler's
@@ -590,6 +590,19 @@ pub fn bereaved(group: usize, parent: usize, sig: usize) { send(group, sig, Info
 // Sends to a live process, as kill does.
 pub fn send(group: usize, sig: usize, info: Info) -> bool { state().send_group(group, sig, info) }
 
+// A new program whose rights the dispatcher has yet to set waits for that
+// before its first instruction, stopped as in a frozen cgroup.
+pub fn hold(group: usize) {
+    if let Some(g) = state().group(group) { g.starting = true; }
+}
+
+pub fn start(group: usize) {
+    let s = state();
+    let Some(g) = s.group(group).filter(|g| g.starting) else { return };
+    g.starting = false;
+    abi::nudge(group); // The only thread.
+}
+
 pub fn set_frozen(group: usize, frozen: bool) {
     let s = state();
     let Some(g) = s.group(group) else { return };
@@ -647,7 +660,7 @@ enum Act { Nothing, Stop, Kill(usize), Handle(usize, Info) }
 fn next(tid: usize) -> Act {
     let s = state();
     let group = s.thread(tid).map_or(0, |t| t.group);
-    if s.group(group).is_some_and(|g| g.stopped || g.frozen) {
+    if s.group(group).is_some_and(|g| g.stopped || g.frozen || g.starting) {
         if s.group(group).is_some_and(|g| g.pending & bit(SIGKILL) != 0)
             || s.thread(tid).is_some_and(|t| t.pending & bit(SIGKILL) != 0)
         {

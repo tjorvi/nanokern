@@ -453,10 +453,11 @@ def sessions():
                 else:
                     assert os.WTERMSIG(status) == expected
             os.tcsetpgrp(0, os.getpid())
+            # Blocked, so that a hangup right after this is not missed.
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP})
             os.write(1, b"finished\n")
-            signal.signal(signal.SIGHUP, lambda *_: os._exit(42))
-            while True:
-                signal.pause()
+            signal.sigwait({signal.SIGHUP})
+            os._exit(42)
         except BaseException:
             import traceback
             traceback.print_exc()

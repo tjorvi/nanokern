@@ -207,8 +207,9 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
         tests/python-seccomp.py:/seccomp-test.py \
         tests/python-lookups.py:/lookups-test.py tests/python-waits.py:/waits-test.py tests/python-execs.py:/execs-test.py \
         tests/python-scripts.py:/scripts-test.py tests/python-events.py:/events-test.py tests/python-memory.py:/memory-test.py "$tmp/hosts:/etc/hosts"
+    # A joined thread may still count for a moment, and Python warns of forking then.
     perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --nanofs "$tmp/python-volume:/:ro" \
-        --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /test.py > "$tmp/el0-python"
+        --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- -W ignore::DeprecationWarning /test.py > "$tmp/el0-python"
     tail -n 1 "$tmp/el0-python" > "$tmp/el0-python-last"
     printf '%s\n' 'python checks passed' | diff -u - "$tmp/el0-python-last" || { cat "$tmp/el0-python"; exit 1; }
 
@@ -267,7 +268,7 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
     # the guest dispatcher. Both paths should give identical results.
     perl -e 'alarm 45; exec @ARGV' "$build_dir/nano" --nanofs "$tmp/python-volume:/:ro" \
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
-        /linux/service/guest.py /usr/bin/python3.12 /test.py > "$tmp/delegated-python"
+        /linux/service/guest.py /usr/bin/python3.12 -W ignore::DeprecationWarning /test.py > "$tmp/delegated-python"
     diff -u "$tmp/el0-python" "$tmp/delegated-python"
 
     # The dispatcher itself runs under guest Python, serving a second
