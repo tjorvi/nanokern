@@ -313,7 +313,7 @@ impl Processes {
             if !waiter.token.live() { self.waiters[w] = NO_WAITER; continue }
             if let Some(result) = self.collect(&waiter) {
                 self.waiters[w] = NO_WAITER;
-                if waiter.token.reply(result, &[]) && !waiter.keep && result != EFAULT { break }
+                if waiter.token.reply(result, signal::before_return(parent)) && !waiter.keep && result != EFAULT { break }
             }
         }
     }
@@ -325,7 +325,7 @@ impl Processes {
             let waiter = self.waiters[w];
             if waiter.token == Token::NONE || waiter.group != parent || self.has(parent, waiter.wanted) { continue }
             self.waiters[w] = NO_WAITER;
-            waiter.token.reply(ECHILD, &[]);
+            waiter.token.reply(ECHILD, signal::before_return(parent));
         }
     }
 

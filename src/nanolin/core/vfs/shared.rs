@@ -41,8 +41,7 @@ impl Vfs {
 
     // NOTE_OBJECTS: some entries lost their last area.
     pub(super) fn objects_released(&mut self) {
-        let flag=(GRANT+handoff::RELEASED) as *mut u32;
-        unsafe { if flag.read_volatile()==0 { return } flag.write_volatile(0); }
+        if !handoff::flag(GRANT+handoff::RELEASED,false) { return }
         for e in 0..ENTRIES { if self.entries[e].used { self.settle(e); } }
     }
 

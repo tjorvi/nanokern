@@ -16,9 +16,14 @@ pub static SERVER: Personality = Personality {
 // kernel's lifecycle notices and exits. They carry no token. A full ring
 // drops the rest and reports the loss.
 use limits::native::SERVER_NOTICES as NOTICES;
+#[repr(C)]
+struct Notice { kind: usize, words: [usize; 4] }
+const _: () = assert!(2 * NOTICES * size_of::<Notice>() <= 0x5_0000); // Room at __notices.
+unsafe extern "C" { static mut __notices: [[Notice; NOTICES]; 2]; }
 
 pub struct Endpoint {
     pub(super) base: usize,
+    index: usize,
     serial: usize,
     receiving: bool,
     // A server continuing work after a requeue, even for another client,
@@ -26,7 +31,6 @@ pub struct Endpoint {
     pub(super) own_turn: bool,
     queued: Queue,
     revoked: bool,
-    notices: [(usize, [usize; 4]); NOTICES],
     first_notice: usize,
     pending_notices: usize,
     lost: bool,
@@ -36,9 +40,9 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    pub const fn new() -> Self {
-        Self { base: 0, serial: 0, receiving: false, own_turn: false, queued: Queue::EMPTY, revoked: false,
-               notices: [(0, [0; 4]); NOTICES], first_notice: 0, pending_notices: 0, lost: false, recent: None }
+    pub const fn new(index: usize) -> Self {
+        Self { base: 0, index, serial: 0, receiving: false, own_turn: false, queued: Queue::EMPTY, revoked: false,
+               first_notice: 0, pending_notices: 0, lost: false, recent: None }
     }
 
     // Token zero with a kind in x1: a revocation, a notice or a loss.
@@ -54,9 +58,10 @@ impl Endpoint {
         if core::mem::take(&mut self.lost) {
             self.deliver_tokenless(ipc::LOST, [0; 4]);
         } else if self.pending_notices != 0 {
-            let (kind, words) = self.notices[self.first_notice];
-            self.first_notice = (self.first_notice + 1) % NOTICES;
+            let Notice { kind, words } = unsafe { (&raw const __notices[self.index][self.first_notice]).read() };
             self.pending_notices -= 1;
+            // From the start again when empty, to touch no more memory.
+            self.first_notice = if self.pending_notices == 0 { 0 } else { (self.first_notice + 1) % NOTICES };
             self.deliver_tokenless(kind, words);
         } else {
             return false;
@@ -180,13 +185,19 @@ impl Scheduler {
         false
     }
 
+    // Whether only the places kept for exits are left.
+    pub(super) fn notices_full(&self) -> bool {
+        self.servers.iter().any(|s| s.pending_notices + limits::native::EXIT_NOTICES > NOTICES)
+    }
+
     fn notice(&mut self, index: usize, kind: usize, words: [usize; 4]) {
         let server = &mut self.servers[index];
         if server.base == 0 { return }
         if server.pending_notices == NOTICES {
             server.lost = true;
         } else {
-            server.notices[(server.first_notice + server.pending_notices) % NOTICES] = (kind, words);
+            let at = (server.first_notice + server.pending_notices) % NOTICES;
+            unsafe { (&raw mut __notices[index][at]).write(Notice { kind, words }); }
             server.pending_notices += 1;
         }
         if server.receiving {
@@ -367,7 +378,7 @@ impl Scheduler {
 
 fn completion(address: usize) -> *const usize {
     if address == 0 { return core::ptr::null() }
-    if address % PAGE != 0 { stop_guest(1) }
+    assert!(address % PAGE == 0);
     memory::user_chunks(address, PAGE, false).unwrap().next().unwrap().as_ptr().cast()
 }
 
@@ -477,7 +488,7 @@ impl Handler for Mailbox {
             }
             ipc::REQUEUE_RECEIVE | ipc::WAIT_RECEIVE | ipc::REPLY_RECEIVE
                 | ipc::FORWARD_RECEIVE | ipc::FORWARD | ipc::REPLY => {}
-            _ => stop_guest(1),
+            _ => panic!(),
         }
 
         let forward = matches!(call.number, ipc::FORWARD_RECEIVE | ipc::FORWARD);

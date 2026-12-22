@@ -60,10 +60,14 @@ pub mod native {
     // RAM: about 256 bytes each. Linux pipes are ipc::CHANNELS.
     pub const PIPES: usize = 16;
     pub const PIPE_BYTES: usize = 256;
-    // One-way notices waiting for each EL0 server. RAM: 40 bytes each. Past
-    // it they are dropped and the server is told; a lost exit notice leaves
-    // a parent waiting for good.
-    pub const SERVER_NOTICES: usize = 64;
+    // One-way notices waiting for each EL0 server: forks, execs and exits
+    // among them. All processes can exit at once, so the last EXIT_NOTICES
+    // are kept for that: no fork succeeds (EAGAIN) while only they are left.
+    // RAM: 40 bytes each, 320 KiB for both servers, of which macOS commits
+    // what the longest queue so far took. Past it they are dropped and the
+    // server is told: the VFS cannot go on without them, and stops the VM.
+    pub const SERVER_NOTICES: usize = 4096;
+    pub const EXIT_NOTICES: usize = super::processes::PROCESSES;
     // The most a server copies to or from a caller at once. The kernel does
     // not take interrupts during a copy, so more means longer delays.
     pub const TRANSFER_BYTES: usize = 256 * 1024;
@@ -512,20 +516,30 @@ pub mod nanofs {
     // 31 * 128 = 4096). Allocated only when FLAG_COW is enabled and a
     // pre-checkpoint inode is mutated for the first time since the checkpoint.
     pub const UNDO_PER_PAGE: usize = 31;
-    // Once the runner has taken this many page faults, it reads the image's
-    // data into macOS's cache in the background, as each fault on a page that
-    // is not there stalls a vCPU for some 40 µs. Starting Node or the Claude
-    // CLI takes up to 4,500, a pnpm install of 1,237 packages 25,000. Lower
-    // reads whole images for programs that need little of them.
-    pub const PREFETCH_FAULTS: usize = 6000;
-    // How much of the image it reads, from the start. Time: about 0.2 s per
-    // GiB of one host core and the SSD. Memory: as much file cache, which
-    // macOS can drop, and the read stops if macOS is short of memory. Data
-    // beyond it is read as the guest touches it.
-    pub const PREFETCH_BYTES: usize = 1 << 30;
-    // How often it looks at the faults: at first and while they rise, and
-    // at most, after doubling each time they do not. Each look costs a few
-    // microseconds. A longer pause starts the read later.
+    // The runner reads ahead in an image: once PREFETCH_PAGES of the 16 KiB
+    // pages in a stretch of PREFETCH_BYTES are in macOS's cache, it reads the
+    // rest of the stretch, as each fault on a page that is not there stalls a
+    // vCPU for some 40 us. Memory: at most eight times what the guest used,
+    // in file cache, which macOS can drop: 80 MB for a pnpm install of 1,237
+    // packages. Reading whole images cost 460 MB there and made eight busy
+    // VMs 20 % slower. It pauses while macOS calls its
+    // memory pressure critical. A warning is common on a busy Mac, and does
+    // not outweigh this little.
+    pub const PREFETCH_BYTES: usize = 256 << 10;
+    pub const PREFETCH_PAGES: usize = 2;
+    // It looks for such stretches after every so many page faults. Starting
+    // Node takes up to 4,500, that install 25,000. Time: about 30 ms of a
+    // host core per GiB of data in the image for each look. Fewer finds
+    // stretches sooner and looks more often.
+    pub const PREFETCH_FAULTS: usize = 500;
+    // It then rests this many times as long as the look and its reads took,
+    // so it uses at most a twentieth of a core. With 3, looking alone made
+    // eight busy VMs on a 3 GiB image 11 % slower; with 20 they lose 1 to
+    // 5 %, and the install gains 9 % where it gained 11.
+    pub const PREFETCH_SHARE: usize = 20;
+    // How often it checks the count of faults: at first and after a look, and
+    // at most, after doubling each time too few came. A check costs a few
+    // microseconds. A longer pause reads later.
     pub const PREFETCH_POLL_MS: usize = 20;
-    pub const PREFETCH_IDLE_MS: usize = 1000;
+    pub const PREFETCH_IDLE_MS: usize = 200;
 }

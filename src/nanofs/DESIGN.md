@@ -86,9 +86,9 @@ Images packed before this layout still work, but most of their files are copied.
 
 ## Reading ahead
 
-macOS caches pages per file, so every new clone starts cold and each first touch stalls a vCPU for some 40 µs. Reading the same data in order takes about 0.2 s per GiB. Once the runner has taken `PREFETCH_FAULTS` page faults, a thread reads the parts of the image that the superblock says are in use, skipping what is cached already. Programs that start and stop, such as `claude --version`, stay below that and read only what they need.
+macOS caches pages per file, so every new clone starts cold. It stops the program at each page of a mapped file that is not cached, for some 40 µs, even when the file is read in order. So the runner follows the guest: after every `PREFETCH_FAULTS` (500) page faults a thread looks which stretches of 256 KiB have at least two of their sixteen pages in the cache, and reads the rest of those. It never reads what lies apart from what the guest used. Looking costs more than reading, about 100 ms of a core for a 3 GiB image, so it rests twenty times as long after each look.
 
-It reads at most `PREFETCH_BYTES` (1 GiB) from the start of the image and stops when macOS reports memory pressure. The pages are clean file cache outside the VM's footprint. `--nanofs-no-prefetch` turns it off, which suits many busy VMs on clones of a large image. The sizes and what they cost are in `src/nanokern/limits.rs`, and `tests/nanofs-prefetch` checks when it reads and what.
+On the large pnpm install this saves 9% of the time for 80 MB more file cache, and 6% with eight VMs at once. FreeCAD gains nothing, and eight of them take 1 to 5% longer. An earlier version read the whole image, up to 1 GiB. It saved 12% on the install for 460 MB, and made the eight FreeCAD VMs 20% slower. The pages are clean file cache outside the VM's footprint. The thread pauses while macOS reports critical memory pressure, and `--nanofs-no-prefetch` turns it off. The sizes and what they cost are in `src/nanokern/limits.rs`, and `tests/nanofs-prefetch` checks what it reads.
 
 ---
 

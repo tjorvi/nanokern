@@ -16,4 +16,5 @@ SECTIONS {
     __accounts = 0x400E8000; /* 32 KiB: which counter is each thread group's (the same) */
     __capacity = 0x400F0000; /* One aligned demand sample for an optional VM coordinator */
     __stacks_base = 0x40140000; /* 16 x 16 KiB per-vCPU EL1 stacks (above shared kernel page tables) */
+    __notices = 0x40180000; /* 320 KiB: notices waiting for the EL0 servers (kernel/chain/server.rs) */
 }

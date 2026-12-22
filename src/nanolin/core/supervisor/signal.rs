@@ -144,6 +144,13 @@ const SIGFRAME: usize = 128 + 4560;
 const FRAME_BYTES: usize = SIGFRAME + 16;
 const FPSIMD_MAGIC: u32 = 0x4650_8001;
 const FPSIMD_SIZE: u32 = 528;
+// Has the VFS look at its waits again, for signalfds and pidfds.
+fn wake_waits() {
+    if !crate::handoff::flag(crate::standalone::WINDOW + crate::handoff::SIGNAL_WOKEN, true) {
+        abi::post([0, crate::handoff::NOTE_SIGNAL_WAKE, 0, 0]);
+    }
+}
+
 // The saved state the kernel hands over (guest/server.rs).
 const SP: usize = 31;
 const PC: usize = 32;
@@ -336,7 +343,7 @@ impl Signals {
         self.record(tid, sig, info);
         self.publish(t.group);
         fence(SeqCst); // A wait's mask set before this is seen below.
-        abi::post([0, crate::handoff::NOTE_SIGNAL_WAKE, t.group, 0]);
+        wake_waits();
         if Self::open(&t) & bit(sig) != 0 { abi::nudge(tid); }
         true
     }
@@ -360,7 +367,7 @@ impl Signals {
         self.record(group | GROUP, sig, info);
         self.publish(group);
         fence(SeqCst); // A wait's mask set before this is seen below.
-        abi::post([0, crate::handoff::NOTE_SIGNAL_WAKE, group, 0]);
+        wake_waits();
         if let Some(tid) = find(self) { abi::nudge(tid); }
         true
     }
@@ -456,7 +463,7 @@ pub fn exited(group: usize) {
     if let Some(idx) = s.groups.iter().position(|g| g.id == group && group != 0) {
         s.groups[idx] = NO_GROUP;
         s.publish_slot(idx);
-        abi::post([0, crate::handoff::NOTE_SIGNAL_WAKE, group, 0]);
+        wake_waits();
     }
 }
 
@@ -523,6 +530,14 @@ pub fn read_signalfd(req: &Request, mask: u64) -> usize {
 pub fn reaps_children(parent: usize) -> bool {
     let a = state().action(parent, SIGCHLD);
     a.handler == SIG_IGN || a.flags & SA_NOCLDWAIT != 0
+}
+
+// What a reply that ends a parent's wait carries. The SIGCHLD follows it, and
+// a handler has run by the time the wait returns, so the thread checks in
+// before it goes on.
+pub fn before_return(parent: usize) -> &'static [[usize; 4]] {
+    if matches!(state().action(parent, SIGCHLD).handler, SIG_IGN | SIG_DFL) { &[] }
+    else { &[[crate::standalone::CHECK_IN, 0, 0, 0]] }
 }
 
 // A child's exit sends its parent SIGCHLD.

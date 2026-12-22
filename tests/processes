@@ -179,9 +179,11 @@ printf '%s\n' 'fork checks passed' | diff -u - "$tmp/el0-fork-last" || { cat "$t
 # guest VFS. Runs from a guest volume for its pipes.
 BUILD_DIR="$tmp" ./examples/build-linux linux-el0-signals
 python3 src/nanofs/pack.py create "$tmp/signals-volume" 1 "$tmp/linux-el0-signals:/bin/signals"
-perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --nanofs "$tmp/signals-volume:/:ro" \
-    "$build_dir/kernel.bin" /bin/signals > "$tmp/el0-signals"
-printf '%s\n' 'signal checks passed' | diff -u - "$tmp/el0-signals"
+for cpus in 1 4; do
+    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --cpus "$cpus" --nanofs "$tmp/signals-volume:/:ro" \
+        "$build_dir/kernel.bin" /bin/signals > "$tmp/el0-signals"
+    printf '%s\n' 'signal checks passed' | diff -u - "$tmp/el0-signals"
+done
 
 # Shared memory: anonymous, of files on a tmpfs and on a disk volume, and
 # memfd files.

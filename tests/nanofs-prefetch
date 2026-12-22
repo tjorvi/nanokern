@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The runner reads a NanoFS image ahead only for a guest that uses much of
-it. Needs ./boot."""
+"""The runner reads the rest of what a guest uses parts of in a NanoFS image,
+and nothing else. Needs ./boot."""
 import os, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -11,7 +11,8 @@ sys.dont_write_bytecode = True
 import memory
 
 build = Path(os.environ.get("BUILD_DIR", root / "build")).resolve()
-SIZE = 384  # MiB, less than PREFETCH_BYTES. PREFETCH_FAULTS pages are 94.
+SIZE = 384  # MiB
+USED = 160  # Of them, the part the guest reads one page in 128 KiB of: two per PREFETCH_BYTES.
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
@@ -22,11 +23,11 @@ with tempfile.TemporaryDirectory() as tmp:
     base = tmp / "base.nfs"
     subprocess.run(["python3", root / "src/nanofs/pack.py", "create", base, "1", f"{tmp}/data:/data"], check=True)
 
-    def cached(name, touch, *options):
+    def cached(name, touch, step, *options):
         # A clone starts with nothing in macOS's cache.
         image = tmp / f"{name}.nfs"
         subprocess.run(["cp", "-c", base, image], check=True)
-        done = subprocess.run([build / "nano", *options, "--nanofs", f"{image}:/:rw", build / "kernel.bin", "/data/self", "--", "touch", str(touch)],
+        done = subprocess.run([build / "nano", *options, "--nanofs", f"{image}:/:rw", build / "kernel.bin", "/data/self", "--", "touch", str(touch), str(step)],
                               capture_output=True, text=True, timeout=30)
         assert done.returncode == 0 and done.stdout == "touch passed\n", (name, done)
         size = memory.cached(image) >> 20
@@ -34,10 +35,11 @@ with tempfile.TemporaryDirectory() as tmp:
         return size
 
     with ThreadPoolExecutor(3) as pool:
-        little = pool.submit(cached, "little", 16)
-        much = pool.submit(cached, "much", 160)
-        off = pool.submit(cached, "off", 160, "--nanofs-no-prefetch")
-    assert little.result() < 100
-    assert SIZE <= much.result() < SIZE + 32  # Not the holes.
-    assert 160 <= off.result() < 260
+        little = pool.submit(cached, "little", 16, 128)
+        on = pool.submit(cached, "on", USED, 128)
+        off = pool.submit(cached, "off", USED, 128, "--nanofs-no-prefetch")
+    assert little.result() < 40
+    # The last few hundred faults may come too late for another look.
+    assert USED * 2 // 3 < on.result() < USED + 32
+    assert off.result() < on.result() - 30
 print("nanofs-prefetch passed")

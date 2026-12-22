@@ -41,6 +41,7 @@ const SHARE: usize = 9;
 const SHARED_BASE: usize = 0x2_8000_0000; // sharedMemoryBase: where the window starts.
 const NOTIFY: usize = 11;
 pub const NOTIFY_SECOND: usize = 12;
+pub const CHECK_IN: usize = 15;
 // This server's notice to itself that a mapping's pages fit, which the
 // kernel posts only once it has made them: a large mapping's record counts
 // from then on.
@@ -858,7 +859,7 @@ pub fn no_page(req: Request) -> Message {
 // Tells the VFS of objects no area maps any more. The replies that took
 // their pages from the last process have been applied by now.
 pub fn release_objects() {
-    if areas::unused() { abi::post([0, handoff::NOTE_OBJECTS, 0, 0]); }
+    if areas::unused() && !handoff::flag(WINDOW + handoff::RELEASED, true) { abi::post([0, handoff::NOTE_OBJECTS, 0, 0]); }
 }
 
 // What names a futex: its process and address, or in shared memory, which

@@ -193,8 +193,26 @@ static void masked_waits(void) {
     CHECK(sigprocmask(SIG_UNBLOCK, &blocked, 0) == 0);
 }
 
+// More processes ending at once than the kernel's queue of notices held.
+static void many_exits(void) {
+    pid_t group = 0;
+    int made = 0, reaped = 0;
+    for (; made < 600; made++) {
+        pid_t p = fork();
+        if (p == 0) for (;;) pause();
+        if (p < 0) break;
+        if (!group) group = p;
+        setpgid(p, group);
+    }
+    CHECK(made == 600);
+    if (group) kill(-group, SIGKILL);
+    while (wait(0) > 0) reaped++;
+    CHECK(reaped == made);
+}
+
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
+    many_exits();
 
     // A handler runs for a signal the process sends itself, with siginfo.
     catch(SIGUSR1, 0);

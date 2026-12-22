@@ -239,14 +239,14 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(argv[1], "touch")) {
-        // Reads the start of a file and rewrites a little of its end while
-        // the host may be reading all of it (tests/nanofs-prefetch).
+        // Reads one page in so many KiB of the start of a file and rewrites a
+        // little of its end, while the host reads ahead (tests/nanofs-prefetch).
         int fd = open("/data/big", O_RDWR);
         struct stat st;
         check(fd >= 0 && !fstat(fd, &st));
         volatile char *p = mmap(0, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
         check(p != MAP_FAILED);
-        for (long i = 0; i < atol(argv[2]) << 20; i += PAGE) check(p[i] == 1);
+        for (long i = 0; i < atol(argv[2]) << 20; i += atol(argv[3]) << 10) check(p[i] == 1);
         for (long i = 1; i <= 100; i++) {
             check(pwrite(fd, "\2", 1, st.st_size - i * PAGE) == 1);
             usleep(5000);
