@@ -299,14 +299,39 @@ build/borderguard/release/nano-borderguard --sessions build/workload-sessions \
 For loose development images keep using `build/nano build/kernel.bin ...`.
 See the [mapping details](SPEC.md#bundled-guest-images).
 
+### Check a VM boot
+
+After `just bundle`, run `build/nanokern doctor`. The commands below use
+the installed command name. The doctor command requires nanokern
+v0.1.2 or later.
+
+```sh
+nanokern hello
+nanokern doctor
+nanokern doctor --verbose
+```
+
+`hello` boots a native parent and child. The child sleeps for 20 ms, writes
+to a pipe and exits with status 42. The parent prints the message, checks
+the child's status and exits 0. Use `hello --no-sleep` to skip the timer.
+If the test stalls, the runner reports its last stage, requests CPU samples
+and exits 124 after six seconds. The timeout only applies to `hello`.
+
+`doctor` runs the no-sleep control and repeats the original test with
+mapped and copied kernel pages. It checks exit status and guest output.
+Failures include startup traces. Use `--verbose` to see all traces. The
+report includes the host OS and chip, checks installed helpers and flags
+missing optional guest data separately. It needs no login, network or
+Linux image. Missing optional data alone leaves the exit status at 0.
+
 ### Install with mise on Apple silicon
 
-Install v0.1.1 from GitHub Releases with the
+Install v0.1.2 from GitHub Releases with the
 [GitHub backend](https://mise.jdx.dev/dev-tools/backends/github.html)
 in a project that uses nanokern.
 
 ```sh
-mise use github:tjorvi/nanokern@0.1.1
+mise use github:tjorvi/nanokern@0.1.2
 mise exec -- nanokern hello
 mise which nanoagent
 ```

@@ -9,6 +9,18 @@ import (
 	"time"
 )
 
+func TestMissingImage(t *testing.T) {
+	rt := runtimePaths{data: t.TempDir()}
+	in := startRequest{Profile: "probe", NetworkPolicy: "offline"}
+	if err := os.WriteFile(filepath.Join(rt.data, "agent.nfs"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.plan(in); err == nil || !strings.Contains(err.Error(), "agent.nfs") ||
+		!strings.Contains(err.Error(), "setup-agents") || strings.Contains(err.Error(), rt.data) {
+		t.Fatalf("expected setup guidance without host paths, got %v", err)
+	}
+}
+
 func TestTools(t *testing.T) {
 	for _, schema := range []object{
 		{"type": "object", "properties": object{"x": object{"$ref": "file:///tmp/test"}}},

@@ -26,6 +26,9 @@ echo sample > "$tmp/project dir/fixture"
 (
     cd "$tmp"
     "$bin/nanokern" version
+    "$bin/nanokern" doctor > doctor
+    grep -q 'PASS installed agent, Borderguard and catalog' doctor
+    grep -q 'All native boot checks passed' doctor
     catalog=$("$bin/nanokern" catalog)
     test -s "$catalog/openai/codex.egress.bg"
     test -d "$catalog/../schemas"
