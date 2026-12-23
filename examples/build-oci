@@ -1,0 +1,57 @@
+#!/bin/sh
+# From the checkout on Apple silicon, run ./boot, ./src/nanofs/coord/build
+# and mise exec -- just nanostore first. Requires jq and access to Docker Hub.
+set -eu
+[ "$#" = 1 ] || { echo "usage: $0 NEW_OCI_DIRECTORY" >&2; exit 2; }
+case $1 in
+    /*) output=$1 ;;
+    *) output=$PWD/$1 ;;
+esac
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/empty"
+store=build/bin/nanostore
+fs=build/nanofs-tool
+
+# Apply the layers in manifest order, without unpacking Linux files on macOS.
+load_image() {
+    layout=$1
+    "$store" inspect "$2" --from "$layout" > "$tmp/manifest"
+    jq -er '.layers[] | [.mediaType, .digest] | @tsv' "$tmp/manifest" > "$tmp/layers"
+    tools/nanofs pack "$tmp/empty" "$3"
+    while read -r media digest; do
+        blob="$layout/blobs/sha256/${digest#sha256:}"
+        case $media in
+            application/vnd.oci.image.layer.v1.tar+gzip)
+                gzip -dc "$blob" > "$tmp/layer.tar"
+                "$fs" apply "$3" "$tmp/layer.tar" ;;
+            application/vnd.oci.image.layer.v1.tar)
+                "$fs" apply "$3" "$blob" ;;
+            *) echo "unsupported layer: $media" >&2; exit 1 ;;
+        esac
+    done < "$tmp/layers"
+}
+
+base=$("$store" pull alpine:3.22)
+root=$tmp/root.nfs
+load_image "$base" 3.22 "$root"
+checkpoint=$("$fs" checkpoint "$root")
+
+# Run the build step in Alpine and export only the guest's changes.
+build/nano --nanofs "$root:/:rw" build/kernel.bin /bin/sh -- -ec '
+    read -r version < /etc/alpine-release
+    echo "Hello from Alpine $version, built with nanokern" > /etc/motd
+    cat /etc/motd
+'
+tools/nanofs overlay "$base" "$root" "$output" --from "$checkpoint"
+
+# Boot a fresh, read-only filesystem made solely from the saved image.
+load_image "$output" latest "$tmp/check.nfs"
+build/nano --nanofs "$tmp/check.nfs:/:ro" build/kernel.bin /bin/sh -- -ec '
+    read -r version < /etc/alpine-release
+    read -r greeting < /etc/motd
+    test "$greeting" = "Hello from Alpine $version, built with nanokern"
+    echo "Verified: $greeting"
+'
+echo "Saved OCI image in $output"
