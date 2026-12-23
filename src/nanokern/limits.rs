@@ -590,6 +590,9 @@ pub mod agent {
     pub const CLI_RETRIES: usize = 2;
     // One loopback listener and timer per login. Close on timeout without saving.
     pub const LOGIN_SECONDS: u64 = 300;
+    // One timer and open lock file per contending Codex launch. Retry once
+    // per interval for up to one token request timeout, then fail closed.
+    pub const GRANT_RETRY_MS: u64 = 25;
     // One expiry check per Codex launch. Refresh within this window or fail closed.
     pub const REFRESH_EARLY_SECONDS: u64 = 300;
     // Fallback expiry for a Claude grant without expires_in. One timestamp per grant.

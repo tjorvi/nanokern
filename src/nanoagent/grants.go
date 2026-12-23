@@ -53,7 +53,33 @@ func grantDir(name string) (string, error) {
 	return dir, nil
 }
 
-func withGrant(dir string, fn func(string) error) error {
+var errGrantBusy = errors.New("another login or refresh is in progress, retry shortly")
+
+// Interactive login fails fast. Concurrent launches wait for the current
+// rotation to publish auth.json before opening it, even across processes.
+func lockGrant(ctx context.Context, fd int, wait time.Duration) error {
+	deadline := time.Now().Add(wait)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err != syscall.EWOULDBLOCK {
+			return err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return errGrantBusy
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(min(remaining, GRANT_RETRY_MS*time.Millisecond)):
+		}
+	}
+}
+
+func withGrant(ctx context.Context, dir string, wait time.Duration, fn func(string) error) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
@@ -70,8 +96,8 @@ func withGrant(dir string, fn func(string) error) error {
 		return err
 	}
 	defer lock.Close()
-	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return errors.New("another login or refresh is in progress, retry shortly")
+	if err = lockGrant(ctx, int(lock.Fd()), wait); err != nil {
+		return err
 	}
 	path := filepath.Join(dir, "auth.json")
 	if fi, err := os.Lstat(path); err == nil && !fi.Mode().IsRegular() {
@@ -149,7 +175,7 @@ func (p provider) login(ctx context.Context, force bool, open func(context.Conte
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	return withGrant(dir, func(path string) error {
+	return withGrant(ctx, dir, 0, func(path string) error {
 		if _, err := os.Stat(path); err == nil && !force {
 			fmt.Fprintf(os.Stderr, "A %s grant already exists. To replace it, run nanoagent login %s --force\n", p.name, p.name)
 			return nil
@@ -168,13 +194,12 @@ func (p provider) login(ctx context.Context, force bool, open func(context.Conte
 
 // As in Borderguard's CodexBroker, serialize refresh token rotation across
 // launches, rereading the grant under the lock. Claude refresh lives in Rust.
-
 func (p provider) refreshCodex(ctx context.Context) error {
 	dir, err := grantDir("codex")
 	if err != nil {
 		return err
 	}
-	return withGrant(dir, func(path string) error {
+	return withGrant(ctx, dir, START_SECONDS*time.Second, func(path string) error {
 		f, err := os.Open(path)
 		if err != nil {
 			return err
@@ -235,6 +260,12 @@ func checkGrant(ctx context.Context, name string) error {
 	if name == "codex" {
 		p, _ := loginProvider(name)
 		if err = p.refreshCodex(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, errGrantBusy) {
+				return errGrantBusy
+			}
 			return errors.New("Codex grant check failed, retry or run nanoagent login codex --force")
 		}
 	}
