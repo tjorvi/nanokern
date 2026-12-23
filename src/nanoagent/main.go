@@ -35,7 +35,7 @@ type mount struct {
 	Revision string  `json:"revision,omitempty" jsonschema:"Git revision, only for sources permitting revision selection."`
 	Rules    []rule  `json:"rules,omitempty" jsonschema:"Additional rules relative to the mount."`
 	Target   string  `json:"target"`
-	Mode     *string `json:"mode,omitempty" jsonschema:"ro (default) or rw for bind mounts"`
+	Mode     *string `json:"mode,omitempty" jsonschema:"ro (default) or rw for authorized binds and named writable Git branches"`
 }
 type definition struct {
 	Name        string `json:"name"`
@@ -83,6 +83,11 @@ func serve(ctx context.Context, rt runtimePaths) error {
 		Text    string `json:"text"`
 	}) (object, error) {
 		return h.send(in.AgentID, in.Text)
+	})
+	tool(s, "finish", "Drain queued turns and exit normally. Successful VM exit commits writable Git branches. Wait for the exited event.", func(_ context.Context, in struct {
+		AgentID string `json:"agent_id"`
+	}) (object, error) {
+		return h.finish(in.AgentID)
 	})
 	tool(s, "cancel", "Stop an agent and discard pending calls. Safe to repeat.", func(_ context.Context, in struct {
 		AgentID string `json:"agent_id"`

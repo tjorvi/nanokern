@@ -85,8 +85,59 @@ guest --guest-tmpfs /ram --git "$repo:example:/base" --git "$repo:$old:/old:ro"
 git -C "$repo" tag previous "$old"
 guest --guest-tmpfs /ram --git "$repo:HEAD:/base" --git "$repo:previous:/old"
 test "$(cat "$repo/sub/file")" = dirty
-if guest --git "$repo:example:/base:rw" 2>"$tmp/error"; then exit 1; fi
-grep -q 'always read-only' "$tmp/error"
+git -C "$repo" config user.name Test
+git -C "$repo" config user.email test@example.org
+git -C "$repo" add sub/file
+printf unstaged > "$repo/sub/file"
+index=$(git -C "$repo" write-tree)
+tip=$(git -C "$repo" rev-parse HEAD)
+for ref in HEAD previous "$old" missing HEAD~1 refs/tags/previous; do
+    mode=branch-noop
+    if guest --git "$repo:$ref:/src:rw" 2>"$tmp/error"; then exit 1; fi
+    grep -Eq 'existing local branch|check-ref-format' "$tmp/error"
+done
+git -C "$repo" branch experiment
+branch() {
+    mode=branch-$1
+    guest --git "$repo:experiment:/src:rw"
+}
+branch noop
+test "$(git -C "$repo" rev-parse experiment)" = "$tip"
+status=0
+branch fail || status=$?
+test "$status" = 42
+test "$(git -C "$repo" rev-parse experiment)" = "$tip"
+branch save
+test "$(git -C "$repo" rev-parse experiment^)" = "$tip"
+test "$(git -C "$repo" show experiment:sub/file)" = changed
+test "$(git -C "$repo" show experiment:tool)" = new/program
+test "$(git -C "$repo" show experiment:new/program)" = created
+git -C "$repo" ls-tree experiment new/program | grep -q '^100755 '
+test -z "$(git -C "$repo" ls-tree experiment duplicate)"
+git -C "$repo" branch alias
+git -C "$repo" branch race
+git -C "$repo" branch other
+mkdir "$tmp/signal"
+mode=branch-race
+guest --git "$repo:race:/src:rw" --git "$repo:alias:/alias:rw" --git "$repo:other:/other:rw" \
+    --mount "$tmp/signal:/signal" 2>"$tmp/error" &
+pid=$!
+while ! test -f "$tmp/signal/ready"; do kill -0 "$pid" || exit 1; sleep 0.05; done
+git -C "$repo" update-ref refs/heads/race "$old" "$tip"
+git -C "$repo" symbolic-ref refs/heads/alias refs/heads/example
+touch "$tmp/signal/go"
+if wait "$pid"; then exit 1; fi
+grep -q 'could not advance refs/heads/race' "$tmp/error"
+test "$(git -C "$repo" symbolic-ref refs/heads/alias)" = refs/heads/example
+grep -q 'could not advance refs/heads/alias' "$tmp/error"
+test "$(git -C "$repo" rev-parse race)" = "$old"
+test "$(git -C "$repo" rev-parse other^)" = "$tip"
+test "$(git -C "$repo" show other:sub/file)" = independent
+test "$(git -C "$repo" rev-parse HEAD)" = "$tip"
+test "$(git -C "$repo" write-tree)" = "$index"
+test "$(cat "$repo/sub/file")" = unstaged
+test ! -e "$repo/new"
+echo "git branch writes passed"
 
 # Apply an actual stopped VM's upper and inode-keyed whiteouts, then boot
 # another VM with the resulting commit as its only data source.

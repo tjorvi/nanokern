@@ -22,7 +22,7 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(60), stdio_client(command) as streams, ClientSession(*streams) as client:
             await client.initialize()
             self.assertEqual({t.name for t in (await client.list_tools()).tools},
-                             {"capabilities", "start_session", "list_sessions", "send", "wait", "respond", "cancel"})
+                             {"capabilities", "start_session", "list_sessions", "send", "wait", "respond", "finish", "cancel"})
 
             async def call(method, error=False, **args):
                 result = await client.call_tool(method, args)
@@ -91,7 +91,9 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(replacement["agent_id"], b["agent_id"])
             self.assertFalse((await call("cancel", **b))["cancelled"])
             self.assertEqual((await call("wait"))["agent_id"], replacement["agent_id"])
-            await call("cancel", agent_id=replacement["agent_id"])
+            await call("finish", agent_id=replacement["agent_id"])
+            exited = await call("wait")
+            self.assertEqual((exited["type"], exited["status"]), ("exited", 0))
             self.assertEqual(await call("wait", timeout_seconds=0.01), {"type": "idle"})
 
             host = dict(mappings='mcp parent { tool "ask" -> review.ask { question -> resource.text; } }',

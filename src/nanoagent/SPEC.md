@@ -46,9 +46,24 @@ A session can request the same source more than once. For example, these entries
 ]
 ```
 
-The source name determines the backend when `type` is omitted. Both snapshot types grant the whole tree read-only. They reject subpaths, directory rules and `rw`. An overlay stores private changes under the session's `mnt/<name>/upper` and `mnt/<name>/work`. Use the original pair with [tools/nanofs](../../README.md#offline-image-tools) after the VM stops.
+The source name determines the backend when `type` is omitted. Both snapshot types grant the whole tree read-only by default. They reject subpaths and directory rules. NanoFS and overlay sources reject `rw`. An overlay stores private changes under the session's `mnt/<name>/upper` and `mnt/<name>/work`. Use the original pair with [tools/nanofs](../../README.md#offline-image-tools) after the VM stops.
 
 Git resolves the host's revision at boot, defaulting to `HEAD`. Pin a commit ID for repeatability. Setting `revision = "*"` explicitly grants access to other revisions in that repository and lets the caller supply a `revision` field such as `HEAD~1`. The capabilities response lists Git names and permitted revisions in `git` and image names in `nanofs`. Host paths remain private.
+
+### Saving experiments to a branch
+
+Pre-create a local branch per experiment. In the host configuration, authorize writes for that branch explicitly.
+
+```toml
+[git.experiment]
+path = "/Users/me/project"
+revision = "experiment-1"
+writable = true
+```
+
+Request `{"type":"git","source":"experiment","target":"/work/src","mode":"rw"}` in `start_session.mounts`. The mount defaults to read-only even when the host permits writes. `capabilities.writable_git` lists write-enabled source names. Wildcard grants cannot authorize writes.
+
+Call `finish` with the agent ID to drain queued tasks and exit. The bridge uses the last turn's success or failure to choose its exit status. Use the existing `wait` command to receive the `exited` event. Only a successful guest exit can commit changes. A branch conflict causes nonzero runner status. Use `cancel` to discard work before finishing. See [Git mount semantics](../../SPEC.md#host-directory-mounts) for limits and conflict handling.
 
 ## A worked example
 

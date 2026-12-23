@@ -89,8 +89,11 @@ def run(profile):
             os.symlink(path, os.path.basename(path))
     tools = rpc("list")["tools"]
     first = True
+    failed = False
     while True:
         turn = rpc("next")
+        if turn.get("finish"):
+            sys.exit(1 if failed else 0)
         if "task" not in turn:
             continue
         text = turn["task"]
@@ -101,6 +104,7 @@ def run(profile):
                 error = answer.get("isError", False)
             else:
                 error = False
+            failed = error
             rpc("message", text=text, is_error=error, mounts=sorted(os.listdir("/work")))
             continue
         if profile == "claude":
@@ -123,7 +127,8 @@ def run(profile):
                 cmd.extend(["resume", "--last"])
             cmd.append("-")
         result = subprocess.run(cmd, input=text, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        first = first and result.returncode != 0
+        failed = result.returncode != 0
+        first = first and failed
         rpc("message", text=result.stdout or result.stderr or f"{profile} exited {result.returncode}",
             is_error=result.returncode != 0)
 

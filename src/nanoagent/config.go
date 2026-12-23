@@ -62,6 +62,7 @@ func paths(exe, upstream string) runtimePaths {
 type gitSource struct {
 	Path     string
 	Revision string
+	Writable bool
 }
 
 type settings struct {
@@ -114,7 +115,8 @@ func (rt runtimePaths) settings() (settings, error) {
 		return true
 	}
 	for name, source := range cfg.Git {
-		if !valid(name, source.Path) || strings.ContainsAny(source.Revision, ":\x00") {
+		if !valid(name, source.Path) || strings.ContainsAny(source.Revision, ":\x00") ||
+			source.Writable && (source.revision() == "HEAD" || source.Revision == "*") {
 			return cfg, errors.New("invalid Git source")
 		}
 	}
@@ -145,10 +147,15 @@ func (rt runtimePaths) capabilities() (object, error) {
 		mounts = append(mounts, name)
 	}
 	git := map[string]string{}
+	writable := []string{}
 	for name, source := range cfg.Git {
 		mounts = append(mounts, name)
 		git[name] = source.revision()
+		if source.Writable {
+			writable = append(writable, name)
+		}
 	}
+	slices.Sort(writable)
 	images := slices.Sorted(maps.Keys(cfg.NanoFS))
 	if images == nil {
 		images = []string{}
@@ -162,7 +169,7 @@ func (rt runtimePaths) capabilities() (object, error) {
 	if roots == nil {
 		roots = []string{}
 	}
-	return object{"network": policies, "mounts": mounts, "roots": roots, "git": git, "nanofs": images, "mount_types": []string{"bind", "git", "nanofs", "overlay", "tmpfs"}}, nil
+	return object{"network": policies, "mounts": mounts, "roots": roots, "git": git, "writable_git": writable, "nanofs": images, "mount_types": []string{"bind", "git", "nanofs", "overlay", "tmpfs"}}, nil
 }
 
 type launch struct {

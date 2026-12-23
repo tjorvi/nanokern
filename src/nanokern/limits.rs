@@ -283,6 +283,10 @@ pub mod files {
     // temporary disk scale with unique blob bytes plus tree metadata. One
     // fd per snapshot, one node reference and offset per open handle.
     pub const HOST_NODES: usize = 65536;
+    // GitVolume.swift: per writable branch, buffer only changed files in
+    // host RAM. The first partial write copies the retained bytes. Truncation
+    // and final unlink reclaim space. Growth past this limit returns ENOSPC.
+    pub const GIT_EDIT_BYTES: usize = 256 << 20;
     pub const HOST_PAGES: usize = 9;
     // One buffer per VFS, also the largest payload in Directory.swift.
     // Copies take linear time. Longer file I/O loops over chunks.

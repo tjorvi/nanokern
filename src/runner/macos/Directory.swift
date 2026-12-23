@@ -61,7 +61,10 @@ final class DirectoryDevice: @unchecked Sendable {
 
     init(_ specs: [MountSpec], _ policies: [String: DirectoryPolicy], _ events: FileHandle?) {
         volumes = specs.map {
-            if $0.op == "git" { return GitVolume($0) }
+            if $0.op == "git" {
+                do { return try GitVolume($0) }
+                catch { fail("cannot mount Git source: \(error)") }
+            }
             return DirectoryVolume($0, policies[$0.target], events)
         }
         let size = 9 * pageSize // limits::files::HOST_PAGES
@@ -69,6 +72,21 @@ final class DirectoryDevice: @unchecked Sendable {
               p != MAP_FAILED else { fail("allocate directory window") }
         memory = p
         check(hv_vm_map(p, BlockDevice.base + 0x40000, size, UInt64(HV_MEMORY_READ | HV_MEMORY_WRITE)), "map directory window")
+    }
+
+    // A failed compare-and-swap on one branch must not discard other mounts.
+    func commitBranches() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        var ok = true
+        for case let volume as GitVolume in volumes {
+            do { try volume.commit() }
+            catch {
+                fputs("nano: Git writeback failed: \(error)\n", stderr)
+                ok = false
+            }
+        }
+        return ok
     }
 
     func serve() {

@@ -33,7 +33,7 @@ func check(_ result: hv_return_t, _ operation: String) {
     fail("\(operation) failed: \(reason) (\(result))")
 }
 
-let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N][:ro|rw|overlay]] [--virtio-blk driver=image[:ro|rw]] [--git repo:rev:path[:ro|overlay]] [--mount dir:path[:ro|rw|overlay] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... (kernel.bin | --bundled) [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N][:ro|rw|overlay]] [--virtio-blk driver=image[:ro|rw]] [--git repo:rev:path[:ro|rw|overlay]] [--mount dir:path[:ro|rw|overlay] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... (kernel.bin | --bundled) [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 #if BUNDLED
 cliArgs = publicCommand(cliArgs)
@@ -80,7 +80,7 @@ func parseMount(_ op: String, _ spec: String, alwaysReadOnly: Bool) -> MountSpec
         ro = false
         rest = String(spec.dropLast(3))
     } else {
-        ro = alwaysReadOnly
+        ro = alwaysReadOnly || op == "git"
         rest = spec
     }
     guard let colon = rest.lastIndex(of: ":") else {
@@ -154,7 +154,7 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
         guard let fd = Int32(takeValue(flag, inline)), fd >= 0 else { fail("invalid event descriptor") }
         directoryEvents = FileHandle(fileDescriptor: fd)
     case "--git":
-        mounts.append(parseMount("git", takeValue(flag, inline), alwaysReadOnly: true))
+        mounts.append(parseMount("git", takeValue(flag, inline), alwaysReadOnly: false))
     case "--mount":
         mounts.append(parseMount("mount", takeValue(flag, inline), alwaysReadOnly: false))
     case "--image":
@@ -618,6 +618,7 @@ func stop(_ status: Int32) -> Never {
     block?.drain()
     linuxService?.stop()
     restoreTerminal()
+    if status == 0, directories?.commitBranches() == false { exit(1) }
     exit(status)
 }
 service?.start(interrupt: { asserted in

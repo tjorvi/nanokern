@@ -89,10 +89,17 @@ func (p *launch) mount(cfg settings, m mount) error {
 			path = source.Path + ":" + rev
 		}
 		if (m.Type != "" && m.Type != "bind" && m.Type != kind && m.Type != "overlay") ||
-			m.Path != "" || m.Rules != nil || (m.Mode != nil && *m.Mode != "ro") {
-			return errors.New("snapshot mounts require a complete read-only source")
+			m.Path != "" || m.Rules != nil {
+			return errors.New("expected a complete named source")
 		}
-		p.exports = append(p.exports, "--"+kind, path+":"+target+":ro")
+		mode := "ro"
+		if m.Mode != nil && *m.Mode != "ro" {
+			if *m.Mode != "rw" || !git || !source.Writable || source.revision() == "*" || source.revision() == "HEAD" || m.Type == "overlay" {
+				return errors.New("host policy denies snapshot write")
+			}
+			mode = "rw"
+		}
+		p.exports = append(p.exports, "--"+kind, path+":"+target+":"+mode)
 		if m.Type == "overlay" {
 			target = "overlay:" + target
 		}

@@ -42,6 +42,7 @@ type session struct {
 	definitions  []definition
 	schemas      map[string]*jsonschema.Schema
 	stopped      bool
+	finishing    bool
 }
 
 func newHost(ctx context.Context, rt runtimePaths) *host {
@@ -345,13 +346,27 @@ func (h *host) wait(ctx context.Context, d time.Duration) (object, error) {
 	}
 }
 
+func (h *host) finish(id string) (object, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	a := h.find(id)
+	if a == nil || a.stopped || a.ctx.Err() != nil {
+		return nil, errors.New("agent unavailable")
+	}
+	if !a.finishing {
+		a.finishing = true
+		close(a.inbox)
+	}
+	return object{"accepted": true}, nil
+}
+
 func (h *host) send(id, text string) (object, error) {
 	if err := checkSize(text); err != nil {
 		return nil, err
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if a := h.find(id); a != nil && !a.stopped && a.ctx.Err() == nil {
+	if a := h.find(id); a != nil && !a.stopped && !a.finishing && a.ctx.Err() == nil {
 		select {
 		case a.inbox <- text:
 			return object{"accepted": true}, nil

@@ -48,6 +48,37 @@ static int count(const char *dir) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strncmp(argv[1], "branch-", 7)) {
+        expect("/src/sub/file", "lower");
+        if (!strcmp(argv[1], "branch-noop")) {
+            put("/src/sub/file", "lower");
+            put("/src/remove", "temporary");
+            check(unlink("/src/remove") == 0, "undo create");
+            return 0;
+        }
+        put("/src/sub/file", "changed");
+        expect("/src/link", "changed");
+        check(unlink("/src/duplicate") == 0, "delete");
+        check(mkdir("/src/new", 0700) == 0, "new directory");
+        put("/src/new/tmp", "created");
+        check(rename("/src/new/tmp", "/src/new/program") == 0, "rename");
+        check(chmod("/src/new/program", 0755) == 0, "executable");
+        check(symlink("new/program", "/src/tool") == 0, "symlink");
+        expect("/src/tool", "created");
+        int fd = open("/src/sub/a\tb", O_RDWR);
+        check(fd >= 0 && pwrite(fd, "ig", 2, 1) == 2 && close(fd) == 0, "partial write");
+        expect("/src/sub/a\tb", "tigbed");
+        if (!strcmp(argv[1], "branch-fail")) return 42;
+        if (!strcmp(argv[1], "branch-race")) {
+            put("/alias/sub/file", "modified");
+            expect("/other/sub/file", "lower");
+            put("/other/sub/file", "independent");
+            put("/signal/ready", "ready");
+            while (access("/signal/go", F_OK)) usleep(10000);
+            expect("/src/sub/file", "changed");
+        }
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "mixed")) {
         struct stat first, second;
         expect("/a/value", "first");

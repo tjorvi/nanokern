@@ -16,6 +16,10 @@ func TestSnapshotPolicy(t *testing.T) {
 	config := `[git.stable]
 path = "/private/repo"
 revision = "release"
+[git.experiment]
+path = "/private/repo"
+revision = "experiment"
+writable = true
 [git.history]
 path = "/private/repo"
 revision = "*"
@@ -35,11 +39,29 @@ data = "/private/data.nfs"
 		t.Fatal(err)
 	}
 	encoded, _ := json.Marshal(caps)
-	if strings.Contains(string(encoded), "/private") || !slices.Equal(caps["mounts"].([]string), []string{"data", "history", "stable"}) {
+	if strings.Contains(string(encoded), "/private") || !slices.Equal(caps["mounts"].([]string), []string{"data", "experiment", "history", "stable"}) {
+		t.Fatal(caps)
+	}
+	if !slices.Equal(caps["writable_git"].([]string), []string{"experiment"}) {
 		t.Fatal(caps)
 	}
 	rw := "rw"
+	for _, mode := range []*string{nil, &rw} {
+		var p launch
+		if err := p.mount(cfg, mount{Source: "experiment", Target: "/work/test", Mode: mode}); err != nil {
+			t.Fatal(err)
+		}
+		want := "ro"
+		if mode != nil {
+			want = "rw"
+		}
+		if !slices.Equal(p.exports, []string{"--git", "/private/repo:experiment:/mnt/test:" + want}) {
+			t.Fatal(p)
+		}
+	}
 	for _, m := range []mount{
+		{Source: "experiment", Revision: "other", Mode: &rw}, {Source: "experiment", Type: "overlay", Mode: &rw},
+		{Source: "history", Revision: "experiment", Mode: &rw},
 		{Source: "stable", Revision: "other"}, {Source: "history", Revision: "HEAD:/new"},
 		{Source: "stable", Mode: &rw}, {Source: "stable", Rules: []rule{}},
 		{Source: "data", Type: "git"}, {Source: "history", Path: "sub"},
@@ -85,7 +107,10 @@ func TestSnapshotWorkspace(t *testing.T) {
 	run("git", "-C", repo, "add", "value")
 	run("git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "snapshot")
 	write(filepath.Join(repo, "value"), "dirty")
-	cfg, _ := json.Marshal(object{"git": object{"code": gitSource{repo, "base"}}, "nanofs": object{"data": image}})
+	run("git", "-C", repo, "config", "user.name", "Test")
+	run("git", "-C", repo, "config", "user.email", "test@example.org")
+	run("git", "-C", repo, "branch", "exp")
+	cfg, _ := json.Marshal(object{"git": object{"code": gitSource{Path: repo, Revision: "base"}, "exp": gitSource{Path: repo, Revision: "exp", Writable: true}}, "nanofs": object{"data": image}})
 	write(rt.config, string(cfg))
 	driver, _, _ := strings.Cut(bridge, `if __name__ == "__main__":`)
 	rt.driver = driver + `
@@ -105,9 +130,16 @@ for name, original in (("code","committed"), ("data","image")):
         out.write("private")
     assert open(copy).read() == "private"
     assert open(path).read() == original
+with open("/mnt/experiment/value", "w") as out:
+    out.write("experiment")
+assert open("/mnt/code/value").read()=="committed"
+rpc("next")
 rpc("message",text="ok")
+assert rpc("next")["finish"]
 `
+	rw := "rw"
 	in := startRequest{Profile: "probe", NetworkPolicy: "offline", Tools: []definition{}, Mounts: []mount{
+		{Source: "exp", Type: "git", Target: "/work/experiment", Mode: &rw},
 		{Source: "code", Type: "git", Target: "/work/code"},
 		{Source: "code", Type: "overlay", Target: "/work/code-edit"},
 		{Source: "data", Type: "nanofs", Target: "/work/data"},
@@ -115,11 +147,29 @@ rpc("message",text="ok")
 	}}
 	h := newHost(t.Context(), rt)
 	defer h.close()
-	if _, err := h.start(t.Context(), in); err != nil {
+	started, err := h.start(t.Context(), in)
+	if err != nil {
 		t.Fatal(err)
 	}
 	event, err := h.wait(t.Context(), WAIT_SECONDS*time.Second)
 	if err != nil || event["text"] != "ok" {
 		t.Fatal(event, err)
 	}
+	run("git", "-C", repo, "diff", "--exit-code", "base", "exp")
+	id := started["agent_id"].(string)
+	if _, err := h.finish(id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.send(id, "late"); err == nil {
+		t.Fatal("accepted turn after finish")
+	}
+	event, err = h.wait(t.Context(), WAIT_SECONDS*time.Second)
+	if err != nil || event["type"] != "exited" || event["status"] != 0 {
+		t.Fatal(event, err)
+	}
+	value, err := exec.Command("git", "-C", repo, "show", "exp:value").Output()
+	if err != nil || string(value) != "experiment" {
+		t.Fatal(string(value), err)
+	}
+	run("git", "-C", repo, "diff", "--exit-code", "base", "exp^")
 }

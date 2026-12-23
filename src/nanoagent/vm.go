@@ -28,7 +28,10 @@ func (a *session) dispatch(ctx context.Context, r request) object {
 		return object{"tools": a.definitions}
 	case "next":
 		select {
-		case task := <-a.inbox:
+		case task, ok := <-a.inbox:
+			if !ok {
+				return object{"finish": true}
+			}
 			return object{"task": task}
 		case <-time.After(WAIT_SECONDS * time.Second):
 			return object{}
