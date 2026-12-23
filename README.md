@@ -15,24 +15,20 @@ I’m looking for a handful of early experimenters. [Boot it](#quick-start), bri
 
 ## Run Claude Code and Codex with nanoagent
 
-**[Homebrew](https://github.com/tjorvi/nanokern/blob/v0.1.5/README.md#install-with-homebrew)** · **[mise](https://github.com/tjorvi/nanokern/blob/v0.1.5/README.md#install-with-mise-on-apple-silicon)** · **[Agent setup](https://github.com/tjorvi/nanokern/blob/v0.1.5/docs/agent-workflows.md#setup-on-apple-silicon)** · **[Development MCP API](https://github.com/tjorvi/nanokern/blob/share-program-files/docs/agent-workflows.md#parent-mcp-api)**
+**[Homebrew](https://github.com/tjorvi/nanokern/blob/v0.1.6/README.md#install-with-homebrew)** · **[mise](https://github.com/tjorvi/nanokern/blob/v0.1.6/README.md#install-with-mise-on-apple-silicon)** · **[Host configuration](https://github.com/tjorvi/nanokern/blob/v0.1.6/docs/agent-workflows.md#host-configuration)** · **[MCP API](https://github.com/tjorvi/nanokern/blob/v0.1.6/docs/agent-workflows.md#parent-mcp-api)**
 
-Nanoagent is a stdio MCP server. Each `start_session` boots a fresh VM.
-The caller chooses the network policy, read-only project folders and custom
-tools. For example, a reviewer can read your source and ask you a question
-through a tool you define. You answer through MCP without giving the
-reviewer write access to your checkout.
+Install [v0.1.6](https://github.com/tjorvi/nanokern/releases/tag/v0.1.6) on Apple silicon with
+`brew install tjorvi/tap/nanokern` or `mise use github:tjorvi/nanokern@0.1.6`.
+Point your MCP client at **`nanoagent mcp`**. It waits for JSON-RPC on stdin.
+Each `start_session` boots a fresh VM with its own name, network policy,
+read-only project folders and tools supplied by the caller.
 
-With [v0.1.5](https://github.com/tjorvi/nanokern/releases/tag/v0.1.5),
-run `nanokern doctor` to check native boot. Agent sessions also need
-[Linux guest data](https://github.com/tjorvi/nanokern/blob/v0.1.5/README.md#build-a-local-tap-for-development).
-Use the matching release checkout to build the data with `just setup-agents`
-and install it with `./packaging/install-agent-data`.
-
-The [development branch](https://github.com/tjorvi/nanokern/tree/share-program-files)
-adds [named sessions](https://github.com/tjorvi/nanokern/blob/share-program-files/docs/agent-workflows.md#session-names)
-and a [minimal Alpine test](https://github.com/tjorvi/nanokern/blob/share-program-files/docs/agent-workflows.md#experimental-alpine-compatibility-test)
-that runs both Linux CLIs against a local test provider.
+The first session pulls its runtime and selected CLI into
+[nanostore](https://github.com/tjorvi/nanokern/blob/v0.1.6/docs/agent-workflows.md#on-demand-pulls-and-nanostore).
+No checkout, Docker or separate guest setup is needed. Use `nanoagent pull`
+to prefetch both CLIs or `nanoagent mcp --no-pull` to disable downloads.
+Try the offline probe without credentials. Live agents require host policy
+and [provider login](https://github.com/tjorvi/nanokern/blob/v0.1.6/docs/agent-workflows.md#provider-login-and-desktop-registration).
 
 ## What makes nanokern different?
 
