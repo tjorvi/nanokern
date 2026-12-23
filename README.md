@@ -486,6 +486,16 @@ To remove the local installation, run `brew uninstall nanokern` then
 `NANOKERN_RELEASE_URL` to the HTTPS directory containing the tarball when
 generating a formula for a remote tap. Packaging does not publish anything.
 
+### Publish a release
+
+On Apple silicon, sync `main` with origin and run `just release-check vX.Y.Z`.
+Write a title on the first line of `build/notes.md`, then a blank line and
+Markdown release notes. Run `just publish vX.Y.Z build/notes.md` to bump versions,
+test the package, push the release commit and tag, publish verified GitHub
+assets and update Homebrew. If publication stops after saving
+`build/dist/vX.Y.Z/release.json`, inspect the remote state and run
+`just publish-resume vX.Y.Z` from the release commit to reuse the tested files.
+
 ### Run a real project on another Mac
 
 Start Docker for the initial Debian image build. Run from the checkout root.

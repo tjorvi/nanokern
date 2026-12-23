@@ -1,0 +1,4 @@
+interface:
+  display_name: "Publish Nanokern"
+  short_description: "Test and publish Nanokern releases for Apple silicon"
+  default_prompt: "Use $publish-nanokern to prepare and publish the requested Nanokern version."

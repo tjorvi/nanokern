@@ -139,3 +139,18 @@ shell: boot
 
 _image:
     @test -s build/agent.nfs && test -x build/gateway && test -x build/nano && test -x build/borderguard/release/nano-borderguard || { echo "Run just setup-agents first" >&2; exit 1; }
+
+# Check main, the version, local prerequisites, GitHub and the tap without publishing.
+[positional-arguments]
+release-check version:
+    mise exec -- uv run --no-project --offline --python '>=3.11' python packaging/publish.py check "$1"
+
+# Build and test a release, push main and tag, publish verified assets and update Homebrew.
+[positional-arguments]
+publish version notes:
+    mise exec -- uv run --no-project --offline --python '>=3.11' python packaging/publish.py publish "$1" "$2"
+
+# Continue a partially published release using the exact tested files in build/dist.
+[positional-arguments]
+publish-resume version:
+    mise exec -- uv run --no-project --offline --python '>=3.11' python packaging/publish.py resume "$1"
