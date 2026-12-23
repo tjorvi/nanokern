@@ -15,6 +15,7 @@ EXEC_RECORD_BYTES = 4096
 # limit costs what a program then uses, in the service's own memory on the
 # Mac, and none of these slow down calls that stay below them.
 WORKERS = 512  # Threads serving calls; each blocked call holds one. Further calls wait their turn.
+INSTALL_ERROR_BYTES = 4096  # One bounded read per failed CLI download. Ignore excess diagnostic data.
 TRANSFER_BYTES = 1 << 20  # The most one read or write moves. More memory per call, fewer calls.
 MAPPED_FILE_BYTES = 256 << 20  # File bytes one private mmap copies, at the time of the call.
 PROGRAM_BYTES = 256 << 20  # A program's or interpreter's file, read whole at exec.

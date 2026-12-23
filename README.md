@@ -15,22 +15,22 @@ I’m looking for a handful of early experimenters. [Boot it](#quick-start), bri
 
 ## Run Claude Code and Codex with nanoagent
 
-**[Homebrew](https://github.com/tjorvi/nanokern/blob/v0.1.7/README.md#install-with-homebrew)** · **[mise](https://github.com/tjorvi/nanokern/blob/v0.1.7/README.md#install-with-mise-on-apple-silicon)** · **[Host configuration](https://github.com/tjorvi/nanokern/blob/v0.1.7/docs/agent-workflows.md#host-configuration)** · **[MCP API](https://github.com/tjorvi/nanokern/blob/v0.1.7/docs/agent-workflows.md#parent-mcp-api)**
+**[Homebrew](https://github.com/tjorvi/nanokern/blob/v0.1.8/README.md#install-with-homebrew)** · **[mise](https://github.com/tjorvi/nanokern/blob/v0.1.8/README.md#install-with-mise-on-apple-silicon)** · **[Host configuration](https://github.com/tjorvi/nanokern/blob/v0.1.8/docs/agent-workflows.md#host-configuration)** · **[MCP API](https://github.com/tjorvi/nanokern/blob/v0.1.8/docs/agent-workflows.md#parent-mcp-api)**
 
-Install [v0.1.7](https://github.com/tjorvi/nanokern/releases/tag/v0.1.7) on Apple silicon with
-`brew install tjorvi/tap/nanokern` or `mise use github:tjorvi/nanokern@0.1.7`.
+Install [v0.1.8](https://github.com/tjorvi/nanokern/releases/tag/v0.1.8) on Apple silicon with
+`brew install tjorvi/tap/nanokern` or `mise use github:tjorvi/nanokern@0.1.8`.
 Point your MCP client at **`nanoagent mcp`**. It waits for JSON-RPC on stdin.
 Each `start_session` boots a fresh VM with its own name, network policy,
 read-only project folders and tools supplied by the caller.
 
 The first session pulls its runtime and selected CLI into
-[nanostore](https://github.com/tjorvi/nanokern/blob/v0.1.7/docs/agent-workflows.md#on-demand-pulls-and-nanostore).
+[nanostore](https://github.com/tjorvi/nanokern/blob/v0.1.8/docs/agent-workflows.md#on-demand-pulls-and-nanostore).
 No checkout, Docker or separate guest setup is needed. Use `nanoagent pull`
 to prefetch both CLIs or `nanoagent mcp --no-pull` to disable downloads.
 Try the offline probe without credentials. For live agents, configure the
-[host policies](https://github.com/tjorvi/nanokern/blob/v0.1.7/docs/agent-workflows.md#host-configuration)
+[host policies](https://github.com/tjorvi/nanokern/blob/v0.1.8/docs/agent-workflows.md#host-configuration)
 and run `nanoagent login codex` or `nanoagent login claude` on the Mac.
-Approve [sign-in](https://github.com/tjorvi/nanokern/blob/v0.1.7/docs/agent-workflows.md#provider-login-and-desktop-registration)
+Approve [sign-in](https://github.com/tjorvi/nanokern/blob/v0.1.8/docs/agent-workflows.md#provider-login-and-desktop-registration)
 in your browser. No separate Borderguard or host agent CLI is required.
 
 [Composable workloads and typed interfaces](docs/composable-workloads.md)
@@ -341,12 +341,12 @@ Linux image. Missing optional data alone leaves the exit status at 0.
 
 ### Install with mise on Apple silicon
 
-Install v0.1.7 from GitHub Releases with the
+Install v0.1.8 from GitHub Releases with the
 [GitHub backend](https://mise.jdx.dev/dev-tools/backends/github.html)
 in a project that uses nanokern.
 
 ```sh
-mise use github:tjorvi/nanokern@0.1.7
+mise use github:tjorvi/nanokern@0.1.8
 mise exec -- nanokern hello
 mise which nanoagent
 ```

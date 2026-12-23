@@ -16,4 +16,4 @@ serde.workspace = true
 # The audit keeps the first 64 members of an object, so their order counts.
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = "0.10"
-ureq = { version = "=3.6.0", default-features = false, features = ["rustls"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls", "platform-verifier"] }

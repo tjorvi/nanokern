@@ -585,6 +585,9 @@ pub mod agent {
     pub const VM_SECONDS: u64 = 3600;
     // One timer per launch. Cancel an unresponsive login or guest handshake.
     pub const START_SECONDS: u64 = 30;
+    // One disposable installer VM at a time. On transient download errors
+    // discard staging and wait 1 then 2 seconds. Fail after the last retry.
+    pub const CLI_RETRIES: usize = 2;
     // One loopback listener and timer per login. Close on timeout without saving.
     pub const LOGIN_SECONDS: u64 = 300;
     // One expiry check per Codex launch. Refresh within this window or fail closed.

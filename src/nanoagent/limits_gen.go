@@ -12,6 +12,7 @@ const (
 	REPLY_SECONDS         = 300
 	VM_SECONDS            = 3600
 	START_SECONDS         = 30
+	CLI_RETRIES           = 2
 	LOGIN_SECONDS         = 300
 	REFRESH_EARLY_SECONDS = 300
 	CLAUDE_TTL_SECONDS    = 28800
