@@ -60,7 +60,7 @@ func tool[T any](s *mcp.Server, name, description string, fn func(context.Contex
 func serve(ctx context.Context, rt runtimePaths) error {
 	h := newHost(ctx, rt)
 	defer h.close()
-	s := mcp.NewServer(&mcp.Implementation{Name: "nanoagent", Version: "0.1.15"}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "nanoagent", Version: "0.1.16"}, nil)
 	tool(s, "capabilities", "List network policies and mount roots without host paths.", func(context.Context, struct{}) (object, error) { return rt.capabilities() })
 	tool(s, "start_session", "Start a fresh VM with a named network policy, policy-controlled mounts under /work and parent tools. Use probe with offline for tests.", h.start)
 	tool(s, "list_sessions", "List session names, IDs and profiles for this server. Use agent_id for commands.", func(context.Context, struct{}) (object, error) {
