@@ -194,6 +194,20 @@ The [checkpoint test](tests/nanofs-ckpt) exports a run as an OCI layer, rolls ba
 
 See [src/nanofs/DESIGN.md](src/nanofs/DESIGN.md) for the full on-disk layout, benchmarks, and design notes.
 
+### Build an OCI image in nanokern
+
+On Apple silicon with `jq` installed, run [examples/build-oci](examples/build-oci) with a new output path.
+
+```sh
+./boot
+./src/nanofs/coord/build
+mise exec -- just nanostore
+./examples/build-oci ./build/hello-alpine
+build/bin/nanostore inspect latest --from ./build/hello-alpine
+```
+
+The example pulls `alpine:3.22` from Docker Hub, applies its layers to NanoFS and takes a checkpoint. Alpine's shell writes a greeting to `/etc/motd` inside the VM. The example appends the changes as a layer to a new OCI layout tagged `latest`, then boots a fresh read-only copy from that layout to verify the greeting. No Docker daemon is needed.
+
 ### Offline image tools
 
 Use [tools/nanofs](tools/nanofs) with a stopped image and a new output path. The first NanoFS export builds `build/nanofs-tool` if needed.
