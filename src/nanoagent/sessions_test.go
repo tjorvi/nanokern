@@ -60,36 +60,6 @@ func TestTools(t *testing.T) {
 	}
 }
 
-func TestRefresh(t *testing.T) {
-	base := t.TempDir()
-	t.Setenv("BORDERGUARD_AGENTS_DIR", base)
-	dir := filepath.Join(base, "codex")
-	login := filepath.Join(dir, "auth.json")
-	cli := filepath.Join(base, "cli")
-	t.Setenv("NANOAGENT_CODEX", cli)
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	must(os.Mkdir(dir, 0700))
-	must(os.WriteFile(login, []byte("{}"), 0600))
-	must(refresh(t.Context()))
-	must(os.Chtimes(login, time.Unix(0, 0), time.Unix(0, 0)))
-	must(os.WriteFile(cli, []byte(`#!/bin/sh
-set -eu
-read -r init
-echo '{"id":1,"result":{}}'
-read -r ready
-read -r request
-case "$request" in *account/read*refreshToken*true*) ;; *) exit 1;; esac
-touch "$CODEX_HOME/auth.json"
-echo '{"id":2,"result":{"account":{}}}'
-`), 0700))
-	must(refresh(t.Context()))
-}
-
 func TestLifecycle(t *testing.T) {
 	if os.Getenv("NANOAGENT_INTEGRATION") == "" {
 		t.Skip("requires just setup-agents")

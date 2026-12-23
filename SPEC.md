@@ -437,7 +437,7 @@ Borderguard's catalog there when it runs.
 
 `--egress` names a policy and can be repeated; without one every request is
 denied. `--agent claude` adds Claude Code's policy and swaps the credential from
-`borderguard login claude` in on the way to `api.anthropic.com`. The VM has only
+`nanoagent login claude` in on the way to `api.anthropic.com`. The VM has only
 a placeholder, which comes as an argument to the owner, the gateway below.
 `--sessions` says where the audit goes. The exit status is the VM's. An invalid policy or an audit that cannot be started means no VM.
 

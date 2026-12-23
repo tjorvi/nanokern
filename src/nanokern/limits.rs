@@ -585,6 +585,10 @@ pub mod agent {
     pub const VM_SECONDS: u64 = 3600;
     // One timer per launch. Cancel an unresponsive login or guest handshake.
     pub const START_SECONDS: u64 = 30;
-    // One stat on launch. Older Codex grants require a host refresh first.
-    pub const REFRESH_SECONDS: u64 = 86400;
+    // One loopback listener and timer per login. Close on timeout without saving.
+    pub const LOGIN_SECONDS: u64 = 300;
+    // One expiry check per Codex launch. Refresh within this window or fail closed.
+    pub const REFRESH_EARLY_SECONDS: u64 = 300;
+    // Fallback expiry for a Claude grant without expires_in. One timestamp per grant.
+    pub const CLAUDE_TTL_SECONDS: u64 = 28800;
 }

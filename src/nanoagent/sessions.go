@@ -172,15 +172,18 @@ func (h *host) start(ctx context.Context, in startRequest) (object, error) {
 	h.mu.Unlock()
 	// Validate policy, tools and admission before fetching anything. Only
 	// guest startup counts against the VM handshake deadline below.
-	if h.rt.cache != nil {
-		cancelPull := context.AfterFunc(ctx, stop)
-		err := h.rt.ensure(life, in.Profile)
-		cancelPull()
-		if err != nil {
-			close(a.done)
-			h.cancel(a.id)
-			return nil, err
-		}
+	cancelPreparation := context.AfterFunc(ctx, stop)
+	if h.rt.upstream == "" && in.Profile != "probe" {
+		err = checkGrant(life, in.Profile)
+	}
+	if err == nil && h.rt.cache != nil {
+		err = h.rt.ensure(life, in.Profile)
+	}
+	cancelPreparation()
+	if err != nil {
+		close(a.done)
+		h.cancel(a.id)
+		return nil, err
 	}
 	go func() {
 		defer close(a.done)

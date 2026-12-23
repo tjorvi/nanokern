@@ -41,7 +41,7 @@ pub fn relay(socket: &Path, exchange: Exchange) -> io::Result<()> {
     Ok(())
 }
 
-// Use only the access grant. The official host login owns refresh and the
+// Use only the access grant. Nanoagent owns refresh and the
 // next launch reads the replacement. No auth.json enters the guest.
 pub fn codex(directory: &Path) -> io::Result<borderguard_host::upstream::Secret> {
     use std::sync::{Arc, RwLock};

@@ -21,6 +21,16 @@ else
 fi
 export NANOAGENT_TEST_BIN="$bin/nanoagent"
 export NANOKERN_DATA_HOME="$PWD/build"
+# Exercise the packaged login commands without opening a browser or touching
+# user grants. The callback and exchange tests use local servers in Go.
+for agent in codex claude; do
+    dir="$tmp/grants/$agent"
+    mkdir -p -m 700 "$dir"
+    printf '%s\n' '{"fixture":true}' > "$dir/auth.json"
+    BORDERGUARD_AGENTS_DIR="$tmp/grants" "$NANOAGENT_TEST_BIN" login "$agent" 2>"$tmp/login"
+    grep -q "nanoagent login $agent --force" "$tmp/login"
+    test "$(cat "$dir/auth.json")" = '{"fixture":true}'
+done
 mkdir "$tmp/project dir"
 echo sample > "$tmp/project dir/fixture"
 (

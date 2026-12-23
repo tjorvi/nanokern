@@ -88,11 +88,6 @@ func (a *session) listen(ctx context.Context, l net.Listener) {
 
 func (rt runtimePaths) run(a *session, p launch) object {
 	failed := object{"type": "failed", "text": "VM failed to start"}
-	if p.profile == "codex" && rt.upstream == "" {
-		if err := refresh(a.ctx); err != nil {
-			return failed
-		}
-	}
 	dir, err := os.MkdirTemp("/tmp", "nanoagent-")
 	if err != nil {
 		return failed
