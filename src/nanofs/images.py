@@ -1,4 +1,4 @@
-"""Offline NanoFS tools. All outputs must be new paths."""
+"""Offline NanoFS tools. Outputs must be new paths or new Git branches."""
 import argparse
 import hashlib
 import json
@@ -11,20 +11,22 @@ import tarfile
 import tempfile
 
 import pack
+from git_overlay import commit_overlay
+from overlay import directory_layer
 
 ROOT = Path(__file__).resolve().parents[2]
 OCI = "application/vnd.oci.image."
 
 
-def make_layer(source, path, start, end):
+def make_layer(source, path, start, end, workdir):
     """Use an ordinary uncompressed tar as the interchange format."""
+    if workdir is not None and not source.is_dir():
+        raise ValueError("--workdir requires an upper directory")
     if source.is_dir() or source.suffix == ".tar":
         if start or end is not None:
             raise ValueError("checkpoint selection requires NanoFS")
         if source.is_dir():
-            with tarfile.open(path, "w") as archive:
-                for child in sorted(source.iterdir()):
-                    archive.add(child, arcname=child.name)
+            directory_layer(source, path, workdir)
         else:
             with tarfile.open(source, "r:"):
                 shutil.copyfile(source, path)
@@ -100,18 +102,43 @@ def main():
         ("pack", "directory to sparse NanoFS"),
         ("extract", "NanoFS to directory"),
         ("oci", "NanoFS, directory or .tar to OCI layout"),
+        ("git", "commit NanoFS, directory or .tar changes to a new Git branch"),
         ("overlay", "append NanoFS, directory or .tar to a single-image OCI layout"),
     ]:
         sub = commands.add_parser(name, help=help_text)
         if name == "overlay":
             sub.add_argument("base", type=Path)
+        if name == "git":
+            sub.add_argument("base", metavar="REPO:REV")
+            sub.add_argument("-m", "--message", default="Apply NanoFS overlay")
+        if name in ("git", "oci", "overlay"):
+            sub.add_argument("--workdir", type=Path, help="original VM overlay workdir for a host upper")
         sub.add_argument("source", type=Path)
-        sub.add_argument("output", type=Path)
+        if name == "git":
+            sub.add_argument("branch", help="new local branch")
+        else:
+            sub.add_argument("output", type=Path)
         if name != "pack":
             sub.add_argument("--from", dest="start", type=int, default=0, metavar="ID",
                              help="only changes since this checkpoint, including whiteouts")
             sub.add_argument("--to", type=int, metavar="ID", help="end at a CoW checkpoint")
+    cli.set_defaults(workdir=None)
     args = cli.parse_args()
+    try:
+        if args.command == "git":
+            with tempfile.TemporaryDirectory() as tmp:
+                layer = Path(tmp).resolve() / "layer.tar"
+                if layer.is_relative_to(args.source.resolve()):
+                    cli.error("temporary directory cannot be inside the source")
+                make_layer(args.source, layer, args.start, args.to, args.workdir)
+                print(commit_overlay(args.base, layer, args.branch, args.message))
+        else:
+            write_image(cli, args)
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.CalledProcessError) as e:
+        cli.error(str(e))
+
+
+def write_image(cli, args):
     src, out = args.source, args.output
     if os.path.lexists(out):
         cli.error("output already exists")
@@ -121,28 +148,25 @@ def main():
         cli.error("output cannot be inside the base layout")
     if args.command == "extract" and not src.is_file():
         cli.error("expected an image file")
-    try:
-        with tempfile.TemporaryDirectory(dir=out.parent.resolve()) as tmp:
-            dest = Path(tmp) / "result"
-            if args.command == "pack":
-                if not src.is_dir():
-                    cli.error("expected a directory")
-                img = pack.Image(dest, create_size=pack.DEFAULT_SIZE_GB << 30)
-                try:
-                    img.add_host_path(src.resolve(), "/")
-                finally:
-                    img.close()
+    with tempfile.TemporaryDirectory(dir=out.parent.resolve()) as tmp:
+        dest = Path(tmp) / "result"
+        if args.command == "pack":
+            if not src.is_dir():
+                cli.error("expected a directory")
+            img = pack.Image(dest, create_size=pack.DEFAULT_SIZE_GB << 30)
+            try:
+                img.add_host_path(src.resolve(), "/")
+            finally:
+                img.close()
+        else:
+            layer = Path(tmp) / "layer.tar"
+            make_layer(src, layer, args.start, args.to, args.workdir)
+            if args.command == "extract":
+                dest.mkdir()
+                subprocess.run(["tar", "--no-same-owner", "-xf", layer, "-C", dest], check=True)
             else:
-                layer = Path(tmp) / "layer.tar"
-                make_layer(src, layer, args.start, args.to)
-                if args.command == "extract":
-                    dest.mkdir()
-                    subprocess.run(["tar", "--no-same-owner", "-xf", layer, "-C", dest], check=True)
-                else:
-                    write_oci(layer, dest, getattr(args, "base", None))
-            dest.rename(out)
-    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.CalledProcessError) as e:
-        cli.error(str(e))
+                write_oci(layer, dest, getattr(args, "base", None))
+        dest.rename(out)
 
 
 if __name__ == "__main__":

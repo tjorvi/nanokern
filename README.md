@@ -210,16 +210,25 @@ The example pulls `alpine:3.22` from Docker Hub, applies its layers to NanoFS an
 
 ### Offline image tools
 
-Use [tools/nanofs](tools/nanofs) with a stopped image and a new output path. The first NanoFS export builds `build/nanofs-tool` if needed.
+Use [tools/nanofs](tools/nanofs) with a stopped image or overlay. Choose a new output path or a new local Git branch. The first NanoFS export builds `build/nanofs-tool` if needed.
 
 ```sh
 tools/nanofs pack ./rootfs root.nfs
 tools/nanofs extract root.nfs ./copy
 tools/nanofs oci root.nfs ./base
 tools/nanofs overlay ./base ./changes ./updated
+tools/nanofs git "$PWD:HEAD" ./changes vm-result -m "Apply VM edits"
 ```
 
-`oci` and `overlay` accept a NanoFS image, a directory's contents, or an uncompressed layer tar named `*.tar`. They write a local single-image OCI layout tagged `latest`. New images default to Linux arm64 with no startup command. An overlay keeps the base layers and runtime settings.
+`oci` and `overlay` write a local single-image OCI layout tagged `latest`. New images default to Linux arm64 with no startup command. An overlay keeps the base layers and runtime settings.
+
+`git REPO:REV SOURCE NEW_BRANCH` writes one commit on top of the specified revision and prints its ID. It leaves the checkout, index and existing branches alone. Use the same commit ID for the VM's `--git` mount and the export if the branch might move. Git stores file contents, symlinks and executable bits. Empty directories, ownership and timestamps are omitted.
+
+All three commands accept the same sources.
+
+- A NanoFS image or an uncompressed layer tar named `*.tar`.
+- A directory of changes with inline `.wh.NAME` deletion markers and `.wh..wh..opq` opaque directories. The tool also accepts `.ovlwh.NAME` and `.ovlwh..opq`.
+- A stopped VM overlay directory containing `upper/` and `work/`. Pass their parent directly. Only upper entries and the corresponding deletions are exported. Use the original directories because the work metadata identifies directories by inode. For other names, pass the upper directory as the source and add `--workdir PATH`.
 
 For a NanoFS input, use `--from ID` to export changes since a checkpoint, including `.wh.*` deletion markers. Use `--to ID` to stop at a historical checkpoint with continuous CoW history. Omit both for the current tree.
 
@@ -228,6 +237,7 @@ build/nanofs-tool list root.nfs
 tools/nanofs extract root.nfs ./changes --from 1 --to 2
 tools/nanofs oci root.nfs ./v1 --to 1
 tools/nanofs overlay ./v1 root.nfs ./v2 --from 1 --to 2
+tools/nanofs git "$PWD:main" root.nfs vm-checkpoint --from 1 --to 2
 build/nanofs-tool layer root.nfs 1 --to 2 change.tar
 ```
 

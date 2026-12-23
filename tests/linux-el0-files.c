@@ -48,6 +48,16 @@ static int count(const char *dir) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "git-committed")) {
+        expect("/saved/local", "Upper");
+        expect("/saved/new", "created");
+        expect("/saved/truncate", "short");
+        expect("/base/sub/file", "lower");
+        check(access("/saved/sub/gone", F_OK) < 0 && errno == ENOENT, "saved nested whiteout");
+        check(access("/saved/remove", F_OK) < 0 && errno == ENOENT, "saved root whiteout");
+        puts("git overlay commit passed");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "git")) {
         expect("/base/sub/file", "lower");
         expect("/old/sub/file", "older");

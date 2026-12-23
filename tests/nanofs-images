@@ -38,12 +38,57 @@ test "$(cat "$tmp/head/new")" = later
 test ! -e "$tmp/head/remove"
 $fs overlay "$tmp/result" "$tmp/later.tar" "$tmp/third"
 $fs overlay "$tmp/third" "$tmp/change" "$tmp/fourth"
+
+# Feed the same layers to Git, keeping the user's checkout and index intact.
+repo=$tmp/repo
+git init -q -b main "$repo"
+git -C "$repo" config user.name Test
+git -C "$repo" config user.email test@example.org
+git -C "$repo" config commit.gpgsign false
+cp -R "$tmp/root/." "$repo"
+git -C "$repo" add .
+git -C "$repo" commit -qm base
+echo staged > "$repo/remove"
+git -C "$repo" add remove
+echo dirty > "$repo/remove"
+index=$(git -C "$repo" write-tree)
+oid=$($fs git "$repo:main" "$img" result --from 1 --to 2 -m snapshot)
+test "$(git -C "$repo" rev-parse result)" = "$oid"
+test "$(git -C "$repo" rev-parse result^)" = "$(git -C "$repo" rev-parse main)"
+test "$(git -C "$repo" show result:new)" = new
+test "$(git -C "$repo" log -1 --format=%s result)" = snapshot
+test -z "$(git -C "$repo" ls-tree result remove)"
+$fs git "$repo:$oid" "$tmp/later.tar" third
+test "$(git -C "$repo" show third:new)" = later
+mkdir "$tmp/change/bin"
+touch "$tmp/change/bin/.ovlwh..opq"
+ln -s ../new "$tmp/change/bin/sym"
+chmod +x "$tmp/change/new"
+ln "$tmp/change/new" "$tmp/change/alias"
+$fs git "$repo:main" "$tmp/change" fourth
+test "$(git -C "$repo" show fourth:bin/sym)" = ../new
+test "$(git -C "$repo" show fourth:alias)" = later
+git -C "$repo" ls-tree fourth new | grep -q '^100755 '
+test -z "$(git -C "$repo" ls-tree fourth bin/run)"
+$fs overlay "$tmp/fourth" "$tmp/change" "$tmp/fifth"
+mkdir "$tmp/bad"
+ln -s "$tmp/root" "$tmp/bad/upper"
+mkdir "$tmp/bad/work"
+if $fs overlay "$tmp/base" "$tmp/bad" "$tmp/unwanted" 2>/dev/null; then exit 1; fi
+test ! -e "$tmp/unwanted"
+if $fs git "$repo:main" "$tmp/bad" unsafe 2>/dev/null; then exit 1; fi
+test -z "$(git -C "$repo" branch --list unsafe)"
+if $fs git "$repo:main" "$tmp/change" result 2>/dev/null; then exit 1; fi
+test "$(git -C "$repo" rev-parse result)" = "$oid"
+test "$(git -C "$repo" write-tree)" = "$index"
+test "$(cat "$repo/remove")" = dirty
+test "$(git -C "$repo" symbolic-ref --short HEAD)" = main
 mise exec uv -- uv --no-cache run --offline python - "$tmp" <<'PY'
 import hashlib, json, sys, tarfile
 from pathlib import Path
 
 layers = []
-for name in ("base", "result", "third", "fourth"):
+for name in ("base", "result", "third", "fourth", "fifth"):
     root = Path(sys.argv[1]) / name
     def blob(desc):
         key = desc["digest"].removeprefix("sha256:")
@@ -64,6 +109,10 @@ for name in ("base", "result", "third", "fourth"):
             assert "remove" in archive.getnames() and "new" not in archive.getnames()
         elif name == "result":
             assert set(archive.getnames()) == {"new", ".wh.remove"}
+        elif name == "fifth":
+            assert "bin/.wh..wh..opq" in archive.getnames()
+            assert "bin/.ovlwh..opq" not in archive.getnames()
+            assert archive.getmember("bin/sym").linkname == "../new"
         else:
             assert archive.extractfile("new").read() == b"later\n"
 print("nanofs-images passed")

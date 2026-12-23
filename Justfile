@@ -62,6 +62,7 @@ test: build check test-fs test-network test-nanostore
 # Exercise host mounts, persistence, checkpoints, mapping and sharing.
 test-fs: build
     ./tests/host-mount
+    ./tests/nanofs-images
     ./tests/nanofs
     ./tests/nanofs-ckpt
     ./tests/nanofs-mapped

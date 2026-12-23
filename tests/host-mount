@@ -87,3 +87,33 @@ guest --guest-tmpfs /ram --git "$repo:HEAD:/base" --git "$repo:previous:/old"
 test "$(cat "$repo/sub/file")" = dirty
 if guest --git "$repo:example:/base:rw" 2>"$tmp/error"; then exit 1; fi
 grep -q 'always read-only' "$tmp/error"
+
+# Apply an actual stopped VM's upper and inode-keyed whiteouts, then boot
+# another VM with the resulting commit as its only data source.
+repo="$tmp/base"
+git init -q -b base "$repo"
+git -C "$repo" config user.name Test
+git -C "$repo" config user.email test@example.org
+snapshot
+mkdir -p "$tmp/edit/upper" "$tmp/edit/work"
+ln -s sub/file "$tmp/edit/upper/local"
+mode=overlay-write
+guest --mount "$tmp/edit:/data" --guest-tmpfs /ram --git "$repo:base:/base"
+oid=$(tools/nanofs git "$repo:base" "$tmp/edit" edited)
+mkdir "$tmp/empty"
+tools/nanofs oci "$tmp/empty" "$tmp/layout"
+tools/nanofs overlay "$tmp/layout" "$tmp/edit" "$tmp/updated"
+mise exec uv -- uv --no-cache run --offline python - "$tmp/updated" <<'PY'
+import json, sys, tarfile
+from pathlib import Path
+root = Path(sys.argv[1])
+def blob(desc):
+    return root / "blobs/sha256" / desc["digest"].split(":")[1]
+manifest = json.loads(blob(json.loads((root / "index.json").read_bytes())["manifests"][0]).read_bytes())
+with tarfile.open(blob(manifest["layers"][-1])) as archive:
+    assert set(archive.getnames()) == {"local", "new", "truncate", "sub", "sub/file",
+                                       "sub/.wh.gone", ".wh.remove"}
+    assert archive.extractfile("sub/file").read() == b"Upper"
+PY
+mode=git-committed
+guest --git "$repo:$oid:/saved" --git "$repo:base:/base"
