@@ -1,4 +1,5 @@
 """Linux-side turn driver and stdio MCP adapter. No host credentials."""
+import ctypes
 import http.client
 import json
 import os
@@ -42,11 +43,38 @@ def serve():
         print(json.dumps(reply), flush=True)
 
 
+def mount_root(targets):
+    # Move only the granted mounts into the new root before the pivot.
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def check(result, path):
+        if result:
+            raise OSError(ctypes.get_errno(), "mount failed", path)
+
+    root = b"/tmp"
+    options = b"lowerdir=/,upperdir=/nano-state/upper,workdir=/nano-state/work"
+    check(libc.mount(b"overlay", root, b"overlay", 0, options), root)
+    for path in ["/proc", "/dev", "/sys", "/opt/nanoagent", *targets]:
+        source = os.fsencode(path)
+        target = root + source
+        os.makedirs(target, exist_ok=True)
+        check(libc.mount(source, target, None, 8192, None), path)  # MS_MOVE
+    check(libc.syscall(41, root, root), root)  # arm64 pivot_root
+    os.chdir("/")
+    check(libc.umount2(b"/", 2), root)  # MNT_DETACH
+    # CLI scratch space must be owned by the guest UID.
+    os.makedirs("/tmp", exist_ok=True)
+    check(libc.mount(b"tmpfs", b"/tmp", b"tmpfs", 0, b"mode=1777"), "/tmp")
+
+
 def run(profile):
+    targets = sys.argv[2:]
+    mount_root(targets)
     os.chdir("/work")
-    for name in sys.argv[2:]:
-        os.stat("/mnt/" + name)
-        os.symlink("/mnt/" + name, name)
+    for path in targets:
+        if path.startswith("/mnt/"):
+            os.stat(path)
+            os.symlink(path, os.path.basename(path))
     tools = rpc("list")["tools"]
     first = True
     while True:

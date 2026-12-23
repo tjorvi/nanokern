@@ -18,7 +18,7 @@ async def call(client, name, **args):
     return result.structuredContent
 
 
-async def exercise(client, profile, restricted=False):
+async def exercise(client, root, profile, restricted=False):
     tool = dict(name="ask", description="Ask the parent", inputSchema={
         "type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]})
     session = await call(client, "start_session", profile=profile, task="Use the ask tool to ask which branch.",
@@ -48,6 +48,12 @@ async def exercise(client, profile, restricted=False):
                 await call(client, "send", **session, text="Repeat the previous result.")
     finally:
         await call(client, "cancel", **session)
+
+    if not restricted:
+        history = ".claude/projects" if profile == "claude" else ".codex/sessions"
+        home = root / "states" / event["name"] / "upper/root"
+        assert any(b"Repeat the previous result." in f.read_bytes()
+                   for f in (home / history).rglob("*.jsonl")), history
 
 
 async def filesystem(client, root):
@@ -94,15 +100,15 @@ async def main():
         try:
             port = int(await upstream.stdout.readline())
             command = StdioServerParameters(command=os.getenv("NANOAGENT_TEST_BIN", str(ROOT / "build/bin/nanoagent")),
-                args=["mcp", "--stand-in", f"127.0.0.1:{port}"],
+                args=["mcp", "--overlay-dir", str(root / "states"), "--stand-in", f"127.0.0.1:{port}"],
                 env={"NANOAGENT_CONFIG": str(config), "BORDERGUARD_AGENTS_DIR": tmp,
                      "NANOKERN_DATA_HOME": str(ROOT / "build")})
             async with stdio_client(command) as streams, ClientSession(*streams) as client:
                 await client.initialize()
                 for profile in sys.argv[1:] or ["claude", "codex"]:
-                    await exercise(client, profile)
+                    await exercise(client, root, profile)
                     if profile == "claude":
-                        await exercise(client, profile, restricted=True)
+                        await exercise(client, root, profile, restricted=True)
                         await filesystem(client, root)
         finally:
             upstream.terminate()

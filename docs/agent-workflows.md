@@ -1,10 +1,10 @@
 # Sandboxed agent sessions
 
 [Nanoagent](../src/nanoagent/main.go) is a Go stdio MCP server on the host. Every
-`start_session` boots a new nanokern VM with its own writable NanoFS overlay,
+`start_session` boots a new nanokern VM with its own host-backed root overlay,
 temporary storage, Borderguard instance, private mailbox and custom tools.
-`send` continues the conversation in that VM. Cancel it to discard the
-overlay. No changes are applied to the host checkout.
+`send` continues the conversation in that VM. Cancellation stops the VM and leaves
+the overlay on the Mac. No changes are applied to the host checkout.
 
     ChatGPT desktop (local Codex host) or another MCP client
                       | stdio MCP
@@ -50,16 +50,35 @@ answer. It echoes the task if the catalog is empty. Empty arrays for
 
 ### Session names
 
-Choose a case-sensitive name such as `docs-reviewer` or omit it to get a
+Choose a name such as `docs-reviewer` or omit it to get a
 generated name such as `claude-1`. Use up to 64 ASCII letters, digits,
-underscores or hyphens, starting with a letter or digit. Names are unique
-within one stdio server. Duplicate starts fail. Even a stopped VM reserves
-its name until `cancel` releases the session and its queued events.
+underscores or hyphens, starting with a letter or digit. Nanoagent creates
+a new directory with that name. An existing entry blocks reuse, even after
+cancellation or a server restart. Case sensitivity follows the host volume.
+Automatic names skip existing entries.
 
 Use `list_sessions` to look up names and IDs. Every session event carries
 both. Send commands using the opaque `agent_id` so a delayed reply cannot
-reach a replacement session. Reusing a name always starts a fresh VM.
-The name never selects a host path, a policy or an existing filesystem.
+reach a replacement session.
+
+### Saved files
+
+The default parent is `~/.local/share/nanoagent/overlays`, or
+`$XDG_DATA_HOME/nanoagent/overlays` when set to an absolute data home.
+Override it on the host with `nanoagent mcp --overlay-dir /path/to/agents`.
+MCP callers can supply a name only.
+
+Under each name, `upper/` contains ordinary Mac files created or changed
+across the guest root. The read-only base stays in NanoFS. For example,
+look in `docs-reviewer/upper/root/.claude/projects/` for Claude transcripts
+or `<name>/upper/root/.codex/sessions/` for Codex transcripts. The sibling
+`work/` holds overlay metadata, including deletion markers. Guest `/tmp`
+is temporary. Project and CLI mounts stay read-only.
+
+Keep the parent private and outside shared mounts. Saved files may contain
+sensitive data and guest-created symlinks. Avoid following links when
+inspecting them. Nanoagent neither resumes nor prunes saved directories.
+After stopping an agent, move or remove its directory to free the name.
 
 ### Parent MCP API
 
@@ -349,11 +368,8 @@ Dockerfile language in the agent definition.
 ### Pulling and producing images
 
 The goal is to map immutable layers read-only and share their physical
-pages across VMs. Give each session a private writable overlay backed by
-host storage selected by nanoagent or explicitly granted by the spawner.
-Keep the storage handle separate from the session name. Retention, reopening
-and deletion should be explicit decisions. Today the writable overlay is
-discarded with the VM.
+pages across VMs. Each session already has a private writable overlay
+in the host directory described under [Saved files](#saved-files).
 
 On first use, resolve an OCI reference for the guest architecture, verify
 the content against its digests and reuse it across sessions. Keep registry

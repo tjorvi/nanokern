@@ -32,6 +32,7 @@ The `nixos/nix` image runs `nix-build` as root with build users and fetches from
 
 ## Guest VFS
 
+- **Single-directory nanoagent overlays.** Let guest overlay mounts with a host-backed `upperdir` omit `workdir` to use the startup layers' inline `.wh.*` deletion and opacity markers. Store changes directly under `<overlay-dir>/<agent-name>/` so copying the tree preserves deletions across inode changes. Document the reserved filenames and retain explicit `workdir` support for guests that need literal `.wh.*` names. Test deletion and opaque directories after copying and remounting.
 - **Missing file types and calls on guest mounts.** `splice` and mixed guest/host `sendfile`/`copy_file_range` fail so callers fall back to read and write; `O_TMPFILE` and guest-to-guest regular-file `sendfile`/`copy_file_range` are supported on DiskFS, EL0 tmpfs, and overlays.
 - **Guest descriptors stay in the VFS.** With the host service, passing one over a Unix socket (`SCM_RIGHTS`) and `execveat` on one are not supported.
 - **Interpreters behind host links.** Exec of a program whose ELF interpreter lies on a guest mount, reached through a host symlink, returns `-ENOENT`.

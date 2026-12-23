@@ -18,7 +18,7 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
         config.write_text(f'[mounts]\nexample = "{tmp.name}"\n')
         command = StdioServerParameters(
             env={"NANOAGENT_CONFIG": str(config), "NANOKERN_DATA_HOME": str(Path(__file__).resolve().parents[2] / "build")},
-            command=os.getenv("NANOAGENT_TEST_BIN", str(Path(__file__).resolve().parents[2] / "build/bin/nanoagent")), args=["mcp"])
+            command=os.getenv("NANOAGENT_TEST_BIN", str(Path(__file__).resolve().parents[2] / "build/bin/nanoagent")), args=["mcp", "--overlay-dir", str(Path(tmp.name) / "states")])
         async with asyncio.timeout(60), stdio_client(command) as streams, ClientSession(*streams) as client:
             await client.initialize()
             self.assertEqual({t.name for t in (await client.list_tools()).tools},
@@ -86,7 +86,8 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
             await call("respond", error=True, **b, call_id=other["call_id"], result="late")
             self.assertFalse((await call("cancel", **b))["cancelled"])
             await call("send", error=True, **b, text="after cancel")
-            replacement = await call("start_session", **start, name="probe-2", tools=[])
+            await call("start_session", error=True, **start, name="probe-2", tools=[])
+            replacement = await call("start_session", **start, name="probe-3", tools=[])
             self.assertNotEqual(replacement["agent_id"], b["agent_id"])
             self.assertFalse((await call("cancel", **b))["cancelled"])
             self.assertEqual((await call("wait"))["agent_id"], replacement["agent_id"])
