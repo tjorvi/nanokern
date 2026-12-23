@@ -135,7 +135,8 @@ func doctor(runner: URL, version: String, verbose: Bool) -> Never {
         let url = data.appendingPathComponent("nanoagent/" + $0)
         return readableImage(url) && files.isExecutableFile(atPath: url.path)
     }
-    report("Optional Linux data: agent.nfs \(image ? "present" : "missing or unreadable"), Codex binaries \(codex ? "present" : "missing or not executable")")
+    report("Optional prebuilt Linux data: agent.nfs \(image ? "present" : "missing or unreadable"), Codex binaries \(codex ? "present" : "missing or not executable")")
+    if !image { report("Nanoagent can pull its own runtime on first use.") }
     if (!image || !codex) && verbose { report(agentSetupHint) }
 
     func probe(_ label: String, immediate: Bool = false, copy: Bool = false) -> Bool {

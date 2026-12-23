@@ -142,7 +142,101 @@ The launcher exports each directory read-only under `/mnt` and creates
 a visible symlink in the private `/work` overlay. Richer per-path policies
 are deferred. Unknown sources, writes and extra mount options are rejected.
 
-## Setup on Apple silicon
+## On-demand pulls and nanostore
+
+Point your MCP client at `nanoagent mcp`.
+Starting the server and listing capabilities require no download.
+The first accepted `start_session` prepares only the requested profile.
+Allow extra time on a cold start, or prefetch before starting the server.
+
+```sh
+nanoagent mcp                            # normal use
+nanoagent pull codex                     # optional prefetch
+nanoagent pull                           # prepare both Claude and Codex
+nanoagent mcp --no-pull                  # refuse missing downloads
+```
+
+The host resolves a pinned Linux arm64 Python 3.12 slim image from Docker Hub,
+checks SHA-256 digests and applies the layers and packaged Linux service to
+NanoFS. This is all `probe` needs. For Claude or Codex, a disposable VM
+downloads the pinned Linux CLI from npm through a separate Borderguard
+policy, verifies SHA-512 and extracts only the required binaries. Each
+session mounts its CLI read-only and receives a fresh writable overlay.
+No Docker, host npm, checkout or separate setup command is required.
+
+Downloads are independent of session network policy. Even an offline probe
+can trigger a base pull. Use `--no-pull` to prohibit downloads while allowing
+local conversion from OCI. Model access still requires host policy and login.
+Progress goes to stderr so stdout stays available for MCP.
+
+### Choosing stores
+
+Nanostore defaults to `$XDG_DATA_HOME/nanostore` or
+`~/.local/share/nanostore`. Each invocation can select a different store.
+
+```sh
+nanoagent mcp --store ./project-cache
+nanoagent mcp --from ./shared --from default --store ./project-cache
+nanoagent pull probe --from ./python-layout --store ./project-cache --no-pull
+```
+
+Each `--from` supplies a read-only OCI layout or store, searched in order
+for verified blobs. The single writable `--store` is searched last and
+receives new downloads. Choosing it replaces the default unless you
+also pass `--from default`. Use a trusted private directory for writes.
+A complete read-only hit needs no persistent copy of the OCI blobs.
+
+Each manifest digest names a self-contained [OCI image layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md)
+under the store root. Other tools can open that directory directly.
+Derived files live separately in `.nanoagent/<recipe-key>/` in the writable
+store. Read-only sources never supply derived executables. There is no
+daemon, registry of stores or saved selection. Currently only the pinned
+Python image is supported.
+
+For compatibility, an existing legacy `agent.nfs` in the user data directory
+or development build takes precedence when neither store flag is given.
+Use `--store default` to select nanostore explicitly. Automatic pulls require
+v0.1.6 or later.
+
+Developers can run `./tests/agent-pull /path/to/bin/nanoagent` against an
+extracted package (requires network), or `./tests/guest-stores PATH_TO_LAYOUT`
+with a fetched Python layout for offline resolver tests.
+
+## Provider login and desktop registration
+
+The host provider uses the existing Borderguard agents directory, normally
+`~/.config/borderguard/agents`. Claude uses the existing `borderguard login claude`
+grant and refresh implementation. For a dedicated Codex login use the
+[official host CLI](https://learn.chatgpt.com/docs/auth) with a separate home.
+
+```sh
+CODEX_HOME="$HOME/.config/borderguard/agents/codex" codex -c 'cli_auth_credentials_store="file"' login
+```
+
+Nanoagent asks the [official app-server](https://learn.chatgpt.com/docs/app-server)
+to refresh older Codex files at startup. Borderguard reads the access token
+once per VM. Restart a session if its grant expires. The guest receives only
+a per-VM placeholder. No login is available as a guest or parent MCP tool.
+A separate nanotrust CLI and Keychain-backed leases remain future work.
+
+To register the [local desktop integration](https://learn.chatgpt.com/docs/extend/mcp?surface=app)
+after creating the TOML file, run the following once. This registers the installed server globally.
+
+```sh
+codex mcp add nanoagent \
+  --env NANOAGENT_CONFIG="$HOME/.config/nanoagent/config.toml" \
+  --env NANOAGENT_CODEX="$(command -v codex)" \
+  -- "$(command -v nanoagent)" mcp
+codex mcp get nanoagent
+```
+
+Other MCP clients can launch the same command and environment over stdio,
+or run `just mcp` from the repository with those environment variables set.
+Remove the registration with `codex mcp remove nanoagent`.
+
+## Development builds and legacy images on Apple silicon
+
+Skip this section for packaged nanoagent installations.
 
 Install mise and Xcode Command Line Tools. From the repository root,
 run the following with Docker available for the initial image build.
@@ -165,37 +259,6 @@ before running `./examples/build-agent`. Run `./src/nanoagent/build-codex` to
 replace the guest Codex binaries. Keep host logins on the machine that uses
 them.
 
-The host provider uses the existing Borderguard agents directory, normally
-`~/.config/borderguard/agents`. Claude uses the existing `borderguard login claude`
-grant and refresh implementation. For a dedicated Codex login use the
-[official host CLI](https://learn.chatgpt.com/docs/auth) with a separate home.
-
-```sh
-CODEX_HOME="$HOME/.config/borderguard/agents/codex" codex -c 'cli_auth_credentials_store="file"' login
-```
-
-Nanoagent asks the [official app-server](https://learn.chatgpt.com/docs/app-server)
-to refresh older Codex files at startup. Borderguard reads the access token
-once per VM. Restart a session if its grant expires. The guest receives only
-a per-VM placeholder. No login is available as a guest or parent MCP tool.
-A separate nanotrust CLI and Keychain-backed leases remain future work.
-
-To register the [local desktop integration](https://learn.chatgpt.com/docs/extend/mcp?surface=app)
-after creating the TOML file, run the following once. This registers a
-global server executing the current checkout, so keep that checkout trusted.
-
-```sh
-codex mcp add nanoagent \
-  --env NANOAGENT_CONFIG="$HOME/.config/nanoagent/config.toml" \
-  --env NANOAGENT_CODEX="$(command -v codex)" \
-  -- "$PWD/build/bin/nanoagent" mcp
-codex mcp get nanoagent
-```
-
-Other MCP clients can launch the same command and environment over stdio,
-or run `just mcp` from the repository with those environment variables set.
-Remove the registration with `codex mcp remove nanoagent`.
-
 ## Boundary and tests
 
 The [guest bridge](../src/nanoagent/guest/bridge.py) starts each CLI in its
@@ -217,10 +280,19 @@ Borderguard records external decisions under `build/agent-sessions` with
 body capture disabled. Cancellation kills the process group and can leave
 an incomplete audit footer. The local mailbox has no persistent transcript.
 
+## Composing workloads
+
+An agent's parent-defined tools are one example of a connection between
+workloads. A test environment could expose an MCP tool while keeping its
+runner and database private. The [composable workloads proposal](composable-workloads.md)
+explores how to describe MCP, HTTP and other interfaces directly, narrow
+authority through layers of policy, and compose a group into a single
+workload.
+
 ## Design direction for agent images
 
-This is a proposal. The setup above still builds a shared Debian image
-from a checkout. The goal is for a fresh installation to run Claude Code
+This is a proposal. The development recipe `just setup-agents` still
+builds a shared Debian image from a checkout. The goal is for a fresh installation to run Claude Code
 and Codex after host authentication, without Docker or a local build.
 
 ### What belongs where
@@ -253,6 +325,12 @@ into NanoFS, or mount indexed layers directly remains open. Measure cold
 start time, repeated starts and extra disk usage before adding a layer
 store. A separate local copy of every provider's blobs is costly.
 
+Nanostore implements the first part for the pinned Python base. A general resolver
+should compose independently configured read-only and writable stores.
+Each pull should select exactly one destination from the writable stores.
+Access to a store is a host decision and confers no access to other stores
+or to the guest filesystems derived from the image.
+
 OCI also gives us an output format. A build script or agent could boot a
 base image, run installation commands, copy files, run tests and publish
 only a successful result. For example, start from Debian, install Git and
@@ -262,8 +340,8 @@ Ordinary programs can express branches and retries. Dockerfiles remain
 one way to build the input image.
 
 The [NanoFS tools](../tools/nanofs) already export checkpoint differences
-and create local OCI layouts. Registry pulls, publishing and a programmable
-build API are future work. See also [filesystem transactions](nanofs-transactions.md).
+and create local OCI layouts. General registry pulls, publishing and a
+programmable build API are future work. See also [filesystem transactions](nanofs-transactions.md).
 
 ## Experimental Alpine compatibility test
 

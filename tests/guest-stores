@@ -1,0 +1,44 @@
+#!/bin/bash
+# Offline tests with a previously fetched Python OCI layout as the fixture.
+set -euo pipefail
+fixture=$(cd "$1" && pwd)
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export XDG_DATA_HOME="$tmp/default" FIXTURE="$fixture"
+pin=$(plutil -extract manifests.0.digest raw "$fixture/index.json")
+pin=${pin#sha256:}
+mkdir "$tmp/bin"
+cat > "$tmp/bin/curl" <<'CURL'
+#!/bin/bash
+set -eu
+[[ ${MOCK_PULL:-} == yes ]] || { echo "unexpected network request" >&2; exit 1; }
+if [[ $* == *auth.docker.io* ]]; then echo '{"token":"test"}'; exit; fi
+for arg in "$@"; do
+    if [[ $arg == https://registry-1.docker.io/* ]]; then digest=${arg##*:}; fi
+done
+cp "$FIXTURE/blobs/sha256/$digest" "${!#}"
+CURL
+chmod +x "$tmp/bin/curl"
+export PATH="$tmp/bin:$PATH"
+fetch=$PWD/packaging/guest/python-oci
+cd "$tmp"
+if MOCK_PULL=yes "$fetch" empty --store missing --no-pull; then exit 1; fi
+MOCK_PULL=yes "$fetch" a --store "local store"
+test ! -e "$XDG_DATA_HOME"
+diff -r "$fixture" "local store/$pin"
+"$fetch" b --store "local store"
+diff -r a/layout b/layout
+# Split the content between two roots. Neither should be modified on a hit.
+mkdir -p "$XDG_DATA_HOME/nanostore/$pin/blobs/sha256"
+mv "local store/$pin/blobs/sha256/$pin" "$XDG_DATA_HOME/nanostore/$pin/blobs/sha256/"
+"$fetch" c --from default --from "local store" --store unused
+diff -r a/layout c/layout
+test ! -e unused
+test ! -e "local store/$pin/blobs/sha256/$pin"
+test "$(ls "$XDG_DATA_HOME/nanostore/$pin/blobs/sha256")" = "$pin"
+if "$fetch" d --store first --store second; then exit 1; fi
+printf corrupt > "$XDG_DATA_HOME/nanostore/$pin/blobs/sha256/$pin"
+if "$fetch" e --from default --from "$fixture" --store unused; then exit 1; fi
+test ! -e unused
+echo "OCI store checks passed"

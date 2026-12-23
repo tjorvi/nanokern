@@ -30,6 +30,10 @@ to prefetch both CLIs or `nanoagent mcp --no-pull` to disable downloads.
 Try the offline probe without credentials. Live agents require host policy
 and [provider login](https://github.com/tjorvi/nanokern/blob/v0.1.6/docs/agent-workflows.md#provider-login-and-desktop-registration).
 
+[Composable workloads and typed interfaces](docs/composable-workloads.md)
+explores how a whole team could expose a single MCP tool while keeping
+its internal services private.
+
 ## What makes nanokern different?
 
 ### Let the host allocate memory
@@ -334,12 +338,12 @@ Linux image. Missing optional data alone leaves the exit status at 0.
 
 ### Install with mise on Apple silicon
 
-Install v0.1.5 from GitHub Releases with the
+Install v0.1.6 from GitHub Releases with the
 [GitHub backend](https://mise.jdx.dev/dev-tools/backends/github.html)
 in a project that uses nanokern.
 
 ```sh
-mise use github:tjorvi/nanokern@0.1.5
+mise use github:tjorvi/nanokern@0.1.6
 mise exec -- nanokern hello
 mise which nanoagent
 ```
@@ -365,8 +369,8 @@ brew install tjorvi/tap/nanokern
 nanokern hello
 ```
 
-The release includes the host runtime. Workloads and agent sessions also
-need the separate guest data described below.
+Run `nanoagent mcp` directly. The separate guest data below is for
+`nanokern workload` and legacy images.
 
 #### Build a local tap for development
 
@@ -386,7 +390,7 @@ MCP server `nanoagent`. Both use the same private `libexec/nano-borderguard`
 and `share/nanokern/borderguard/{catalog,schemas}` in the installed keg.
 The archive contains no host Python runtime, credentials or guest filesystem.
 
-For workloads and agent sessions, seed the user data directory once from
+For `nanokern workload` or a legacy agent image, seed the user data directory once from
 an existing `just setup-agents` build. Stop any sessions writing to the
 source image first.
 

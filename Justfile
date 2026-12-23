@@ -75,6 +75,8 @@ test-network: build
 
 # Build the host MCP server with its guest adapter embedded.
 nanoagent:
+    test -x build/nanofs-tool || ./src/nanofs/coord/build
+    ./packaging/runtime build/runtime
     cd src/nanoagent && mise exec -- go generate . && CGO_ENABLED=0 mise exec -- go build -trimpath -o ../../build/bin/nanoagent .
 
 # Prepare the agent image and CLIs once. Docker is needed only for a missing image.

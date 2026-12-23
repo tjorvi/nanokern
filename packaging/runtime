@@ -1,0 +1,42 @@
+#!/bin/bash
+# Package just the local service layer and tools. No registry requests.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=$1
+mkdir -p "$out"
+tmp=$(mktemp -d "$PWD/build/runtime.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+root=$tmp/root
+mkdir -p "$root/usr/bin" "$root/root" "$root/etc" "$root/work" "$root/linux/service"
+cp packaging/guest/materialize packaging/guest/python-oci packaging/guest/install.egress.bg build/nanofs-tool "$out"
+cp packaging/guest/install.py "$root/linux/"
+export COPYFILE_DISABLE=1
+# Include only the versioned dispatcher sources, never local caches or grants.
+git ls-files -z src/nanolin/ext > "$tmp/files"
+tar -cf "$tmp/dispatcher.tar" --null -T "$tmp/files"
+tar -xf "$tmp/dispatcher.tar" --strip-components 3 -C "$root/linux/service"
+test -f "$root/linux/service/guest.py"
+ln -s /usr/local/bin/python3 "$root/usr/bin/python3"
+ln -s /opt/claude/claude "$root/usr/bin/claude"
+printf 'nameserver 127.0.0.80\n' > "$root/etc/resolv.conf"
+printf '127.0.0.1 localhost\n::1 localhost\n' > "$root/etc/hosts"
+echo '{"hasCompletedOnboarding":true,"numStartups":1,"bypassPermissionsModeAccepted":true}' > "$root/root/.claude.json"
+tar --format ustar -cf "$out/service.tar" -C "$root" .
+# Only package the initialized prefix. Restore the sparse tail on demand.
+mise exec -- uv run --offline --no-project python - "$out" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "src/nanofs")
+from pack import Image, DEFAULT_SIZE_GB, INO_FMT, struct
+out = Path(sys.argv[1])
+size = DEFAULT_SIZE_GB << 30
+img = Image(str(out / "seed"), size)
+img.close()
+with (out / "seed").open("r+b") as f:
+    f.truncate(img.inode_offset + img.next_ino * struct.calcsize(INO_FMT))
+(out / "size").write_text(str(size))
+PY
+# Ignore archive timestamps when identifying the runtime recipe.
+{ git hash-object packaging/runtime packaging/guest/{install.egress.bg,install.py,materialize,python-oci} src/nanofs/pack.py
+  xargs -0 git hash-object < "$tmp/files"
+} | shasum -a 256 | cut -d' ' -f1 > "$out/key"

@@ -12,6 +12,7 @@ root=$tmp/$name
 resources=$root/share/nanokern
 mkdir -p "$root/bin" "$root/libexec" "$resources/borderguard"
 cp build/nanokern "$root/bin/"
+./packaging/runtime "$resources/runtime"
 (cd src/nanoagent && mise exec -- go generate . &&
     CGO_ENABLED=0 mise exec -- go build -trimpath -ldflags="-s -w -X main.layout=installed" -o "$root/bin/nanoagent" .)
 mise exec -- cargo build --manifest-path src/borderguard/Cargo.toml --release --locked \
