@@ -60,3 +60,30 @@ ln -s "$tmp/outside" "$markers"
 overlay marker
 test "$(ls -A "$tmp/outside")" = secret
 test "$(cat "$tmp/outside/secret")" = private
+
+# Same repository, two pinned revisions, and a writable view in guest RAM.
+repo="$tmp/repo"
+git init -q -b example "$repo"
+mkdir "$repo/sub"
+printf older > "$repo/sub/file"
+chmod +x "$repo/sub/file"
+printf older > "$repo/duplicate"
+ln -s sub/file "$repo/link"
+printf tabbed > "$repo/sub/$(printf 'a\tb')"
+snapshot() {
+    git -C "$repo" add .
+    git -C "$repo" -c user.name=Test -c user.email=test@example.org -c commit.gpgsign=false commit -qm snapshot
+}
+snapshot
+old=$(git -C "$repo" rev-parse HEAD)
+printf lower > "$repo/sub/file"
+snapshot
+printf dirty > "$repo/sub/file"
+touch "$repo/untracked"
+mode=git
+guest --guest-tmpfs /ram --git "$repo:example:/base" --git "$repo:$old:/old:ro"
+git -C "$repo" tag previous "$old"
+guest --guest-tmpfs /ram --git "$repo:HEAD:/base" --git "$repo:previous:/old"
+test "$(cat "$repo/sub/file")" = dirty
+if guest --git "$repo:example:/base:rw" 2>"$tmp/error"; then exit 1; fi
+grep -q 'always read-only' "$tmp/error"

@@ -33,7 +33,7 @@ func check(_ result: hv_return_t, _ operation: String) {
     fail("\(operation) failed: \(reason) (\(result))")
 }
 
-let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... (kernel.bin | --bundled) [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--git repo:rev:path[:ro]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... (kernel.bin | --bundled) [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 #if BUNDLED
 cliArgs = publicCommand(cliArgs)
@@ -150,6 +150,8 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     case "--directory-events":
         guard let fd = Int32(takeValue(flag, inline)), fd >= 0 else { fail("invalid event descriptor") }
         directoryEvents = FileHandle(fileDescriptor: fd)
+    case "--git":
+        mounts.append(parseMount("git", takeValue(flag, inline), alwaysReadOnly: true))
     case "--mount":
         mounts.append(parseMount("mount", takeValue(flag, inline), alwaysReadOnly: false))
     case "--image":
@@ -302,8 +304,11 @@ for (argument, extra) in specs {
     appendImage(name, app, kind: driver ? 0x100 : (app.linux ? (hostLinuxService ? 1 : 4) : 0))
 }
 if let service, !names.contains(Data(service.owner.utf8)) { fail("unknown HTTP service owner") }
+if hostLinuxService && mounts.contains(where: { $0.op == "git" }) {
+    fail("--git requires the guest VFS without --host-linux-service")
+}
 let exports = hostLinuxService ? [] : mounts
-if exports.contains(where: { $0.op != "mount" }) || (!hostLinuxService && !linuxApps.isEmpty && blockSpec != nil) {
+if exports.contains(where: { $0.op != "mount" && $0.op != "git" }) || (!hostLinuxService && !linuxApps.isEmpty && blockSpec != nil) {
     fail("legacy mounts other than --mount and Linux --virtio-blk require --host-linux-service")
 }
 if cpuCount > 1 && hostLinuxService {
@@ -546,7 +551,7 @@ hostMemory?.mapIntoVM()
 let linuxService = linuxApps.isEmpty || !hostLinuxService ? nil : LinuxService(
     ram: ramFD, memory: hostMemory!, port: port, guestFiles: guestFiles, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
-for target in directoryPolicies.keys where exports.filter({ $0.target == target }).count != 1 {
+for target in directoryPolicies.keys where exports.filter({ $0.op == "mount" && $0.target == target }).count != 1 {
     fail("directory policy requires one matching host export")
 }
 let directories = exports.isEmpty ? nil : DirectoryDevice(exports, directoryPolicies, directoryEvents)

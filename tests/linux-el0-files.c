@@ -48,6 +48,29 @@ static int count(const char *dir) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "git")) {
+        expect("/base/sub/file", "lower");
+        expect("/old/sub/file", "older");
+        expect("/old/duplicate", "older");
+        expect("/base/link", "lower");
+        expect("/base/sub/a\tb", "tabbed");
+        struct stat st;
+        check(stat("/base/sub/file", &st) == 0 && (st.st_mode & 0111), "executable");
+        check(count("/base/sub") == 2, "git readdir");
+        check(access("/base/.git", F_OK) < 0 && errno == ENOENT, "hidden metadata");
+        check(access("/base/untracked", F_OK) < 0 && errno == ENOENT, "untracked");
+        check(open("/base/sub/file", O_WRONLY | O_TRUNC) < 0 && errno == EROFS, "readonly");
+        check(unlink("/old/sub/file") < 0 && errno == EROFS, "readonly commit");
+        check(mkdir("/ram/view", 0755) == 0 && mkdir("/ram/upper", 0755) == 0 &&
+              mkdir("/ram/work", 0755) == 0, "overlay directories");
+        check(mount("overlay", "/ram/view", "overlay", 0,
+                    "lowerdir=/base,upperdir=/ram/upper,workdir=/ram/work") == 0, "git lower");
+        put("/ram/view/sub/file", "changed");
+        expect("/ram/view/sub/file", "changed");
+        expect("/base/sub/file", "lower");
+        puts("git mounts passed");
+        return 0;
+    }
     if (argc == 2 && !strncmp(argv[1], "overlay-", 8)) {
         check(mkdir("/ram/view", 0700) == 0, "view");
         int result = mount("overlay", "/ram/view", "overlay", 0,

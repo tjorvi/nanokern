@@ -278,6 +278,10 @@ pub mod files {
     // Per export, store one parent and <=255 name bytes per inode, O(depth)
     // reopen, ENFILE when full. Each open handle costs one host fd up to
     // STORAGE_HANDLES or the host fd limit. Mounts must fit the startup page.
+    // GitVolume indexes the entire tree (one inode and name per entry,
+    // including the root) and fails startup on overflow. Startup time and
+    // temporary disk scale with unique blob bytes plus tree metadata. One
+    // fd per snapshot, one node reference and offset per open handle.
     pub const HOST_NODES: usize = 65536;
     pub const HOST_PAGES: usize = 9;
     // One buffer per VFS, also the largest payload in Directory.swift.

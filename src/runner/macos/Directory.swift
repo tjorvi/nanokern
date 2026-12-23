@@ -4,12 +4,12 @@ import Hypervisor
 
 // Wire format shared with vfs/directory.rs and vfs/ops.rs. The only
 // authority supplied by the guest is an index into the configured exports.
-private enum Operation: Int64 {
+enum Operation: Int64 {
     case lookup = 1, add, remove, info, list, open, close, read, write, seek
     case sync, used, resize, attr, rename, setXattr, getXattr, listXattr, removeXattr
 }
 
-private struct Failure: Error {
+struct Failure: Error {
     let code: Int64
     init(_ code: Int64) { self.code = code }
     init() {
@@ -31,16 +31,39 @@ private func checked<T: SignedInteger>(_ value: T) throws -> T {
     return value
 }
 
-private let capacity = 128 * 1024 // ops::BUF_MAX
-private typealias Name = [CChar]
+let directoryCapacity = 128 * 1024 // ops::BUF_MAX
+typealias Name = [CChar]
+
+// LIST records have a ten-byte header followed by the raw component bytes.
+func appendEntry(_ ino: UInt64, _ type: UInt8, _ name: Name, to data: UnsafeMutableRawPointer,
+                 used: inout Int, limit: Int) -> Bool {
+    guard used + 10 + name.count <= limit else { return false }
+    data.storeBytes(of: ino, toByteOffset: used, as: UInt64.self)
+    data.storeBytes(of: type, toByteOffset: used + 8, as: UInt8.self)
+    data.storeBytes(of: UInt8(name.count), toByteOffset: used + 9, as: UInt8.self)
+    name.withUnsafeBytes { data.advanced(by: used + 10).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+    used += 10 + name.count
+    return true
+}
+
+protocol ExportVolume {
+    func perform(_ op: Operation, _ id: Int64, _ a: Int, _ b: Int, _ c: Int,
+                 _ input: Name, _ data: UnsafeMutableRawPointer) throws -> Int64
+}
+
+let exportNodes = 65536 // limits::files::HOST_NODES
+let exportHandles = 8192 // limits::files::STORAGE_HANDLES
 
 final class DirectoryDevice: @unchecked Sendable {
     private let lock = NSLock()
-    private let volumes: [DirectoryVolume]
+    private let volumes: [any ExportVolume]
     private let memory: UnsafeMutableRawPointer
 
     init(_ specs: [MountSpec], _ policies: [String: DirectoryPolicy], _ events: FileHandle?) {
-        volumes = specs.map { DirectoryVolume($0, policies[$0.target], events) }
+        volumes = specs.map {
+            if $0.op == "git" { return GitVolume($0) }
+            return DirectoryVolume($0, policies[$0.target], events)
+        }
         let size = 9 * pageSize // limits::files::HOST_PAGES
         guard let p = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
               p != MAP_FAILED else { fail("allocate directory window") }
@@ -56,7 +79,7 @@ final class DirectoryDevice: @unchecked Sendable {
         let (volume, opcode, key, a, b, c, length) = (Int(header[0]), header[1], header[2], Int(header[3]), Int(header[4]), Int(header[5]), Int(header[6]))
         do {
             guard volumes.indices.contains(volume), let op = Operation(rawValue: opcode),
-                  (0...capacity).contains(length) else { throw Failure(-22) }
+                  (0...directoryCapacity).contains(length) else { throw Failure(-22) }
             // Snapshot names before validation. File data may transfer directly.
             let input = op == .write ? [] : Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: CChar.self), count: length))
             if op == .write && b != length { throw Failure(-22) }
@@ -66,11 +89,10 @@ final class DirectoryDevice: @unchecked Sendable {
     }
 }
 
-private final class DirectoryVolume {
+private final class DirectoryVolume: ExportVolume {
     private let root: Int32
     private let device: dev_t
     private let readOnly: Bool
-    private let maxNodes = 65536 // limits::files::HOST_NODES
     private var nodes: [Int64: (parent: Int64, name: Name)] = [:]
     private var files: [Int64: (ino: Int64, fd: Int32, writable: Bool)] = [:]
     private var next: Int64 = 0
@@ -202,7 +224,7 @@ private final class DirectoryVolume {
     private func remember(_ parent: Int64, _ name: Name, _ st: stat) throws -> Int64 {
         guard st.st_ino > 1, st.st_ino <= Int64.max else { throw Failure(-75) }
         let ino = Int64(st.st_ino)
-        guard nodes[ino] != nil || nodes.count < maxNodes else { throw Failure(-23) }
+        guard nodes[ino] != nil || nodes.count < exportNodes else { throw Failure(-23) }
         nodes[ino] = (parent, name)
         return ino
     }
@@ -243,12 +265,8 @@ private final class DirectoryVolume {
                 guard let leaf = String(validatingCString: name + [0]),
                       policy.denied(.see, parent + [leaf]).isEmpty else { continue }
             }
-            if used + 10 + n > limit { break }
-            data.storeBytes(of: entry.pointee.d_ino, toByteOffset: used, as: UInt64.self)
-            data.storeBytes(of: entry.pointee.d_type, toByteOffset: used + 8, as: UInt8.self)
-            data.storeBytes(of: UInt8(n), toByteOffset: used + 9, as: UInt8.self)
-            name.withUnsafeBytes { data.advanced(by: used + 10).copyMemory(from: $0.baseAddress!, byteCount: n) }
-            used += 10 + n
+            if !appendEntry(entry.pointee.d_ino, entry.pointee.d_type, name, to: data,
+                            used: &used, limit: limit) { break }
         }
         return Int64(used)
     }
@@ -291,7 +309,7 @@ private final class DirectoryVolume {
                 return 0
             }
             if op == .add {
-                guard nodes.count < maxNodes else { throw Failure(-23) }
+                guard nodes.count < exportNodes else { throw Failure(-23) }
                 let mode = mode_t(b & 0o777)
                 switch b & 0o170000 {
                 case 0o040000: _ = try checked(mkdirat(dir, name, mode))
@@ -359,9 +377,9 @@ private final class DirectoryVolume {
             fields.withUnsafeBytes { data.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
             return Int64(length)
         case .list:
-            return try list(id, input, b > 0 ? min(b, capacity) : capacity, data)
+            return try list(id, input, b > 0 ? min(b, directoryCapacity) : directoryCapacity, data)
         case .open:
-            guard files.count < 8192 else { throw Failure(-23) } // limits::files::STORAGE_HANDLES
+            guard files.count < exportHandles else { throw Failure(-23) }
             if readOnly && a & 2 != 0 { throw Failure(-30) }
             let fd: Int32
             let writable: Bool
@@ -387,7 +405,7 @@ private final class DirectoryVolume {
                 guard (0...2).contains(b) else { throw Failure(-22) }
                 return try checked(lseek(fd, Int64(a), Int32(b)))
             }
-            guard (0...capacity).contains(b) else { throw Failure(-22) }
+            guard (0...directoryCapacity).contains(b) else { throw Failure(-22) }
             if op == .read {
                 return Int64(try checked(a == -1 ? read(fd, data, b) : pread(fd, data, b, Int64(a))))
             }
