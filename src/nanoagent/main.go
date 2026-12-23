@@ -19,7 +19,7 @@ import (
 
 type object = map[string]any
 type startRequest struct {
-	Name          *string      `json:"name,omitempty" jsonschema:"Unique session label. Use letters, digits, underscores and hyphens. Omit for an automatic name."`
+	Name          *string      `json:"name,omitempty" jsonschema:"New agent directory name. Existing names remain reserved after cancellation. Use letters, digits, underscores and hyphens. Omit for an automatic name."`
 	Profile       string       `json:"profile" jsonschema:"probe or claude or codex"`
 	Task          string       `json:"task"`
 	NetworkPolicy string       `json:"network_policy"`
@@ -129,6 +129,7 @@ func main() {
 	})
 	offline := flag.Bool("no-pull", false, "never download missing images or agent tools")
 	upstream := flag.String("stand-in", "", "loopback test upstream for Borderguard")
+	overlays := flag.String("overlay-dir", "", "parent of agent directories (default $XDG_DATA_HOME/nanoagent/overlays or ~/.local/share/nanoagent/overlays)")
 	flag.Parse()
 	profiles := flag.Args()
 	if profile != "" {
@@ -158,7 +159,10 @@ func main() {
 				fmt.Println(profile, "ready")
 			}
 		} else if err == nil {
-			err = serve(ctx, rt)
+			rt.overlays, err = overlayRoot(*overlays)
+			if err == nil {
+				err = serve(ctx, rt)
+			}
 		}
 	}
 	if err != nil && (pull || ctx.Err() == nil) {

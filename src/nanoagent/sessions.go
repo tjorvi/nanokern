@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -103,8 +106,30 @@ func compileTools(tools []definition) (map[string]*jsonschema.Schema, error) {
 
 var sessionName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
-// Hold h.mu through registration so concurrent starts cannot claim the same name.
+func overlayRoot(dir string) (string, error) {
+	if dir == "" {
+		base := os.Getenv("XDG_DATA_HOME")
+		if !filepath.IsAbs(base) {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return "", err
+			}
+			base = filepath.Join(home, ".local/share")
+		}
+		dir = filepath.Join(base, "nanoagent/overlays")
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil || strings.Contains(dir, ":") {
+		return "", errors.New("invalid overlay directory")
+	}
+	return dir, nil
+}
+
+// Mkdir reserves names across servers, including on case-insensitive volumes.
 func (h *host) reserveName(in startRequest) (string, error) {
+	if err := os.MkdirAll(h.rt.overlays, 0700); err != nil {
+		return "", errors.New("cannot create overlay parent")
+	}
 	for {
 		var name string
 		if in.Name != nil {
@@ -114,10 +139,16 @@ func (h *host) reserveName(in startRequest) (string, error) {
 			name = fmt.Sprintf("%s-%d", in.Profile, h.nextName)
 		}
 		if !slices.ContainsFunc(h.sessions, func(a *session) bool { return a.name == name }) {
-			return name, nil
+			err := os.Mkdir(filepath.Join(h.rt.overlays, name), 0700)
+			if err == nil {
+				return name, nil
+			}
+			if !os.IsExist(err) {
+				return "", errors.New("cannot create agent overlay directory")
+			}
 		}
 		if in.Name != nil {
-			return "", errors.New("session name already in use")
+			return "", errors.New("session name or overlay directory already in use")
 		}
 	}
 }
@@ -181,6 +212,8 @@ func (h *host) start(ctx context.Context, in startRequest) (object, error) {
 	}
 	cancelPreparation()
 	if err != nil {
+		// No VM has started. Release only the empty reservation.
+		os.Remove(filepath.Join(h.rt.overlays, name))
 		close(a.done)
 		h.cancel(a.id)
 		return nil, err

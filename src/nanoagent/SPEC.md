@@ -15,8 +15,8 @@ project. The examples below include proposed APIs.
 Today a trusted host MCP client can start Codex, Claude Code or an offline
 probe in a fresh nanokern microVM. It selects a named network policy,
 read-only directory mounts and custom tools. The client supplies the tool
-schemas and answers calls as they arrive. It can send follow-ups and discard
-the session. A single server process serves one trusted client.
+schemas and answers calls as they arrive. It can send follow-ups and stop
+the VM. The host retains the [named filesystem overlay](../../docs/agent-workflows.md#saved-files). A single server process serves one trusted client.
 
 The proposal gives selected guests a scoped version of that same interface.
 The host still boots every VM. Recursion requires neither nested virtualization

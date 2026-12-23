@@ -21,6 +21,7 @@ var bridge string
 var layout = "development"
 
 type runtimePaths struct {
+	overlays                                         string
 	cache                                            *imageCache
 	runner, provider, data, config, upstream, driver string
 	replyTimeout, lifetime                           time.Duration
@@ -92,6 +93,12 @@ type launch struct {
 	options, exports, targets []string
 }
 
+// The bridge moves each export under the overlaid root before pivot_root.
+func (p *launch) export(source, target string) {
+	p.exports = append(p.exports, "--mount", source+":"+target+":ro")
+	p.targets = append(p.targets, target)
+}
+
 var targetName = regexp.MustCompile(`^/work/[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
 
 func (rt runtimePaths) plan(in startRequest) (launch, error) {
@@ -138,15 +145,13 @@ func (rt runtimePaths) plan(in startRequest) (launch, error) {
 			return p, errors.New("invalid source directory")
 		}
 		seen[m.Target] = true
-		name := filepath.Base(m.Target)
-		p.targets = append(p.targets, name)
-		p.exports = append(p.exports, "--mount", path+":/mnt/"+name+":ro")
+		p.export(path, "/mnt/"+filepath.Base(m.Target))
 	}
 	slices.Sort(p.targets)
 	if rt.cache != nil {
 		p.image = filepath.Join(rt.cache.root, "probe", "agent.nfs")
 		if in.Profile != "probe" {
-			p.exports = append(p.exports, "--mount", filepath.Join(rt.cache.root, in.Profile)+":/opt/"+in.Profile+":ro")
+			p.export(filepath.Join(rt.cache.root, in.Profile), "/opt/"+in.Profile)
 		}
 		return p, nil
 	}
@@ -164,12 +169,12 @@ func (rt runtimePaths) guestFiles(p launch) (launch, error) {
 			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 || info.Size() == 0 {
 				return p, errors.New("invalid Linux Claude executable")
 			}
-			p.exports = append(p.exports, "--mount", dir+":/opt/claude:ro")
+			p.export(dir, "/opt/claude")
 		}
 	}
 	if p.profile == "codex" {
 		files = append(files, "nanoagent/codex", "nanoagent/codex-code-mode-host")
-		p.exports = append(p.exports, "--mount", rt.data+"/nanoagent:/opt/codex:ro")
+		p.export(rt.data+"/nanoagent", "/opt/codex")
 	}
 	for _, file := range files {
 		if info, err := os.Stat(filepath.Join(rt.data, file)); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {

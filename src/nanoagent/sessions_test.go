@@ -60,6 +60,28 @@ func TestTools(t *testing.T) {
 	}
 }
 
+func TestOverlayNames(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", base)
+	dir, err := overlayRoot("")
+	if err != nil || dir != filepath.Join(base, "nanoagent/overlays") {
+		t.Fatal(dir, err)
+	}
+	rt := runtimePaths{overlays: dir}
+	in := startRequest{Profile: "probe"}
+	name, err := newHost(t.Context(), rt).reserveName(in)
+	if err != nil || name != "probe-1" {
+		t.Fatal(name, err)
+	}
+	other := newHost(t.Context(), rt)
+	if _, err := other.reserveName(startRequest{Name: &name}); err == nil {
+		t.Fatal("reused existing state")
+	}
+	if next, err := other.reserveName(in); err != nil || next != "probe-2" {
+		t.Fatal(next, err)
+	}
+}
+
 func TestLifecycle(t *testing.T) {
 	if os.Getenv("NANOAGENT_INTEGRATION") == "" {
 		t.Skip("requires just setup-agents")
@@ -69,6 +91,7 @@ func TestLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := paths(exe, "")
+	rt.overlays = t.TempDir()
 	rt.config = ""
 	rt.replyTimeout = time.Second
 	rt.lifetime = 3 * time.Second
@@ -108,11 +131,23 @@ func TestLifecycle(t *testing.T) {
 	}
 	h.cancel(id)
 	driver, _, _ := strings.Cut(bridge, `if __name__ == "__main__":`)
-	h.rt.driver = driver + "rpc('list')\nrpc('next')\nsys.exit(42)\n"
+	h.rt.driver = driver + `
+mount_root([])
+assert not os.path.exists('/nano-state')
+with open('/etc/agent-test', 'w') as f:
+    f.write('retained')
+rpc('list')
+rpc('next')
+sys.exit(42)
+`
 	in.Tools = []definition{}
 	id = start()
 	e := event("exited")
 	if e["status"] != 42 || e["agent_id"] != id {
 		t.Fatal(e)
+	}
+	data, err := os.ReadFile(filepath.Join(rt.overlays, e["name"].(string), "upper/etc/agent-test"))
+	if err != nil || string(data) != "retained" {
+		t.Fatal(string(data), err)
 	}
 }
