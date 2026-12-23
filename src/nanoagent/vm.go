@@ -51,7 +51,9 @@ func (a *session) dispatch(ctx context.Context, r request) object {
 		if checkSize(e) != nil {
 			e = object{"type": "message", "text": "agent output too large", "is_error": true}
 		}
-		a.emit(ctx, e)
+		if !a.emit(ctx, e) {
+			return nil
+		}
 		return object{}
 	}
 	return nil
@@ -159,7 +161,11 @@ func (rt runtimePaths) run(a *session, p launch) object {
 		args = append(args, "--directory-policy", dir+"/directories.json", "--directory-events", "3")
 	}
 	args = append(args, p.exports...)
-	args = append(args, "@gateway", "--", "HOME=/root", "IS_SANDBOX=1", "/usr/bin/python3", "/linux/service/guest.py", "/usr/bin/python3", "/opt/nanoagent/bridge.py", p.profile)
+	args = append(args, "@gateway", "--", "HOME=/root", "IS_SANDBOX=1")
+	if p.model != "" {
+		args = append(args, "NANOAGENT_MODEL="+p.model)
+	}
+	args = append(args, "/usr/bin/python3", "/linux/service/guest.py", "/usr/bin/python3", "/opt/nanoagent/bridge.py", p.profile)
 	cmd := exec.Command(rt.provider, append(args, p.targets...)...)
 	cmd.ExtraFiles = writers
 	cmd.Dir = filepath.Dir(rt.runner)

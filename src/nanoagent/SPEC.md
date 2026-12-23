@@ -29,11 +29,11 @@ The host can name Git repositories and NanoFS images in Nanoagent's TOML config.
 
 ```toml
 [git.code]
-path = "/Users/me/project"
+path = "/srv/project"
 revision = "main"
 
 [nanofs]
-fixtures = "/Users/me/fixtures.nfs"
+fixtures = "/srv/fixtures.nfs"
 ```
 
 A session can request the same source more than once. For example, these entries in `start_session.mounts` give an agent a reference tree, an editable copy and a data image.
@@ -56,7 +56,7 @@ Pre-create a local branch per experiment. In the host configuration, authorize w
 
 ```toml
 [git.experiment]
-path = "/Users/me/project"
+path = "/srv/project"
 revision = "experiment-1"
 writable = true
 ```

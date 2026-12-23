@@ -21,6 +21,7 @@ type object = map[string]any
 type startRequest struct {
 	Name          *string      `json:"name,omitempty" jsonschema:"New agent directory name. Existing names remain reserved after cancellation. Use letters, digits, underscores and hyphens. Omit for an automatic name."`
 	Profile       string       `json:"profile" jsonschema:"probe or claude or codex"`
+	Model         string       `json:"model,omitempty" jsonschema:"Claude or Codex CLI model for every turn. Omit for the default. Bedrock uses the host policy model."`
 	Task          string       `json:"task"`
 	NetworkPolicy string       `json:"network_policy"`
 	Network       *layer       `json:"network,omitempty" jsonschema:"Independent Borderguard restrictions on outbound HTTP."`

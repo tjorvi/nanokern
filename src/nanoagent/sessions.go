@@ -324,6 +324,12 @@ func (h *host) wait(ctx context.Context, d time.Duration) (object, error) {
 	defer timer.Stop()
 	for {
 		h.mu.Lock()
+		// Cancellation and a mailbox notification can wake the same poll.
+		// Leave queued events for the next caller if this one has gone away.
+		if err := ctx.Err(); err != nil {
+			h.mu.Unlock()
+			return nil, err
+		}
 		for i, a := range h.sessions {
 			if a.ctx.Err() != nil {
 				continue
@@ -424,7 +430,6 @@ func (a *session) invoke(ctx context.Context, name string, args object) object {
 	}
 	a.pending[id] = ch
 	h.mu.Unlock()
-	defer func() { h.mu.Lock(); delete(a.pending, id); h.mu.Unlock() }()
 	if a.emit(ctx, object{"type": "tool_call", "tool": name, "arguments": args, "call_id": id}) {
 		select {
 		case result := <-ch:
@@ -432,5 +437,15 @@ func (a *session) invoke(ctx context.Context, name string, args object) object {
 		case <-ctx.Done():
 		}
 	}
-	return invalid
+	// Serialize expiry with respond. If it already accepted the reply,
+	// deliver it even when the deadline and the channel were both ready.
+	h.mu.Lock()
+	delete(a.pending, id)
+	h.mu.Unlock()
+	select {
+	case result := <-ch:
+		return result
+	default:
+		return invalid
+	}
 }

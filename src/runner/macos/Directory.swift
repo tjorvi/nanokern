@@ -46,6 +46,46 @@ func appendEntry(_ ino: UInt64, _ type: UInt8, _ name: Name, to data: UnsafeMuta
     return true
 }
 
+// Overlay LIST resumes by raw byte order, even when another layer supplied
+// the cursor. Keep only the prefix that fits and the first excluded name.
+struct OverlayPage {
+    let after: Name
+    let limit: Int
+    private var rows: [(UInt64, UInt8, Name)] = []
+    private var used = 0
+    private var excluded: Name?
+
+    init(after: Name, limit: Int) {
+        self.after = after
+        self.limit = limit
+    }
+
+    private func before(_ a: Name, _ b: Name) -> Bool {
+        a.lexicographicallyPrecedes(b) { UInt8(bitPattern: $0) < UInt8(bitPattern: $1) }
+    }
+
+    mutating func add(_ ino: UInt64, _ type: UInt8, _ name: Name) {
+        guard before(after, name) else { return }
+        if let excluded, !before(name, excluded) { return }
+        let index = rows.firstIndex { before(name, $0.2) } ?? rows.count
+        rows.insert((ino, type, name), at: index)
+        used += 10 + name.count
+        while used > limit {
+            let last = rows.removeLast().2
+            excluded = last
+            used -= 10 + last.count
+        }
+    }
+
+    func write(to data: UnsafeMutableRawPointer) -> Int64 {
+        var offset = 0
+        for (ino, type, name) in rows {
+            _ = appendEntry(ino, type, name, to: data, used: &offset, limit: limit)
+        }
+        return Int64(offset)
+    }
+}
+
 protocol ExportVolume {
     func perform(_ op: Operation, _ id: Int64, _ a: Int, _ b: Int, _ c: Int,
                  _ input: Name, _ data: UnsafeMutableRawPointer) throws -> Int64
@@ -266,7 +306,8 @@ private final class DirectoryVolume: ExportVolume {
         guard let stream = fdopendir(fd) else { let e = Failure(); close(fd); throw e }
         defer { closedir(stream) }
         let parent = try policy.map { _ in try path(id) } ?? []
-        var skipping = !after.isEmpty
+        var page = OverlayPage(after: after, limit: min(limit, directoryCapacity))
+        var skipping = limit == 0 && !after.isEmpty
         var used = 0
         while true {
             errno = 0
@@ -283,10 +324,12 @@ private final class DirectoryVolume: ExportVolume {
                 guard let leaf = String(validatingCString: name + [0]),
                       policy.denied(.see, parent + [leaf]).isEmpty else { continue }
             }
-            if !appendEntry(entry.pointee.d_ino, entry.pointee.d_type, name, to: data,
-                            used: &used, limit: limit) { break }
+            if limit > 0 {
+                page.add(entry.pointee.d_ino, entry.pointee.d_type, name)
+            } else if !appendEntry(entry.pointee.d_ino, entry.pointee.d_type, name, to: data,
+                                   used: &used, limit: directoryCapacity) { break }
         }
-        return Int64(used)
+        return limit > 0 ? page.write(to: data) : Int64(used)
     }
 
     func perform(_ op: Operation, _ id: Int64, _ a: Int, _ b: Int, _ c: Int,
@@ -395,7 +438,7 @@ private final class DirectoryVolume: ExportVolume {
             fields.withUnsafeBytes { data.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
             return Int64(length)
         case .list:
-            return try list(id, input, b > 0 ? min(b, directoryCapacity) : directoryCapacity, data)
+            return try list(id, input, b, data)
         case .open:
             guard files.count < exportHandles else { throw Failure(-23) }
             if readOnly && a & 2 != 0 { throw Failure(-30) }

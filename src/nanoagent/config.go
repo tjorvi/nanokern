@@ -179,6 +179,7 @@ type launch struct {
 	restrictions              restrictions
 	image                     string
 	profile                   string
+	model                     string
 	options, exports, targets []string
 }
 
@@ -189,11 +190,15 @@ func (p *launch) export(source, target string) {
 }
 
 var targetName = regexp.MustCompile(`^/work/[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
+var modelName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:/+\[\]-]*$`)
 var awsRegion = regexp.MustCompile(`^[a-z]+(-[a-z]+)+-[0-9]+$`)
 var claudeModel = regexp.MustCompile(`^([a-z]+\.)?anthropic\.claude-[a-zA-Z0-9.:-]+$`)
 
 func (rt runtimePaths) plan(in startRequest) (launch, error) {
-	p := launch{profile: in.Profile}
+	p := launch{profile: in.Profile, model: in.Model}
+	if in.Model != "" && (in.Profile == "probe" || !modelName.MatchString(in.Model)) {
+		return p, errors.New("expected a Claude or Codex model identifier")
+	}
 	cfg, err := rt.settings()
 	if err != nil {
 		return p, err
@@ -224,6 +229,10 @@ func (rt runtimePaths) plan(in startRequest) (launch, error) {
 			if in.Profile != "claude" || !awsRegion.MatchString(b.Region) || !claudeModel.MatchString(b.Model) {
 				return p, errors.New("Bedrock requires Claude, an AWS region and a Claude model ID")
 			}
+			if in.Model != "" && in.Model != b.Model {
+				return p, errors.New("Bedrock model is fixed by the host network policy")
+			}
+			p.model = "" // The provider selects the configured Bedrock model.
 			p.bedrock = true
 			p.options = []string{"--bedrock", b.Region + ":" + b.Model}
 		}

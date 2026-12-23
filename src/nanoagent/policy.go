@@ -66,7 +66,7 @@ func (source gitSource) revision() string {
 }
 
 func (p *launch) mount(cfg settings, m mount) error {
-	target := "/mnt/" + filepath.Base(m.Target)
+	target := m.Target
 	source, git := cfg.Git[m.Source]
 	image, nano := cfg.NanoFS[m.Source]
 	if !git && m.Revision != "" {

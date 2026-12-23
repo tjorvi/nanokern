@@ -12,16 +12,23 @@ if "--nanoagent-files" in sys.argv:
     # Run inside the real Claude Code guest via its Bash tool.
     COMMAND = """python3 - <<'PYTHON'
 import errno
+import shutil
+import subprocess
 from pathlib import Path
 root = Path("/work/sample")
+assert not Path("/mnt/sample").exists()
+assert not root.is_symlink()
 scratch = Path("/work/private")
 assert not scratch.exists()
 scratch.write_text("local")
 assert scratch.read_text() == "local"
 if not root.exists():
-    assert not Path("/mnt/sample").exists()
     print("isolated")
 else:
+    # The minimal Alpine fixture may only expose the BusyBox executable.
+    find = ["find"] if shutil.which("find") else ["/bin/busybox", "find"]
+    walk = subprocess.run([*find, "/"], capture_output=True, check=True)
+    assert b"/work/sample/notes.txt" in walk.stdout.splitlines()
     source = root / "notes.txt"
     assert source.read_text() == "from host"
     assert not (root / "escape").exists()
@@ -67,6 +74,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["content-length"]))
         host, token = self.headers["host"], self.headers["authorization"]
         if host == "chatgpt.com" and self.path == "/backend-api/codex/responses" and token == "Bearer stand-in-access":
+            if "--nanoagent-files" in sys.argv and json.loads(body)["model"] != "gpt-6-astra":
+                return self.send_error(400, "unexpected Codex model")
             turns = json.loads(body)["input"]
             outputs = [i["output"] for i in turns if "output" in i]
             if outputs:
@@ -91,6 +100,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path != "/v1/messages":
             print("breach", self.path, host, file=sys.stderr, flush=True)
         asked = json.loads(body)
+        if ("--nanoagent-files" in sys.argv and host == "api.anthropic.com"
+                and any(tool["name"] == "mcp__parent__ask" for tool in asked.get("tools", []))
+                and asked["model"] != "claude-sonnet-4-6"):
+            return self.send_error(400, "unexpected Claude model")
         results = [part for message in asked["messages"] if isinstance(message["content"], list)
                    for part in message["content"] if part["type"] == "tool_result"]
         if results:

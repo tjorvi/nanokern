@@ -55,7 +55,7 @@ data = "/private/data.nfs"
 		if mode != nil {
 			want = "rw"
 		}
-		if !slices.Equal(p.exports, []string{"--git", "/private/repo:experiment:/mnt/test:" + want}) {
+		if !slices.Equal(p.exports, []string{"--git", "/private/repo:experiment:/work/test:" + want}) {
 			t.Fatal(p)
 		}
 	}
@@ -76,7 +76,7 @@ data = "/private/data.nfs"
 	if err := p.mount(cfg, mount{Source: "history", Target: "/work/code", Revision: "HEAD~1", Type: "overlay"}); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(p.exports, []string{"--git", "/private/repo:HEAD~1:/mnt/code:ro"}) || !slices.Equal(p.targets, []string{"overlay:/mnt/code"}) {
+	if !slices.Equal(p.exports, []string{"--git", "/private/repo:HEAD~1:/work/code:ro"}) || !slices.Equal(p.targets, []string{"overlay:/work/code"}) {
 		t.Fatal(p)
 	}
 }
@@ -100,11 +100,18 @@ func TestSnapshotWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Span multiple overlay LIST pages with names that sort differently
+	// in signed and unsigned byte order.
+	for _, name := range []string{"a", "b", "c", "d", "e", "z", "é"} {
+		file := name + strings.Repeat("x", 200)
+		write(filepath.Join(dir, file), name)
+		write(filepath.Join(repo, file), name)
+	}
 	write(filepath.Join(dir, "value"), "image")
 	run("../../tools/nanofs", "pack", dir, image)
 	run("git", "init", "-q", "-b", "base", repo)
 	write(filepath.Join(repo, "value"), "committed")
-	run("git", "-C", repo, "add", "value")
+	run("git", "-C", repo, "add", ".")
 	run("git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "snapshot")
 	write(filepath.Join(repo, "value"), "dirty")
 	run("git", "-C", repo, "config", "user.name", "Test")
@@ -117,8 +124,8 @@ func TestSnapshotWorkspace(t *testing.T) {
 mount_root(sys.argv[2:])
 rpc("list")
 for name, original in (("code","committed"), ("data","image")):
-    path = "/mnt/" + name + "/value"
-    copy = "/mnt/" + name + "-edit/value"
+    path = "/work/" + name + "/value"
+    copy = "/work/" + name + "-edit/value"
     assert open(path).read() == open(copy).read() == original
     try:
         open(path,"w")
@@ -128,11 +135,16 @@ for name, original in (("code","committed"), ("data","image")):
         raise AssertionError("writable snapshot")
     with open(copy,"w") as out:
         out.write("private")
+    parent = os.path.dirname(copy)
+    with open(parent + "/cc", "w") as out:
+        out.write("upper")
+    expected = ["value", "cc"] + [letter + "x"*200 for letter in "abcdezé"]
+    assert sorted(os.listdir(parent)) == sorted(expected)
     assert open(copy).read() == "private"
     assert open(path).read() == original
-with open("/mnt/experiment/value", "w") as out:
+with open("/work/experiment/value", "w") as out:
     out.write("experiment")
-assert open("/mnt/code/value").read()=="committed"
+assert open("/work/code/value").read()=="committed"
 rpc("next")
 rpc("message",text="ok")
 assert rpc("next")["finish"]

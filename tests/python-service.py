@@ -19,6 +19,8 @@ def synthetic_files():
     assert os.readlink("/proc/thread-self") == f"{pid}/task/{pid}"
     assert os.readlink("/proc/self/exe") == "/usr/bin/python3.12"
     assert str(pid) in os.listdir("/proc/self/task")
+    assert "task" not in os.listdir(f"/proc/self/task/{pid}")
+    assert not os.path.exists("/proc/thread-self/task")
     assert f"Pid:\t{pid}\n" in open("/proc/self/status").read()
     assert open("/proc/self/cmdline", "rb").read().endswith(b"/service-test.py\0")
     assert "MemTotal:" in open("/proc/meminfo").read()

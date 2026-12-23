@@ -30,6 +30,11 @@ func TestClaudeMount(t *testing.T) {
 		}
 	}
 	in := startRequest{Profile: "claude", NetworkPolicy: "claude"}
+	for _, model := range []string{"--version", "foo bar", "foo\x00bar"} {
+		if _, err := rt.plan(startRequest{Profile: "claude", NetworkPolicy: "claude", Model: model}); err == nil {
+			t.Fatalf("accepted invalid model %q", model)
+		}
+	}
 	if p, err := rt.plan(in); err != nil || len(p.exports) != 0 {
 		t.Fatalf("in-image Claude: %v %v", p.exports, err)
 	}
@@ -79,6 +84,35 @@ func TestOverlayNames(t *testing.T) {
 	}
 	if next, err := other.reserveName(in); err != nil || next != "probe-2" {
 		t.Fatal(next, err)
+	}
+}
+
+func TestCancelledWaitPreservesMessage(t *testing.T) {
+	h := newHost(t.Context(), runtimePaths{})
+	a := &session{host: h, ctx: t.Context(), events: make(chan object, BACKLOG)}
+	h.sessions = []*session{a}
+	a.emit(t.Context(), object{"type": "message", "text": "ready"})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := h.wait(ctx, time.Second); err != context.Canceled {
+		t.Fatal(err)
+	}
+	if e, err := h.wait(t.Context(), time.Second); err != nil || e["text"] != "ready" {
+		t.Fatal(e, err)
+	}
+}
+
+func TestFullMailboxDoesNotAcknowledgeDroppedMessage(t *testing.T) {
+	h := newHost(t.Context(), runtimePaths{})
+	a := &session{host: h, ctx: t.Context(), events: make(chan object, BACKLOG)}
+	for range BACKLOG {
+		a.emit(t.Context(), object{"type": "message"})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	text := "undelivered"
+	if a.dispatch(ctx, request{Op: "message", Text: &text}) != nil {
+		t.Fatal("acknowledged an undelivered turn")
 	}
 }
 
@@ -173,6 +207,11 @@ func TestBedrockPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 		p, err := rt.plan(startRequest{Profile: tc.profile, NetworkPolicy: "work"})
+		if tc.valid {
+			if _, err := rt.plan(startRequest{Profile: tc.profile, NetworkPolicy: "work", Model: "opus"}); err == nil {
+				t.Fatal("overrode pinned Bedrock model")
+			}
+		}
 		if (err == nil) != tc.valid || tc.valid && (!p.bedrock || strings.Join(p.options, " ") != "--bedrock us-east-1:"+model) {
 			t.Fatalf("%+v: %v %v", tc, p.options, err)
 		}

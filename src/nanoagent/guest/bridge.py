@@ -63,7 +63,7 @@ def mount_root(targets):
             check(libc.mount(b"tmpfs", target, b"tmpfs", 0, None), path)
         elif kind == "overlay":
             # Keep the lower host export read-only, even before the pivot.
-            scratch = b"/nano-state" + source
+            scratch = b"/nano-state/mnt/" + os.path.basename(source)
             os.makedirs(scratch + b"/upper")
             os.makedirs(scratch + b"/work")
             opts = b"lowerdir=" + source + b",upperdir=" + scratch + b"/upper,workdir=" + scratch + b"/work"
@@ -79,14 +79,11 @@ def mount_root(targets):
 
 
 def run(profile):
+    model = os.environ.pop("NANOAGENT_MODEL", "")
+    model_args = ["--model", model] if model else []
     targets = sys.argv[2:]
     mount_root(targets)
     os.chdir("/work")
-    for spec in targets:
-        path = spec.rpartition(":")[2]
-        if path.startswith("/mnt/"):
-            os.stat(path)
-            os.symlink(path, os.path.basename(path))
     tools = rpc("list")["tools"]
     first = True
     failed = False
@@ -111,12 +108,12 @@ def run(profile):
             os.environ["ENABLE_TOOL_SEARCH"] = "false"
             server = {"command": "/usr/bin/python3", "args": [__file__, "mcp"]}
             config = json.dumps({"mcpServers": {"parent": server}})
-            cmd = ["claude", "-p", "--strict-mcp-config", "--mcp-config", config,
+            cmd = ["claude", "-p", *model_args, "--strict-mcp-config", "--mcp-config", config,
                    "--disallowedTools", "WebSearch", "WebFetch", "--output-format", "text", "--dangerously-skip-permissions"]
             if not first:
                 cmd.append("--continue")
         else:
-            cmd = ["/opt/codex/codex", "exec", "--skip-git-repo-check",
+            cmd = ["/opt/codex/codex", "exec", *model_args, "--skip-git-repo-check",
                    "--dangerously-bypass-approvals-and-sandbox",
                    "-c", 'model_provider="nano"',
                    "-c", "mcp_servers.parent.required=true",

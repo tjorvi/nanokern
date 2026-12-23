@@ -276,12 +276,18 @@ final class GitVolume: ExportVolume {
             return child.id
         case .list:
             guard node.directory else { throw Failure(-20) }
-            let limit = b > 0 ? min(b, directoryCapacity) : directoryCapacity
+            if b > 0 {
+                var page = OverlayPage(after: input, limit: min(b, directoryCapacity))
+                for (name, child) in node.children {
+                    page.add(UInt64(child.id), UInt8(child.mode >> 12), name)
+                }
+                return page.write(to: data)
+            }
             var pos = 0, skip = !input.isEmpty
             for (name, child) in node.children {
                 if skip { skip = name != input; continue }
                 if !appendEntry(UInt64(child.id), UInt8(child.mode >> 12), name, to: data,
-                                used: &pos, limit: limit) { break }
+                                used: &pos, limit: directoryCapacity) { break }
             }
             return Int64(pos)
         default: throw Failure(-95)

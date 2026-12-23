@@ -91,8 +91,10 @@ class Node:
     def listing(self):
         """(inode, d_type, name) for ".", "..", and each child."""
         entries = [(self.ino(), 4, b"."), (self.ino(self.parts[:-1] or ["proc"]), 4, b"..")]
-        for name in self.children():
-            node = child(self, name)
+        # Take one snapshot. Rebuilding a process's fd table for every
+        # descriptor makes directory traversal quadratic.
+        for name, factory in self.children().items():
+            node = factory(self.parts + [name])
             if node is not None:
                 entries.append((node.ino(), stat.S_IFMT(node.mode) >> 12, name.encode()))
         return entries
@@ -844,11 +846,10 @@ def _wchan(tid):
     return "0" if number is None else service.NAMES.get(number, f"sys_{number}")
 
 
-def thread_files(group, tid):
+def thread_files(group, tid, *, include_task=False):
     """A process's or thread's own directory."""
     def children():
-        pns = _caller_pidns() or group.ns.pid
-        return {
+        entries = {
             "cmdline": strings(group.argv), "environ": strings(group.envp),
             "auxv": lambda parts: Node(parts, FILE, content=lambda: group.auxv),
             "oom_score": text(lambda: "0\n"),
@@ -873,10 +874,15 @@ def thread_files(group, tid):
                 str(fd): fd_link(group, fd) for fd in fd_numbers(group)}),
             "fdinfo": lambda parts: Node(parts, DIR, children=lambda: {
                 str(fd): fdinfo(group, fd) for fd in fd_numbers(group)}),
-            "task": lambda parts: Node(parts, DIR, children=lambda: {
-                str(pns.to_local(t)): lambda p, t=t: Node(p, DIR, children=thread_files(group, t))
-                for t, _ in members(group) if pns.to_local(t) > 0}),
         }
+        # /proc/<pid>/task/<tid> never contains another task directory,
+        # including when the thread is the group leader.
+        if include_task:
+            pns = _caller_pidns() or group.ns.pid
+            entries["task"] = lambda parts: Node(parts, DIR, children=lambda: {
+                str(pns.to_local(t)): lambda p, t=t: Node(p, DIR, children=thread_files(group, t))
+                for t, _ in members(group) if pns.to_local(t) > 0})
+        return entries
     return children
 
 
@@ -886,7 +892,7 @@ def pid_dir(pid):
         if found is None:
             return None
         group, tid = found
-        return Node(parts, DIR, children=thread_files(group, tid))
+        return Node(parts, DIR, children=thread_files(group, tid, include_task=True))
     return make
 
 

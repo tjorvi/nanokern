@@ -65,7 +65,14 @@ func TestLayeredWorkspace(t *testing.T) {
 	rt.driver = driver + `
 mount_root(sys.argv[2:])
 rpc("list")
-os.chdir("/mnt/live")
+entries = os.listdir("/")
+assert len(entries) == len(set(entries)), entries
+assert "task" not in os.listdir("/proc/thread-self")
+for name in ("live", "copy", "scratch"):
+    path = "/work/" + name
+    assert os.path.isdir(path) and not os.path.islink(path)
+    assert not os.path.lexists("/mnt/" + name)
+os.chdir("/work/live")
 assert "secret.txt" not in os.listdir(".")
 assert open("note").read() == "original"
 for name, mode in [("secret.txt","r"), ("SECRET.txt","r"), ("fixed","w"), ("note","w")]:
@@ -83,11 +90,12 @@ except OSError:
     pass
 else:
     raise AssertionError("deleted")
-assert open("/mnt/copy/note").read() == "original"
-with open("/mnt/copy/note","w") as out:
+assert open("/work/copy/note").read() == "original"
+with open("/work/copy/note","w") as out:
     out.write("private")
-assert open("/mnt/copy/note").read()=="private"
-with open("/mnt/scratch/test","w") as out:
+assert open("/work/copy/note").read()=="private"
+assert sorted(os.listdir("/work/copy")) == ["fixed", "made", "note"]
+with open("/work/scratch/test","w") as out:
     out.write("temporary")
 rpc("message",text="ok")
 `

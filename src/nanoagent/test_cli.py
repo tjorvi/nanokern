@@ -22,6 +22,8 @@ async def exercise(client, root, profile, restricted=False, network=None):
     tool = dict(name="ask", description="Ask the parent", inputSchema={
         "type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]})
     options = {}
+    if not network and not restricted:
+        options["model"] = "claude-sonnet-4-6" if profile == "claude" else "gpt-6-astra"
     if restricted == "session":
         options["network"] = dict(policy='allow settings { action anthropic.claude_code.settings.read where { resource.service == "claude" } }')
     session = await call(client, "start_session", profile=profile, task="Use the ask tool to ask which branch.",

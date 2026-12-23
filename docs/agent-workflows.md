@@ -48,6 +48,14 @@ a real VM, calls the first tool with the task as `question` and echoes the
 answer. It echoes the task if the catalog is empty. Empty arrays for
 `mounts` and `tools` grant no workspace mounts or custom tools.
 
+### Model selection
+
+Set `model` in `start_session` to pass a model ID or alias to the Claude or
+Codex CLI on every turn, including resumed turns. For example, add
+`"model": "sonnet"` to the Claude request above. Omit it for the CLI default.
+Bedrock policies pin the model on the host and reject conflicting requests.
+The offline probe takes no model.
+
 ### Session names
 
 Choose a name such as `docs-reviewer` or omit it to get a
@@ -85,7 +93,7 @@ After stopping an agent, move or remove its directory to free the name.
 | Tool | Behaviour |
 | --- | --- |
 | `capabilities()` | Return selectable policies, mount names, dynamic roots and supported mount types. |
-| `start_session(profile, task, network_policy, mounts, tools, name?, network?, mcp?)` | Wait for startup and return a fresh `agent_id`. Explicitly named calls also return `name`. |
+| `start_session(profile, task, network_policy, mounts, tools, name?, model?, network?, mcp?)` | Wait for startup and return a fresh `agent_id`. Explicitly named calls also return `name`. |
 | `list_sessions()` | Return `sessions` with each registered session's `name`, `agent_id`, `profile` and `stopped` flag. |
 | `wait(timeout_seconds?)` | Take the next event across sessions. Return `idle` at the deadline. Each session has an ordered mailbox. |
 | `respond(agent_id, call_id, result, is_error?)` | Resolve a live invocation once. Strings become MCP text, other JSON becomes serialized text. Wrong-session, expired and duplicate replies fail. |
@@ -141,7 +149,7 @@ the exported directories. Avoid overlapping roots with conflicting grants.
   "mounts": {"nanokern-docs": "/absolute/path/to/nanokern/docs"},
   "filesystem": {
     "jobs": {
-      "path": "/Users/me/jobs",
+      "path": "/srv/jobs",
       "rules": [
         {"pattern": "**", "allow": ["read"]},
         {"pattern": "runs/**", "allow": ["create", "delete"]},
@@ -175,8 +183,8 @@ pass this to `start_session`.
 }
 ```
 
-Targets are unique direct children of `/work`, linked to guest mounts under
-`/mnt`. The optional `path` is a clean relative directory under the named
+Each mount goes directly at its requested, unique `/work/<name>` path.
+The optional `path` is a clean relative directory under the named
 root. Symlink components are refused. Legacy `mounts` aliases still grant
 only the named directory, read-only. Use `filesystem` for dynamic roots.
 
