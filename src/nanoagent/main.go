@@ -53,7 +53,7 @@ func tool[T any](s *mcp.Server, name, description string, fn func(context.Contex
 func serve(ctx context.Context, rt runtimePaths) error {
 	h := newHost(ctx, rt)
 	defer h.close()
-	s := mcp.NewServer(&mcp.Implementation{Name: "nanoagent", Version: "0.1.6"}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "nanoagent", Version: "0.1.7"}, nil)
 	tool(s, "capabilities", "List network policies and read-only mount names without host paths.", func(context.Context, struct{}) (object, error) { return rt.capabilities() })
 	tool(s, "start_session", "Start a fresh VM with a named network policy, read-only mounts under /work and parent tools. Use probe with offline for tests.", h.start)
 	tool(s, "list_sessions", "List session names, IDs and profiles for this server. Use agent_id for commands.", func(context.Context, struct{}) (object, error) {
@@ -87,6 +87,16 @@ func serve(ctx context.Context, rt runtimePaths) error {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "login" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := login(ctx, os.Args[2:])
+		stop()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	pull := len(os.Args) > 1 && os.Args[1] == "pull"
 	if len(os.Args) > 1 && (os.Args[1] == "mcp" || pull) {
 		os.Args = append(os.Args[:1], os.Args[2:]...)
@@ -100,7 +110,7 @@ func main() {
 	var store string
 	var sources []string
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: nanoagent [mcp] [options]\n       nanoagent pull [options] [probe|claude|codex]")
+		fmt.Fprintln(os.Stderr, "Usage: nanoagent [mcp] [options]\n       nanoagent pull [options] [probe|claude|codex]\n       nanoagent login codex|claude [--force]")
 		flag.PrintDefaults()
 	}
 	flag.Func("store", "writable OCI store (defaults to ~/.local/share/nanostore, respects XDG_DATA_HOME)", func(path string) error {

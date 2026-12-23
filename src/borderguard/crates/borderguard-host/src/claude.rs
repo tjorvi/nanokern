@@ -1,6 +1,6 @@
 //! Claude Code's credential, the port of `agents/claude.ts` and the part of
 //! `agents/store.ts` it needs. The guest gets a placeholder. The grant itself
-//! comes from `borderguard login claude`, stays on the host and is refreshed
+//! comes from `nanoagent login claude`, stays on the host and is refreshed
 //! here.
 
 use std::fs::{self, File, OpenOptions};
@@ -68,7 +68,7 @@ impl Grant {
         let mut file = File::open(path).map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => io::Error::new(
                 error.kind(),
-                "claude is not logged in: run `borderguard login claude`",
+                "claude is not logged in: run `nanoagent login claude`",
             ),
             _ => error,
         })?;
@@ -84,7 +84,7 @@ impl Grant {
         );
         if grant.text("access_token").is_empty() || grant.text("refresh_token").is_empty() {
             return Err(io::Error::other(
-                "claude's auth.json has no tokens: run `borderguard login claude`",
+                "claude's auth.json has no tokens: run `nanoagent login claude`",
             ));
         }
         Ok(grant)
@@ -151,7 +151,7 @@ impl Store {
             return Err(failed(match refusal(&reply) {
                 // The refresh token has expired, or another program has used it.
                 Some("invalid_grant") => {
-                    "the login is no longer valid; run `borderguard login claude --force`".into()
+                    "the login is no longer valid; run `nanoagent login claude --force`".into()
                 }
                 Some(code) => format!("{status}, {code}"),
                 None => status.to_string(),

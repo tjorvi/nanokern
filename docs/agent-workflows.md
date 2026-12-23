@@ -204,20 +204,33 @@ with a fetched Python layout for offline resolver tests.
 
 ## Provider login and desktop registration
 
-The host provider uses the existing Borderguard agents directory, normally
-`~/.config/borderguard/agents`. Claude uses the existing `borderguard login claude`
-grant and refresh implementation. For a dedicated Codex login use the
-[official host CLI](https://learn.chatgpt.com/docs/auth) with a separate home.
+Starting with v0.1.7, run the command for the provider you want on the
+host Mac. Approve the request in your browser and wait for confirmation
+in the terminal. No separate Borderguard, Codex or Claude installation is
+needed to sign in.
 
 ```sh
-CODEX_HOME="$HOME/.config/borderguard/agents/codex" codex -c 'cli_auth_credentials_store="file"' login
+nanoagent login codex
+nanoagent login claude
 ```
 
-Nanoagent asks the [official app-server](https://learn.chatgpt.com/docs/app-server)
-to refresh older Codex files at startup. Borderguard reads the access token
-once per VM. Restart a session if its grant expires. The guest receives only
-a per-VM placeholder. No login is available as a guest or parent MCP tool.
-A separate nanotrust CLI and Keychain-backed leases remain future work.
+Nanoagent uses Borderguard's browser flow with PKCE and a temporary loopback
+listener. Codex needs port 1455 free. Claude uses an available port.
+The listener closes after sign-in or five minutes. An existing grant skips
+the browser. To replace it, append `--force`, for example
+`nanoagent login codex --force`. A failed sign-in preserves the old file.
+
+Grants live in `~/.config/borderguard/agents/<provider>/auth.json` by default.
+The broker and nanoagent both honor `XDG_CONFIG_HOME` and the more specific
+`BORDERGUARD_AGENTS_DIR`. Keep this directory outside guest mounts.
+New files are owner-only. Nanoagent refreshes Codex on session startup when
+needed. The bundled host broker refreshes Claude. The VM receives a
+placeholder and Borderguard substitutes the real credential only on approved
+provider requests. Start a new session after changing accounts.
+
+Login is a host CLI operation. It neither grants network access nor exposes
+a login tool to MCP clients. Enable the providers in the
+[host configuration](#host-configuration) before starting live sessions.
 
 To register the [local desktop integration](https://learn.chatgpt.com/docs/extend/mcp?surface=app)
 after creating the TOML file, run the following once. This registers the installed server globally.
@@ -225,7 +238,6 @@ after creating the TOML file, run the following once. This registers the install
 ```sh
 codex mcp add nanoagent \
   --env NANOAGENT_CONFIG="$HOME/.config/nanoagent/config.toml" \
-  --env NANOAGENT_CODEX="$(command -v codex)" \
   -- "$(command -v nanoagent)" mcp
 codex mcp get nanoagent
 ```
