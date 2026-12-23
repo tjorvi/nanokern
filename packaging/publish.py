@@ -165,22 +165,26 @@ def publish(tag, folder):
 
     current = release(tag)
     if not current:
-        gh("release", "create", tag, "--repo", REPO, "--draft", "--verify-tag",
-           "--title", state["title"], "--notes", state["body"])
-        current = release(tag)
-    require(current and current["name"] == state["title"], "Unexpected release metadata")
+        # The releases list can lag behind a successful draft creation.
+        current = json.loads(gh("api", "--method", "POST", f"repos/{REPO}/releases",
+                                "-f", f"tag_name={tag}", "-F", "draft=true",
+                                "-f", "name=" + state["title"], "-f", "body=" + state["body"]))
+    require(current["tag_name"] == tag and current["name"] == state["title"], "Unexpected release metadata")
+    endpoint = f"repos/{REPO}/releases/{current['id']}"
     assets = {n: "sha256:" + sha for n, sha in state["files"].items() if n != "nanokern.rb"}
     existing = {a["name"]: a["digest"] for a in current["assets"]}
     require(existing.items() <= assets.items(), "Unexpected GitHub assets. Inspect before continuing")
     missing = [folder / n for n in assets if n not in existing]
     if missing:
         require(current["draft"], "Published assets are incomplete")
-        gh("release", "upload", tag, "--repo", REPO, *missing)
-        current = release(tag)
+        for path in missing:
+            gh("api", "--method", "POST", f"https://uploads.github.com/{endpoint}/assets?name={path.name}",
+               "-H", "Content-Type: application/octet-stream", "--input", path)
+        current = json.loads(gh("api", endpoint))
     require({a["name"]: a["digest"] for a in current["assets"]} == assets, "GitHub checksum mismatch")
     if current["draft"]:
-        gh("release", "edit", tag, "--repo", REPO, "--draft=false", "--latest")
-    current = release(tag)
+        current = json.loads(gh("api", "--method", "PATCH", endpoint, "-F", "draft=false",
+                                "-f", "make_latest=true"))
     require(current and not current["draft"] and not current["prerelease"], "Release is not public")
     print(current["html_url"], flush=True)
 
