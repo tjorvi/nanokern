@@ -169,6 +169,29 @@ can trigger a base pull. Use `--no-pull` to prohibit downloads while allowing
 local conversion from OCI. Model access still requires host policy and login.
 Progress goes to stderr so stdout stays available for MCP.
 
+### Troubleshooting a CLI download
+
+Starting with v0.1.8, Borderguard uses the host OS to verify upstream TLS certificates
+for downloads, model requests and Claude refresh. If a managed Mac inspects
+HTTPS, macOS must trust the certificate chain for `registry.npmjs.org`.
+The guest still trusts the per-VM gateway CA. Do not copy host roots into the
+guest. The installer checks each package against its pinned SHA-512 digest.
+An OS-trusted inspection proxy can see the contents of any connection it
+intercepts, including authorization headers on model requests.
+
+Run `nanoagent pull codex` or `nanoagent pull claude` in Terminal to isolate
+the failing download. In v0.1.7 the `Installing` line appears before the
+guest contacts npm. A 502 there occurs before extraction. Retrying the pull
+reuses the prepared Python base and needs no provider login.
+
+v0.1.8 reports download and installation separately. It
+retries transient CLI failures twice with fresh staging directories.
+An upstream HTTP 502 indicates a response from the registry or its proxy.
+If Borderguard reports it could not reach npm, check the preceding host
+diagnostic for DNS, TLS or connection failures. A nanogate error indicates
+a problem communicating with the host provider. An integrity mismatch
+stops the pull immediately.
+
 ### Choosing stores
 
 Nanostore defaults to `$XDG_DATA_HOME/nanostore` or

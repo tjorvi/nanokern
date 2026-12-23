@@ -7,10 +7,19 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use ureq::http::{self, Uri};
+use ureq::tls::{RootCerts, TlsConfig};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use crate::transport::{Request, is_hop_by_hop};
+
+// Both forwarded traffic and host-side token refresh follow the OS trust
+// policy. This is independent of the gateway CA presented inside the VM.
+pub(crate) fn host_tls() -> TlsConfig {
+    TlsConfig::builder()
+        .root_certs(RootCerts::PlatformVerifier)
+        .build()
+}
 
 /// Kept open for reuse, to one host and in all. Each costs a socket and some
 /// 100 KB of buffers. Past it the connection closes after its response.
@@ -109,6 +118,7 @@ impl Upstream {
             "a stand-in has to be local"
         );
         let config = ureq::Agent::config_builder()
+            .tls_config(host_tls())
             .proxy(None)
             .max_redirects(0)
             .max_redirects_will_error(false)
@@ -210,6 +220,16 @@ impl TrustBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_uses_host_certificate_verification() {
+        let upstream = Upstream::new(vec![], None);
+        assert!(matches!(
+            upstream.agent.config().tls_config().root_certs(),
+            RootCerts::PlatformVerifier
+        ));
+        assert!(!upstream.agent.config().tls_config().disable_verification());
+    }
 
     #[test]
     fn broker_only_injects_for_the_authorized_https_origin() {

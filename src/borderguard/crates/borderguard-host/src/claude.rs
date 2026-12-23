@@ -128,6 +128,7 @@ impl Store {
             return Ok(stored);
         }
         let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(crate::upstream::host_tls())
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(60)))

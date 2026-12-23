@@ -112,14 +112,31 @@ enum Part {
 // Reads a response on a thread of its own, so that a silent server does not
 // keep the request of a guest that has given up.
 fn fetch(upstream: &Upstream, request: &Request, parts: &SyncSender<Part>) {
-    let Ok(Response {
+    let Response {
         status,
         headers,
         mut body,
-    }) = upstream.send(request)
-    else {
-        let _ = parts.send(Part::Failed);
-        return;
+    } = match upstream.send(request) {
+        Ok(response) => response,
+        Err(error) => {
+            // The installer only sees the sanitized 502. Keep host diagnostics
+            // categorical too: transport errors can include URLs and headers.
+            if request.authority == "registry.npmjs.org" {
+                let reason = match error {
+                    ureq::Error::HostNotFound => "no permitted public DNS address",
+                    ureq::Error::Timeout(_) => "connection timed out",
+                    ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "TLS handshake failed",
+                    ureq::Error::Io(ref e) if e.kind() == io::ErrorKind::InvalidData => {
+                        "invalid TLS or response data"
+                    }
+                    ureq::Error::Io(_) | ureq::Error::ConnectionFailed => "connection failed",
+                    _ => "upstream request failed",
+                };
+                eprintln!("Borderguard: registry.npmjs.org: {reason}");
+            }
+            let _ = parts.send(Part::Failed);
+            return;
+        }
     };
     if parts.send(Part::Head(status, headers)).is_err() {
         return;

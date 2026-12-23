@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Only the writable store holds trusted, derived NanoFS and executable data.
@@ -113,7 +114,30 @@ func (rt runtimePaths) ensure(ctx context.Context, profile string) error {
 	return nil
 }
 
+type downloadFailure struct{ profile, reason string }
+
+func (e *downloadFailure) Error() string {
+	return fmt.Sprintf("%s download from registry.npmjs.org failed (%s)", e.profile, e.reason)
+}
+
 func (rt runtimePaths) materialize(ctx context.Context, profile string, files []string) error {
+	for attempt := 0; ; attempt++ {
+		err := rt.prepareOnce(ctx, profile, files)
+		var failure *downloadFailure
+		if !errors.As(err, &failure) || attempt >= CLI_RETRIES {
+			return err
+		}
+		delay := time.Second << attempt
+		fmt.Fprintf(os.Stderr, "%v, retrying in %s\n", failure, delay)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (rt runtimePaths) prepareOnce(ctx context.Context, profile string, files []string) error {
 	c := rt.cache
 	dest := filepath.Join(c.root, profile)
 	if validEntry(dest, files) {
@@ -142,6 +166,21 @@ func (rt runtimePaths) materialize(ctx context.Context, profile string, files []
 		}
 		if c.offline {
 			return errors.New("base image unavailable locally (--no-pull)")
+		}
+		// Retry only a known transient error from the installer. Never
+		// follow guest links or forward arbitrary output to an MCP caller.
+		if profile != "probe" {
+			for code, reason := range map[string]string{
+				"transport":   "HTTP 502, Borderguard could not reach npm",
+				"gateway":     "HTTP 502, nanogate could not get a provider response",
+				"interrupted": "connection interrupted",
+				"500":         "upstream HTTP 500", "502": "upstream HTTP 502",
+				"503": "upstream HTTP 503", "504": "upstream HTTP 504",
+			} {
+				if fi, e := os.Lstat(filepath.Join(tmp, "result", ".retry-"+code)); e == nil && fi.Mode().IsRegular() {
+					return &downloadFailure{profile, reason}
+				}
+			}
 		}
 		return fmt.Errorf("could not prepare %s image: %w", profile, err)
 	}

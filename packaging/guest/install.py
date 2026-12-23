@@ -1,25 +1,60 @@
 """Run inside a disposable pull VM. Only /output persists."""
 import base64
 import hashlib
+import http.client
+import json
 import os
 from pathlib import Path
 import shutil
 import sys
 import tarfile
 import tempfile
+import urllib.error
 import urllib.request
+
+from service.limits import INSTALL_ERROR_BYTES
+
+
+def download(url, archive):
+    # Only fixed failure codes cross the mount. Never echo an upstream body.
+    try:
+        with urllib.request.urlopen(url) as response:
+            shutil.copyfileobj(response, archive)
+            if response.length:
+                return "interrupted"
+    except urllib.error.HTTPError as error:
+        with error:
+            if error.code == 502:
+                body = error.read(INSTALL_ERROR_BYTES)
+                if body.startswith(b"nano gateway: "):
+                    return "gateway"
+                try:
+                    detail = json.loads(body)
+                except (ValueError, RecursionError):
+                    detail = None
+                if isinstance(detail, dict) and detail.get("reason_code") == "upstream_transport_failed":
+                    return "transport"
+            print(f"registry.npmjs.org returned HTTP {error.code}", file=sys.stderr)
+            if error.code in (500, 502, 503, 504):
+                return str(error.code)
+            raise SystemExit(1)
+    except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.IncompleteRead):
+        return "interrupted"
 
 
 def install(package, version, integrity, files):
     name = package.split("/")[-1]
     url = f"https://registry.npmjs.org/{package}/-/{name}-{version}.tgz"
-    print(f"Installing {package}@{version} in the guest", flush=True)
+    print(f"Downloading {package}@{version} from registry.npmjs.org in the guest", flush=True)
     with tempfile.TemporaryFile() as archive:
-        with urllib.request.urlopen(url) as response:
-            shutil.copyfileobj(response, archive)
+        failure = download(url, archive)
+        if failure:
+            Path("/output/.retry-" + failure).touch()
+            raise SystemExit(1)
         archive.seek(0)
         if hashlib.file_digest(archive, "sha512").digest() != base64.b64decode(integrity):
             raise ValueError(f"Integrity check failed for {package}")
+        print(f"Installing verified {package}@{version} in the guest", flush=True)
         archive.seek(0)
         with tarfile.open(fileobj=archive, mode="r|gz") as tar:
             for member in tar:
