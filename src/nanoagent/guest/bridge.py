@@ -29,7 +29,7 @@ def serve():
         reply = {"jsonrpc": "2.0", "id": req["id"]}
         if method == "initialize":
             result = {"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "parent", "version": "0.1.11"}}
+                      "serverInfo": {"name": "parent", "version": "0.1.12"}}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
