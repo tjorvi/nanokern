@@ -35,6 +35,44 @@ and run `nanoagent login codex` or `nanoagent login claude` on the Mac.
 Approve [sign-in](https://github.com/tjorvi/nanokern/blob/v0.1.14/docs/agent-workflows.md#provider-login-and-desktop-registration)
 in your browser. No separate Borderguard or host agent CLI is required.
 
+### Claude work SSO and Amazon Bedrock
+
+For Claude work SSO, run `nanoagent login claude --sso --email you@company.com`.
+The email hint is optional. Add `--force` to replace a saved login after
+successful authorization.
+
+For [Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-messages-api.html),
+set the region and model ID to ones enabled for your account in the host's
+`~/.config/nanoagent/config.toml` (or the file named by `NANOAGENT_CONFIG`).
+
+```toml
+[network.work]
+agent = "claude"
+bedrock = { region = "us-east-1", model = "us.anthropic.claude-sonnet-4-6" }
+```
+
+For an existing AWS IAM Identity Center profile named `work`, run
+
+```sh
+export AWS_PROFILE=work
+unset AWS_BEARER_TOKEN_BEDROCK
+aws sso login --profile "$AWS_PROFILE"
+nanoagent mcp
+```
+
+If a desktop client starts nanoagent, set `AWS_PROFILE` in its MCP server
+environment. The AWS profile and network policy names are independent.
+Start a session with `profile="claude"` and `network_policy="work"`.
+No Claude login is required. Borderguard signs Bedrock requests on the Mac
+and refreshes temporary credentials on the next request within five minutes
+of expiry. Use an [SSO session profile](https://docs.aws.amazon.com/sdkref/latest/guide/feature-sso-credentials.html)
+for automatic SSO token renewal. Repeat the AWS login when the underlying
+session expires. Named profiles with static keys or assumed roles also work.
+
+An explicit `AWS_BEARER_TOKEN_BEDROCK` takes precedence over `AWS_PROFILE`.
+For a short-lived bearer token, restart the MCP server with a fresh token
+when it expires. The model is a CLI default. Use IAM to restrict model access.
+
 ## Pull and inspect OCI images with nanostore
 
 The v0.1.14 package includes `nanostore`. In a checkout run

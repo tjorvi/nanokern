@@ -51,18 +51,26 @@ fn forward(socket: &Path, request: &[u8]) -> io::Result<Vec<u8>> {
 // Use only the access grant. Nanoagent owns refresh and the
 // next launch reads the replacement. No auth.json enters the guest.
 pub fn codex(directory: &Path) -> io::Result<borderguard_host::upstream::Secret> {
-    use std::sync::{Arc, RwLock};
     let auth: serde_json::Value =
         serde_json::from_slice(&std::fs::read(directory.join("codex/auth.json"))?)?;
     let token = auth["tokens"]["access_token"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| io::Error::other("no Codex access grant"))?;
-    let mut random = [0; nano_http::limits::agent::PLACEHOLDER_BYTES];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    bearer("chatgpt.com", token)
+}
+
+pub fn bearer(authority: &str, token: &str) -> io::Result<borderguard_host::upstream::Secret> {
+    use std::sync::{Arc, RwLock};
     Ok(borderguard_host::upstream::Secret {
-        placeholder: random.iter().map(|byte| format!("{byte:02x}")).collect(),
-        authorities: vec!["chatgpt.com".into()],
+        placeholder: placeholder()?,
+        authorities: vec![authority.into()],
         value: Arc::new(RwLock::new(token.into())),
     })
+}
+
+pub fn placeholder() -> io::Result<String> {
+    let mut random = [0; nano_http::limits::agent::PLACEHOLDER_BYTES];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }

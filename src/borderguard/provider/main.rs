@@ -6,6 +6,8 @@
 // VM starts after the session does, and a session that cannot start its audit
 // or read its policy starts no VM.
 mod agent;
+mod aws;
+mod bedrock;
 mod layers;
 use borderguard_host::claude::{self, Claude};
 use borderguard_host::journal::Capture;
@@ -27,6 +29,7 @@ const USAGE: &str = "usage: nano-borderguard [option...] OWNER nano [option...] 
   --policy NAME=FILE    named authority policy; same NAME unions, distinct NAMEs intersect
   --agent-socket PATH   private nanoagent mailbox for this VM
   --agent claude|codex  Agent policy, with the credential outside the VM.
+  --bedrock REGION:MODEL Claude with a host Bedrock bearer token or AWS_PROFILE.
                         OWNER is nanogate/gateway, which gives Claude a placeholder
   --catalog DIR         more mappings and actions than Borderguard's own
   --sessions DIR        where the audit goes (default: .borderguard/sessions)
@@ -88,7 +91,8 @@ fn run() -> io::Result<i32> {
         .join("../share/nanokern/borderguard").canonicalize()?;
     #[cfg(not(feature = "packaged"))]
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().canonicalize()?;
-    let mut codex = None;
+    let mut bearer = None;
+    let mut bedrock = None;
     let mut socket = None;
     let mut layer_file = None;
     let mut policies = Vec::new();
@@ -112,12 +116,16 @@ fn run() -> io::Result<i32> {
             }
             ("--catalog", _) => catalogs.push(value.into()),
             ("--sessions", _) => output = value.into(),
-            ("--agent", "codex") if agent.is_none() && codex.is_none() => {
+            ("--agent", "codex") if agent.is_none() && bearer.is_none() && bedrock.is_none() => {
                 let agents = claude::agents_directory().ok_or_else(|| io::Error::other("no home directory"))?;
                 policies.push(base.join("catalog/openai/codex.egress.bg"));
-                codex = Some(agent::codex(&agents)?);
+                bearer = Some(agent::codex(&agents)?);
             }
-            ("--agent", "claude") if agent.is_none() && codex.is_none() => {
+            ("--bedrock", _) if agent.is_none() && bearer.is_none() && bedrock.is_none() => {
+                policies.push(base.join(claude::POLICY));
+                bedrock = Some(bedrock::Bedrock::load(&value)?);
+            }
+            ("--agent", "claude") if agent.is_none() && bearer.is_none() && bedrock.is_none() => {
                 let agents = claude::agents_directory().ok_or_else(|| io::Error::other("no home directory"))?;
                 policies.push(base.join(claude::POLICY));
                 agent = Some(Claude::load(&agents)?);
@@ -135,19 +143,34 @@ fn run() -> io::Result<i32> {
         return Err(io::Error::other("a stand-in may not see a real login"))
     }
     let mut words: Vec<String> = words.collect();
-    if let Some(secret) = &codex {
+    let mut signer = None;
+    if let Some(backend) = &bedrock {
+        match backend.credentials(stand_in.is_some())? {
+            bedrock::Auth::Bearer(secret) => bearer = Some(secret),
+            bedrock::Auth::Profile { placeholder, signer: sign } => {
+                let after = arguments_of(&words, &owner).ok_or_else(|| io::Error::other("missing gateway"))?;
+                words.splice(after..after, backend.environment(&placeholder));
+                signer = Some(sign);
+            }
+        }
+    }
+    if let Some(secret) = &bearer {
         if stand_in.is_some() && !secret.read().starts_with(STAND_IN_TOKEN) {
             return Err(io::Error::other("a stand-in may not see a real login"))
         }
         let after = arguments_of(&words, &owner).ok_or_else(|| io::Error::other("missing gateway"))?;
-        words.insert(after, format!("NANO_CODEX_TOKEN={}", secret.placeholder));
+        if let Some(backend) = &bedrock {
+            words.splice(after..after, backend.environment(&secret.placeholder));
+        } else {
+            words.insert(after, format!("NANO_CODEX_TOKEN={}", secret.placeholder));
+        }
     }
     if let Some(agent) = &agent {
         let after = arguments_of(&words, &owner).ok_or_else(|| io::Error::other(format!("--agent needs `{owner} -- program`")))?;
         words.splice(after..after, agent.environment().into_iter().map(|(name, value)| format!("{name}={value}")));
     }
 
-    let config = if named_policies.is_empty() {
+    let mut config = if named_policies.is_empty() {
         configuration(&base, &catalogs, &policies)?
     } else {
         if !policies.is_empty() {
@@ -155,6 +178,7 @@ fn run() -> io::Result<i32> {
         }
         named_configuration(&base, &catalogs, &named_policies)?
     };
+    if let Some(backend) = &bedrock { backend.configure(&mut config)?; }
     let (layers, inner) = layers::Layers::load(layer_file.as_deref(), &config)?;
     let events = layers.events.clone();
     let now = borderguard_host::audit::timestamp(std::time::SystemTime::now());
@@ -165,9 +189,9 @@ fn run() -> io::Result<i32> {
         principal: None,
         versions: serde_json::json!({"nano-borderguard": env!("CARGO_PKG_VERSION")}),
         capture,
-        secrets: agent.iter().map(Claude::secret).chain(codex.clone()).collect(),
-        redact: agent.iter().flat_map(|agent| agent.tokens().to_vec()).chain(codex.iter().map(|s| s.read())).collect(),
-        stand_in,
+        secrets: agent.iter().map(Claude::secret).chain(bearer.clone()).collect(),
+        redact: agent.iter().flat_map(|agent| agent.tokens().to_vec()).chain(bearer.iter().map(|s| s.read())).collect(),
+        stand_in, signer,
     }, inner, move |req, decision| {
         if let Some(events) = &events {
             let mut denied = decision.denied_by.clone();
@@ -188,7 +212,7 @@ fn run() -> io::Result<i32> {
     let (service, guest) = Service::new()?;
     survive_interrupts();
     let child = guest.inherit()
-        .and_then(|option| Command::new(program).args(["--http", &format!("{owner}={option}")]).args(words).spawn());
+        .and_then(|option| Command::new(program).env_remove("AWS_BEARER_TOKEN_BEDROCK").args(["--http", &format!("{owner}={option}")]).args(words).spawn());
     drop(guest);
     let mut child = match child {
         Ok(child) => child,

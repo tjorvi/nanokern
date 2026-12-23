@@ -205,7 +205,13 @@ func (h *host) start(ctx context.Context, in startRequest) (object, error) {
 	// Validate policy, tools and admission before fetching anything. Only
 	// guest startup counts against the VM handshake deadline below.
 	cancelPreparation := context.AfterFunc(ctx, stop)
-	if h.rt.upstream == "" && in.Profile != "probe" {
+	if plan.bedrock {
+		if strings.TrimSpace(os.Getenv("AWS_BEARER_TOKEN_BEDROCK")) == "" && strings.TrimSpace(os.Getenv("AWS_PROFILE")) == "" {
+			err = errors.New("set AWS_PROFILE or AWS_BEARER_TOKEN_BEDROCK on the nanoagent host")
+		} else if h.rt.upstream != "" && os.Getenv("AWS_BEARER_TOKEN_BEDROCK") == "" {
+			err = errors.New("AWS profiles cannot be used with a stand-in")
+		}
+	} else if h.rt.upstream == "" && in.Profile != "probe" {
 		err = checkGrant(life, in.Profile)
 	}
 	if err == nil && h.rt.cache != nil {

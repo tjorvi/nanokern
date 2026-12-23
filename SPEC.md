@@ -439,6 +439,13 @@ Borderguard's catalog there when it runs.
 denied. `--agent claude` adds Claude Code's policy and swaps the credential from
 `nanoagent login claude` in on the way to `api.anthropic.com`. The VM has only
 a placeholder, which comes as an argument to the owner, the gateway below.
+`--bedrock REGION:MODEL` uses Claude's Messages policy with the two Messages
+paths under `https://bedrock-runtime.REGION.amazonaws.com/anthropic`.
+After policy evaluation the host replaces the placeholder with an explicit
+`AWS_BEARER_TOKEN_BEDROCK` or signs the request with SigV4 using `AWS_PROFILE`.
+The AWS SDK resolves the named profile and renews eligible SSO sessions.
+The host checks role credential expiry on each request. Profile signing is
+disabled with `--stand-in`.
 `--sessions` says where the audit goes. The exit status is the VM's. An invalid policy or an audit that cannot be started means no VM.
 
 A request beyond Borderguard's limit of 1 MiB for a body is denied, and so is any

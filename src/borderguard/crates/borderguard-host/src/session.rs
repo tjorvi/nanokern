@@ -46,6 +46,7 @@ pub struct Options<'a> {
     pub versions: Value,
     pub capture: Capture,
     pub secrets: Vec<Secret>,
+    pub signer: Option<crate::upstream::Signer>,
     /// What the audit must never show, such as refresh tokens.
     pub redact: Vec<String>,
     /// See [`Upstream::new`].
@@ -222,6 +223,9 @@ impl Session {
         + Sync
         + 'static,
     ) -> io::Result<Session> {
+        if options.stand_in.is_some() && options.signer.is_some() {
+            return Err(io::Error::other("cannot sign requests to a stand-in"));
+        }
         let description = Description {
             session_id: options.session_id,
             engine_version: concat!("borderguard-engine/", env!("CARGO_PKG_VERSION")),
@@ -285,6 +289,8 @@ impl Session {
         };
         let authorities = configuration.authorities();
         let directory = audit.directory.clone();
+        let mut upstream = Upstream::new(options.secrets, options.stand_in);
+        upstream.signer = options.signer;
         Ok(Session {
             gate: Gate::new(
                 Box::new(move |request| {
@@ -302,7 +308,7 @@ impl Session {
                 }),
                 audit,
             ),
-            upstream: Arc::new(Upstream::new(options.secrets, options.stand_in)),
+            upstream: Arc::new(upstream),
             authorities,
             principal: options.principal.map(str::to_owned),
             counter: AtomicU64::new(0),

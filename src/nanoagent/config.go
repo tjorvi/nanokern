@@ -68,6 +68,7 @@ type gitSource struct {
 type settings struct {
 	Network map[string]struct {
 		Agent    string
+		Bedrock  *struct{ Region, Model string }
 		Layers   map[string]string
 		Catalogs []string
 		Egress   []string
@@ -173,6 +174,7 @@ func (rt runtimePaths) capabilities() (object, error) {
 }
 
 type launch struct {
+	bedrock                   bool
 	directories               map[string]directoryPolicy
 	restrictions              restrictions
 	image                     string
@@ -187,6 +189,8 @@ func (p *launch) export(source, target string) {
 }
 
 var targetName = regexp.MustCompile(`^/work/[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
+var awsRegion = regexp.MustCompile(`^[a-z]+(-[a-z]+)+-[0-9]+$`)
+var claudeModel = regexp.MustCompile(`^([a-z]+\.)?anthropic\.claude-[a-zA-Z0-9.:-]+$`)
 
 func (rt runtimePaths) plan(in startRequest) (launch, error) {
 	p := launch{profile: in.Profile}
@@ -216,6 +220,13 @@ func (rt runtimePaths) plan(in startRequest) (launch, error) {
 			return p, errors.New("network policy unavailable for this profile")
 		}
 		p.options = []string{"--agent", in.Profile}
+		if b := policy.Bedrock; b != nil {
+			if in.Profile != "claude" || !awsRegion.MatchString(b.Region) || !claudeModel.MatchString(b.Model) {
+				return p, errors.New("Bedrock requires Claude, an AWS region and a Claude model ID")
+			}
+			p.bedrock = true
+			p.options = []string{"--bedrock", b.Region + ":" + b.Model}
+		}
 		for _, catalog := range policy.Catalogs {
 			if !filepath.IsAbs(catalog) {
 				return p, errors.New("expected absolute catalog path")

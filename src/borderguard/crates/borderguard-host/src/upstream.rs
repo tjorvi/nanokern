@@ -6,7 +6,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use ureq::http::{self, Uri};
+pub use ureq::http;
+use http::Uri;
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
@@ -97,7 +98,11 @@ impl Secret {
     }
 }
 
+/// Host-only authentication of the final outbound POST, after policy and audit.
+pub type Signer = Box<dyn Fn(&mut http::Request<&[u8]>) -> std::io::Result<()> + Send + Sync>;
+
 pub struct Upstream {
+    pub(crate) signer: Option<Signer>,
     agent: ureq::Agent,
     broker: TrustBroker,
     stand_in: Option<SocketAddr>,
@@ -146,6 +151,7 @@ impl Upstream {
             }
         };
         Upstream {
+            signer: None,
             agent,
             broker: TrustBroker { secrets },
             stand_in,
@@ -175,7 +181,11 @@ impl Upstream {
             builder = builder.header(name, self.broker.inject(request, name, value));
         }
         let response = if matches!(request.method.as_str(), "POST" | "PUT" | "PATCH") {
-            self.agent.run(builder.body(&request.body[..])?)?
+            let mut outbound = builder.body(&request.body[..])?;
+            if request.method == "POST" && let Some(sign) = &self.signer {
+                sign(&mut outbound).map_err(ureq::Error::Io)?;
+            }
+            self.agent.run(outbound)?
         } else {
             self.agent.run(builder.body(())?)? // `Request` has checked that there is none.
         };

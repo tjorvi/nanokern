@@ -151,3 +151,30 @@ sys.exit(42)
 		t.Fatal(string(data), err)
 	}
 }
+
+func TestBedrockPolicy(t *testing.T) {
+	dir := t.TempDir()
+	rt := runtimePaths{data: dir, config: filepath.Join(dir, "config.toml")}
+	if err := os.WriteFile(filepath.Join(dir, "agent.nfs"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const model = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+	for _, tc := range []struct {
+		profile, region, model string
+		valid                  bool
+	}{
+		{"claude", "us-east-1", model, true},
+		{"claude", "us-east-1.example.org", model, false},
+		{"claude", "us-east-1", "", false},
+		{"codex", "us-east-1", model, false},
+	} {
+		config := "[network.work]\nagent='" + tc.profile + "'\nbedrock={region='" + tc.region + "',model='" + tc.model + "'}\n"
+		if err := os.WriteFile(rt.config, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		p, err := rt.plan(startRequest{Profile: tc.profile, NetworkPolicy: "work"})
+		if (err == nil) != tc.valid || tc.valid && (!p.bedrock || strings.Join(p.options, " ") != "--bedrock us-east-1:"+model) {
+			t.Fatalf("%+v: %v %v", tc, p.options, err)
+		}
+	}
+}

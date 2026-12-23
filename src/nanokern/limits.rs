@@ -574,7 +574,7 @@ pub mod nanofs {
 // Host nanoagent bridge. Each live HTTP slot can hold one frame in each
 // direction. Linear copy, reject oversized frames and time out stalled peers.
 pub mod agent {
-    // One OS random read and twice this many hex digits per Codex launch.
+    // One OS random read and twice this many hex digits per Codex or Bedrock launch.
     // If randomness is unavailable, fail before starting the VM.
     pub const PLACEHOLDER_BYTES: usize = 32;
     pub const FRAME_BYTES: u64 = 256 * 1024;
@@ -596,7 +596,7 @@ pub mod agent {
     pub const REPLY_SECONDS: u64 = 300;
     // One lifetime timer per VM. Kill the group and discard its overlay on expiry.
     pub const VM_SECONDS: u64 = 3600;
-    // One timer per launch. Cancel an unresponsive login or guest handshake.
+    // One timer per launch or AWS profile lookup. Cancel a stalled request or handshake.
     pub const START_SECONDS: u64 = 30;
     // One disposable installer VM at a time. On transient download errors
     // discard staging and wait 1 then 2 seconds. Fail after the last retry.
@@ -606,7 +606,8 @@ pub mod agent {
     // One timer and open lock file per contending Codex launch. Retry once
     // per interval for up to one token request timeout, then fail closed.
     pub const GRANT_RETRY_MS: u64 = 25;
-    // One expiry check per Codex launch. Refresh within this window or fail closed.
+    // Check expiry per Codex launch or signed Bedrock request. Bedrock caches one
+    // credential set per VM. Within this window serialize refresh or fail closed.
     pub const REFRESH_EARLY_SECONDS: u64 = 300;
     // Fallback expiry for a Claude grant without expires_in. One timestamp per grant.
     pub const CLAUDE_TTL_SECONDS: u64 = 28800;

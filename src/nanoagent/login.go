@@ -3,9 +3,11 @@ package main
 // Host-only port of Borderguard integrations/gondolin/src/agents/{codex,claude,oauth}.ts.
 // No login or provider endpoint is selectable through the MCP transport.
 import (
+	"bytes"
 	"context"
-	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -22,6 +24,8 @@ import (
 type provider struct {
 	name, port, path string
 	config           oauth2.Config
+	sso              bool
+	email            string
 }
 
 func loginProvider(name string) (provider, error) {
@@ -68,12 +72,20 @@ func (p provider) authorize(ctx context.Context, open func(context.Context, stri
 	defer l.Close()
 	host := fmt.Sprintf("localhost:%d", l.Addr().(*net.TCPAddr).Port)
 	p.config.RedirectURL = "http://" + host + p.path
-	state, verifier := rand.Text(), oauth2.GenerateVerifier()
+	// Claude expects state in the same unpadded base64url format as the
+	// PKCE verifier. Generate them independently so the verifier stays private.
+	state, verifier := oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
 	options := []oauth2.AuthCodeOption{oauth2.S256ChallengeOption(verifier)}
 	if p.name == "codex" {
 		options = append(options, oauth2.SetAuthURLParam("id_token_add_organizations", "true"), oauth2.SetAuthURLParam("codex_cli_simplified_flow", "true"), oauth2.SetAuthURLParam("originator", "codex_cli_rs"))
 	} else {
 		options = append(options, oauth2.SetAuthURLParam("code", "true"))
+		if p.sso {
+			options = append(options, oauth2.SetAuthURLParam("login_method", "sso"))
+		}
+		if p.email != "" {
+			options = append(options, oauth2.SetAuthURLParam("login_hint", p.email))
+		}
 	}
 	result := make(chan string, 1)
 	server := &http.Server{ReadTimeout: START_SECONDS * time.Second, WriteTimeout: START_SECONDS * time.Second, MaxHeaderBytes: FRAME_BYTES, ErrorLog: log.New(io.Discard, "", 0)}
@@ -114,26 +126,76 @@ func (p provider) authorize(ctx context.Context, open func(context.Context, stri
 	if code == "" {
 		return nil, errors.New("sign-in declined or missing authorization code")
 	}
-	params := []oauth2.AuthCodeOption{oauth2.VerifierOption(verifier)}
 	if p.name == "claude" {
-		params = append(params, oauth2.SetAuthURLParam("state", state))
+		return p.exchangeClaude(ctx, code, state, verifier)
 	}
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, tokenClient())
-	token, err := p.config.Exchange(ctx, code, params...)
+	token, err := p.config.Exchange(ctx, code, oauth2.VerifierOption(verifier))
 	if err != nil || token.AccessToken == "" || token.RefreshToken == "" {
 		return nil, errors.New("sign-in failed during token exchange, please retry")
 	}
 	return token, nil
 }
 
+// Claude Code binds the JSON exchange to the callback state. Never echo a response body.
+func (p provider) exchangeClaude(ctx context.Context, code, state, verifier string) (*oauth2.Token, error) {
+	data, err := json.Marshal(map[string]string{
+		"grant_type": "authorization_code", "code": code, "state": state,
+		"redirect_uri": p.config.RedirectURL, "client_id": p.config.ClientID,
+		"code_verifier": verifier,
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.config.Endpoint.TokenURL, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := tokenClient().Do(req)
+	if err != nil {
+		return nil, errors.New("could not reach Claude token service")
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Claude token exchange failed (HTTP %d)", res.StatusCode)
+	}
+	var reply struct {
+		Access   string `json:"access_token"`
+		Refresh  string `json:"refresh_token"`
+		Lifetime int64  `json:"expires_in"`
+		Scope    string `json:"scope"`
+	}
+	if json.NewDecoder(io.LimitReader(res.Body, FRAME_BYTES)).Decode(&reply) != nil || reply.Access == "" || reply.Refresh == "" {
+		return nil, errors.New("Claude token service returned an invalid grant")
+	}
+	token := &oauth2.Token{AccessToken: reply.Access, RefreshToken: reply.Refresh}
+	if reply.Lifetime > 0 {
+		token.Expiry = time.Now().Add(time.Duration(reply.Lifetime) * time.Second)
+	}
+	return token.WithExtra(object{"scope": reply.Scope}), nil
+}
+
+const loginUsage = "nanoagent login codex [--force]\n       nanoagent login claude [--force] [--sso] [--email ADDRESS]"
+
 func login(ctx context.Context, args []string) error {
-	force := len(args) == 2 && args[1] == "--force"
-	if len(args) != 1 && !force {
-		return errors.New("usage: nanoagent login codex|claude [--force]")
+	usage := errors.New("usage: " + loginUsage)
+	if len(args) == 0 {
+		return usage
 	}
 	p, err := loginProvider(args[0])
 	if err != nil {
 		return err
 	}
-	return p.login(ctx, force, openBrowser)
+	flags := flag.NewFlagSet("login", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	force := flags.Bool("force", false, "replace existing grant")
+	if p.name == "claude" {
+		flags.BoolVar(&p.sso, "sso", false, "use work SSO")
+		flags.StringVar(&p.email, "email", "", "sign-in email")
+	}
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || strings.HasPrefix(p.email, "-") {
+		return usage
+	}
+	return p.login(ctx, *force, openBrowser)
 }

@@ -130,6 +130,7 @@ impl Run {
                     .flat_map(|claude| claude.tokens().to_vec())
                     .collect(),
                 stand_in: Some(address),
+                signer: None,
             },
             inner,
             |_, _| {},

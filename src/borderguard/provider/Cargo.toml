@@ -10,6 +10,10 @@ name = "nano-borderguard"
 path = "main.rs"
 
 [dependencies]
+aws-config = "1.15"
+aws-credential-types = "1"
+aws-sigv4 = "1"
+tokio = { version = "1", features = ["rt", "time"] }
 borderguard-engine = { path = "../crates/borderguard-engine" }
 borderguard-host = { path = "../crates/borderguard-host" }
 nano-http = { path = "../../nanogate" }
@@ -18,3 +22,6 @@ serde_json = "1"
 [features]
 # Resolve the catalog from the installed executable, never a build checkout.
 packaged = []
+
+[dev-dependencies]
+aws-smithy-runtime-api = { version = "1", features = ["client"] }

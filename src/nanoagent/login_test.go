@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -35,10 +36,24 @@ func TestBrokerLogin(t *testing.T) {
 			if name == "codex" && p.port != "1455" {
 				t.Fatal("wrong Codex callback port")
 			}
+			if name == "claude" {
+				p.sso = true
+				p.email = "work+test@example.com"
+			}
 			p.port = "0"
 			auth := make(chan url.Values, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				q := <-auth
+				if name == "claude" {
+					var fields map[string]string
+					if r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(r.Body).Decode(&fields) != nil {
+						t.Error("expected JSON exchange")
+					}
+					r.Form = url.Values{}
+					for k, v := range fields {
+						r.Form.Set(k, v)
+					}
+				}
 				if r.Method != "POST" || r.FormValue("grant_type") != "authorization_code" || r.FormValue("code") != "approved" || r.FormValue("redirect_uri") != q.Get("redirect_uri") || r.FormValue("client_id") != p.config.ClientID || oauth2.S256ChallengeFromVerifier(r.FormValue("code_verifier")) != q.Get("code_challenge") {
 					t.Error("wrong token exchange")
 				}
@@ -58,6 +73,9 @@ func TestBrokerLogin(t *testing.T) {
 				q := u.Query()
 				if !strings.HasPrefix(link, p.config.Endpoint.AuthURL+"?") || q.Get("state") == "" || q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" || !strings.HasSuffix(q.Get("redirect_uri"), p.path) {
 					t.Fatal("bad authorize URL")
+				}
+				if name == "claude" && (q.Get("login_method") != "sso" || q.Get("login_hint") != p.email || len(q.Get("state")) != base64.RawURLEncoding.EncodedLen(sha256.Size) || q.Get("state") == q.Get("code_challenge")) {
+					t.Error("incorrect Claude SSO parameters")
 				}
 				auth <- q
 				for _, s := range []string{"", "wrong", q.Get("state")} {
@@ -220,7 +238,7 @@ func TestCodexRotation(t *testing.T) {
 }
 
 func TestLoginArguments(t *testing.T) {
-	for _, args := range [][]string{nil, {"other"}, {"codex", "--token"}, {"claude", "extra"}} {
+	for _, args := range [][]string{nil, {"other"}, {"codex", "--token"}, {"claude", "extra"}, {"codex", "--sso"}, {"claude", "--email"}} {
 		if login(t.Context(), args) == nil {
 			t.Fatal("unexpected login arguments accepted")
 		}

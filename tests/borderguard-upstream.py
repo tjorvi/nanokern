@@ -79,7 +79,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                       {"type": "response.output_item.done", "item": item},
                       {"type": "response.completed", "response": {"id": "resp_test", "status": "completed"}}]
             return self.answer("text/event-stream", "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode())
-        if host != "api.anthropic.com" or token != "Bearer stand-in-access" or b"borderguardPlaceholder" in body:
+        if host == "bedrock-runtime.us-east-1.amazonaws.com":
+            if token != "Bearer stand-in-bedrock" or not self.path.startswith("/anthropic/v1/messages") or json.loads(body)["model"] != "us.anthropic.claude-sonnet-4-6":
+                return self.send_error(403)
+            self.path = self.path.removeprefix("/anthropic")
+        elif host != "api.anthropic.com" or token != "Bearer stand-in-access" or b"borderguardPlaceholder" in body:
             print("breach", self.path, host, file=sys.stderr, flush=True)
         path = self.path.split("?")[0]
         if path == "/v1/messages/count_tokens":
@@ -92,6 +96,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if results:
             text = results[-1]["content"]
             text = text if isinstance(text, str) else "".join(part.get("text", "") for part in text)
+            # Claude can append token-budget reminders to the tool result.
+            text = text.partition("<system-reminder>")[0]
             block, delta, stop = {"type": "text", "text": ""}, {"type": "text_delta", "text": f"it printed {text.strip()}"}, "end_turn"
         elif any(tool["name"] == "mcp__parent__ask" for tool in asked.get("tools", [])):
             block = {"type": "tool_use", "id": "toolu_parent", "name": "mcp__parent__ask", "input": {}}

@@ -121,7 +121,7 @@ func main() {
 	var store string
 	var sources []string
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: nanoagent [mcp] [options]\n       nanoagent pull [options] [probe|claude|codex]\n       nanoagent login codex|claude [--force]")
+		fmt.Fprintln(os.Stderr, "Usage: nanoagent [mcp] [options]\n       nanoagent pull [options] [probe|claude|codex]\n       "+loginUsage)
 		flag.PrintDefaults()
 	}
 	flag.Func("store", "writable OCI store (defaults to ~/.local/share/nanostore, respects XDG_DATA_HOME)", func(path string) error {

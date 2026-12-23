@@ -18,14 +18,14 @@ async def call(client, name, **args):
     return result.structuredContent
 
 
-async def exercise(client, root, profile, restricted=False):
+async def exercise(client, root, profile, restricted=False, network=None):
     tool = dict(name="ask", description="Ask the parent", inputSchema={
         "type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]})
     options = {}
     if restricted == "session":
         options["network"] = dict(policy='allow settings { action anthropic.claude_code.settings.read where { resource.service == "claude" } }')
     session = await call(client, "start_session", profile=profile, task="Use the ask tool to ask which branch.",
-                         network_policy="restricted" if restricted == "review" else profile, mounts=[], tools=[tool], **options)
+                         network_policy="restricted" if restricted == "review" else network or profile, mounts=[], tools=[tool], **options)
     turns = calls = 0
     denials = set()
     try:
@@ -36,6 +36,9 @@ async def exercise(client, root, profile, restricted=False):
                 if event["type"] == "idle":
                     continue
                 if event["type"] == "access_denied":
+                    if network == "bedrock" and event.get("action") == "anthropic.messages.create":
+                        assert event["authority"] == "bedrock-runtime.us-east-1.amazonaws.com"
+                        assert event["path"] == "/anthropic/v1/messages"
                     assert event["path"] and event["denied_by"]
                     denials.update(event["denied_by"])
                     continue
@@ -99,6 +102,7 @@ async def main():
         layer = root / "restricted.egress.bg"
         layer.write_text('allow settings { action anthropic.claude_code.settings.read where { resource.service == "claude" } }')
         with config.open("a") as file:
+            file.write('[network.bedrock]\nagent="claude"\nbedrock={region="us-east-1",model="us.anthropic.claude-sonnet-4-6"}\n')
             file.write(f'[network.restricted]\nagent="claude"\n[network.restricted.layers]\nreview="{layer}"\n')
         for name in ("claude", "codex"):
             (root / name).mkdir()
@@ -113,10 +117,17 @@ async def main():
             command = StdioServerParameters(command=os.getenv("NANOAGENT_TEST_BIN", str(ROOT / "build/bin/nanoagent")),
                 args=["mcp", "--overlay-dir", str(root / "states"), "--stand-in", f"127.0.0.1:{port}"],
                 env={"NANOAGENT_CONFIG": str(config), "BORDERGUARD_AGENTS_DIR": tmp,
-                     "NANOKERN_DATA_HOME": str(ROOT / "build")})
+                     "AWS_BEARER_TOKEN_BEDROCK": "stand-in-bedrock", "NANOKERN_DATA_HOME": str(ROOT / "build")})
             async with stdio_client(command) as streams, ClientSession(*streams) as client:
                 await client.initialize()
                 for profile in sys.argv[1:] or ["claude", "codex"]:
+                    if profile in ("bedrock", "claude"):
+                        (root / "claude/auth.json").rename(root / "saved")
+                        await exercise(client, root, "claude", network="bedrock")
+                        await exercise(client, root, "claude", network="bedrock", restricted="session")
+                        (root / "saved").rename(root / "claude/auth.json")
+                    if profile == "bedrock":
+                        continue
                     await exercise(client, root, profile)
                     if profile == "claude":
                         await exercise(client, root, profile, restricted="review")
