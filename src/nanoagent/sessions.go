@@ -170,6 +170,18 @@ func (h *host) start(ctx context.Context, in startRequest) (object, error) {
 	a.inbox <- in.Task
 	h.sessions = append(h.sessions, a)
 	h.mu.Unlock()
+	// Validate policy, tools and admission before fetching anything. Only
+	// guest startup counts against the VM handshake deadline below.
+	if h.rt.cache != nil {
+		cancelPull := context.AfterFunc(ctx, stop)
+		err := h.rt.ensure(life, in.Profile)
+		cancelPull()
+		if err != nil {
+			close(a.done)
+			h.cancel(a.id)
+			return nil, err
+		}
+	}
 	go func() {
 		defer close(a.done)
 		event := h.rt.run(a, plan)

@@ -1,0 +1,39 @@
+#!/bin/bash
+# Online integration check for an extracted package. Model traffic stays local.
+set -euo pipefail
+exe=$(cd "$(dirname "$1")" && pwd)/nanoagent
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export MISE_DATA_DIR="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}"
+export XDG_DATA_HOME="$tmp/cache" NANOKERN_DATA_HOME="$tmp/data"
+"$exe" mcp </dev/null
+test ! -e "$XDG_DATA_HOME/nanostore"
+if "$exe" pull codex --store; then exit 1; fi
+if "$exe" pull --no-pull probe; then exit 1; fi
+# The Python fixtures normally point at a developer image. Isolate both paths.
+export NANOAGENT_TEST_BIN="$tmp/server"
+wrapper() {
+    {
+        echo '#!/bin/bash'
+        printf 'export XDG_DATA_HOME=%q NANOKERN_DATA_HOME=%q\n' "$XDG_DATA_HOME" "$NANOKERN_DATA_HOME"
+        printf 'exec %q "$@" %s\n' "$exe" "$1"
+    } > "$NANOAGENT_TEST_BIN"
+    chmod +x "$NANOAGENT_TEST_BIN"
+}
+run_fixture() {
+    mise exec -- uv run --locked --project src/nanoagent "src/nanoagent/$@"
+}
+wrapper ''
+run_fixture test_cli.py codex
+test -z "$(find "$XDG_DATA_HOME/nanostore" -name claude)"
+"$exe" pull codex --no-pull
+if "$exe" pull --no-pull claude; then exit 1; fi
+"$exe" pull claude
+"$exe" pull --no-pull
+"$exe" pull probe --from default --store "$tmp/local store" --no-pull
+if "$exe" pull codex --store "$tmp/local store" --no-pull; then exit 1; fi
+wrapper --no-pull
+run_fixture test_server.py
+run_fixture test_cli.py
+echo "agent pull checks passed"

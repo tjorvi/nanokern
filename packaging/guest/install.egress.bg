@@ -1,0 +1,2 @@
+allow claude { action npm.registry.tarball.read where { resource.scope == "@anthropic-ai" and resource.name == "claude-code-linux-arm64" } }
+allow codex { action npm.registry.tarball.read where { resource.scope == "@openai" and resource.name == "codex" } }

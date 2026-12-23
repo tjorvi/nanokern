@@ -21,6 +21,7 @@ var bridge string
 var layout = "development"
 
 type runtimePaths struct {
+	cache                                            *imageCache
 	runner, provider, data, config, upstream, driver string
 	replyTimeout, lifetime                           time.Duration
 }
@@ -86,6 +87,7 @@ func (rt runtimePaths) capabilities() (object, error) {
 }
 
 type launch struct {
+	image                     string
 	profile                   string
 	options, exports, targets []string
 }
@@ -141,10 +143,22 @@ func (rt runtimePaths) plan(in startRequest) (launch, error) {
 		p.exports = append(p.exports, "--mount", path+":/mnt/"+name+":ro")
 	}
 	slices.Sort(p.targets)
+	if rt.cache != nil {
+		p.image = filepath.Join(rt.cache.root, "probe", "agent.nfs")
+		if in.Profile != "probe" {
+			p.exports = append(p.exports, "--mount", filepath.Join(rt.cache.root, in.Profile)+":/opt/"+in.Profile+":ro")
+		}
+		return p, nil
+	}
+	return rt.guestFiles(p)
+}
+
+func (rt runtimePaths) guestFiles(p launch) (launch, error) {
+	p.image = filepath.Join(rt.data, "agent.nfs")
 	files := []string{"agent.nfs"}
 	// Minimal images link /usr/bin/claude to the read-only Linux CLI.
 	// Older images have Claude installed inside the image instead.
-	if in.Profile == "claude" {
+	if p.profile == "claude" {
 		dir := filepath.Join(rt.data, "claude-linux")
 		if info, err := os.Lstat(filepath.Join(dir, "claude")); !os.IsNotExist(err) {
 			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 || info.Size() == 0 {
@@ -153,7 +167,7 @@ func (rt runtimePaths) plan(in startRequest) (launch, error) {
 			p.exports = append(p.exports, "--mount", dir+":/opt/claude:ro")
 		}
 	}
-	if in.Profile == "codex" {
+	if p.profile == "codex" {
 		files = append(files, "nanoagent/codex", "nanoagent/codex-code-mode-host")
 		p.exports = append(p.exports, "--mount", rt.data+"/nanoagent:/opt/codex:ro")
 	}

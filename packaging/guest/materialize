@@ -1,0 +1,24 @@
+#!/bin/bash
+# Build one cache entry in a private staging directory owned by nanoagent.
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd -P)
+profile=$1 tmp=$2 runner=$3 provider=$4 base=$5
+shift 5
+mkdir "$tmp/result"
+if [[ $profile == probe ]]; then
+    "$here/python-oci" "$tmp" "$@"
+    image=$tmp/result/agent.nfs
+    cp "$here/seed" "$image"
+    truncate -s "$(cat "$here/size")" "$image"
+    while read -r digest; do
+        gzip -dc "$tmp/layout/blobs/sha256/$digest" > "$tmp/layer.tar"
+        "$here/nanofs-tool" apply "$image" "$tmp/layer.tar" --label "$digest"
+    done < "$tmp/layers"
+    "$here/nanofs-tool" apply "$image" "$here/service.tar" --label service
+else
+    "$provider" --capture off --sessions "$tmp/log" --egress "$here/install.egress.bg" \
+        gateway "$runner" --bundled --nanofs "$base:/:overlay" --guest-tmpfs /tmp \
+        --mount "$tmp/result:/output:rw" @gateway -- HOME=/root IS_SANDBOX=1 \
+        /usr/bin/python3 /linux/service/guest.py /usr/bin/python3 /linux/install.py "$profile"
+fi

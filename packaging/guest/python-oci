@@ -1,0 +1,93 @@
+#!/bin/bash
+# Resolve one pinned Linux/arm64 python:3.12-slim-trixie manifest. No mutable
+# tags. Never modify an existing index or trust a cache entry by name alone.
+set -euo pipefail
+umask 077
+tmp=$1
+shift
+pin=94f81d83e0b4004eac3b36d9895112740bd9d5524a2981fe6fb7b3e4324f7170
+default=${XDG_DATA_HOME:-"$HOME/.local/share"}/nanostore
+store=
+no_pull=false
+sources=()
+usage() { echo "Expected [--from DIR|default]... [--store DIR|default] [--no-pull]" >&2; exit 2; }
+while (( $# )); do
+    if [[ $1 == --no-pull ]]; then no_pull=true; shift; continue; fi
+    [[ -n ${2:-} && $2 != --* ]] || usage
+    dir=$2
+    if [[ $dir == default ]]; then dir=$default; fi
+    case "$1" in
+        --from)
+            # Accept both a store of layouts and a plain OCI layout.
+            if [[ ! -d $dir/blobs/sha256 ]]; then dir=$dir/$pin; fi
+            sources+=("$dir");;
+        --store) [[ -z $store ]] || usage; store=$dir;;
+        *) usage;;
+    esac
+    shift 2
+done
+store=${store:-$default}
+dest=$store/$pin
+sources+=("$dest")
+registry=https://registry-1.docker.io/v2/library/python
+blobs=$tmp/layout/blobs/sha256
+mkdir -p "$blobs"
+token=
+verify() {
+    local sum
+    sum=$(shasum -a 256 "$blobs/$1")
+    [[ ${sum%% *} == "$1" ]] || { echo "OCI digest mismatch for $1" >&2; exit 1; }
+}
+blob() {
+    local kind=$1 digest=$2 src
+    for src in "${sources[@]}"; do
+        src=$src/blobs/sha256/$digest
+        if [[ -f $src && ! -L $src ]]; then
+            cp -c "$src" "$blobs/$digest" 2>/dev/null || cp "$src" "$blobs/$digest"
+            verify "$digest"
+            return
+        fi
+    done
+    if $no_pull; then echo "OCI blob sha256:$digest missing (--no-pull)" >&2; exit 1; fi
+    if [[ -z $token ]]; then
+        echo 'Pulling python:3.12-slim-trixie (linux/arm64) from Docker Hub'
+        token=$(curl -q -fsS 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/python:pull' | plutil -extract token raw -)
+    fi
+    curl -q -fsSL --proto '=https' -H "Authorization: Bearer $token" \
+        -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+        "$registry/$kind/sha256:$digest" -o "$blobs/$digest"
+    verify "$digest"
+}
+blob manifests "$pin"
+manifest=$blobs/$pin
+config=$(plutil -extract config.digest raw "$manifest")
+blob blobs "${config#sha256:}"
+i=0
+while digest=$(plutil -extract "layers.$i.digest" raw "$manifest" 2>/dev/null); do
+    blob blobs "${digest#sha256:}"
+    echo "${digest#sha256:}" >> "$tmp/layers"
+    i=$((i+1))
+done
+test -s "$tmp/layers"
+echo '{"imageLayoutVersion":"1.0.0"}' > "$tmp/layout/oci-layout"
+size=$(stat -f %z "$manifest")
+cat > "$tmp/layout/index.json" <<INDEX
+{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":$size,"digest":"sha256:$pin","platform":{"os":"linux","architecture":"arm64"},"annotations":{"org.opencontainers.image.ref.name":"3.12-slim-trixie"}}]}
+INDEX
+# A complete hit in read-only stores needs no persistent copy. On a miss,
+# publish a self-contained layout. Clones share existing APFS blocks.
+if [[ -n $token ]]; then
+    mkdir -p "$store"
+    stage=$(mktemp -d "$store/.oci.XXXXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    cp -cR "$tmp/layout" "$stage/image" || { rm -rf "$stage/image"; cp -R "$tmp/layout" "$stage/image"; }
+    # Only one writer may create this layout. Publish the index last.
+    if mkdir "$dest" 2>/dev/null; then
+        mv "$stage/image/blobs" "$stage/image/oci-layout" "$dest/"
+        mv "$stage/image/index.json" "$dest/"
+        echo "OCI layout: $dest"
+    elif [[ ! -f $dest/index.json ]]; then
+        echo "Cannot create OCI layout at $dest" >&2
+        exit 1
+    fi
+fi

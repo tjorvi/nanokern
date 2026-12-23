@@ -113,7 +113,7 @@ func (rt runtimePaths) run(a *session, p launch) object {
 	defer func() { stop(); l.Close(); listener.Wait() }()
 
 	args := append(p.options, "--capture", "off", "--sessions", rt.data+"/agent-sessions", "--agent-socket", socket,
-		"gateway", rt.runner, "--bundled", "--nanofs", rt.data+"/agent.nfs:/:overlay", "--guest-tmpfs", "/tmp", "--mount", guest+":/opt/nanoagent:ro")
+		"gateway", rt.runner, "--bundled", "--nanofs", p.image+":/:overlay", "--guest-tmpfs", "/tmp", "--mount", guest+":/opt/nanoagent:ro")
 	args = append(args, p.exports...)
 	args = append(args, "@gateway", "--", "HOME=/root", "IS_SANDBOX=1", "/usr/bin/python3", "/linux/service/guest.py", "/usr/bin/python3", "/opt/nanoagent/bridge.py", p.profile)
 	cmd := exec.Command(rt.provider, append(args, p.targets...)...)
