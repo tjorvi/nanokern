@@ -118,9 +118,9 @@ impl Vfs {
     pub(super) fn io(&mut self,f:Description,token:Token,addr:usize,len:usize,pos:i64,write:bool)->Reply{
         if let Some(e)=self.entry_for(f.backend,f.ino) { return self.cached_io(e,f,token,addr,len,pos,write) }
         let len=len.min(0x7ffff000);
-        if matches!(f.backend, Backend::NanoFs | Backend::Tmp(_)) && (f.backend!=Backend::NanoFs || !write || !self.nanofs.shared) {
+        if matches!(f.backend, Backend::NanoFs(_) | Backend::Tmp(_)) && (f.backend!=Backend::NanoFs(0) || !write || !self.nanofs[0].shared) {
             let now=if write { self.now() } else { 0 };
-            let store=if f.backend==Backend::NanoFs { &mut self.nanofs } else { &mut self.tmpfs };
+            let store=if let Backend::NanoFs(id)=f.backend { &mut self.nanofs[id as usize] } else { &mut self.tmpfs };
             return if write {
                 store.write_direct(f.handle,pos,now,len,|done,dst| {
                     let p=addr.checked_add(done).ok_or(EFAULT)?;
@@ -209,7 +209,7 @@ impl Vfs {
         if src.flags&O_PATH!=0 || dst.flags&O_PATH!=0 { return Err(EBADF) }
         if src.flags&3==1 || dst.flags&3==0 { return Err(EBADF) }
         if range && dst.flags&0o2000!=0 { return Err(EBADF) }
-        if !matches!(src.backend,Backend::NanoFs|Backend::Tmp(_)|Backend::Directory(_)) || !matches!(dst.backend,Backend::NanoFs|Backend::Tmp(_)|Backend::Directory(_)) {
+        if !matches!(src.backend,Backend::NanoFs(_)|Backend::Tmp(_)|Backend::Directory(_)) || !matches!(dst.backend,Backend::NanoFs(_)|Backend::Tmp(_)|Backend::Directory(_)) {
             return Err(if range {EXDEV} else {-22})
         }
         if src.handle<0 || dst.handle<0 { return Err(-22) }

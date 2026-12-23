@@ -108,7 +108,7 @@ impl Vfs {
         self.notifiers[k].wd+=1;
         self.watches[free]=Watch{inst,wd,mask:keep,fs,ino};
         self.nwatch+=1;
-        self.nanofs.set_watch_active(true);
+        self.nanofs[0].set_watch_active(true);
         Ok(wd as i64)
     }
 
@@ -119,7 +119,7 @@ impl Vfs {
         if let Some(j)=self.watches.iter().position(|w| w.inst==inst && w.wd==b as i32) {
             self.watches[j].inst=0;
             self.nwatch-=1;
-            if self.nwatch==0 { self.nanofs.set_watch_active(false); }
+            if self.nwatch==0 { self.nanofs[0].set_watch_active(false); }
             self.enqueue(k,b as i32,IN_IGNORED,0,&[]);
             self.delivered(k);
             return Ok(Step::Reply(0))
@@ -135,7 +135,7 @@ impl Vfs {
     pub(super) fn free_notifier(&mut self,k:usize) {
         let inst=k as u8+1;
         for w in self.watches.iter_mut().filter(|w| w.inst==inst) { w.inst=0; self.nwatch-=1; }
-        if self.nwatch==0 { self.nanofs.set_watch_active(false); }
+        if self.nwatch==0 { self.nanofs[0].set_watch_active(false); }
         let mut kept=0;
         for j in 0..self.nreaders {
             let w=self.readers[j];
@@ -270,7 +270,7 @@ impl Vfs {
                 self.enqueue(k,w.wd,IN_IGNORED,0,&[]);
                 self.watches[j].inst=0;
                 self.nwatch-=1;
-                if self.nwatch==0 { self.nanofs.set_watch_active(false); }
+                if self.nwatch==0 { self.nanofs[0].set_watch_active(false); }
             }
             touched|=1<<k;
         }
@@ -332,16 +332,17 @@ impl Vfs {
         for k in 0..NOTIFIERS { if touched&1<<k!=0 { self.delivered(k); } }
     }
 
+    // The coordinator RPC window always belongs to image zero.
     // Drain remote mutation events from nanofs-coord (other VMs or macOS NFSv3).
     pub(super) fn nanofs_events(&mut self) {
-        if !self.nanofs.shared { return }
+        if !self.nanofs[0].shared { return }
         // Ack device IRQ before draining so any concurrent event re-asserts it.
-        self.nanofs.ack_events();
+        self.nanofs[0].ack_events();
         let mut batch: [(i64, i64, u32, u32, u32, bool, bool, u8, [u8; 255]); 16] = [(0, 0, 0, 0, 0, false, false, 0, [0; 255]); 16];
         let mut overflow = false;
         loop {
             let mut n = 0usize;
-            if self.nanofs.drain_events(|ino, parent, own, up, cookie, dir, gone, name| {
+            if self.nanofs[0].drain_events(|ino, parent, own, up, cookie, dir, gone, name| {
                 if n < batch.len() {
                     let mut buf = [0u8; 255];
                     let len = name.len().min(255);
@@ -354,14 +355,14 @@ impl Vfs {
             }
             if n == 0 { break }
             for &(ino, parent, own, up, cookie, dir, gone, len, ref buf) in &batch[..n] {
-                self.notify(Backend::NanoFs, ino, own, parent, &buf[..len as usize], up, cookie, dir, gone);
+                self.notify(Backend::NanoFs(0), ino, own, parent, &buf[..len as usize], up, cookie, dir, gone);
             }
         }
         if overflow {
             let mut touched = 0u128;
             for j in 0..WATCHES {
                 let w = self.watches[j];
-                if w.inst != 0 && w.fs == Backend::NanoFs {
+                if w.inst != 0 && w.fs == Backend::NanoFs(0) {
                     let k = w.inst as usize - 1;
                     self.enqueue(k, -1, IN_Q_OVERFLOW, 0, &[]);
                     touched |= 1 << k;

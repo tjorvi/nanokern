@@ -48,6 +48,41 @@ static int count(const char *dir) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "mixed")) {
+        struct stat first, second;
+        expect("/a/value", "first");
+        expect("/b/value", "second");
+        check(stat("/a/value", &first) == 0 && stat("/b/value", &second) == 0 &&
+              first.st_dev != second.st_dev, "independent image devices");
+        put("/a/value", "first edited");
+        put("/b/value", "second edited");
+        check(rename("/a/value", "/b/value") < 0 && errno == EXDEV, "cross-image rename");
+        expect("/a/value", "first edited");
+        expect("/b/value", "second edited");
+        expect("/tree/sub/file", "lower");
+        put("/tree/sub/file", "edited git");
+        expect("/tree/sub/file", "edited git");
+        expect("/host/value", "first");
+        put("/host/value", "edited host");
+        expect("/host/value", "edited host");
+        expect("/layer/value", "second");
+        put("/layer/value", "edited image");
+        expect("/layer/value", "edited image");
+        expect("/original/value", "second");
+        put("/tmp1/file", "private");
+        check(access("/tmp2/file", F_OK) < 0 && errno == ENOENT, "tmpfs isolation");
+        puts("mixed mounts passed");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "mixed-read")) {
+        expect("/b/value", "second edited");
+        expect("/a/value", "first edited");
+        expect("/original/value", "second");
+        expect("/host/value", "first");
+        expect("/tree/sub/file", "lower");
+        puts("independent persistence passed");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "git-committed")) {
         expect("/saved/local", "Upper");
         expect("/saved/new", "created");

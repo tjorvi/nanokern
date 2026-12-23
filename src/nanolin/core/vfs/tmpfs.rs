@@ -53,7 +53,7 @@ impl Vfs {
         match fs {
             Backend::Directory(_) | Backend::Remote(_)=>true, // Mount flags carry the access restriction.
             Backend::Tmp(id)=>self.tmp[id as usize].writable,
-            Backend::NanoFs=>self.nanofs.writable,
+            Backend::NanoFs(id)=>self.nanofs[id as usize].writable,
             _=>false,
         }
     }
@@ -63,7 +63,8 @@ impl Vfs {
             Backend::Directory(id)=>0x7f000000+id as u64,
             Backend::Remote(id)=>0x7e000000+id as u64,
             Backend::Tmp(id)=>0x7d000002+id as u64,
-            Backend::NanoFs=>0x7d000000,
+            Backend::NanoFs(0)=>0x7d000000,
+            Backend::NanoFs(id)=>0x7c000000+id as u64,
             _=>0,
         }
     }
@@ -93,7 +94,7 @@ impl Vfs {
         result.map(|_|0)
     }
 
-    // Slot zero belongs to the startup mount. Other slots last until the
+    // Slot zero is reserved for the backing store. Instances last until the
     // last mount, description and mapping release their references.
     pub(super) fn new_tmpfs(&mut self,size:u64,mode:u32,uid:u32,gid:u32)->Result<usize,i64> {
         let id=(1..MOUNTS).find(|&i|self.tmp[i].root==0).ok_or(ENOMEM)?;

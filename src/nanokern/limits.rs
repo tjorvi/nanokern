@@ -508,6 +508,11 @@ pub mod metrics {
 // into files.nano's address space. All storage lives in the host image file;
 // zero guest RAM cache is reserved.
 pub mod nanofs {
+    // Startup volumes. Each reserves a table of STORAGE_HANDLES (128 KiB)
+    // plus superblock state in VFS RAM. Sync visits each mounted volume.
+    // The runner rejects excess images or more than the 32 GiB IPA window
+    // (one L2 entry per 32 MiB). Only the first lends pages to programs.
+    pub const VOLUMES: usize = 16;
     // Bytes stored inline inside each 128-byte InodeSlot (tiny files and short
     // symlinks). Zero extra pages; larger writes promote to the 4 KiB page pool.
     pub const INLINE_MAX: usize = 40;

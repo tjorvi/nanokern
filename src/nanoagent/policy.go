@@ -58,8 +58,47 @@ func validRules(rules []rule) bool {
 	return true
 }
 
+func (source gitSource) revision() string {
+	if source.Revision == "" {
+		return "HEAD"
+	}
+	return source.Revision
+}
+
 func (p *launch) mount(cfg settings, m mount) error {
 	target := "/mnt/" + filepath.Base(m.Target)
+	source, git := cfg.Git[m.Source]
+	image, nano := cfg.NanoFS[m.Source]
+	if !git && m.Revision != "" {
+		return errors.New("revision requires a Git source")
+	}
+	if git || nano {
+		kind, path := "nanofs", image
+		if git {
+			kind = "git"
+			rev := source.revision()
+			if rev == "*" {
+				rev = m.Revision
+				if rev == "" {
+					rev = "HEAD"
+				}
+			}
+			if (m.Revision != "" && m.Revision != rev) || strings.ContainsAny(rev, ":\x00") || strings.HasPrefix(rev, "-") {
+				return errors.New("host policy denies Git revision")
+			}
+			path = source.Path + ":" + rev
+		}
+		if (m.Type != "" && m.Type != "bind" && m.Type != kind && m.Type != "overlay") ||
+			m.Path != "" || m.Rules != nil || (m.Mode != nil && *m.Mode != "ro") {
+			return errors.New("snapshot mounts require a complete read-only source")
+		}
+		p.exports = append(p.exports, "--"+kind, path+":"+target+":ro")
+		if m.Type == "overlay" {
+			target = "overlay:" + target
+		}
+		p.targets = append(p.targets, target)
+		return nil
+	}
 	if m.Type == "tmpfs" {
 		if m.Source != "" || m.Path != "" || m.Mode != nil || m.Rules != nil {
 			return errors.New("tmpfs takes only a target")

@@ -137,15 +137,19 @@ impl Vfs {
         Ok((self.register_view(view)?,view.top().ino as u64))
     }
 
-    // The NanoFS image below an empty layer on a tmpfs of its own, at startup.
-    pub(super) fn mount_layered(&mut self,target:&[u8])->Result<usize,i64> {
-        let id=self.new_tmpfs(u64::MAX,0o700,0,0)?;
+    // A read-only export below an empty layer on a tmpfs of its own, at startup.
+    pub(super) fn mount_layered(&mut self,target:&[u8],lower:Location)->Result<usize,i64> {
+        let size=match lower.fs {
+            Backend::Tmp(id)=>self.tmp[id as usize].pages as u64*PAGE,
+            _=>u64::MAX,
+        };
+        let id=self.new_tmpfs(size,0o700,0,0)?;
         let (fs,root)=(Backend::Tmp(id as u16),self.tmp[id].root);
-        let mode=self.node(Backend::NanoFs,1)?.mode;
+        let mode=self.node(lower.fs,lower.ino)?.mode;
         let upper=self.overlay_add(fs,root,b"upper",mode)?;
         let work=self.overlay_add(fs,root,b"work",DIR|0o700)?;
         let mut view=View{first:Layer{root:Location{fs,ino:upper},work},lower:false,..View::single(EMPTY_ROOT)};
-        self.layers.append(&mut view,Layer{root:Location{fs:Backend::NanoFs,ino:1},work:0})?;
+        self.layers.append(&mut view,Layer{root:lower,work:0})?;
         let kind=self.register_view(view)?;
         self.add_mount(0,target,kind,upper as u64,0)
     }

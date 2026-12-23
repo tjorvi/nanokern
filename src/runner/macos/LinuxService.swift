@@ -15,6 +15,7 @@ struct MountSpec {
     var source: String
     var target: String
     var readOnly: Bool
+    var layered = false
 
     var json: [String: Any] {
         ["op": op, "source": source, "target": target, "ro": readOnly]

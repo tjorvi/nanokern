@@ -3,7 +3,7 @@ import Foundation
 import Hypervisor
 
 // Single-file mmap-backed NanoFS image mapped directly into files.nano's
-// address space (32 MiB L2 blocks at 0x4_0000_0000..0x8_0000_0000).
+// address space (32 MiB L2 blocks at 0x4_0000_0000..0xc_0000_0000).
 // macOS's unified buffer cache backs the file; zero guest RAM cache is used.
 //
 // In shared mode (--nanofs-shared image:path:socket), the image is mapped
@@ -30,6 +30,8 @@ final class NanoFsImage {
     static let shmRunnerSleepOff: Int = rpcWindowSize - 108
 
     private let publisher: DurableNanoFs?
+    let address: UInt64
+    let identity: String
     let fd: Int32
     let size: Int
     let readOnly: Bool
@@ -43,7 +45,8 @@ final class NanoFsImage {
     var rpcSeq: UInt64 = 0
     private var evtInterrupt: (@Sendable (Bool) -> Void)?
 
-    init(_ spec: MountSpec, coordSocket: String? = nil, durable: Bool = false) {
+    init(_ spec: MountSpec, address: UInt64, coordSocket: String? = nil, durable: Bool = false) {
+        self.address = address
         isShared = coordSocket != nil
         coordSocketPath = coordSocket
         readOnly = !isShared && spec.readOnly
@@ -54,6 +57,7 @@ final class NanoFsImage {
         guard fd >= 0, fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
             fail("nanofs needs an existing regular image file: " + spec.source)
         }
+        identity = "\(info.st_dev):\(info.st_ino)"
         size = Int(info.st_size)
         guard size >= Self.blockSize, size <= Self.maxSize, size % Self.blockSize == 0 else {
             fail("nanofs image size must be a 32 MiB multiple up to 16 GiB: " + spec.source)
@@ -143,10 +147,10 @@ final class NanoFsImage {
 
     func map() {
         let flags = UInt64(HV_MEMORY_READ | ((readOnly || isShared) ? 0 : HV_MEMORY_WRITE))
-        check(hv_vm_map(memory, Self.base, size, flags), "map nanofs image")
+        check(hv_vm_map(memory, address, size, flags), "map nanofs image")
         // Another VM can change a shared image's files at any time, so there
         // the VFS copies them for programs instead.
-        if !isShared {
+        if address == Self.base && !isShared {
             check(hv_vm_map(memory, Self.programs, size, UInt64(HV_MEMORY_READ | HV_MEMORY_EXEC)), "map nanofs programs")
         }
         if let rpcWindow {

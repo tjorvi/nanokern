@@ -224,7 +224,7 @@ impl Vfs {
                 let size=24+path.len();
                 if used+size>len { return Err(ERANGE) }
                 let fields=[mount.id,mount.parent,if mount.kind&255==3 {mount.kind&0xffff} else {mount.kind&255},mount.flags&3,
-                    if matches!(mount.kind&255, 1|5|7) {self.dev(kind_backend(mount.kind)) as u32} else {0},path.len() as u32];
+                    if matches!(mount.kind&255, 0|1|5|7) {self.dev(kind_backend(mount.kind)) as u32} else {0},path.len() as u32];
                 let at=addr.checked_add(used).ok_or(EFAULT)?;
                 copy_out(r.token,at,fields.map(u32::to_le_bytes).as_flattened())?;
                 copy_out(r.token,at.checked_add(24).ok_or(EFAULT)?,path)?;

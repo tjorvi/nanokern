@@ -14,7 +14,7 @@ project. The examples below include proposed APIs.
 
 Today a trusted host MCP client can start Codex, Claude Code or an offline
 probe in a fresh nanokern microVM. It selects a named network policy,
-bind, overlay or tmpfs mounts and custom tools. Host-enforced rules bound
+directory, Git, NanoFS, overlay or tmpfs mounts and custom tools. Host-enforced rules bound
 per-session filesystem, egress and parent MCP grants. The client supplies the tool
 schemas and answers calls as they arrive. It can send follow-ups and stop
 the VM. The host retains the [named filesystem overlay](../../docs/agent-workflows.md#saved-files). A single server process serves one trusted client.
@@ -22,6 +22,33 @@ the VM. The host retains the [named filesystem overlay](../../docs/agent-workflo
 The proposal gives selected guests a scoped version of that same interface.
 The host still boots every VM. Recursion requires neither nested virtualization
 nor access to the host MCP socket. The kernel knows nothing about agent roles.
+
+### Snapshot sources
+
+The host can name Git repositories and NanoFS images in Nanoagent's TOML config.
+
+```toml
+[git.code]
+path = "/Users/me/project"
+revision = "main"
+
+[nanofs]
+fixtures = "/Users/me/fixtures.nfs"
+```
+
+A session can request the same source more than once. For example, these entries in `start_session.mounts` give an agent a reference tree, an editable copy and a data image.
+
+```json
+[
+  {"type":"git","source":"code","target":"/work/reference"},
+  {"type":"overlay","source":"code","target":"/work/edit"},
+  {"type":"nanofs","source":"fixtures","target":"/work/data"}
+]
+```
+
+The source name determines the backend when `type` is omitted. Both snapshot types grant the whole tree read-only. They reject subpaths, directory rules and `rw`. An overlay stores private changes under the session's `mnt/<name>/upper` and `mnt/<name>/work`. Use the original pair with [tools/nanofs](../../README.md#offline-image-tools) after the VM stops.
+
+Git resolves the host's revision at boot, defaulting to `HEAD`. Pin a commit ID for repeatability. Setting `revision = "*"` explicitly grants access to other revisions in that repository and lets the caller supply a `revision` field such as `HEAD~1`. The capabilities response lists Git names and permitted revisions in `git` and image names in `nanofs`. Host paths remain private.
 
 ## A worked example
 

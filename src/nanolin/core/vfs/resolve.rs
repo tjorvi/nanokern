@@ -30,7 +30,7 @@ impl Vfs {
     fn steady(&self,m:Option<usize>)->bool {
         m.is_some_and(|m| self.view(m).is_none() && match kind_backend(rec(m).kind) {
             Backend::Tmp(_)=>true,
-            Backend::NanoFs=>!self.nanofs.shared,
+            Backend::NanoFs(id)=>!self.nanofs[id as usize].shared,
             _=>false,
         })
     }

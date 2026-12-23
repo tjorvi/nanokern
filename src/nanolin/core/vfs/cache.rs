@@ -27,18 +27,17 @@ impl Vfs {
         (if self.alone {LARGE_OFFSET} else {CACHE_OFFSET})+page as usize*PAGE_SIZE
     }
 
-    // Page i of an entry's file where it lies in the NanoFS image, if it can
-    // be mapped from there.
+    // Only image zero has a read-only program alias. Other volumes use fill().
     fn direct(&self,e:usize,i:u32)->Option<u32> {
         let en=&self.entries[e];
-        if !self.alone || en.fs!=Backend::NanoFs || en.copied { return None }
-        self.nanofs.whole_page(en.ino,i as u64).map(|p| p|DIRECT)
+        if !self.alone || en.fs!=Backend::NanoFs(0) || en.copied { return None }
+        self.nanofs[0].whole_page(en.ino,i as u64).map(|p| p|DIRECT)
     }
 
     // To call before a file changes: programs that map its pages in the image
     // lose them, and get copies when they next touch them.
     pub(super) fn unshare(&mut self,fs:Backend,ino:i64) {
-        if self.direct==0 || fs!=Backend::NanoFs { return }
+        if self.direct==0 || fs!=Backend::NanoFs(0) { return }
         if let Some(e)=self.entry_for(fs,ino) { self.recall(e); }
     }
 
@@ -57,7 +56,7 @@ impl Vfs {
             // The supervisor has yet to finish an mmap or exec of these
             // pages. Until it has, no other file may get them.
             en.recalled=true;
-            self.nanofs.hold();
+            self.nanofs[0].hold();
         } else { self.forget_direct(e); }
         self.publish(e);
     }
@@ -66,7 +65,7 @@ impl Vfs {
         let en=&mut self.entries[e];
         if en.direct.0!=en.direct.1 { self.direct-=1; }
         en.direct=(0,0);
-        if core::mem::take(&mut en.recalled) { self.nanofs.release(); }
+        if core::mem::take(&mut en.recalled) { self.nanofs[0].release(); }
     }
 
     pub(super) fn taken(&self,p:usize)->bool { self.pages[p/64]>>(p%64)&1!=0 }
@@ -170,7 +169,7 @@ impl Vfs {
             }
             if page&DIRECT!=0 {
                 let (first,en)=(page&!DIRECT,&mut self.entries[e]);
-                self.nanofs.lend(first,k);
+                self.nanofs[0].lend(first,k);
                 if en.direct.0==en.direct.1 { en.direct=(first,first+k); self.direct+=1; }
                 else { en.direct=(en.direct.0.min(first),en.direct.1.max(first+k)); }
                 i+=k;
@@ -188,8 +187,8 @@ impl Vfs {
             for q in page..page+count { page_bytes(q).fill(0); }
             return Ok(())
         }
-        if matches!(fs, Backend::NanoFs | Backend::Tmp(_)) {
-            let store=if fs==Backend::NanoFs { &self.nanofs } else { &self.tmpfs };
+        if matches!(fs, Backend::NanoFs(_) | Backend::Tmp(_)) {
+            let store=if let Backend::NanoFs(id)=fs { &self.nanofs[id as usize] } else { &self.tmpfs };
             for j in 0..count {
                 let dst=page_bytes(page+j);
                 let n=store.read_file(ino,(index+j) as u64*PAGE,dst)?;
@@ -232,7 +231,7 @@ impl Vfs {
         let Entry{fs,ino,handle,n:extents,..}=self.entries[e];
         if fs==Backend::Memory || !self.stored_to(e) { return }
         let Ok(size)=self.size(fs,ino) else {
-            if fs==Backend::NanoFs && self.nanofs.durable { self.nanofs.writeback_failed=true; }
+            if fs==Backend::NanoFs(0) && self.nanofs[0].durable { self.nanofs[0].writeback_failed=true; }
             return
         };
         for k in 0..extents {
@@ -246,10 +245,10 @@ impl Vfs {
                 if self.call(fs,READ,handle,off,n as i64,0).is_ok_and(|got| got as usize==n && &self.buf.0[..n]==page) { continue }
                 self.buf.0[..n].copy_from_slice(page);
                 let result=self.call(fs,WRITE,handle,off,n as i64,0);
-                if fs==Backend::NanoFs && self.nanofs.durable && result!=Ok(n as i64) {
+                if fs==Backend::NanoFs(0) && self.nanofs[0].durable && result!=Ok(n as i64) {
                     // A later unmap may discard this entry. Never publish a
                     // partial generation after losing a mapped write.
-                    self.nanofs.writeback_failed=true;
+                    self.nanofs[0].writeback_failed=true;
                 }
             }
         }

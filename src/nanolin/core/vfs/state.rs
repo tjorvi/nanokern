@@ -11,60 +11,61 @@ impl Vfs {
             *p=p.add(8);
             n
         };
-        let size=word(&mut p);
-        let tmp_rw=word(&mut p)==0;
         self.boot=word(&mut p) as i64;
         self.ticks=counter();
-        for root in &mut self.roots {
-            let n=word(&mut p) as usize;
-            unsafe { *root=core::slice::from_raw_parts(p,n); p=p.add(n); }
-        }
         self.alone=word(&mut p)!=0;
-        let nf_len=word(&mut p) as usize;
-        let nf_root=unsafe { let s=core::slice::from_raw_parts(p,nf_len); p=p.add(nf_len); s };
-        let nf_base=word(&mut p) as usize;
-        let nf_size=word(&mut p) as usize;
-        let nf_mode=word(&mut p) as u8;
-        let nf_overlay=nf_mode==4; // Read-only, below a layer in memory.
-        let nf_mode=if nf_overlay {1} else {nf_mode};
-        let nf_ro=nf_mode==1;
         if self.alone {
             unsafe { CACHE=LARGE_CACHE; PATHS=(LARGE_PATHS,LARGE_NAMES); }
             self.log_boot();
         }
         self.files[1].backend=Backend::Host;
         self.files[2].backend=Backend::Proc;
-        if !self.roots[1].is_empty() {
-            self.tmp[0]=tmpfs::Instance::new(1,size,tmp_rw);
-            if !self.ensure_tmpfs() { return false }
-        }
-        if !nf_root.is_empty() {
-            if !self.nanofs.mount(nf_base, nf_size, nf_mode) { return false }
-            self.disk_size = self.nanofs.capacity();
-        }
         self.changing(0);
-        if !self.roots[1].is_empty() {
-            let ro=if self.writable(Backend::Tmp(0)) {0} else {BACKEND_RO|MOUNT_RO};
-            if self.add_mount(0,self.roots[1],1,1,ro).is_err() { return false }
-        }
-        if !nf_root.is_empty() {
-            let ro=if nf_ro {BACKEND_RO|MOUNT_RO} else {0};
-            let added=if nf_overlay { self.mount_layered(nf_root) } else { self.add_mount(0,nf_root,0,1,ro) };
-            if added.is_err() { return false }
-        }
-        for id in 0..word(&mut p) {
-            let flags=if word(&mut p)!=0 {BACKEND_RO|MOUNT_RO} else {0};
+        // FileServer.swift orders parents before children. Backend IDs stay
+        // independent of mount order, including after a bind or pivot_root.
+        for _ in 0..word(&mut p) {
+            let kind=word(&mut p) as u32;
+            let mode=word(&mut p) as u8;
+            let base=word(&mut p) as usize;
+            let size=word(&mut p);
             let len=word(&mut p) as usize;
             let path=unsafe { let s=core::slice::from_raw_parts(p,len); p=p.add(len); s };
-            if self.add_mount(0,path,7|(id as u32)<<8,1,flags).is_err() {return false}
+            let ro=mode==1 || mode==4;
+            let (kind,ino)=match kind_backend(kind) {
+                Backend::NanoFs(id)=>{
+                    let Some(image)=self.nanofs.get_mut(id as usize) else {return false};
+                    if image.mounted {
+                        if !ro || image.writable {return false}
+                    } else if !image.mount(base,size as usize,if ro {1} else {mode}) {return false}
+                    if self.alone {self.log_mount(b"nanofs: mounted on ",path);}
+                    (kind,1)
+                }
+                Backend::Tmp(_)=>{
+                    if path!=b"/" {
+                        if let Some(m)=self.mount_of(0,b"/") {
+                            let root=rec(m);
+                            if overlay::index(root.kind).is_some() {
+                                if self.layered_mount_point(path).is_err() {return false}
+                            } else if let fs@Backend::NanoFs(_)=kind_backend(root.kind) {
+                                if self.writable(fs) && self.mount_point(fs,path).is_err() {return false}
+                            }
+                        }
+                    }
+                    let Ok(id)=self.new_tmpfs(size,0o1777,0,0) else {return false};
+                    self.tmp[id].writable=!ro;
+                    if self.alone {self.log_mount(b"tmpfs: mounted on ",path);}
+                    (1|(id as u32)<<8,self.tmp[id].root)
+                }
+                Backend::Directory(_)=>(kind,1),
+                _=>return false,
+            };
+            let flags=if ro {BACKEND_RO|MOUNT_RO} else {0};
+            let added=if mode==4 {
+                self.mount_layered(path,Location{fs:kind_backend(kind),ino})
+            } else { self.add_mount(0,path,kind,ino as u64,flags) };
+            if added.is_err() {return false}
         }
         self.changing(0);
-        if nf_root==b"/" && !self.roots[1].is_empty() && !nf_ro {
-            if self.mount_point(Backend::NanoFs, self.roots[1]).is_err() { return false }
-        }
-        if nf_root==b"/" && nf_overlay && !self.roots[1].is_empty() {
-            if self.layered_mount_point(self.roots[1]).is_err() { return false }
-        }
         true
     }
 
@@ -97,13 +98,13 @@ impl Vfs {
         match fs {
             Backend::Directory(id)=>directory::request(id,op,key,a,b,c,&mut self.buf.0),
             Backend::Remote(id)=>self.remote(id,op,key,a,b),
-            Backend::NanoFs=>{
+            Backend::NanoFs(id)=>{
                 if self.direct>0 && matches!(op,WRITE|RESIZE) {
-                    let ino=if op==WRITE { self.nanofs.opened(key) } else { key };
+                    let ino=if op==WRITE { self.nanofs[id as usize].opened(key) } else { key };
                     self.unshare(fs,ino);
                 }
                 let words=[op,key,a,b,c,now];
-                let n=self.nanofs.request_as(words,&mut self.buf.0,owner)?;
+                let n=self.nanofs[id as usize].request_as(words,&mut self.buf.0,owner)?;
                 if n<0 { Err(n) } else { Ok(n) }
             }
             Backend::Tmp(_)=>{
@@ -118,8 +119,8 @@ impl Vfs {
 
     pub(super) fn sync(&mut self,fs:Backend,mode:i64,ino:i64)->Reply {
         if matches!(fs,Backend::Directory(_)) { return self.call(fs,SYNC,ino,mode,0,0) }
-        if fs==Backend::NanoFs {
-            return self.nanofs.commit(mode)
+        if let Backend::NanoFs(id)=fs {
+            return self.nanofs[id as usize].commit(mode)
         }
         Ok(0)
     }
@@ -127,7 +128,7 @@ impl Vfs {
     // Request the backend's sync policy. Disposable NanoFS skips host barriers.
     pub(super) fn write_through(&mut self,f:Description)->Result<(),i64> {
         if f.flags&O_DSYNC==0 { return Ok(()) }
-        if f.backend==Backend::NanoFs && self.nanofs.durable {
+        if f.backend==Backend::NanoFs(0) && self.nanofs[0].durable {
             if let Some(e)=self.entry_for(f.backend,f.ino) { self.write_back(e); }
         }
         let mode=if f.flags&O_SYNC==O_SYNC {SYNC_COMMIT} else {SYNC_DATA};

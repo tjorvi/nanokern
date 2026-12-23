@@ -2,64 +2,54 @@ import Foundation
 
 // An optional second mailbox with its own address space and backing memory.
 // The worker receives guest mount points and modes. Host paths stay here.
-func fileServer(tmp: MountSpec?, nanofs: (MountSpec, Int, Bool, Bool)?, other: [MountSpec]) -> App {
+private func tmpSize(_ text: String) -> UInt64 {
+    let size = UInt64(256 << 20)
+    if text.isEmpty { return size }
+    var s = text.lowercased()
+    if s.hasPrefix("size=") { s.removeFirst(5) }
+    let scale: UInt64 = s.hasSuffix("m") ? 1048576 : s.hasSuffix("k") ? 1024 : 1
+    if scale != 1 { s.removeLast() }
+    guard let n = UInt64(s), n > 0, n <= size / scale else { fail("invalid guest tmpfs size") }
+    return n * scale
+}
+
+func fileServer() -> App {
     let bytes = serverImage("files.nano", section: "__files")
     var server = nativeELF(bytes)
     var config = Data()
     func put(_ value: UInt64) {
         withUnsafeBytes(of: value.littleEndian) { config.append(contentsOf: $0) }
     }
-    var size = UInt64(256 << 20)
-    if let text = tmp?.source, !text.isEmpty {
-        var s = text.lowercased()
-        if s.hasPrefix("size=") { s.removeFirst(5) }
-        let scale: UInt64 = s.hasSuffix("m") ? 1048576 : s.hasSuffix("k") ? 1024 : 1
-        if scale != 1 { s.removeLast() }
-        guard let n = UInt64(s), n > 0, n <= size / scale else { fail("invalid guest tmpfs size") }
-        size = n * scale
-    }
-    put(size)
-    put(tmp?.readOnly == true ? 1 : 0)
     put(UInt64(Date().timeIntervalSince1970 * 1e9))
-    for mount in [nil, tmp] {
-        guard let m = mount else { put(0); continue }
-        let target = m.target
-        guard target.utf8.count <= 1024, target == "/" || !target.hasSuffix("/"),
-              !target.contains("//"), !target.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
-              !hostLinuxService || !other.contains(where: { $0.target == target || $0.target.hasPrefix(target + "/") })
-        else { fail("guest mount requires a distinct canonical subtree") }
-        put(UInt64(target.utf8.count))
-        config.append(contentsOf: target.utf8)
-    }
-    // Without the host service, the VFS serves pipes, socketpairs and polling itself.
     put(hostLinuxService ? 0 : 1)
-    // Optional direct-mapped NanoFS image (runner/NanoFs.swift).
-    if let (nf, nfSize, nfShared, durable) = nanofs {
-        let target = nf.target
-        guard target.utf8.count <= 1024, target == "/" || !target.hasSuffix("/"),
-              !target.contains("//"), !target.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
-        else { fail("nanofs mount requires a canonical target") }
-        put(UInt64(target.utf8.count))
-        config.append(contentsOf: target.utf8)
-        put(NanoFsImage.base)
-        put(UInt64(nfSize))
-        put(nanofsOverlay ? 4 : (durable ? 3 : (nfShared ? 2 : (nf.readOnly ? 1 : 0))))
-    } else {
-        put(0); put(0); put(0); put(0)
+    // Kind and backend index match kind_backend in vfs.rs. Every record
+    // has the same shape so all providers can use the same overlay path.
+    var records: [(spec: MountSpec, kind: Int, mode: Int, address: UInt64, size: UInt64)] = []
+    for (spec, i) in zip(nanofsSpecs, imageIDs) {
+        let image = nanofsImages[i]
+        let mode = image.isShared ? 2 : (i == 0 && nanofsDurable ? 3 : 0)
+        records.append((spec, i << 8, mode, image.address, UInt64(image.size)))
     }
-    // One volume may be the root and hold the other; otherwise they are apart.
-    if let a = nanofs?.0.target, let b = tmp?.target,
-       a == b || (a != "/" && b != "/" && (a.hasPrefix(b + "/") || b.hasPrefix(a + "/"))) {
-        fail("overlapping guest mounts")
+    for (i, export) in exports.enumerated() {
+        records.append((export, 7 | i << 8, 0, 0, 0))
     }
-    put(UInt64(exports.count))
-    var targets = Set([tmp?.target, nanofs?.0.target].compactMap { $0 })
-    for export in exports {
-        let path = export.target
+    for tmp in guestTmp {
+        records.append((tmp, 1, 0, 0, tmpSize(tmp.source)))
+    }
+    put(UInt64(records.count))
+    var targets = Set<String>()
+    for record in records.sorted(by: { $0.spec.target.count < $1.spec.target.count }) {
+        let spec = record.spec
+        let path = spec.target
         guard path.utf8.count <= 480, path == "/" || !path.hasSuffix("/"),
               !path.contains("//"), !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
-              targets.insert(path).inserted else { fail("invalid or duplicate mount target " + path) }
-        put(export.readOnly ? 1 : 0)
+              targets.insert(path).inserted,
+              !hostLinuxService || !mounts.contains(where: { $0.target == path || $0.target.hasPrefix(path + "/") })
+        else { fail("invalid or duplicate mount target " + path) }
+        put(UInt64(record.kind))
+        put(spec.layered ? 4 : (spec.readOnly ? 1 : UInt64(record.mode)))
+        put(record.address)
+        put(record.size)
         put(UInt64(path.utf8.count))
         config.append(contentsOf: path.utf8)
     }
@@ -80,10 +70,12 @@ func fileServer(tmp: MountSpec?, nanofs: (MountSpec, Int, Bool, Bool)?, other: [
     } else {
         grant(0x8000_0000, 0, 32768)
     }
-    if let (_, nfSize, nfShared, _) = nanofs {
-        for base in nfShared ? [NanoFsImage.base] : [NanoFsImage.base, NanoFsImage.programs] {
-            let bytes = withUnsafeBytes(of: base.littleEndian) { Data($0) }
-            server.regions.append(Region(address: base, pages: nfSize / pageSize, flags: 8, bytes: bytes))
+    for image in nanofsImages {
+        var addresses = [image.address]
+        if image.address == NanoFsImage.base && !image.isShared { addresses.append(NanoFsImage.programs) }
+        for address in addresses {
+            let bytes = withUnsafeBytes(of: address.littleEndian) { Data($0) }
+            server.regions.append(Region(address: address, pages: image.size / pageSize, flags: 8, bytes: bytes))
         }
     }
     return server

@@ -18,7 +18,7 @@ Putting the guest filesystem inside **one sparse host file** hides all 47,000 fi
 ### 2. Zero guest cache — delegate caching to the host
 A microVM should not carry tens of megabytes of guest RAM for a filesystem cache or a database heap (DiskFS needed a 64 MiB SQLite heap + 4 MiB DMA window to stop thrashing on a 15 MB DB).
 
-Instead, the runner `mmap(..., MAP_SHARED)`s the single sparse NanoFS image and maps it directly into `files.nano`'s address space with `hv_vm_map` (32 MiB L2 block descriptors at `0x4_0000_0000`–`0x7_FFFF_FFFF`, costing one 16 KiB page table in EL1):
+Instead, the runner `mmap(..., MAP_SHARED)`s each sparse NanoFS image and maps it directly into `files.nano`'s address space with `hv_vm_map` (32 MiB L2 block descriptors at `0x4_0000_0000`–`0xB_FFFF_FFFF`, costing one 16 KiB page table in EL1):
 - **macOS's unified buffer cache *is* the page cache.** Pages are committed lazily on touch and reclaimed automatically by macOS under memory pressure.
 - **Zero VM exits** for reads, `stat`, path walks, and `readdir` (and for writes too in single-VM exclusive mode).
 - **Zero SQLite or virtio-blk** in the hot path.

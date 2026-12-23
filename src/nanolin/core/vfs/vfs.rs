@@ -176,7 +176,7 @@ const FD_DIR: usize = 1 << 14;
 
 #[repr(u8)]
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Backend { None, Tmp(u16), Host, Proc, Notify, Remote(u32), Directory(u16), Ipc, Memory, NanoFs }
+enum Backend { None, Tmp(u16), Host, Proc, Notify, Remote(u32), Directory(u16), Ipc, Memory, NanoFs(u16) }
 
 // A backend-local object. Inode zero is reserved for unused slots.
 #[derive(Clone,Copy)]
@@ -294,9 +294,7 @@ struct Vfs {
     table_end:usize,      // One past the highest table ever assigned
     files:[Description;DESCRIPTIONS],
     tmpfs:nanofs::NanoFs,
-    nanofs:nanofs::NanoFs,
-    roots:[&'static [u8];2],
-    disk_size:u64,
+    nanofs:[nanofs::NanoFs;crate::limits::nanofs::VOLUMES],
     tmp:[tmpfs::Instance;MOUNTS],
     trust:u16, // Zero until the launcher advertises a trust tree.
     layers:overlay::Layers,
@@ -439,7 +437,7 @@ fn nsrec(n:usize)->&'static mut NsRec { unsafe { &mut *((NS_INFO+n*64) as *mut N
 fn grec(t:usize)->&'static mut [u64;2] { unsafe { &mut *((GROUP_INFO+t*16) as *mut [u64;2]) } }
 fn kind_backend(kind:u32)->Backend {
     match kind & 255 {
-        0=>Backend::NanoFs, 1=>Backend::Tmp((kind>>8) as u16),
+        0=>Backend::NanoFs((kind>>8) as u16), 1=>Backend::Tmp((kind>>8) as u16),
         7=>Backend::Directory((kind>>8) as u16), 3=>Backend::Proc, _=>Backend::Host
     }
 }
@@ -466,10 +464,8 @@ impl core::iter::FromIterator<usize> for Smallvec {
 
 pub fn run()->! {
     // All-zero is valid for the integers, bools and first enum variant.
-    // Initialize slice references before forming the unique mutable borrow.
     let fs=unsafe {
         let ptr=(&raw mut STATE).cast::<Vfs>();
-        core::ptr::addr_of_mut!((*ptr).roots).write([&[],&[]]);
         &mut *ptr
     };
     unsafe {

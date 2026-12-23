@@ -263,7 +263,9 @@ By default, **nothing leaves the VM** — no virtual NIC, no raw sockets, no hos
 - **Lower-level networking (opt-in):** The goal isn't to be draconic. Secure-by-default structured HTTP covers most agent and build workloads, while opt-in raw networking fits right alongside it for workloads that genuinely need arbitrary TCP/UDP/ICMP.
 
 ### 4. Composable VFS mounts & free-standing overlays
-Use `--git "$PWD:HEAD:/workspace"` to give the guest a read-only snapshot of a local Git revision. Repeat the flag to compare revisions, for example `--git "$PWD:main:/base" --git "$PWD:HEAD~1:/previous"`. Branches, tags and commit IDs work. The guest sees ordinary files, with no Git metadata or uncommitted changes. For a writable view, use the snapshot as an overlay lower directory with a guest tmpfs upper. See [the mount details](SPEC.md#linux-without-the-host-service) for storage costs.
+Use `--git "$PWD:HEAD:/workspace"` to give the guest a read-only snapshot of a local Git revision. Repeat the flag to compare revisions, for example `--git "$PWD:main:/base" --git "$PWD:HEAD~1:/previous"`. Branches, tags and commit IDs work. The guest sees ordinary files, with no Git metadata or uncommitted changes. For a private writable view, use `--git "$PWD:HEAD:/workspace:overlay"`. See [the mount details](SPEC.md#linux-without-the-host-service) for storage costs.
+
+Repeat `--nanofs`, `--guest-tmpfs`, `--mount` and `--git` together at distinct paths. Add `:overlay` to any of them for a temporary writable layer. For example, a VM can use `--nanofs root.nfs:/:overlay --nanofs data.nfs:/data:rw --git "$PWD:HEAD:/src:overlay" --guest-tmpfs /tmp`. Edits to `/data` persist. Other changes in this example disappear on exit. See [Nanoagent snapshot sources](src/nanoagent/SPEC.md#snapshot-sources) for named grants.
 
 Use `--mount "$PWD:/workspace:rw"` to share a live Mac directory with the guest. Writes and deletions affect the Mac immediately. Use `:ro` for read-only access. You can repeat the flag at distinct guest paths and combine it with NanoFS and guest tmpfs. With a host mount, absolute program paths resolve inside the guest.
 

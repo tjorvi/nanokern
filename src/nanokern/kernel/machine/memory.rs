@@ -48,7 +48,7 @@ const COW_WRITE: usize = 1 << 57;
 // the private part below is EL1's (frames.rs).
 pub const SHARED_MEMORY: usize = 0x2_8000_0000; // sharedMemoryBase in HostMemory.swift
 pub const NANOFS_BASE: usize = 0x4_0000_0000;   // NanoFsImage.base in NanoFs.swift
-pub const NANOFS_END: usize = 0x8_0000_0000;    // Up to 16 GiB mapped image
+pub const NANOFS_END: usize = 0xc_0000_0000;    // Packed image grants up to PROGRAMS
 // The same image again, which stage 2 lets nobody write. Programs map its
 // pages from here, and EL1 reads them here on their behalf.
 pub const PROGRAMS: usize = 0xc_0000_0000;      // NanoFsImage.programs in NanoFs.swift

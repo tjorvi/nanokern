@@ -29,12 +29,13 @@ type startRequest struct {
 	Tools         []definition `json:"tools"`
 }
 type mount struct {
-	Source string  `json:"source,omitempty" jsonschema:"Named host root or legacy mount. Omit for tmpfs."`
-	Path   string  `json:"path,omitempty" jsonschema:"Directory relative to the named host root."`
-	Type   string  `json:"type,omitempty" jsonschema:"bind (default), overlay or tmpfs."`
-	Rules  []rule  `json:"rules,omitempty" jsonschema:"Additional rules relative to the mount."`
-	Target string  `json:"target"`
-	Mode   *string `json:"mode,omitempty" jsonschema:"ro (default) or rw for bind mounts"`
+	Source   string  `json:"source,omitempty" jsonschema:"Named directory, Git repository or NanoFS image. Omit for tmpfs."`
+	Path     string  `json:"path,omitempty" jsonschema:"Directory relative to the named host root."`
+	Type     string  `json:"type,omitempty" jsonschema:"bind (default), git, nanofs, overlay or tmpfs. Overlay gives a private writable view of a named source."`
+	Revision string  `json:"revision,omitempty" jsonschema:"Git revision, only for sources permitting revision selection."`
+	Rules    []rule  `json:"rules,omitempty" jsonschema:"Additional rules relative to the mount."`
+	Target   string  `json:"target"`
+	Mode     *string `json:"mode,omitempty" jsonschema:"ro (default) or rw for bind mounts"`
 }
 type definition struct {
 	Name        string `json:"name"`

@@ -224,10 +224,10 @@ impl Vfs {
         if res.parent==0 { return Err(EEXIST) }
         let base=last_name(name);
         if base.len()>255 { return Err(ENAMETOOLONG) }
-        if matches!(res.fs, Backend::NanoFs | Backend::Tmp(_)) {
+        if matches!(res.fs, Backend::NanoFs(_) | Backend::Tmp(_)) {
             let now=self.now();
             let owner=self.tables[self.caller.0].creds.fs;
-            let store=if res.fs==Backend::NanoFs { &mut self.nanofs } else { &mut self.tmpfs };
+            let store=if let Backend::NanoFs(id)=res.fs { &mut self.nanofs[id as usize] } else { &mut self.tmpfs };
             return store.add_absent(res.parent,base,mode as u32,source,target,now,owner);
         }
         let inherit_gid=if source==0 {
@@ -571,7 +571,7 @@ impl Vfs {
     pub(super) fn statfs(&mut self,fs:Backend,token:Token,addr:usize,overlay:bool,ro:bool)->Reply{
         let (magic,total)=match fs {
             Backend::Tmp(id)=>(0x01021994,self.tmp[id as usize].pages as u64),
-            Backend::NanoFs=>(0x4e414e4f,self.disk_size/PAGE),
+            Backend::NanoFs(id)=>(0x4e414e4f,self.nanofs[id as usize].capacity()/PAGE),
             Backend::Directory(_)=>(0x6969,self.call(fs,USED,0,1,0,0)? as u64),
             Backend::Remote(_)=>(0x01021994,0),
             _=>return Err(EOPNOTSUPP),

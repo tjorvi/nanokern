@@ -57,6 +57,13 @@ func paths(exe, upstream string) runtimePaths {
 	return rt
 }
 
+// Each name grants a complete snapshot. Only an explicit "*" lets a
+// session select another revision, including commits outside the current branch.
+type gitSource struct {
+	Path     string
+	Revision string
+}
+
 type settings struct {
 	Network map[string]struct {
 		Agent    string
@@ -65,6 +72,8 @@ type settings struct {
 		Egress   []string
 	}
 	Mounts     map[string]string
+	Git        map[string]gitSource
+	NanoFS     map[string]string
 	Filesystem map[string]rootPolicy
 	MCP        *layer
 }
@@ -90,6 +99,30 @@ func (rt runtimePaths) settings() (settings, error) {
 	if err != nil {
 		return cfg, errors.New("cannot load nanoagent config")
 	}
+	names := map[string]bool{}
+	for name := range cfg.Mounts {
+		names[name] = true
+	}
+	for name := range cfg.Filesystem {
+		names[name] = true
+	}
+	valid := func(name, path string) bool {
+		if names[name] || !toolName.MatchString(name) || !filepath.IsAbs(path) || strings.ContainsAny(path, ":\x00") {
+			return false
+		}
+		names[name] = true
+		return true
+	}
+	for name, source := range cfg.Git {
+		if !valid(name, source.Path) || strings.ContainsAny(source.Revision, ":\x00") {
+			return cfg, errors.New("invalid Git source")
+		}
+	}
+	for name, path := range cfg.NanoFS {
+		if !valid(name, path) {
+			return cfg, errors.New("invalid NanoFS source")
+		}
+	}
 	for name, root := range cfg.Filesystem {
 		if _, exists := cfg.Mounts[name]; exists || !toolName.MatchString(name) || !filepath.IsAbs(root.Path) || !validRules(root.Rules) {
 			return cfg, errors.New("invalid filesystem root or rules")
@@ -111,6 +144,16 @@ func (rt runtimePaths) capabilities() (object, error) {
 	for name := range cfg.Filesystem {
 		mounts = append(mounts, name)
 	}
+	git := map[string]string{}
+	for name, source := range cfg.Git {
+		mounts = append(mounts, name)
+		git[name] = source.revision()
+	}
+	images := slices.Sorted(maps.Keys(cfg.NanoFS))
+	if images == nil {
+		images = []string{}
+	}
+	mounts = append(mounts, images...)
 	slices.Sort(mounts)
 	if mounts == nil {
 		mounts = []string{}
@@ -119,7 +162,7 @@ func (rt runtimePaths) capabilities() (object, error) {
 	if roots == nil {
 		roots = []string{}
 	}
-	return object{"network": policies, "mounts": mounts, "roots": roots, "mount_types": []string{"bind", "overlay", "tmpfs"}}, nil
+	return object{"network": policies, "mounts": mounts, "roots": roots, "git": git, "nanofs": images, "mount_types": []string{"bind", "git", "nanofs", "overlay", "tmpfs"}}, nil
 }
 
 type launch struct {

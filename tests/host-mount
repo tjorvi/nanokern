@@ -117,3 +117,32 @@ with tarfile.open(blob(manifest["layers"][-1])) as archive:
 PY
 mode=git-committed
 guest --git "$repo:$oid:/saved" --git "$repo:base:/base"
+
+mkdir "$tmp/a" "$tmp/b"
+printf first > "$tmp/a/value"
+printf second > "$tmp/b/value"
+tools/nanofs pack "$tmp/a" "$tmp/a.nfs"
+tools/nanofs pack "$tmp/b" "$tmp/b.nfs"
+cp -c "$tmp/b.nfs" "$tmp/lower.nfs"
+mode=mixed
+guest --nanofs "$tmp/a.nfs:/a:rw" --mount "$tmp/a:/host:overlay" \
+    --nanofs "$tmp/b.nfs:/b:rw" --git "$repo:base:/tree:overlay" \
+    --nanofs "$tmp/lower.nfs:/layer:overlay" --nanofs "$tmp/lower.nfs:/original:ro" \
+    --guest-tmpfs /tmp1:overlay --guest-tmpfs /tmp2
+mode=mixed-read
+guest --nanofs "$tmp/b.nfs:/b:ro" --nanofs "$tmp/a.nfs:/a:ro" \
+    --nanofs "$tmp/lower.nfs:/original:ro" --mount "$tmp/a:/host:ro" --git "$repo:base:/tree"
+
+# The executable itself can come from a secondary image at a non-root target.
+tools/nanofs pack "$tmp/bin" "$tmp/programs.nfs"
+tools/nanofs pack "$tmp/a" "$tmp/host.nfs"
+"$build/nano" --nanofs "$tmp/a.nfs:/a:ro" --nanofs "$tmp/programs.nfs:/bin:ro" \
+    --nanofs "$tmp/b.nfs:/b:ro" --nanofs "$tmp/lower.nfs:/original:ro" \
+    --nanofs "$tmp/base.nfs:/tree:ro" --nanofs "$tmp/host.nfs:/host:ro" \
+    "$build/kernel.bin" /bin/linux-el0-files -- mixed-read
+
+if guest --nanofs "$tmp/a.nfs:/a:ro" --nanofs "$tmp/b.nfs:/a:ro" 2>"$tmp/error"; then exit 1; fi
+grep -q 'duplicate mount target' "$tmp/error"
+ln "$tmp/a.nfs" "$tmp/alias.nfs"
+if guest --nanofs "$tmp/a.nfs:/a:rw" --nanofs "$tmp/alias.nfs:/alias:ro" 2>"$tmp/error"; then exit 1; fi
+grep -q 'writable NanoFS image cannot be mounted twice' "$tmp/error"

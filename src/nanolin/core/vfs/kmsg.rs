@@ -68,14 +68,13 @@ impl Vfs {
     pub(super) fn log_boot(&mut self) {
         self.ipc.log.level=4;
         self.log(KMSG_INFO.0 as u16,KMSG_INFO.1);
-        for kind in 0..2 {
-            let root=self.roots[kind];
-            if root.is_empty() {continue}
-            let mut line=Line::new();
-            line.add(if kind==0 {b"diskfs: mounted on "} else {b"tmpfs: mounted on "});
-            line.add(&root[..root.len().min(256)]);
-            self.log(6,line.get());
-        }
+    }
+
+    pub(super) fn log_mount(&mut self,kind:&[u8],root:&[u8]) {
+        let mut line=Line::new();
+        line.add(kind);
+        line.add(&root[..root.len().min(256)]);
+        self.log(6,line.get());
     }
 
     // Where a reader is: past any records it was too slow for.

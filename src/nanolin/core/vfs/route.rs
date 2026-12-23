@@ -15,7 +15,7 @@ impl Vfs {
     pub(super) fn node(&mut self,fs:Backend,ino:i64)->Result<Node,i64>{
         match fs {
             Backend::Tmp(_) => self.tmpfs.inode_mode(ino).map(|mode| Node{ino,mode}),
-            Backend::NanoFs => self.nanofs.inode_mode(ino).map(|mode| Node{ino,mode}),
+            Backend::NanoFs(id) => self.nanofs[id as usize].inode_mode(ino).map(|mode| Node{ino,mode}),
             _ => {
                 self.call(fs,INFO,ino,0,0,0)?;
                 Ok(Node{ino,mode:word(&self.buf.0,1)})
@@ -32,7 +32,7 @@ impl Vfs {
                 Ok(Node{ino,mode:word(&self.buf.0,1)})
             }
             Backend::Remote(id) => self.host_child(id,parent,name),
-            Backend::NanoFs => self.nanofs.lookup_mode(parent,name).map(|(ino,mode)| Node{ino,mode}),
+            Backend::NanoFs(id) => self.nanofs[id as usize].lookup_mode(parent,name).map(|(ino,mode)| Node{ino,mode}),
             Backend::Tmp(_) => self.tmpfs.lookup_mode(parent,name).map(|(ino,mode)| Node{ino,mode}),
             _ => Err(EOPNOTSUPP),
         }
@@ -347,8 +347,8 @@ impl Vfs {
                     _=>None,
                 };
                 if let Some(mode)=mode {
-                    if self.nanofs.mounted {
-                        self.nanofs.commit(mode)?;
+                    for image in self.nanofs.iter_mut().take_while(|image| image.mounted) {
+                        image.commit(mode)?;
                     }
                 }
                 if n==93 { self.drop_slot(r.tid); }

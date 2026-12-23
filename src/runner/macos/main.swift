@@ -33,7 +33,7 @@ func check(_ result: hv_return_t, _ operation: String) {
     fail("\(operation) failed: \(reason) (\(result))")
 }
 
-let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N]] [--virtio-blk driver=image[:ro|rw]] [--git repo:rev:path[:ro]] [--mount dir:path[:ro|rw] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... (kernel.bin | --bundled) [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N][:ro|rw|overlay]] [--virtio-blk driver=image[:ro|rw]] [--git repo:rev:path[:ro|overlay]] [--mount dir:path[:ro|rw|overlay] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... (kernel.bin | --bundled) [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 #if BUNDLED
 cliArgs = publicCommand(cliArgs)
@@ -48,14 +48,13 @@ var cpuCount = 1
 let maxCpus = 16 // limits::native::MAX_CPUS
 var oversubscribe = false
 var blockSpec: BlockSpec?
-var guestTmp: MountSpec?
-var nanofsSpec: MountSpec?
+var guestTmp: [MountSpec] = []
+var nanofsSpecs: [MountSpec] = []
 var nanofsCoord: String?
 var nanofsAutoCkpt = false
 var nanofsCkptLabel: String?
 var nanofsCow = false
 var nanofsDurable = false
-var nanofsOverlay = false
 var nanofsPrefetch = true
 var hostLinuxService = false
 var service: ServiceSlot?
@@ -69,7 +68,11 @@ func takeValue(_ flag: String, _ inline: Substring?) -> String {
 func parseMount(_ op: String, _ spec: String, alwaysReadOnly: Bool) -> MountSpec {
     let rest: String
     let ro: Bool
-    if spec.hasSuffix(":ro") {
+    let layered = spec.hasSuffix(":overlay") && ["git", "mount", "nanofs"].contains(op)
+    if layered {
+        ro = true
+        rest = String(spec.dropLast(8))
+    } else if spec.hasSuffix(":ro") {
         ro = true
         rest = String(spec.dropLast(3))
     } else if spec.hasSuffix(":rw") {
@@ -87,7 +90,7 @@ func parseMount(_ op: String, _ spec: String, alwaysReadOnly: Bool) -> MountSpec
     let target = String(rest[rest.index(after: colon)...])
     guard !source.isEmpty else { fail("missing source in --\(op): " + spec) }
     guard target.hasPrefix("/") else { fail("mount target must start with / in --\(op): " + spec) }
-    return MountSpec(op: op, source: source, target: target, readOnly: ro)
+    return MountSpec(op: op, source: source, target: target, readOnly: ro, layered: layered)
 }
 
 func parseTmpfs(_ spec: String) -> MountSpec {
@@ -169,24 +172,22 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
         guard service == nil else { fail("only one HTTP provider") }
         service = ServiceSlot(takeValue(flag, inline))
     case "--guest-tmpfs":
-        guard guestTmp == nil else { fail("only one guest tmpfs") }
-        guestTmp = parseTmpfs(takeValue(flag, inline))
+        let value = takeValue(flag, inline)
+        let layered = value.hasSuffix(":overlay")
+        var tmp = parseTmpfs(layered ? String(value.dropLast(8)) : value)
+        tmp.layered = layered
+        guestTmp.append(tmp)
     case "--nanofs":
-        guard nanofsSpec == nil else { fail("only one nanofs mount") }
-        var spec = takeValue(flag, inline)
-        // The image stays as it is, and the guest's changes live in its memory.
-        nanofsOverlay = spec.hasSuffix(":overlay")
-        if nanofsOverlay { spec = spec.dropLast(8) + ":ro" }
-        nanofsSpec = parseMount("nanofs", spec, alwaysReadOnly: false)
+        nanofsSpecs.append(parseMount("nanofs", takeValue(flag, inline), alwaysReadOnly: false))
     case "--nanofs-shared":
-        guard nanofsSpec == nil else { fail("only one nanofs mount") }
+        guard nanofsCoord == nil else { fail("only one NanoFS coordinator RPC window") }
         guard blockSpec == nil else { fail("only one device slot") }
         let raw = takeValue(flag, inline)
         let parts = raw.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
         guard parts.count == 3, !parts[0].isEmpty, parts[1].hasPrefix("/"), !parts[2].isEmpty else {
             fail("--nanofs-shared expects IMAGE:TARGET:SOCKET")
         }
-        nanofsSpec = MountSpec(op: "nanofs", source: String(parts[0]), target: String(parts[1]), readOnly: false)
+        nanofsSpecs.insert(MountSpec(op: "nanofs", source: String(parts[0]), target: String(parts[1]), readOnly: false), at: 0)
         nanofsCoord = String(parts[2])
     case "--nanofs-checkpoint":
         nanofsAutoCkpt = true
@@ -267,9 +268,10 @@ for (argument, extra) in specs {
     let label = parts.count == 2 ? String(parts[0]) : (gateway ? "gateway" : url.deletingPathExtension().lastPathComponent)
     let name = Data(label.utf8)
     guard !name.isEmpty, names.insert(name).inserted else { fail("empty or duplicate app name in " + argument) }
-    // With host mounts, or in default in-guest mode with a guest volume at
-    // /, an absolute path names a file in the guest.
-    let guestRoot = !hostLinuxService && (guestTmp?.target == "/" || nanofsSpec?.target == "/")
+    // Absolute paths under a guest volume name guest files.
+    let guestRoot = !hostLinuxService && (guestTmp + nanofsSpecs).contains {
+        $0.target == "/" || rawPath.hasPrefix($0.target + "/")
+    }
     let guestPath = (!mounts.isEmpty || guestRoot) && rawPath.hasPrefix("/")
     let app: App
     if gateway {
@@ -326,24 +328,50 @@ if cpuCount > 1 && !oversubscribe {
     }
 }
 // The host service keeps its own root; only the EL0 server can stand on a guest one.
-if hostLinuxService && (guestTmp?.target == "/" || nanofsSpec?.target == "/") {
+if hostLinuxService && (guestTmp + nanofsSpecs).contains(where: { $0.target == "/" }) {
     fail("a guest volume at / cannot be used with --host-linux-service")
 }
 
 // The guest VFS owns descriptors, mounts and namespaces for Linux apps.
-let guestFiles = !exports.isEmpty || guestTmp != nil || nanofsSpec != nil || initialLinux
+let guestFiles = !exports.isEmpty || !guestTmp.isEmpty || !nanofsSpecs.isEmpty || initialLinux
 if let blockSpec, !names.contains(Data(blockSpec.driver.utf8)) { fail("unknown block driver") }
 
-if nanofsDurable && (nanofsSpec?.readOnly != false || nanofsCoord != nil || blockSpec != nil || nanofsAutoCkpt) {
+if nanofsDurable && (nanofsSpecs.first?.readOnly != false || nanofsCoord != nil || blockSpec != nil || nanofsAutoCkpt) {
     fail("--nanofs-durable requires a private rw image without a block device or automatic checkpoints")
 }
-if nanofsOverlay && hostLinuxService { fail("--nanofs with :overlay is not supported with --host-linux-service") }
-let nanofsImage = nanofsSpec.map { NanoFsImage($0, coordSocket: nanofsCoord, durable: nanofsDurable) }
+if hostLinuxService && (nanofsSpecs + mounts + guestTmp).contains(where: { $0.layered }) {
+    fail(":overlay requires the guest VFS without --host-linux-service")
+}
+// Image zero owns the program alias and optional coordinator/durability RPC
+// window. Additional images use the regular VFS page cache for mmap and exec.
+var nextImage = NanoFsImage.base
+var nanofsImages: [NanoFsImage] = []
+var imageIDs: [Int] = []
+var readOnlyImages: [Data: Int] = [:]
+for spec in nanofsSpecs {
+    // A read-only base can back any number of independent overlay views.
+    if spec.readOnly, let id = readOnlyImages[Data(spec.source.utf8)] {
+        imageIDs.append(id)
+        continue
+    }
+    let index = nanofsImages.count
+    guard index < 16 else { fail("too many NanoFS volumes") } // limits::nanofs::VOLUMES
+    let image = NanoFsImage(spec, address: nextImage, coordSocket: index == 0 ? nanofsCoord : nil,
+                            durable: index == 0 && nanofsDurable)
+    if nanofsImages.contains(where: { $0.identity == image.identity && (!$0.readOnly || !image.readOnly) }) {
+        fail("a writable NanoFS image cannot be mounted twice")
+    }
+    nextImage += UInt64(image.size)
+    guard nextImage <= NanoFsImage.programs else { fail("NanoFS images exceed the 32 GiB window") }
+    if spec.readOnly { readOnlyImages[Data(spec.source.utf8)] = index }
+    imageIDs.append(index)
+    nanofsImages.append(image)
+}
+let nanofsImage = nanofsImages.first
 if guestFiles {
     guard initialLinux else { fail("guest mounts require a Linux initial application") }
-    let nf = nanofsSpec.flatMap { spec in nanofsImage.map { (spec, $0.size, $0.isShared, nanofsDurable) } }
     let needsDevice = !exports.isEmpty || nanofsCoord != nil || nanofsDurable
-    appendImage(Data(), fileServer(tmp: guestTmp, nanofs: nf, other: mounts),
+    appendImage(Data(), fileServer(),
                 kind: needsDevice ? 0x103 : 3)
 }
 
@@ -565,8 +593,8 @@ let block = blockSpec.map { spec in
         if asserted { wake.signal() }
     }
 }
-if let nf = nanofsImage {
-    if nanofsDurable && nf.hasAutoCheckpointFlag { fail("disable automatic checkpoints before durable use") }
+for nf in nanofsImages {
+    if nanofsDurable && nf === nanofsImage && nf.hasAutoCheckpointFlag { fail("disable automatic checkpoints before durable use") }
     if nanofsCow { nf.enableCowFlag() }
     if nanofsAutoCkpt || nf.hasAutoCheckpointFlag {
         nf.takeCheckpoint(trigger: 1, label: nanofsCkptLabel ?? "vm-start")
@@ -584,7 +612,7 @@ func stop(_ status: Int32) -> Never {
     mmioLock.lock()
     if profilePath != nil { writeProfile(ram: ram) }
     writeMetrics(ram: ram)
-    if let nf = nanofsImage, nanofsAutoCkpt || nf.hasAutoCheckpointFlag {
+    for nf in nanofsImages where nanofsAutoCkpt || nf.hasAutoCheckpointFlag {
         nf.takeCheckpoint(trigger: 2, label: "exit=\(status)")
     }
     block?.drain()
