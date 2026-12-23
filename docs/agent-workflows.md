@@ -213,8 +213,10 @@ Each manifest digest names a self-contained [OCI image layout](https://github.co
 under the store root. Other tools can open that directory directly.
 Derived files live separately in `.nanoagent/<recipe-key>/` in the writable
 store. Read-only sources never supply derived executables. There is no
-daemon, registry of stores or saved selection. Currently only the pinned
-Python image is supported.
+daemon, registry of stores or saved selection. Nanoagent uses only its pinned
+Python base. The development [nanostore CLI](../README.md#pull-and-inspect-oci-images-with-nanostore)
+can also pull other public images. Existing nanoagent layouts can be looked
+up by the OCI tag `3.12-slim-trixie` or by full manifest digest.
 
 For compatibility, an existing legacy `agent.nfs` in the user data directory
 or development build takes precedence when neither store flag is given.

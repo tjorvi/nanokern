@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/tjorvi/nanokern/src/nanostore"
 )
 
 // Only the writable store holds trusted, derived NanoFS and executable data.
@@ -29,19 +31,14 @@ func (rt *runtimePaths) configureCache(store string, sources []string, offline b
 			return nil
 		}
 	}
-	defaultStore := os.Getenv("XDG_DATA_HOME")
-	if defaultStore == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return err
-		}
-		defaultStore = filepath.Join(home, ".local", "share")
+	defaultStore, err := nanostore.DefaultDir()
+	if err != nil {
+		return err
 	}
-	defaultStore = filepath.Join(defaultStore, "nanostore")
 	if store == "" || store == "default" {
 		store = defaultStore
 	}
-	store, err := filepath.Abs(store)
+	store, err = filepath.Abs(store)
 	if err != nil || strings.Contains(store, ":") {
 		return errors.New("invalid OCI store path")
 	}

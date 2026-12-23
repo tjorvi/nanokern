@@ -33,6 +33,42 @@ and run `nanoagent login codex` or `nanoagent login claude` on the Mac.
 Approve [sign-in](https://github.com/tjorvi/nanokern/blob/v0.1.8/docs/agent-workflows.md#provider-login-and-desktop-registration)
 in your browser. No separate Borderguard or host agent CLI is required.
 
+## Pull and inspect OCI images with nanostore
+
+The development package includes `nanostore`. In a checkout run
+`mise exec -- just nanostore` and use `build/bin/nanostore`. The published
+v0.1.8 package predates this command.
+
+```sh
+nanostore pull alpine
+nanostore ls
+nanostore inspect alpine
+nanostore path alpine
+```
+
+`pull` downloads a public image for Linux ARM64 and prints its absolute
+[OCI layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md)
+directory. `path` resolves that directory offline. It contains the index
+and blobs, not an unpacked root filesystem. `inspect` checks the manifest
+digest and prints the manifest as JSON. None of these commands starts a VM
+or needs a daemon.
+
+```sh
+nanostore pull alpine:latest --platform linux/amd64 --store ./images
+nanostore path alpine --from ./images --from default
+nanostore inspect latest --from "$(nanostore path alpine)"
+```
+
+The default store is `$XDG_DATA_HOME/nanostore` or `~/.local/share/nanostore`.
+Use one trusted `--store` for a pull. For reads, repeat `--from` to search
+stores or standalone layouts in order. `ls` prints names, manifest digest
+and path. A full `sha256:…` digest disambiguates duplicate tags.
+
+Each pull selects one platform. Pulling the same name again updates its
+relative link in `.refs/` after success. Older layouts remain available
+by digest. Nanoagent can [reuse the same store](docs/agent-workflows.md#choosing-stores)
+for its pinned Python base. Its guest tools and NanoFS files stay separate.
+
 [Composable workloads and typed interfaces](docs/composable-workloads.md)
 explores how a whole team could expose a single MCP tool while keeping
 its internal services private.
@@ -388,8 +424,8 @@ nanokern catalog
 ```
 
 This creates a local tap called `nanokern/local` backed by this checkout.
-Homebrew links two commands, the signed Swift runner `nanokern` and the Go
-MCP server `nanoagent`. Both use the same private `libexec/nano-borderguard`
+This development formula links `nanokern`, `nanoagent` and `nanostore`.
+The runner and MCP server use the same private `libexec/nano-borderguard`
 and `share/nanokern/borderguard/{catalog,schemas}` in the installed keg.
 The archive contains no host Python runtime, credentials or guest filesystem.
 

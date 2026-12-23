@@ -56,7 +56,7 @@ check:
     done
 
 # Build and run local checks and VM suites. No Docker or provider account required.
-test: build check test-fs test-network
+test: build check test-fs test-network test-nanostore
     ./tests/metrics
 
 # Exercise host mounts, persistence, checkpoints, mapping and sharing.
@@ -72,6 +72,13 @@ test-fs: build
 test-network: build
     ./tests/http-service
     ./tests/borderguard
+
+# Build the standalone OCI store CLI.
+nanostore:
+    cd src/nanostore && CGO_ENABLED=0 mise exec -- go build -trimpath -o ../../build/bin/nanostore ./cmd/nanostore
+
+test-nanostore: nanostore
+    cd src/nanostore && mise exec -- go test -race ./...
 
 # Build the host MCP server with its guest adapter embedded.
 nanoagent:

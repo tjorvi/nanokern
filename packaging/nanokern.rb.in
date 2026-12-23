@@ -9,12 +9,13 @@ class Nanokern < Formula
   depends_on :macos
 
   def install
-    bin.install "bin/nanokern", "bin/nanoagent"
+    bin.install "bin/nanokern", "bin/nanoagent", "bin/nanostore"
     libexec.install "libexec/nano-borderguard"
     share.install "share/nanokern"
   end
 
   test do
+    system bin/"nanostore", "--help"
     assert_equal "nanokern #{version}", shell_output("#{bin}/nanokern version").strip
     assert_equal (share/"nanokern/borderguard/catalog").realpath.to_s,
                  shell_output("#{bin}/nanokern catalog").strip
