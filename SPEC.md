@@ -254,6 +254,22 @@ the reserved `.wh.` marker names, including `.wh..wh..opq` for an opaque
 directory. Markers hide lower entries, including after an upper directory
 replaces one. A stack without an upper is read-only.
 
+For a guest-native overlay with a Mac directory as its upper, export one
+dedicated writable directory with separate `upper` and `work` subdirectories.
+Use those paths as `upperdir` and `workdir` in the guest. Reuse both with the
+same lower image to preserve changes and deletions across VM launches.
+The VFS creates its internal work and marker directories with mode 0700.
+For a host directory backend, copied files and directories keep the ownership
+assigned by macOS at creation. Guest ownership is never applied to the Mac.
+
+The host chooses the export root. Paths below that pinned root are walked
+component by component without following host symlinks. The guest resolves
+ordinary symlinks in its own mount namespace, which may include other
+explicitly granted mounts. A symlink in place of an internal work or marker
+directory fails with ENOTDIR. Keep the host parent trusted and avoid following
+links when inspecting guest-written files from the host. The guest can
+access the backing directories directly when they are exported as mounts.
+
 A forwarded call carries continuation 0x5646 << 48 with the backend (1
 host, 2 /proc) in bits 44–45. Without bit 47, four 11-bit fields name the
 descriptor numbers the VFS reserved for the call, plus one. With bit 47,

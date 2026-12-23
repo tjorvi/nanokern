@@ -28,3 +28,35 @@ test ! -e "$tmp/outside/file"
 test ! -e "$tmp/data/new"
 test "$tmp/data/input" -ef "$tmp/data/link"
 test "$(readlink "$tmp/data/sym")" = link
+
+# A fresh VM reuses the Mac upper and work directories over a read-only volume.
+mkdir -p "$tmp/base/sub" "$tmp/data/upper" "$tmp/data/work"
+printf lower > "$tmp/base/sub/file"
+printf hidden > "$tmp/base/sub/gone"
+printf 'longer text' > "$tmp/base/truncate"
+printf remove > "$tmp/base/remove"
+printf private > "$tmp/outside/secret"
+ln -s sub/file "$tmp/data/upper/local"
+ln -s ../../outside/secret "$tmp/data/upper/escape"
+ln -s "$tmp/outside" "$tmp/data/upper/out"
+python3 src/nanofs/pack.py create "$tmp/base.nfs" 1 "$tmp/base:/"
+overlay() {
+    mode=overlay-$1
+    guest --mount "$tmp/data:/data:rw" --guest-tmpfs /ram --nanofs "$tmp/base.nfs:/base:ro"
+}
+ln -s "$tmp/outside" "$tmp/data/work/work"
+overlay invalid
+unlink "$tmp/data/work/work"
+overlay write
+test "$(cat "$tmp/data/upper/sub/file")" = Upper
+test "$(stat -f %u "$tmp/data/upper/sub/file")" = "$(id -u)"
+test "$(stat -f %Lp "$tmp/data/work/work")" = 700
+overlay read
+key=$(printf '%016x' "$(stat -f %i "$tmp/data/upper")")
+markers="$tmp/data/work/work/$key"
+test "$(stat -f %Lp "$markers")" = 700
+mv "$markers" "$tmp/markers"
+ln -s "$tmp/outside" "$markers"
+overlay marker
+test "$(ls -A "$tmp/outside")" = secret
+test "$(cat "$tmp/outside/secret")" = private

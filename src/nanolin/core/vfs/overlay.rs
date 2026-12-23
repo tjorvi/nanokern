@@ -221,7 +221,7 @@ impl Vfs {
             let fs=view.backend();
             let work=view.first.work;
             view.first.work=match self.lookup_name(fs,work,b"work") {
-                Err(ENOENT) if !ro=>self.overlay_add(fs,work,b"work",DIR)?,
+                Err(ENOENT) if !ro=>self.overlay_add(fs,work,b"work",DIR|0o700)?,
                 Err(ENOENT)=>0,
                 Err(e)=>return Err(e),
                 Ok(n) if !n.dir()=>return Err(ENOTDIR),
@@ -257,7 +257,7 @@ impl Vfs {
         match self.lookup_name(fs,view.work,&key) {
             Ok(n) if n.dir()=>Ok(n.ino),
             Ok(_)=>Err(ENOTDIR),
-            Err(ENOENT) if create=>self.overlay_add(fs,view.work,&key,DIR),
+            Err(ENOENT) if create=>self.overlay_add(fs,view.work,&key,DIR|0o700),
             Err(ENOENT)=>Ok(0),
             Err(e)=>Err(e),
         }
@@ -326,12 +326,20 @@ impl Vfs {
         Ok((node,view))
     }
 
-    // An upper directory with the mode and owner of the one below it.
+    // Host exports retain the creating Mac user's ownership. Never translate
+    // a lower layer's guest UID/GID into a chown on the host.
+    fn copy_owner(&mut self,fs:Backend,ino:i64,uid:i64,gid:i64)->Result<(),i64> {
+        if !matches!(fs,Backend::Directory(_)) {
+            self.call(fs,ATTR,ino,1,uid,gid)?;
+        }
+        Ok(())
+    }
+
     fn directory_up(&mut self,src:Location,upper:Location,name:&[u8])->Reply {
         self.call(src.fs,INFO,src.ino,0,0,0)?;
         let [mode,uid,gid]=[1,2,3].map(|i|word(&self.buf.0,i));
         let ino=self.overlay_add(upper.fs,upper.ino,name,mode)?;
-        self.call(upper.fs,ATTR,ino,1,uid,gid)?;
+        self.copy_owner(upper.fs,ino,uid,gid)?;
         Ok(ino)
     }
 
@@ -347,7 +355,7 @@ impl Vfs {
         let ino=self.overlay_add(fs,upper.ino,name,mode)?;
         let result=(||{
             self.call(src.fs,INFO,node.ino,0,0,0)?;
-            self.call(fs,ATTR,ino,1,word(&self.buf.0,2),word(&self.buf.0,3))?;
+            self.copy_owner(fs,ino,word(&self.buf.0,2),word(&self.buf.0,3))?;
             if truncate {return Ok(ino)}
             let from=self.call(src.fs,OPEN,node.ino,0,0,0)?;
             let done=(||{

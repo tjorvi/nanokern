@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -47,6 +48,44 @@ static int count(const char *dir) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strncmp(argv[1], "overlay-", 8)) {
+        check(mkdir("/ram/view", 0700) == 0, "view");
+        int result = mount("overlay", "/ram/view", "overlay", 0,
+                           "lowerdir=/base,upperdir=/data/upper,workdir=/data/work");
+        if (!strcmp(argv[1], "overlay-invalid")) {
+            check(result < 0 && errno == ENOTDIR, "reject symlink in workdir");
+            return 0;
+        }
+        check(result == 0, "mount host upper");
+        if (!strcmp(argv[1], "overlay-marker")) {
+            check(unlink("/ram/view/truncate") < 0 && errno == ENOTDIR, "reject symlink in marker path");
+            return 0;
+        }
+        if (!strcmp(argv[1], "overlay-write")) {
+            int fd = open("/ram/view/sub/file", O_RDWR);
+            check(fd >= 0 && pwrite(fd, "Upp", 3, 0) == 3 && close(fd) == 0, "copy up file and parent");
+            put("/ram/view/truncate", "short");
+            put("/ram/view/new", "created");
+            check(unlink("/ram/view/sub/gone") == 0, "hide lower file");
+            check(unlink("/ram/view/remove") == 0, "root whiteout");
+        }
+        expect("/ram/view/sub/file", "Upper");
+        expect("/ram/view/local", "Upper");
+        expect("/ram/view/truncate", "short");
+        expect("/ram/view/new", "created");
+        expect("/base/sub/file", "lower");
+        expect("/base/truncate", "longer text");
+        expect("/base/sub/gone", "hidden");
+        check(access("/ram/view/sub/gone", F_OK) < 0 && errno == ENOENT, "persistent whiteout");
+        check(access("/ram/view/remove", F_OK) < 0 && errno == ENOENT, "persistent root whiteout");
+        check(open("/ram/view/escape", O_RDONLY) < 0, "relative symlink read");
+        check(open("/ram/view/escape", O_WRONLY | O_TRUNC) < 0, "relative symlink write");
+        check(open("/ram/view/out/new", O_WRONLY | O_CREAT, 0600) < 0, "absolute symlink parent");
+        check(rename("/ram/view/new", "/ram/view/out/moved") < 0, "symlink rename");
+        expect("/ram/view/new", "created");
+        puts(argv[1]);
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "write")) {
         for (const char *root = "/data"; root; root = strcmp(root, "/data") ? NULL : "/ram") {
             char dir[64], a[64], b[64];
