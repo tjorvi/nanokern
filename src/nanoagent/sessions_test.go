@@ -21,6 +21,33 @@ func TestMissingImage(t *testing.T) {
 	}
 }
 
+func TestClaudeMount(t *testing.T) {
+	dir := t.TempDir()
+	rt := runtimePaths{data: dir, config: filepath.Join(dir, "config.toml")}
+	for name, data := range map[string]string{"config.toml": "[network.claude]\nagent='claude'\n", "agent.nfs": "fixture"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in := startRequest{Profile: "claude", NetworkPolicy: "claude"}
+	if p, err := rt.plan(in); err != nil || len(p.exports) != 0 {
+		t.Fatalf("in-image Claude: %v %v", p.exports, err)
+	}
+	bin := filepath.Join(dir, "claude-linux")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := rt.plan(in); err != nil || len(p.exports) != 2 || p.exports[0] != "--mount" || p.exports[1] != bin+":/opt/claude:ro" {
+		t.Fatalf("external Claude: %v %v", p.exports, err)
+	}
+	if p, err := rt.plan(startRequest{Profile: "probe", NetworkPolicy: "offline"}); err != nil || len(p.exports) != 0 {
+		t.Fatalf("probe received a mount: %v %v", p.exports, err)
+	}
+}
+
 func TestTools(t *testing.T) {
 	for _, schema := range []object{
 		{"type": "object", "properties": object{"x": object{"$ref": "file:///tmp/test"}}},

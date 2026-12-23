@@ -18,6 +18,7 @@ import (
 
 type object = map[string]any
 type startRequest struct {
+	Name          *string      `json:"name,omitempty" jsonschema:"Unique session label. Use letters, digits, underscores and hyphens. Omit for an automatic name."`
 	Profile       string       `json:"profile" jsonschema:"probe or claude or codex"`
 	Task          string       `json:"task"`
 	NetworkPolicy string       `json:"network_policy"`
@@ -54,6 +55,9 @@ func serve(ctx context.Context, rt runtimePaths) error {
 	s := mcp.NewServer(&mcp.Implementation{Name: "nanoagent", Version: "0.1.5"}, nil)
 	tool(s, "capabilities", "List network policies and read-only mount names without host paths.", func(context.Context, struct{}) (object, error) { return rt.capabilities() })
 	tool(s, "start_session", "Start a fresh VM with a named network policy, read-only mounts under /work and parent tools. Use probe with offline for tests.", h.start)
+	tool(s, "list_sessions", "List session names, IDs and profiles for this server. Use agent_id for commands.", func(context.Context, struct{}) (object, error) {
+		return h.list(), nil
+	})
 	tool(s, "wait", fmt.Sprintf("Take the next event from any agent. Handle tool_call manually via respond. Maximum and default wait is %d seconds.", WAIT_SECONDS), func(ctx context.Context, in struct {
 		Timeout *float64 `json:"timeout_seconds,omitempty"`
 	}) (object, error) {

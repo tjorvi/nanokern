@@ -22,10 +22,10 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(60), stdio_client(command) as streams, ClientSession(*streams) as client:
             await client.initialize()
             self.assertEqual({t.name for t in (await client.list_tools()).tools},
-                             {"capabilities", "start_session", "send", "wait", "respond", "cancel"})
+                             {"capabilities", "start_session", "list_sessions", "send", "wait", "respond", "cancel"})
 
-            async def call(name, error=False, **args):
-                result = await client.call_tool(name, args)
+            async def call(method, error=False, **args):
+                result = await client.call_tool(method, args)
                 self.assertEqual(result.isError, error, result.content)
                 return result.structuredContent
 
@@ -44,13 +44,23 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
                 await call("start_session", error=True, **dict(start, mounts=[invalid]), tools=[])
             await call("start_session", error=True, **dict(start, network_policy="open"), tools=[])
             mounted = dict(start, mounts=[dict(source="example", target="/work/sample")])
-            a = await call("start_session", **mounted, tools=[tool])
+            self.assertEqual(await call("list_sessions"), {"sessions": []})
+            for invalid in ("", "../review", "bad name", "x" * 65):
+                await call("start_session", error=True, **mounted, name=invalid, tools=[tool])
+            a = await call("start_session", **mounted, name="probe-1", tools=[tool])
+            self.assertEqual(a.pop("name"), "probe-1")
+            await call("start_session", error=True, **start, name="probe-1", tools=[])
             event = await call("wait")
+            self.assertEqual(event["name"], "probe-1")
             self.assertEqual(event["arguments"], {"question": start["task"]})
             self.assertEqual(event["tool"], "ask")
             self.assertEqual(event["agent_id"], a["agent_id"])
             b = await call("start_session", **start, tools=[dict(tool, name="decide")])
             other = await call("wait")
+            self.assertEqual(other["name"], "probe-2")
+            self.assertCountEqual((await call("list_sessions"))["sessions"], [
+                dict(a, name="probe-1", profile="probe", stopped=False),
+                dict(b, name="probe-2", profile="probe", stopped=False)])
             self.assertEqual(other["tool"], "decide")
             # Queue work while a tool call is still pending. Other sessions must progress.
             await call("send", **a, text="Again?\n雪")
@@ -76,6 +86,11 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
             await call("respond", error=True, **b, call_id=other["call_id"], result="late")
             self.assertFalse((await call("cancel", **b))["cancelled"])
             await call("send", error=True, **b, text="after cancel")
+            replacement = await call("start_session", **start, name="probe-2", tools=[])
+            self.assertNotEqual(replacement["agent_id"], b["agent_id"])
+            self.assertFalse((await call("cancel", **b))["cancelled"])
+            self.assertEqual((await call("wait"))["agent_id"], replacement["agent_id"])
+            await call("cancel", agent_id=replacement["agent_id"])
             self.assertEqual(await call("wait", timeout_seconds=0.01), {"type": "idle"})
 
 

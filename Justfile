@@ -82,6 +82,12 @@ setup-agents: bundle nanoagent
     test -s build/agent.nfs || ./examples/build-agent
     if ! test -x build/nanoagent/codex || ! test -x build/nanoagent/codex-code-mode-host; then ./src/nanoagent/build-codex; fi
 
+# Test both separately mounted Linux CLIs in a disposable Alpine image.
+test-agents-alpine: bundle nanoagent
+    test -x build/python-root/usr/bin/python3.12 || ./examples/build-python
+    if ! test -x build/nanoagent/codex || ! test -x build/nanoagent/codex-code-mode-host; then ./src/nanoagent/build-codex; fi
+    ./tests/agents-alpine
+
 # Run the gateway and both agent CLIs against local stand-ins after setup-agents.
 test-agents: bundle nanoagent _image
     cd src/nanoagent && NANOAGENT_INTEGRATION=1 mise exec -- go test -count=1 -race ./...
