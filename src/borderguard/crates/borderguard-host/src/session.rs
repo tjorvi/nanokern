@@ -159,10 +159,69 @@ fn fetch(upstream: &Upstream, request: &Request, parts: &SyncSender<Part>) {
     }
 }
 
+// Only the trusted classification is used for upstream routing and audit.
+// Keep each named decision, including an independently mapped session.
+fn intersect(mut host: EvaluationOutput, session: EvaluationOutput) -> EvaluationOutput {
+    use borderguard_engine::PolicyDecision;
+    let decision = |d: &EvaluationOutput| PolicyDecision {
+        outcome: d.outcome.clone(),
+        reason_code: d.reason_code.clone(),
+        matching_allow_ids: d.matching_allow_ids.clone(),
+        matching_expected_denial_ids: d.matching_expected_denial_ids.clone(),
+        matching_respond_ids: d.matching_respond_ids.clone(),
+    };
+    if host.policy_decisions.is_empty() {
+        host.policy_decisions.insert("host".into(), decision(&host));
+    }
+    host.policy_decisions
+        .insert("session".into(), decision(&session));
+    let refused = matches!(
+        host.outcome,
+        Outcome::DeniedExpected | Outcome::DeniedUnexpected
+    );
+    if refused && host.denied_by.is_empty() {
+        host.denied_by.push("host".into());
+    }
+    if matches!(
+        session.outcome,
+        Outcome::DeniedExpected | Outcome::DeniedUnexpected
+    ) {
+        host.denied_by.push("session".into());
+        if !refused || session.outcome == Outcome::DeniedUnexpected {
+            host.outcome = session.outcome;
+            host.reason_code = session.reason_code;
+        }
+        host.matching_allow_ids.clear();
+        host.matching_respond_ids.clear();
+        host.reply = None;
+        host.diagnostics.extend(session.diagnostics);
+    } else if host.outcome == Outcome::Allowed && session.outcome == Outcome::Responded {
+        host.outcome = session.outcome;
+        host.reason_code = session.reason_code;
+        host.reply = session.reply;
+        host.matching_allow_ids.clear();
+        host.matching_respond_ids = session.matching_respond_ids;
+    }
+    host
+}
+
 impl Session {
     /// Starts the audit and checks the configuration. Nothing is allowed
     /// without a policy that allows it.
     pub fn start(options: Options) -> io::Result<Session> {
+        Self::start_layered(options, None, |_, _| {})
+    }
+
+    /// The host alone supplies reachable authorities. A second catalog can
+    /// restrict a request but cannot reinterpret it on behalf of the host.
+    pub fn start_layered(
+        options: Options,
+        inner: Option<Value>,
+        on_deny: impl Fn(&borderguard_engine::TransportRequest, &EvaluationOutput)
+        + Send
+        + Sync
+        + 'static,
+    ) -> io::Result<Session> {
         let description = Description {
             session_id: options.session_id,
             engine_version: concat!("borderguard-engine/", env!("CARGO_PKG_VERSION")),
@@ -173,30 +232,44 @@ impl Session {
         };
         let mut redact = options.redact;
         redact.extend(options.secrets.iter().map(Secret::read));
+        let manifest = inner
+            .as_ref()
+            .map(|session| json!({"host":options.configuration,"session":session}));
         let mut audit = Audit::create(
             options.output,
-            &options.configuration,
+            manifest.as_ref().unwrap_or(&options.configuration),
             description,
             redact,
             None,
         )?;
         audit.lifecycle("session_starting", "session_starting", &json!({}))?;
-        let configured = serde_json::from_value::<Configuration>(options.configuration)
-            .map_err(|error| (error.to_string(), json!([])))
-            .and_then(|configuration| {
-                configuration.validate().map_err(|diagnostics| {
-                    let codes: Vec<_> = diagnostics
-                        .iter()
-                        .map(|d| format!("{}: {}", d.code, d.message))
-                        .collect();
-                    (
-                        codes.join("; "),
-                        serde_json::to_value(&diagnostics).unwrap_or_default(),
-                    )
+        let validate = |value| {
+            serde_json::from_value::<Configuration>(value)
+                .map_err(|error| (error.to_string(), json!([])))
+                .and_then(|configuration| {
+                    configuration.validate().map_err(|diagnostics| {
+                        let codes: Vec<_> = diagnostics
+                            .iter()
+                            .map(|d| format!("{}: {}", d.code, d.message))
+                            .collect();
+                        (
+                            codes.join("; "),
+                            serde_json::to_value(&diagnostics).unwrap_or_default(),
+                        )
+                    })
                 })
-            });
-        let configuration = match configured {
-            Ok(configuration) => configuration,
+        };
+        let configured = validate(options.configuration).and_then(|host| {
+            inner
+                .map(validate)
+                .transpose()
+                .map(|session| (host, session))
+                .map_err(|(message, diagnostics)| {
+                    (format!("session network: {message}"), diagnostics)
+                })
+        });
+        let (configuration, session) = match configured {
+            Ok(pair) => pair,
             Err((message, diagnostics)) => {
                 audit.lifecycle(
                     "session_failure",
@@ -214,7 +287,19 @@ impl Session {
         let directory = audit.directory.clone();
         Ok(Session {
             gate: Gate::new(
-                Box::new(move |request| configuration.evaluate(request)),
+                Box::new(move |request| {
+                    let mut result = configuration.evaluate(request);
+                    if let Some(inner) = &session {
+                        result = intersect(result, inner.evaluate(request));
+                    }
+                    if matches!(
+                        result.outcome,
+                        Outcome::DeniedExpected | Outcome::DeniedUnexpected
+                    ) {
+                        on_deny(request, &result);
+                    }
+                    result
+                }),
                 audit,
             ),
             upstream: Arc::new(Upstream::new(options.secrets, options.stand_in)),
@@ -436,9 +521,8 @@ fn catalog_sources(base: &Path, catalogs: &[PathBuf]) -> io::Result<(Vec<Value>,
 }
 
 fn read_source(base: &Path, path: &Path) -> io::Result<Value> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
-        io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-    })?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
     Ok(json!({"file": path.strip_prefix(base).unwrap_or(path), "text": text}))
 }
 

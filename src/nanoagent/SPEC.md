@@ -14,7 +14,8 @@ project. The examples below include proposed APIs.
 
 Today a trusted host MCP client can start Codex, Claude Code or an offline
 probe in a fresh nanokern microVM. It selects a named network policy,
-read-only directory mounts and custom tools. The client supplies the tool
+bind, overlay or tmpfs mounts and custom tools. Host-enforced rules bound
+per-session filesystem, egress and parent MCP grants. The client supplies the tool
 schemas and answers calls as they arrive. It can send follow-ups and stop
 the VM. The host retains the [named filesystem overlay](../../docs/agent-workflows.md#saved-files). A single server process serves one trusted client.
 

@@ -15,29 +15,29 @@ I’m looking for a handful of early experimenters. [Boot it](#quick-start), bri
 
 ## Run Claude Code and Codex with nanoagent
 
-**[Homebrew](https://github.com/tjorvi/nanokern/blob/v0.1.9/README.md#install-with-homebrew)** · **[mise](https://github.com/tjorvi/nanokern/blob/v0.1.9/README.md#install-with-mise-on-apple-silicon)** · **[Host configuration](https://github.com/tjorvi/nanokern/blob/v0.1.9/docs/agent-workflows.md#host-configuration)** · **[MCP API](https://github.com/tjorvi/nanokern/blob/v0.1.9/docs/agent-workflows.md#parent-mcp-api)**
+**[Homebrew](https://github.com/tjorvi/nanokern/blob/v0.1.10/README.md#install-with-homebrew)** · **[mise](https://github.com/tjorvi/nanokern/blob/v0.1.10/README.md#install-with-mise-on-apple-silicon)** · **[Host configuration](https://github.com/tjorvi/nanokern/blob/v0.1.10/docs/agent-workflows.md#host-configuration)** · **[MCP API](https://github.com/tjorvi/nanokern/blob/v0.1.10/docs/agent-workflows.md#parent-mcp-api)**
 
-Install [v0.1.9](https://github.com/tjorvi/nanokern/releases/tag/v0.1.9) on Apple silicon with
-`brew install tjorvi/tap/nanokern` or `mise use github:tjorvi/nanokern@0.1.9`.
+Install [v0.1.10](https://github.com/tjorvi/nanokern/releases/tag/v0.1.10) on Apple silicon with
+`brew install tjorvi/tap/nanokern` or `mise use github:tjorvi/nanokern@0.1.10`.
 Point your MCP client at **`nanoagent mcp`**. It waits for JSON-RPC on stdin.
-Each `start_session` boots a fresh VM with its own name, network policy,
-read-only project folders and tools supplied by the caller. Nanoagent keeps
-[guest changes and conversation histories](https://github.com/tjorvi/nanokern/blob/v0.1.9/docs/agent-workflows.md#saved-files)
+Each `start_session` boots a fresh VM. Choose workspace mounts, network rules
+and parent tools within the host’s configured permissions. Nanoagent keeps
+[guest changes and conversation histories](https://github.com/tjorvi/nanokern/blob/v0.1.10/docs/agent-workflows.md#saved-files)
 in a private host directory per agent. Existing names stay reserved after cancellation.
 
 The first session pulls its runtime and selected CLI into
-[nanostore](https://github.com/tjorvi/nanokern/blob/v0.1.9/docs/agent-workflows.md#on-demand-pulls-and-nanostore).
+[nanostore](https://github.com/tjorvi/nanokern/blob/v0.1.10/docs/agent-workflows.md#on-demand-pulls-and-nanostore).
 No checkout, Docker or separate guest setup is needed. Use `nanoagent pull`
 to prefetch both CLIs or `nanoagent mcp --no-pull` to disable downloads.
 Try the offline probe without credentials. For live agents, configure the
-[host policies](https://github.com/tjorvi/nanokern/blob/v0.1.9/docs/agent-workflows.md#host-configuration)
+[host policies](https://github.com/tjorvi/nanokern/blob/v0.1.10/docs/agent-workflows.md#host-configuration)
 and run `nanoagent login codex` or `nanoagent login claude` on the Mac.
-Approve [sign-in](https://github.com/tjorvi/nanokern/blob/v0.1.9/docs/agent-workflows.md#provider-login-and-desktop-registration)
+Approve [sign-in](https://github.com/tjorvi/nanokern/blob/v0.1.10/docs/agent-workflows.md#provider-login-and-desktop-registration)
 in your browser. No separate Borderguard or host agent CLI is required.
 
 ## Pull and inspect OCI images with nanostore
 
-The v0.1.9 package includes `nanostore`. In a checkout run
+The v0.1.10 package includes `nanostore`. In a checkout run
 `mise exec -- just nanostore` and use `build/bin/nanostore`.
 
 ```sh
@@ -160,7 +160,7 @@ Despite being an experimental microkernel with zero Linux code in EL1, unmodifie
 | **`nanolin`** | `src/nanolin/core/`, `src/nanolin/ext/` | Linux personality: compiled EL0 Rust core (supervisor, VFS, vDSO) + programmable Python extension/dispatcher layer. |
 | **`nanofs`** | `src/nanofs/` | Zero-cache, `mmap`-backed microVM filesystem with checkpoints, OCI layer export, multi-VM sharing, and NFSv3. |
 | **`nanogate`** | `src/nanogate/` | Capability-based host service boundary (structured HTTP over shared-memory rings + host TLS endpoint). |
-| **`nanoagent`** | `src/nanoagent/` | [Go stdio MCP server](docs/agent-workflows.md) for fresh Claude Code and Codex VMs with per-session egress, read-only mounts and parent-defined tools. |
+| **`nanoagent`** | `src/nanoagent/` | [Go stdio MCP server](docs/agent-workflows.md) for fresh Claude Code and Codex VMs with layered egress, workspace mounts and parent-defined tools. |
 | **`borderguard`** | `src/borderguard/` | Pluggable `nanogate` egress provider: declarative policy engine (with multi-authority named policies), host-held credentials, and audit logging. |
 | **`nanostat`** | `src/nanostat/` | Zero-exit external observability reading guest & host counters/histograms directly from RAM. |
 
@@ -378,12 +378,12 @@ Linux image. Missing optional data alone leaves the exit status at 0.
 
 ### Install with mise on Apple silicon
 
-Install v0.1.9 from GitHub Releases with the
+Install v0.1.10 from GitHub Releases with the
 [GitHub backend](https://mise.jdx.dev/dev-tools/backends/github.html)
 in a project that uses nanokern.
 
 ```sh
-mise use github:tjorvi/nanokern@0.1.9
+mise use github:tjorvi/nanokern@0.1.10
 mise exec -- nanokern hello
 mise which nanoagent
 ```
@@ -443,7 +443,7 @@ codex mcp add nanoagent -- "$(command -v nanoagent)" mcp
 The installer copies only `agent.nfs` and the two Linux Codex binaries into
 `~/.local/share/nanokern` (override with `NANOKERN_DATA_HOME`). It refuses
 to overwrite existing data. Installed nanoagent defaults to
-`~/.config/nanoagent/config.toml`. See the [agent guide](docs/agent-workflows.md)
+`~/.config/nanoagent/config.json`. See the [agent guide](docs/agent-workflows.md)
 for mount aliases, policies and logins.
 
 `just test-package` exercises a relocated archive after `just setup-agents`.

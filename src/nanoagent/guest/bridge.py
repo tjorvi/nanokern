@@ -29,7 +29,7 @@ def serve():
         reply = {"jsonrpc": "2.0", "id": req["id"]}
         if method == "initialize":
             result = {"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "parent", "version": "0.1.9"}}
+                      "serverInfo": {"name": "parent", "version": "0.1.10"}}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
@@ -54,11 +54,22 @@ def mount_root(targets):
     root = b"/tmp"
     options = b"lowerdir=/,upperdir=/nano-state/upper,workdir=/nano-state/work"
     check(libc.mount(b"overlay", root, b"overlay", 0, options), root)
-    for path in ["/proc", "/dev", "/sys", "/opt/nanoagent", *targets]:
+    for spec in ["/proc", "/dev", "/sys", "/opt/nanoagent", *targets]:
+        kind, _, path = spec.rpartition(":")
         source = os.fsencode(path)
         target = root + source
         os.makedirs(target, exist_ok=True)
-        check(libc.mount(source, target, None, 8192, None), path)  # MS_MOVE
+        if kind == "tmpfs":
+            check(libc.mount(b"tmpfs", target, b"tmpfs", 0, None), path)
+        elif kind == "overlay":
+            # Keep the lower host export read-only, even before the pivot.
+            scratch = b"/nano-state" + source
+            os.makedirs(scratch + b"/upper")
+            os.makedirs(scratch + b"/work")
+            opts = b"lowerdir=" + source + b",upperdir=" + scratch + b"/upper,workdir=" + scratch + b"/work"
+            check(libc.mount(b"overlay", target, b"overlay", 0, opts), path)
+        else:
+            check(libc.mount(source, target, None, 8192, None), path)  # MS_MOVE
     check(libc.syscall(41, root, root), root)  # arm64 pivot_root
     os.chdir("/")
     check(libc.umount2(b"/", 2), root)  # MNT_DETACH
@@ -71,7 +82,8 @@ def run(profile):
     targets = sys.argv[2:]
     mount_root(targets)
     os.chdir("/work")
-    for path in targets:
+    for spec in targets:
+        path = spec.rpartition(":")[2]
         if path.startswith("/mnt/"):
             os.stat(path)
             os.symlink(path, os.path.basename(path))

@@ -19,15 +19,12 @@ fn frame(reader: impl Read) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn relay(socket: &Path, exchange: Exchange) -> io::Result<()> {
+pub fn relay(socket: &Path, exchange: Exchange, layers: &crate::layers::Layers) -> io::Result<()> {
     let request = frame(&exchange)?;
-    let mut stream = UnixStream::connect(socket)?;
-    let timeout = Some(Duration::from_secs(IO_SECONDS));
-    stream.set_read_timeout(timeout)?;
-    stream.set_write_timeout(timeout)?;
-    stream.write_all(&request)?;
-    stream.shutdown(Shutdown::Write)?;
-    let reply = frame(stream)?;
+    let reply = match layers.check(&request)? {
+        Ok(request) => forward(socket, &request)?,
+        Err(denial) => denial,
+    };
     let len = reply.len().to_string();
     exchange.respond(
         200,
@@ -39,6 +36,16 @@ pub fn relay(socket: &Path, exchange: Exchange) -> io::Result<()> {
     (&exchange).write_all(&reply)?;
     exchange.finish();
     Ok(())
+}
+
+fn forward(socket: &Path, request: &[u8]) -> io::Result<Vec<u8>> {
+    let mut stream = UnixStream::connect(socket)?;
+    let timeout = Some(Duration::from_secs(IO_SECONDS));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    stream.write_all(request)?;
+    stream.shutdown(Shutdown::Write)?;
+    frame(stream)
 }
 
 // Use only the access grant. Nanoagent owns refresh and the

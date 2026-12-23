@@ -39,6 +39,8 @@ var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 cliArgs = publicCommand(cliArgs)
 #endif
 var mounts: [MountSpec] = []
+var directoryPolicies: [String: DirectoryPolicy] = [:]
+var directoryEvents: FileHandle?
 var bundled = false
 var workloadArgv = false
 var interactive = false
@@ -139,6 +141,15 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
             fail("invalid --cpus (expected 1..\(maxCpus))")
         }
         cpuCount = n
+    case "--directory-policy":
+        let url = URL(fileURLWithPath: takeValue(flag, inline))
+        guard directoryPolicies.isEmpty,
+              let policies = try? JSONDecoder().decode([String: DirectoryPolicy].self, from: Data(contentsOf: url)),
+              !policies.isEmpty else { fail("invalid directory policy") }
+        directoryPolicies = policies
+    case "--directory-events":
+        guard let fd = Int32(takeValue(flag, inline)), fd >= 0 else { fail("invalid event descriptor") }
+        directoryEvents = FileHandle(fileDescriptor: fd)
     case "--mount":
         mounts.append(parseMount("mount", takeValue(flag, inline), alwaysReadOnly: false))
     case "--image":
@@ -535,7 +546,10 @@ hostMemory?.mapIntoVM()
 let linuxService = linuxApps.isEmpty || !hostLinuxService ? nil : LinuxService(
     ram: ramFD, memory: hostMemory!, port: port, guestFiles: guestFiles, apps: linuxApps, mounts: mounts, interactive: interactive,
     timerOffset: initialVtimerOffset, realtimeOffsetNs: initialWallNs &- initialMonoNs)
-let directories = exports.isEmpty ? nil : DirectoryDevice(exports)
+for target in directoryPolicies.keys where exports.filter({ $0.target == target }).count != 1 {
+    fail("directory policy requires one matching host export")
+}
+let directories = exports.isEmpty ? nil : DirectoryDevice(exports, directoryPolicies, directoryEvents)
 let runnerLines = RunnerLines()
 let capacityPort = CapacityPort(capacityText, cpus: cpuCount, wake: wake,
                                 sample: ram.advanced(by: 0xF_0000)) // __capacity at 0x400F0000

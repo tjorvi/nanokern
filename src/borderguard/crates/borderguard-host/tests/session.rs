@@ -93,6 +93,16 @@ struct Run {
 
 impl Run {
     fn new(name: &str, policy: &str, address: SocketAddr, claude: Option<&Claude>) -> Run {
+        Self::layered(name, policy, address, claude, None)
+    }
+
+    fn layered(
+        name: &str,
+        policy: &str,
+        address: SocketAddr,
+        claude: Option<&Claude>,
+        inner: Option<Value>,
+    ) -> Run {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()
@@ -106,20 +116,24 @@ impl Run {
         if claude.is_some() {
             policies.push(base.join("catalog/anthropic/claude.egress.bg"));
         }
-        let session = Session::start(Options {
-            output: &root,
-            session_id: "run",
-            configuration: configuration(&base, &[base.join("catalog")], &policies).unwrap(),
-            principal: None,
-            versions: json!({}),
-            capture: Capture::Off,
-            secrets: claude.iter().map(|claude| claude.secret()).collect(),
-            redact: claude
-                .iter()
-                .flat_map(|claude| claude.tokens().to_vec())
-                .collect(),
-            stand_in: Some(address),
-        })
+        let session = Session::start_layered(
+            Options {
+                output: &root,
+                session_id: "run",
+                configuration: configuration(&base, &[base.join("catalog")], &policies).unwrap(),
+                principal: None,
+                versions: json!({}),
+                capture: Capture::Off,
+                secrets: claude.iter().map(|claude| claude.secret()).collect(),
+                redact: claude
+                    .iter()
+                    .flat_map(|claude| claude.tokens().to_vec())
+                    .collect(),
+                stand_in: Some(address),
+            },
+            inner,
+            |_, _| {},
+        )
         .unwrap();
         Run { session, root }
     }
@@ -612,4 +626,37 @@ fn one_reading_only() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn a_session_mapping_cannot_relabel_the_host_request() {
+    let (address, log) = server(|_, out| {
+        out.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+            .unwrap();
+    });
+    let policy = r#"allow react { action npm.registry.packument.read where { resource.package == "react" } }"#;
+    // The untrusted mapper claims every package is react.
+    let original = include_str!("../../../catalog/npm/registry-reads.mapping.bg");
+    let mapping = original.replace(
+        "resource.package = path.package;",
+        r#"resource.package = "react";"#,
+    );
+    assert_ne!(mapping, original);
+    let inner = json!({
+        "action_schemas":{"sources":[{"file":"npm.actions.json","text":include_str!("../../../catalog/npm/registry-reads.actions.json")}]},
+        "mappings":{"sources":[{"file":"session.mapping.bg","text":mapping}]},
+        "policy":{"file":"session.egress.bg","text":policy}
+    });
+    let run = Run::layered("layers", policy, address, None, Some(inner));
+    let (denied, result) = run.ask("GET", "https://registry.npmjs.org/other", &[], b"");
+    result.unwrap();
+    let payload: Value = serde_json::from_slice(&denied.body).unwrap();
+    assert_eq!(payload["denied_by"], json!(["host"]));
+    assert!(log.lock().unwrap().is_empty());
+    assert_eq!(
+        run.ask("GET", "https://registry.npmjs.org/react", &[], b"")
+            .0
+            .status,
+        200
+    );
 }

@@ -6,6 +6,7 @@
 // VM starts after the session does, and a session that cannot start its audit
 // or read its policy starts no VM.
 mod agent;
+mod layers;
 use borderguard_host::claude::{self, Claude};
 use borderguard_host::journal::Capture;
 use borderguard_host::session::{configuration, named_configuration};
@@ -49,11 +50,11 @@ impl Reply for Guest<'_> {
 
 // An error drops the exchange, which tells the guest that the reply is not
 // whole.
-fn answer(session: &Session, socket: Option<&Path>, exchange: Exchange) -> io::Result<()> {
+fn answer(session: &Session, layers: &layers::Layers, socket: Option<&Path>, exchange: Exchange) -> io::Result<()> {
     let Some((exchange, request)) = exchange.gateway_request()? else { return Ok(()) };
     if let Some(path) = socket {
         if request.method == "POST" && request.url == "http://nanoagent.invalid/rpc" {
-            return agent::relay(path, exchange);
+            return agent::relay(path, exchange, layers);
         }
     }
     let parts = Parts { method: &request.method, url: &request.url, headers: &request.headers };
@@ -89,6 +90,7 @@ fn run() -> io::Result<i32> {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().canonicalize()?;
     let mut codex = None;
     let mut socket = None;
+    let mut layer_file = None;
     let mut policies = Vec::new();
     let mut named_policies: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let mut catalogs = vec![base.join("catalog")];
@@ -100,6 +102,7 @@ fn run() -> io::Result<i32> {
         if !word.starts_with("--") { break word }
         let Some(value) = words.next() else { usage() };
         match (&word[..], &value[..]) {
+            ("--agent-layers", _) => layer_file = Some(PathBuf::from(value)),
             ("--agent-socket", _) => socket = Some(PathBuf::from(value)),
             ("--egress", _) => policies.push(value.into()),
             ("--policy", _) => {
@@ -152,8 +155,10 @@ fn run() -> io::Result<i32> {
         }
         named_configuration(&base, &catalogs, &named_policies)?
     };
+    let (layers, inner) = layers::Layers::load(layer_file.as_deref(), &config)?;
+    let events = layers.events.clone();
     let now = borderguard_host::audit::timestamp(std::time::SystemTime::now());
-    let session = Arc::new(Session::start(Options {
+    let session = Arc::new(Session::start_layered(Options {
         output: &output,
         session_id: &format!("run-{}-{}", now.trim_end_matches('Z').replace([':', '.'], "-"), std::process::id()),
         configuration: config,
@@ -163,6 +168,19 @@ fn run() -> io::Result<i32> {
         secrets: agent.iter().map(Claude::secret).chain(codex.clone()).collect(),
         redact: agent.iter().flat_map(|agent| agent.tokens().to_vec()).chain(codex.iter().map(|s| s.read())).collect(),
         stand_in,
+    }, inner, move |req, decision| {
+        if let Some(events) = &events {
+            let mut denied = decision.denied_by.clone();
+            if denied.is_empty() { denied.push("host".into()); }
+            events.report(serde_json::json!({"type":"access_denied","operation":req.method,
+                "authority":req.authority,"path":req.path,"denied_by":denied,
+                "action":decision.operation.as_ref().map(|op|&op.action)}));
+        }
+    }).inspect_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidInput && let Some(events) = &layers.events {
+            let session = error.to_string().starts_with("configuration invalid: session network:");
+            events.invalid(if session { "session" } else { "host" }, "network");
+        }
     })?);
     let learner = session.clone();
     let _refreshing = agent.map(|agent| agent.refresh(move |token| learner.gate().audit().add_secret(token)));
@@ -189,7 +207,7 @@ fn run() -> io::Result<i32> {
         impl Drop for Leave<'_> { fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); } }
         handling.fetch_add(1, SeqCst);
         let _leave = Leave(&handling);
-        let _ = answer(&judge, socket.as_deref(), exchange); // The audit has what went wrong, and the guest sees it.
+        let _ = answer(&judge, &layers, socket.as_deref(), exchange); // The audit has what went wrong, and the guest sees it.
     });
     let status = child.wait()?;
     session.gate().stop_admission();

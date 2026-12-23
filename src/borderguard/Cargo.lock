@@ -543,8 +543,9 @@ dependencies = [
 
 [[package]]
 name = "nano-borderguard"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
+ "borderguard-engine",
  "borderguard-host",
  "nano-http",
  "serde_json",

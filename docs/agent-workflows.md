@@ -4,7 +4,7 @@
 `start_session` boots a new nanokern VM with its own host-backed root overlay,
 temporary storage, Borderguard instance, private mailbox and custom tools.
 `send` continues the conversation in that VM. Cancellation stops the VM and leaves
-the overlay on the Mac. No changes are applied to the host checkout.
+the overlay on the Mac. Writes to explicitly writable bind mounts reach the host immediately.
 
     ChatGPT desktop (local Codex host) or another MCP client
                       | stdio MCP
@@ -73,7 +73,7 @@ across the guest root. The read-only base stays in NanoFS. For example,
 look in `docs-reviewer/upper/root/.claude/projects/` for Claude transcripts
 or `<name>/upper/root/.codex/sessions/` for Codex transcripts. The sibling
 `work/` holds overlay metadata, including deletion markers. Guest `/tmp`
-is temporary. Project and CLI mounts stay read-only.
+is temporary. CLI mounts stay read-only. Workspace access depends on the launch policy.
 
 Keep the parent private and outside shared mounts. Saved files may contain
 sensitive data and guest-created symlinks. Avoid following links when
@@ -84,8 +84,8 @@ After stopping an agent, move or remove its directory to free the name.
 
 | Tool | Behaviour |
 | --- | --- |
-| `capabilities()` | Return selectable policies and mount aliases. |
-| `start_session(profile, task, network_policy, mounts, tools, name?)` | Wait for startup and return a fresh `agent_id`. Explicitly named calls also return `name`. |
+| `capabilities()` | Return selectable policies, mount names, dynamic roots and supported mount types. |
+| `start_session(profile, task, network_policy, mounts, tools, name?, network?, mcp?)` | Wait for startup and return a fresh `agent_id`. Explicitly named calls also return `name`. |
 | `list_sessions()` | Return `sessions` with each registered session's `name`, `agent_id`, `profile` and `stopped` flag. |
 | `wait(timeout_seconds?)` | Take the next event across sessions. Return `idle` at the deadline. Each session has an ordered mailbox. |
 | `respond(agent_id, call_id, result, is_error?)` | Resolve a live invocation once. Strings become MCP text, other JSON becomes serialized text. Wrong-session, expired and duplicate replies fail. |
@@ -124,42 +124,170 @@ for deadlines and bounds. `just nanoagent` regenerates the Go constants.
 
 ## Host configuration
 
-Set `NANOAGENT_CONFIG` to an absolute host TOML path outside guest mounts.
-The Homebrew build also checks the default path below when the variable
-is unset. Without a config only the offline probe is enabled. Save this in
-`~/.config/nanoagent/config.toml` after adjusting the directory.
+Set `NANOAGENT_CONFIG` to an absolute JSON file outside all exported roots.
+The installed build checks `~/.config/nanoagent/config.json` first and falls
+back to the existing `config.toml`. Without configuration only the offline
+probe is available. All entries are selectable by this MCP client. Keep
+credentials, catalogs, policy files, binaries and saved VM state outside
+the exported directories. Avoid overlapping roots with conflicting grants.
 
-```toml
-[network.claude]
-agent = "claude"
-
-[network.codex]
-agent = "codex"
-
-[mounts]
-nanokern-docs = "/absolute/path/to/nanokern/docs"
+```json
+{
+  "network": {
+    "claude": {"agent": "claude"},
+    "codex": {"agent": "codex"},
+    "review": {"agent": "claude", "layers": {"org": "/etc/nanoagent/org.egress.bg"}}
+  },
+  "mounts": {"nanokern-docs": "/absolute/path/to/nanokern/docs"},
+  "filesystem": {
+    "jobs": {
+      "path": "/Users/me/jobs",
+      "rules": [
+        {"pattern": "**", "allow": ["read"]},
+        {"pattern": "runs/**", "allow": ["create", "delete"]},
+        {"pattern": "**/.env*", "deny": ["see"]},
+        {"pattern": "**/.git/**", "deny": ["write"]}
+      ]
+    }
+  }
+}
 ```
 
-Each named policy includes the agent's shipped Borderguard rules. Add a
-stricter choice by configuring another name with independent layers.
+### Per-session workspaces
 
-```toml
-[network.review]
-agent = "claude"
-[network.review.layers]
-organization = "/absolute/path/to/org.egress.bg"
-review = "/absolute/path/to/review.egress.bg"
+The orchestrator can prepare any number of directories under `jobs` on
+the Mac. A second session can use the same source and path with a different
+target, mode or rules. For example, after creating `runs/42` and `templates`,
+pass this to `start_session`.
+
+```json
+{
+  "profile": "probe",
+  "network_policy": "offline",
+  "task": "Check workspace setup",
+  "mounts": [
+    {"source": "jobs", "path": "runs/42", "target": "/work/output", "mode": "rw",
+     "rules": [{"pattern": "**", "allow": ["create"]}]},
+    {"source": "jobs", "path": "templates", "target": "/work/templates", "type": "overlay"},
+    {"type": "tmpfs", "target": "/work/scratch"}
+  ],
+  "tools": []
+}
 ```
 
-Every layer must allow a request. Only offer policies the spawner is allowed
-to choose. All aliases in the file are available to that spawner. Never
-expose a credentials directory. Read-only still lets an agent send file
-contents to its allowed model provider.
+Targets are unique direct children of `/work`, linked to guest mounts under
+`/mnt`. The optional `path` is a clean relative directory under the named
+root. Symlink components are refused. Legacy `mounts` aliases still grant
+only the named directory, read-only. Use `filesystem` for dynamic roots.
 
-Mount targets are distinct direct children of `/work` with simple names.
-The launcher exports each directory read-only under `/mnt` and creates
-a visible symlink in the private `/work` overlay. Richer per-path policies
-are deferred. Unknown sources, writes and extra mount options are rejected.
+* `bind` is the default. Mode defaults to `ro`. Request `rw` to exercise
+  any write permissions the rules grant.
+* `overlay` uses a read-only lower directory. Changes stay in the session's
+  private saved state under `mnt/<name>`. Rules govern the host lower only.
+* `tmpfs` takes only a target. Contents disappear with the VM.
+
+The Mac runner checks operations against host rules relative to the
+configured root and session rules relative to the selected directory.
+Omitted session rules inherit the mode and host ceiling. Each supplied layer
+defaults to deny. Matching allows combine, then denies override them.
+`*` matches within one component, including dotfiles. A whole `**` component
+matches zero or more components. Include a rule granting `see` on the mount
+root and traversed directories. For example, use `**` for visibility and
+`src/**` for content access. A broad inner allow cannot undo an outer deny.
+
+| Grant | Effect |
+| --- | --- |
+| `see` | List names and inspect metadata. Hidden entries are omitted. |
+| `read` | Read content and see. |
+| `write` | Update existing content and metadata, read and see. |
+| `create` | Create entries and write. |
+| `delete` | Remove entries and write. |
+
+Denying a weaker permission also blocks stronger ones. Creating and deleting
+are independent. File renames need delete at the source, create at the
+destination and delete for replacement. Policy-controlled exports refuse
+directory renames, hard-link creation, multiply linked files and alternate
+case spellings. Treat guest-created symlinks as untrusted on the host.
+
+### Network layers
+
+Each named profile includes its shipped Borderguard rules. Trusted
+`catalogs` and `egress` arrays add absolute catalog directories and rule files
+to the host vocabulary and base grants. Each named entry in `layers` further
+restricts the base. Reserve `default`, `host` and `session` for the launcher.
+
+The optional `network` argument adds an independent layer to the selected
+`network_policy`. Pass source text, never host filenames. For example, this
+test restriction allows only settings reads and blocks model turns.
+
+```json
+{"network":{"policy":"allow settings { action anthropic.claude_code.settings.read where { resource.service == \"claude\" } }"}}
+```
+
+The layer uses the host mappings unless you supply replacement `mappings`
+text in Borderguard's HTTP DSL. Optional `actions` contains the text of an
+additional `.actions.json` document. Each layer classifies the original
+request independently. Only the host determines reachable authorities
+and supplies credentials. Every layer must allow forwarding. The offline
+probe accepts no network layer.
+
+### Parent MCP tool layers
+
+Set `mcp` in the trusted JSON and/or the session request. Each supplied
+layer must independently authorize a call before it becomes a `tool_call`.
+Without either layer, the original declared-tool and input-schema checks
+still apply. The bridge binds the server identity to `parent`.
+
+```json
+{
+  "mcp": {
+    "mappings": "mcp parent { tool \"ask\"; }",
+    "policy": "allow branch { action mcp.parent.ask where { arguments.question == \"Which branch?\" } }"
+  }
+}
+```
+
+The short declaration generates an action from the tool's `inputSchema`
+properties. String, boolean and string-array arguments are supported.
+Use `resource.tool` to match a tool without arguments. Unknown arguments
+and unsupported types fail closed. Generated names live under `mcp.*`.
+To share a REST action instead, bind each argument to a schema field.
+The following is the source text for `mappings`.
+
+```text
+mcp parent {
+  tool "create_pr" -> github.pull_request.create {
+    owner -> resource.owner;
+    repo -> resource.repo;
+    title -> attributes.title;
+    base -> attributes.base;
+    head -> attributes.head;
+    draft -> attributes.draft;
+  }
+}
+```
+
+Policy rules now reference `github.pull_request.create` directly. Use the
+optional `actions` string for a custom action schema. The reusable Rust
+mapper accepts decoded calls and single JSON-RPC `tools/call` requests.
+Nanoagent wires this DSL to its parent bridge. Remote HTTP traffic continues
+through the HTTP catalog.
+
+### Denial events
+
+Keep consuming `wait` events during a turn. A denied operation can precede
+a normal message. The host reports the guest-visible path and responsible
+layers over private pipes. Hidden directory entries are silently filtered.
+Checks satisfied or rejected entirely inside the guest, including VFS
+read-only checks, do not reach the host policy evaluator.
+
+```json
+{"type":"access_denied","agent_id":"a","name":"reviewer","operation":"write","path":"/work/output/fixed","denied_by":["host"]}
+```
+
+Network events include the authority, HTTP method, path and action when
+classified. Tool denials use `tools/call` and `parent/<tool>`. No tool
+reply is required for a denial.
 
 ## On-demand pulls and nanostore
 
@@ -281,7 +409,7 @@ after creating the TOML file, run the following once. This registers the install
 
 ```sh
 codex mcp add nanoagent \
-  --env NANOAGENT_CONFIG="$HOME/.config/nanoagent/config.toml" \
+  --env NANOAGENT_CONFIG="$HOME/.config/nanoagent/config.json" \
   -- "$(command -v nanoagent)" mcp
 codex mcp get nanoagent
 ```
