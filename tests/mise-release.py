@@ -60,7 +60,7 @@ def install(directory, backend):
     prefix = Path(run("mise", "where", backend))
     assert prefix.is_relative_to(directory / "data")
     shims = directory / "data/shims"
-    for name in ("nanokern", "nanoagent"):
+    for name in ("nanokern", "nanoagent", "nanostore"):
         assert Path(run("mise", "which", name)) == prefix / "bin" / name
         assert (shims / name).exists()
     assert not (shims / "nano-borderguard").exists()

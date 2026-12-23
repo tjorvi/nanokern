@@ -10,17 +10,20 @@ archive=$(awk '{print $2}' "$dist/SHA256SUMS")
 if [ "$#" = 0 ]; then
     tar xzf "$dist/$archive" -C "$tmp"
     prefix="$tmp/${archive%.tar.gz}"
-    test "$(ls "$prefix/bin")" = "$(printf 'nanoagent\nnanokern')"
+    test "$(ls "$prefix/bin")" = "$(printf 'nanoagent\nnanokern\nnanostore')"
     test "$(ls "$prefix/libexec")" = nano-borderguard
     mkdir "$tmp/bin"
     ln -s "$prefix/bin/nanokern" "$tmp/bin/nanokern"
     ln -s "$prefix/bin/nanoagent" "$tmp/bin/nanoagent"
+    ln -s "$prefix/bin/nanostore" "$tmp/bin/nanostore"
     bin=$tmp/bin
 else
     bin=$1
 fi
 export NANOAGENT_TEST_BIN="$bin/nanoagent"
 export NANOKERN_DATA_HOME="$PWD/build"
+XDG_DATA_HOME="$tmp/empty" "$bin/nanostore" ls >"$tmp/list"
+test ! -s "$tmp/list" && test ! -e "$tmp/empty"
 # Exercise the packaged login commands without opening a browser or touching
 # user grants. The callback and exchange tests use local servers in Go.
 for agent in codex claude; do
