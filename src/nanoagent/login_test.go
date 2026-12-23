@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -118,6 +120,59 @@ func TestBrokerLogin(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConcurrentCodexStartup(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("BORDERGUARD_AGENTS_DIR", base)
+	dir := filepath.Join(base, "codex")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "auth.json")
+	if err := saveGrant(path, object{"tokens": object{"access_token": "expired", "refresh_token": "old"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Stand in for another process rotating the grant during launch.
+	lock, err := os.Create(filepath.Join(dir, ".nanoagent-refresh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		if err := checkGrant(t.Context(), "codex"); err != errGrantBusy {
+			t.Fatalf("expected busy grant after timeout, got %v", err)
+		}
+		result := make(chan error, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() { result <- checkGrant(ctx, "codex") }()
+		synctest.Wait()
+		cancel()
+		if err := <-result; err != context.Canceled {
+			t.Fatalf("expected canceled wait, got %v", err)
+		}
+
+		go func() { result <- checkGrant(t.Context(), "codex") }()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("startup returned while rotation held the lock: %v", err)
+		default:
+		}
+		access := fakeJWT(fmt.Sprintf(`{"exp":%d}`, time.Now().Add(time.Hour).Unix()))
+		if err := saveGrant(path, object{"tokens": object{"access_token": access, "refresh_token": "new"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestCodexRotation(t *testing.T) {
