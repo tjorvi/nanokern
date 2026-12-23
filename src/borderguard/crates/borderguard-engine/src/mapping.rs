@@ -1612,6 +1612,12 @@ fn parse_body(
     raw: &str,
     fields: &BTreeMap<String, BodyField>,
 ) -> Result<BTreeMap<String, Value>, Diagnostic> {
+    let object = unique_object(raw)?;
+    validate_object(&object, fields, "body")?;
+    Ok(object.into_iter().collect())
+}
+
+pub(crate) fn unique_object(raw: &str) -> Result<serde_json::Map<String, Value>, Diagnostic> {
     if raw.len() > MAX_BODY_BYTES {
         return Err(Diagnostic::config(
             "request_body_too_large",
@@ -1637,8 +1643,7 @@ fn parse_body(
             "request body must be a JSON object",
         ));
     };
-    validate_object(&object, fields, "body")?;
-    Ok(object.into_iter().collect())
+    Ok(object)
 }
 
 /// Check a JSON object against declared fields: nothing unaccounted for, nothing

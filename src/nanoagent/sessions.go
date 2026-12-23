@@ -246,6 +246,17 @@ func (h *host) start(ctx context.Context, in startRequest) (object, error) {
 	if startup.Err() != nil {
 		return nil, startup.Err()
 	}
+	// A rejected mount can fail before the bridge announces readiness.
+	// Report the guest path and authorities even when no session survives.
+	for len(a.events) > 0 {
+		event := <-a.events
+		if event["type"] == "policy_error" {
+			return nil, fmt.Errorf("invalid %v %v policy or mappings", event["layer"], event["scope"])
+		}
+		if event["type"] == "access_denied" {
+			return nil, fmt.Errorf("%v denied at %v by %v", event["operation"], event["path"], event["denied_by"])
+		}
+	}
 	return nil, errors.New("VM failed to start, check host grants and Borderguard logs")
 }
 

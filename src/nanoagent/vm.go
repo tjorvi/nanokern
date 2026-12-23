@@ -113,11 +113,52 @@ func (rt runtimePaths) run(a *session, p launch) object {
 			return failed
 		}
 	}
-	args := append(p.options, "--capture", "off", "--sessions", rt.data+"/agent-sessions", "--agent-socket", socket,
+	// Only host processes inherit these pipes. A guest message cannot impersonate a denial.
+	// ExtraFiles[0] becomes runner fd 3 and ExtraFiles[1] becomes provider fd 4.
+	var writers []*os.File
+	for range []string{"runner", "provider"} {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			return failed
+		}
+		defer reader.Close()
+		defer writer.Close()
+		writers = append(writers, writer)
+		listener.Go(func() {
+			dec := json.NewDecoder(reader)
+			for {
+				var event object
+				if dec.Decode(&event) != nil {
+					return
+				}
+				if (event["type"] == "access_denied" || event["type"] == "policy_error") && checkSize(event) == nil {
+					a.emit(ctx, event)
+				}
+			}
+		})
+	}
+	save := func(path string, value any) error {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(path, data, 0600)
+	}
+	if save(dir+"/layers.json", p.restrictions) != nil {
+		return failed
+	}
+	args := append(p.options, "--agent-layers", dir+"/layers.json", "--capture", "off", "--sessions", rt.data+"/agent-sessions", "--agent-socket", socket,
 		"gateway", rt.runner, "--bundled", "--nanofs", p.image+":/:ro", "--guest-tmpfs", "/tmp", "--mount", state+":/nano-state:rw", "--mount", guest+":/opt/nanoagent:ro")
+	if len(p.directories) > 0 {
+		if save(dir+"/directories.json", p.directories) != nil {
+			return failed
+		}
+		args = append(args, "--directory-policy", dir+"/directories.json", "--directory-events", "3")
+	}
 	args = append(args, p.exports...)
 	args = append(args, "@gateway", "--", "HOME=/root", "IS_SANDBOX=1", "/usr/bin/python3", "/linux/service/guest.py", "/usr/bin/python3", "/opt/nanoagent/bridge.py", p.profile)
 	cmd := exec.Command(rt.provider, append(args, p.targets...)...)
+	cmd.ExtraFiles = writers
 	cmd.Dir = filepath.Dir(rt.runner)
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

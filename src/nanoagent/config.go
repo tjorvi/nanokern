@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	_ "embed"
+	"encoding/json"
 	"errors"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -42,9 +45,12 @@ func paths(exe, upstream string) runtimePaths {
 		}
 		rt.data, _ = filepath.Abs(rt.data)
 		if rt.config == "" {
-			file := filepath.Join(home, ".config/nanoagent/config.toml")
-			if _, err := os.Stat(file); err == nil {
-				rt.config = file
+			for _, name := range []string{"config.json", "config.toml"} {
+				file := filepath.Join(home, ".config/nanoagent", name)
+				if _, err := os.Stat(file); !os.IsNotExist(err) {
+					rt.config = file
+					break
+				}
 			}
 		}
 	}
@@ -53,10 +59,14 @@ func paths(exe, upstream string) runtimePaths {
 
 type settings struct {
 	Network map[string]struct {
-		Agent  string
-		Layers map[string]string
+		Agent    string
+		Layers   map[string]string
+		Catalogs []string
+		Egress   []string
 	}
-	Mounts map[string]string
+	Mounts     map[string]string
+	Filesystem map[string]rootPolicy
+	MCP        *layer
 }
 
 func (rt runtimePaths) settings() (settings, error) {
@@ -65,8 +75,25 @@ func (rt runtimePaths) settings() (settings, error) {
 		return cfg, nil
 	}
 	data, err := os.ReadFile(rt.config)
-	if err != nil || toml.Unmarshal(data, &cfg) != nil {
+	if err == nil {
+		if strings.HasSuffix(rt.config, ".json") || bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
+			dec := json.NewDecoder(bytes.NewReader(data))
+			dec.DisallowUnknownFields()
+			err = dec.Decode(&cfg)
+			if err == nil && dec.Decode(new(any)) != io.EOF {
+				err = errors.New("trailing data")
+			}
+		} else {
+			err = toml.Unmarshal(data, &cfg)
+		}
+	}
+	if err != nil {
 		return cfg, errors.New("cannot load nanoagent config")
+	}
+	for name, root := range cfg.Filesystem {
+		if _, exists := cfg.Mounts[name]; exists || !toolName.MatchString(name) || !filepath.IsAbs(root.Path) || !validRules(root.Rules) {
+			return cfg, errors.New("invalid filesystem root or rules")
+		}
 	}
 	return cfg, nil
 }
@@ -81,13 +108,23 @@ func (rt runtimePaths) capabilities() (object, error) {
 	}
 	policies["offline"] = "probe"
 	mounts := slices.Sorted(maps.Keys(cfg.Mounts))
+	for name := range cfg.Filesystem {
+		mounts = append(mounts, name)
+	}
+	slices.Sort(mounts)
 	if mounts == nil {
 		mounts = []string{}
 	}
-	return object{"network": policies, "mounts": mounts}, nil
+	roots := slices.Sorted(maps.Keys(cfg.Filesystem))
+	if roots == nil {
+		roots = []string{}
+	}
+	return object{"network": policies, "mounts": mounts, "roots": roots, "mount_types": []string{"bind", "overlay", "tmpfs"}}, nil
 }
 
 type launch struct {
+	directories               map[string]directoryPolicy
+	restrictions              restrictions
 	image                     string
 	profile                   string
 	options, exports, targets []string
@@ -107,9 +144,20 @@ func (rt runtimePaths) plan(in startRequest) (launch, error) {
 	if err != nil {
 		return p, err
 	}
+	p.restrictions = restrictions{Host: cfg.MCP, Session: in.MCP, Network: in.Network, Tools: in.Tools}
+	for _, l := range []*layer{cfg.MCP, in.MCP} {
+		if l != nil && strings.TrimSpace(l.Mappings) == "" {
+			return p, errors.New("MCP layer requires mappings")
+		}
+	}
+	for _, l := range []*layer{cfg.MCP, in.MCP, in.Network} {
+		if l != nil && strings.TrimSpace(l.Policy) == "" {
+			return p, errors.New("policy text required for each supplied layer")
+		}
+	}
 	switch in.Profile {
 	case "probe":
-		if in.NetworkPolicy != "offline" {
+		if in.NetworkPolicy != "offline" || in.Network != nil {
 			return p, errors.New("probe requires offline policy")
 		}
 	case "claude", "codex":
@@ -118,9 +166,21 @@ func (rt runtimePaths) plan(in startRequest) (launch, error) {
 			return p, errors.New("network policy unavailable for this profile")
 		}
 		p.options = []string{"--agent", in.Profile}
+		for _, catalog := range policy.Catalogs {
+			if !filepath.IsAbs(catalog) {
+				return p, errors.New("expected absolute catalog path")
+			}
+			p.options = append(p.options, "--catalog", catalog)
+		}
+		for _, path := range policy.Egress {
+			if !filepath.IsAbs(path) {
+				return p, errors.New("expected absolute egress path")
+			}
+			p.options = append(p.options, "--egress", path)
+		}
 		for _, name := range slices.Sorted(maps.Keys(policy.Layers)) {
 			path, err := filepath.EvalSymlinks(policy.Layers[name])
-			if err != nil || !filepath.IsAbs(path) || name == "" || name == "default" || strings.Contains(name, "=") {
+			if err != nil || !filepath.IsAbs(path) || name == "" || name == "default" || name == "host" || name == "session" || strings.Contains(name, "=") {
 				return p, errors.New("invalid network layer")
 			}
 			p.options = append(p.options, "--policy", name+"="+path)
@@ -133,19 +193,13 @@ func (rt runtimePaths) plan(in startRequest) (launch, error) {
 	}
 	seen := map[string]bool{}
 	for _, m := range in.Mounts {
-		src := cfg.Mounts[m.Source]
-		if !filepath.IsAbs(src) || !targetName.MatchString(m.Target) || seen[m.Target] || (m.Mode != nil && *m.Mode != "ro") {
-			return p, errors.New("expected a named read-only mount at a unique /work/<name> target")
-		}
-		path, err := filepath.EvalSymlinks(src)
-		if err != nil || strings.Contains(path, ":") {
-			return p, errors.New("invalid source directory")
-		}
-		if info, err := os.Stat(path); err != nil || !info.IsDir() {
-			return p, errors.New("invalid source directory")
+		if !targetName.MatchString(m.Target) || seen[m.Target] {
+			return p, errors.New("expected a unique /work/<name> target")
 		}
 		seen[m.Target] = true
-		p.export(path, "/mnt/"+filepath.Base(m.Target))
+		if err := p.mount(cfg, m); err != nil {
+			return p, err
+		}
 	}
 	slices.Sort(p.targets)
 	if rt.cache != nil {

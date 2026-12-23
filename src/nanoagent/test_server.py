@@ -94,6 +94,28 @@ class Desktop(unittest.IsolatedAsyncioTestCase):
             await call("cancel", agent_id=replacement["agent_id"])
             self.assertEqual(await call("wait", timeout_seconds=0.01), {"type": "idle"})
 
+            host = dict(mappings='mcp parent { tool "ask" -> review.ask { question -> resource.text; } }',
+                        actions=json.dumps({"schema_version": 1, "actions": [dict(name="review.ask",
+                            resource=[dict(name="text", type="string", required=True)], attributes=[])]}),
+                        policy='allow approved { action review.ask where { resource.text == "yes" } }')
+            config.write_text(json.dumps({"mcp": host}))
+            inner = dict(mappings='mcp parent { tool "ask"; }',
+                         policy='allow all { action mcp.parent.ask where { resource.tool == "ask" } }')
+            tool = dict(name="ask", description="Ask", inputSchema={"type": "object",
+                        "properties": {"question": {"type": "string"}}, "required": ["question"]})
+            invalid = await client.call_tool("start_session", dict(start, tools=[tool], mcp=dict(inner, policy="invalid")))
+            self.assertTrue(invalid.isError)
+            self.assertIn("session MCP", invalid.content[0].text)
+            child = await call("start_session", **start, tools=[tool], mcp=inner)
+            events = [await call("wait"), await call("wait")]
+            denial = next(e for e in events if e["type"] == "access_denied")
+            self.assertEqual(denial["path"], "parent/ask")
+            self.assertEqual(denial["denied_by"], ["host"])
+            self.assertTrue(next(e for e in events if e["type"] == "message")["is_error"])
+            await call("send", **child, text="yes")
+            self.assertEqual((await call("wait"))["type"], "tool_call")
+            await call("cancel", **child)
+
 
 if __name__ == "__main__":
     unittest.main()

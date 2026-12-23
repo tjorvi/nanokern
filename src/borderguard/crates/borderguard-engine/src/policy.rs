@@ -276,7 +276,7 @@ fn parser<'src>()
         .collect::<Vec<_>>()
         .map(|parts| parts.join("-"))
         .padded_by(padding);
-    let action = text::ascii::ident()
+    let action = identifier
         .separated_by(just('.'))
         .at_least(2)
         .collect::<Vec<_>>()
@@ -306,6 +306,7 @@ fn parser<'src>()
     let namespace = choice((
         token("resource").to(Namespace::Resource),
         token("attributes").to(Namespace::Attributes),
+        token("arguments").to(Namespace::Attributes),
     ));
     let operator = choice((
         token("==").to(Operator::Equals),

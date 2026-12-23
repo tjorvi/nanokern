@@ -21,9 +21,13 @@ async def call(client, name, **args):
 async def exercise(client, root, profile, restricted=False):
     tool = dict(name="ask", description="Ask the parent", inputSchema={
         "type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]})
+    options = {}
+    if restricted == "session":
+        options["network"] = dict(policy='allow settings { action anthropic.claude_code.settings.read where { resource.service == "claude" } }')
     session = await call(client, "start_session", profile=profile, task="Use the ask tool to ask which branch.",
-                         network_policy="restricted" if restricted else profile, mounts=[], tools=[tool])
+                         network_policy="restricted" if restricted == "review" else profile, mounts=[], tools=[tool], **options)
     turns = calls = 0
+    denials = set()
     try:
         async with asyncio.timeout(90):
             while True:
@@ -31,7 +35,12 @@ async def exercise(client, root, profile, restricted=False):
                 print(event, flush=True)
                 if event["type"] == "idle":
                     continue
+                if event["type"] == "access_denied":
+                    assert event["path"] and event["denied_by"]
+                    denials.update(event["denied_by"])
+                    continue
                 if restricted:
+                    assert restricted in denials, denials
                     assert event["type"] == "message" and event["is_error"] and "471" in event["text"]
                     break
                 if event["type"] == "tool_call":
@@ -71,6 +80,8 @@ async def filesystem(client, root):
         try:
             event = await call(client, "wait")
             print(event, flush=True)
+            while event["type"] == "access_denied":
+                event = await call(client, "wait")
             assert event["agent_id"] == session["agent_id"]
             assert event["type"] == "message" and event["text"].strip() == "it printed " + expected
         finally:
@@ -108,7 +119,8 @@ async def main():
                 for profile in sys.argv[1:] or ["claude", "codex"]:
                     await exercise(client, root, profile)
                     if profile == "claude":
-                        await exercise(client, root, profile, restricted=True)
+                        await exercise(client, root, profile, restricted="review")
+                        await exercise(client, root, profile, restricted="session")
                         await filesystem(client, root)
         finally:
             upstream.terminate()

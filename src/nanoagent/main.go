@@ -23,13 +23,18 @@ type startRequest struct {
 	Profile       string       `json:"profile" jsonschema:"probe or claude or codex"`
 	Task          string       `json:"task"`
 	NetworkPolicy string       `json:"network_policy"`
+	Network       *layer       `json:"network,omitempty" jsonschema:"Independent Borderguard restrictions on outbound HTTP."`
+	MCP           *layer       `json:"mcp,omitempty" jsonschema:"Parent tool mappings and policy. Server name is parent."`
 	Mounts        []mount      `json:"mounts"`
 	Tools         []definition `json:"tools"`
 }
 type mount struct {
-	Source string  `json:"source"`
+	Source string  `json:"source,omitempty" jsonschema:"Named host root or legacy mount. Omit for tmpfs."`
+	Path   string  `json:"path,omitempty" jsonschema:"Directory relative to the named host root."`
+	Type   string  `json:"type,omitempty" jsonschema:"bind (default), overlay or tmpfs."`
+	Rules  []rule  `json:"rules,omitempty" jsonschema:"Additional rules relative to the mount."`
 	Target string  `json:"target"`
-	Mode   *string `json:"mode,omitempty" jsonschema:"ro only"`
+	Mode   *string `json:"mode,omitempty" jsonschema:"ro (default) or rw for bind mounts"`
 }
 type definition struct {
 	Name        string `json:"name"`
@@ -53,9 +58,9 @@ func tool[T any](s *mcp.Server, name, description string, fn func(context.Contex
 func serve(ctx context.Context, rt runtimePaths) error {
 	h := newHost(ctx, rt)
 	defer h.close()
-	s := mcp.NewServer(&mcp.Implementation{Name: "nanoagent", Version: "0.1.9"}, nil)
-	tool(s, "capabilities", "List network policies and read-only mount names without host paths.", func(context.Context, struct{}) (object, error) { return rt.capabilities() })
-	tool(s, "start_session", "Start a fresh VM with a named network policy, read-only mounts under /work and parent tools. Use probe with offline for tests.", h.start)
+	s := mcp.NewServer(&mcp.Implementation{Name: "nanoagent", Version: "0.1.10"}, nil)
+	tool(s, "capabilities", "List network policies and mount roots without host paths.", func(context.Context, struct{}) (object, error) { return rt.capabilities() })
+	tool(s, "start_session", "Start a fresh VM with a named network policy, policy-controlled mounts under /work and parent tools. Use probe with offline for tests.", h.start)
 	tool(s, "list_sessions", "List session names, IDs and profiles for this server. Use agent_id for commands.", func(context.Context, struct{}) (object, error) {
 		return h.list(), nil
 	})

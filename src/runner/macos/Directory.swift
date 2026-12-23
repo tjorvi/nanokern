@@ -39,8 +39,8 @@ final class DirectoryDevice: @unchecked Sendable {
     private let volumes: [DirectoryVolume]
     private let memory: UnsafeMutableRawPointer
 
-    init(_ specs: [MountSpec]) {
-        volumes = specs.map(DirectoryVolume.init)
+    init(_ specs: [MountSpec], _ policies: [String: DirectoryPolicy], _ events: FileHandle?) {
+        volumes = specs.map { DirectoryVolume($0, policies[$0.target], events) }
         let size = 9 * pageSize // limits::files::HOST_PAGES
         guard let p = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
               p != MAP_FAILED else { fail("allocate directory window") }
@@ -75,9 +75,77 @@ private final class DirectoryVolume {
     private var files: [Int64: (ino: Int64, fd: Int32, writable: Bool)] = [:]
     private var next: Int64 = 0
 
-    init(_ spec: MountSpec) {
+    private let sourceRoot: String
+    private let policy: DirectoryPolicy?
+    private let events: FileHandle?
+
+    // Pin each component separately. A directory prepared by another child
+    // may have changed between the MCP request and the runner starting.
+    private static func pin(_ path: String) -> Int32 {
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+        var fd = open("/", flags)
+        for part in path.split(separator: "/") {
+            let next = openat(fd, String(part), flags)
+            close(fd)
+            guard next >= 0 else { fail("cannot pin policy root") }
+            fd = next
+        }
+        guard actualPath(fd) == path else { fail("policy requires canonical directory spelling") }
+        return fd
+    }
+
+    private static func actualPath(_ fd: Int32) -> String? {
+        var bytes = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard fcntl(fd, F_GETPATH, &bytes) == 0 else { return nil }
+        return String(validatingCString: bytes)
+    }
+
+    private func path(_ id: Int64, _ leaf: Name? = nil) throws -> [String] {
+        var parts: [String] = []
+        func append(_ name: Name) throws {
+            guard let text = String(validatingCString: name) else { throw Failure(-13) }
+            parts.append(text)
+        }
+        if let leaf { try append(leaf) }
+        var current = id
+        while current != 1 {
+            guard parts.count <= nodes.count + 1, let node = nodes[current] else { throw Failure(-2) }
+            try append(node.name)
+            current = node.parent
+        }
+        return parts.reversed()
+    }
+
+    // Another VM may rename a shared file while this one holds it open.
+    // A stale descriptor must not keep write access at the new location.
+    private func verify(_ fd: Int32, _ id: Int64) throws {
+        guard policy != nil else { return }
+        let expected = ([sourceRoot] + (try path(id))).joined(separator: "/")
+        var st = stat()
+        guard Self.actualPath(fd) == expected, fstat(fd, &st) == 0,
+              st.st_mode & S_IFMT == S_IFDIR || st.st_nlink == 1 else { throw Failure(-13) }
+    }
+
+    private func require(_ access: Access, _ id: Int64, _ leaf: Name? = nil) throws {
+        guard let policy else { return }
+        let parts = try path(id, leaf)
+        let layers = policy.denied(access, parts)
+        if !layers.isEmpty {
+            policy.report(access, parts, layers, to: events)
+            throw Failure(access == .see ? -2 : -13)
+        }
+    }
+
+    init(_ spec: MountSpec, _ policy: DirectoryPolicy?, _ events: FileHandle?) {
+        if let policy, !policy.rootDenials().isEmpty {
+            policy.report(.see, [], policy.rootDenials(), to: events)
+            fail("mount root hidden by directory policy")
+        }
+        sourceRoot = spec.source
+        self.policy = policy
+        self.events = events
         readOnly = spec.readOnly
-        root = open(spec.source, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        root = policy != nil ? Self.pin(spec.source) : open(spec.source, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         var st = stat()
         guard root >= 0, fstat(root, &st) == 0 else { fail("cannot mount directory " + spec.source) }
         device = st.st_dev
@@ -103,6 +171,7 @@ private final class DirectoryVolume {
             var st = stat()
             _ = try checked(fstat(fd, &st))
             if id != 1 && (st.st_dev != device || st.st_ino != UInt64(bitPattern: id)) { throw Failure(-2) }
+            try verify(fd, id)
             return fd
         } catch { close(fd); throw error }
     }
@@ -118,6 +187,15 @@ private final class DirectoryVolume {
         _ = try checked(fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW))
         guard st.st_dev == device else { throw Failure(-18) }
         guard [S_IFREG, S_IFDIR, S_IFLNK].contains(st.st_mode & S_IFMT) else { throw Failure(-95) }
+        if policy != nil && name != [46, 0] {
+            // Paths are the authority. Reject alternate spellings on APFS
+            // and multiply linked files that could alias a protected name.
+            guard st.st_mode & S_IFMT == S_IFDIR || st.st_nlink == 1 else { throw Failure(-13) }
+            let fd = try checked(openat(dir, name, O_EVTONLY | O_SYMLINK | O_CLOEXEC))
+            defer { close(fd) }
+            guard let real = Self.actualPath(fd), real.split(separator: "/").last.map(String.init) == String(validatingCString: name)
+                else { throw Failure(-2) }
+        }
         return st
     }
 
@@ -138,6 +216,8 @@ private final class DirectoryVolume {
         var actual = stat()
         guard fstat(fd, &actual) == 0, actual.st_dev == device, actual.st_ino == st.st_ino,
               id == 1 || actual.st_ino == UInt64(bitPattern: id) else { close(fd); throw Failure(-2) }
+        do { try verify(fd, id) }
+        catch { close(fd); throw error }
         return fd
     }
 
@@ -145,6 +225,7 @@ private final class DirectoryVolume {
         let fd = try directory(id)
         guard let stream = fdopendir(fd) else { let e = Failure(); close(fd); throw e }
         defer { closedir(stream) }
+        let parent = try policy.map { _ in try path(id) } ?? []
         var skipping = !after.isEmpty
         var used = 0
         while true {
@@ -158,6 +239,10 @@ private final class DirectoryVolume {
             let name = withUnsafeBytes(of: &entry.pointee.d_name) { Array($0.bindMemory(to: CChar.self).prefix(n)) }
             if name == [46] || name == [46,46] { continue }
             if skipping { skipping = name != after; continue }
+            if let policy {
+                guard let leaf = String(validatingCString: name + [0]),
+                      policy.denied(.see, parent + [leaf]).isEmpty else { continue }
+            }
             if used + 10 + n > limit { break }
             data.storeBytes(of: entry.pointee.d_ino, toByteOffset: used, as: UInt64.self)
             data.storeBytes(of: entry.pointee.d_type, toByteOffset: used + 8, as: UInt8.self)
@@ -178,10 +263,23 @@ private final class DirectoryVolume {
         if readOnly && [.add, .remove, .write, .resize, .attr, .rename, .setXattr, .removeXattr].contains(op) {
             throw Failure(-30)
         }
+        if policy != nil {
+            switch op {
+            case .open: try require(a & 2 != 0 ? .write : .read, id)
+            case .info, .list: try require(.see, id)
+            case .resize, .attr, .setXattr, .removeXattr: try require(.write, id)
+            case .read, .write, .seek:
+                guard let file = files[id] else { throw Failure(-9) }
+                try require(op == .write ? .write : .read, file.ino)
+                try verify(file.fd, file.ino)
+            default: break
+            }
+        }
         switch op {
         case .lookup, .add, .remove:
             guard a > 0, a <= input.count else { throw Failure(-22) }
             let name = try component(input.prefix(a))
+            try require(op == .lookup ? .see : op == .add ? .create : .delete, id, name)
             let dir = try directory(id)
             defer { close(dir) }
             if op == .remove {
@@ -204,6 +302,7 @@ private final class DirectoryVolume {
                     guard !target.isEmpty, !target.contains(0) else { throw Failure(-22) }
                     _ = try checked(symlinkat(Array(target) + [0], dir, name))
                 case 0 where b == 0:
+                    guard policy == nil else { throw Failure(-13) }
                     let (source, old) = try location(Int64(c))
                     defer { close(source) }
                     _ = try checked(linkat(source, old, dir, name, 0))
@@ -216,18 +315,32 @@ private final class DirectoryVolume {
         case .rename:
             guard b > 0, b < input.count else { throw Failure(-22) }
             let old = try component(input.prefix(b)), name = try component(input.dropFirst(b))
+            try require(.delete, id, old)
+            try require(.create, Int64(a), name)
             let src = try directory(id)
             defer { close(src) }
             let dst = try directory(Int64(a))
             defer { close(dst) }
             let st = try inspect(src, old)
-            _ = try checked(renameat(src, old, dst, name))
+            if policy != nil {
+                // Moving a directory could reclassify every descendant.
+                guard st.st_mode & S_IFMT != S_IFDIR else { throw Failure(-13) }
+                if renameatx_np(src, old, dst, name, UInt32(RENAME_EXCL)) != 0 {
+                    guard errno == EEXIST else { throw Failure() }
+                    try require(.delete, Int64(a), name)
+                    _ = try inspect(dst, name)
+                    _ = try checked(renameat(src, old, dst, name))
+                }
+            } else {
+                _ = try checked(renameat(src, old, dst, name))
+            }
             _ = try remember(Int64(a), name, st)
             return 0
         case .info:
             var st = stat()
             var length = 0
             if let f = files.values.first(where: { $0.ino == id }) {
+                try verify(f.fd, id)
                 _ = try checked(fstat(f.fd, &st))
             } else {
                 let (dir, name) = try location(id)
@@ -235,6 +348,7 @@ private final class DirectoryVolume {
                 st = try inspect(dir, name)
                 guard id == 1 || st.st_ino == UInt64(bitPattern: id) else { throw Failure(-2) }
                 if st.st_mode & S_IFMT == S_IFLNK {
+                    try require(.read, id)
                     length = try checked(readlinkat(dir, name, data.advanced(by: 88).assumingMemoryBound(to: CChar.self), Int(PATH_MAX)))
                 }
             }
@@ -288,6 +402,7 @@ private final class DirectoryVolume {
             let held = files.values.first(where: { $0.ino == id && (op != .resize || $0.writable) })
             let fd = try held?.fd ?? acquire(id, op == .resize ? O_WRONLY : O_RDONLY)
             defer { if held == nil { close(fd) } }
+            try verify(fd, id)
             if op == .sync { return Int64(try checked(fsync(fd))) }
             if op == .resize { return Int64(try checked(ftruncate(fd, Int64(a)))) }
             if a == 0 { return Int64(try checked(fchmod(fd, mode_t(b & 0o777)))) }
