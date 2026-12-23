@@ -142,6 +142,17 @@ func (rt runtimePaths) plan(in startRequest) (launch, error) {
 	}
 	slices.Sort(p.targets)
 	files := []string{"agent.nfs"}
+	// Minimal images link /usr/bin/claude to the read-only Linux CLI.
+	// Older images have Claude installed inside the image instead.
+	if in.Profile == "claude" {
+		dir := filepath.Join(rt.data, "claude-linux")
+		if info, err := os.Lstat(filepath.Join(dir, "claude")); !os.IsNotExist(err) {
+			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 || info.Size() == 0 {
+				return p, errors.New("invalid Linux Claude executable")
+			}
+			p.exports = append(p.exports, "--mount", dir+":/opt/claude:ro")
+		}
+	}
 	if in.Profile == "codex" {
 		files = append(files, "nanoagent/codex", "nanoagent/codex-code-mode-host")
 		p.exports = append(p.exports, "--mount", rt.data+"/nanoagent:/opt/codex:ro")

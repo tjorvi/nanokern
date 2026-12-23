@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"sync"
@@ -20,11 +21,14 @@ type host struct {
 	// Never block on a mailbox or process while holding it.
 	mu       sync.Mutex
 	sessions []*session
+	nextName uint64
 	changed  chan struct{}
 }
 type session struct {
 	host         *host
 	id           string
+	name         string
+	profile      string
 	ctx          context.Context
 	stop         context.CancelFunc
 	done, booted chan struct{}
@@ -97,7 +101,41 @@ func compileTools(tools []definition) (map[string]*jsonschema.Schema, error) {
 	return schemas, nil
 }
 
+var sessionName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+// Hold h.mu through registration so concurrent starts cannot claim the same name.
+func (h *host) reserveName(in startRequest) (string, error) {
+	for {
+		var name string
+		if in.Name != nil {
+			name = *in.Name
+		} else {
+			h.nextName++
+			name = fmt.Sprintf("%s-%d", in.Profile, h.nextName)
+		}
+		if !slices.ContainsFunc(h.sessions, func(a *session) bool { return a.name == name }) {
+			return name, nil
+		}
+		if in.Name != nil {
+			return "", errors.New("session name already in use")
+		}
+	}
+}
+
+func (h *host) list() object {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	items := make([]object, 0, len(h.sessions))
+	for _, a := range h.sessions {
+		items = append(items, object{"agent_id": a.id, "name": a.name, "profile": a.profile, "stopped": a.stopped})
+	}
+	return object{"sessions": items}
+}
+
 func (h *host) start(ctx context.Context, in startRequest) (object, error) {
+	if in.Name != nil && (len(*in.Name) > SESSION_NAME_BYTES || !sessionName.MatchString(*in.Name)) {
+		return nil, fmt.Errorf("session name must start with an ASCII letter or digit and contain at most %d letters, digits, underscores or hyphens", SESSION_NAME_BYTES)
+	}
 	if in.Mounts == nil || in.Tools == nil {
 		return nil, errors.New("mounts and tools must be arrays")
 	}
@@ -117,9 +155,14 @@ func (h *host) start(ctx context.Context, in startRequest) (object, error) {
 		h.mu.Unlock()
 		return nil, errors.New("session limit reached")
 	}
+	name, err := h.reserveName(in)
+	if err != nil {
+		h.mu.Unlock()
+		return nil, err
+	}
 	life, stop := context.WithCancel(h.ctx)
 	a := &session{
-		host: h, id: rand.Text(), ctx: life, stop: stop,
+		host: h, id: rand.Text(), name: name, profile: in.Profile, ctx: life, stop: stop,
 		done: make(chan struct{}), booted: make(chan struct{}),
 		events: make(chan object, BACKLOG), inbox: make(chan string, BACKLOG),
 		pending: make(map[string]chan object), definitions: in.Tools, schemas: schemas,
@@ -141,7 +184,12 @@ func (h *host) start(ctx context.Context, in startRequest) (object, error) {
 	select {
 	case <-a.booted:
 		if startup.Err() == nil {
-			return object{"agent_id": a.id}, nil
+			// Legacy clients pass the full unnamed result back to send/cancel.
+			result := object{"agent_id": a.id}
+			if in.Name != nil {
+				result["name"] = a.name
+			}
+			return result, nil
 		}
 	case <-a.done:
 	case <-startup.Done():
@@ -191,6 +239,7 @@ func (h *host) close() {
 
 func (a *session) emit(ctx context.Context, e object) bool {
 	e["agent_id"] = a.id
+	e["name"] = a.name
 	select {
 	case a.events <- e:
 		h := a.host

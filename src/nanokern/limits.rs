@@ -569,6 +569,9 @@ pub mod agent {
     // Per stdio spawner, allocate one VM and mailbox pair on demand. Reject
     // excess launches. Event selection scans at most this many mailboxes.
     pub const SESSIONS: usize = 32;
+    // One ASCII label per session. Linear validation and comparison.
+    // Reject longer names before starting a VM.
+    pub const SESSION_NAME_BYTES: usize = 64;
     // Linear JSON scan, reject larger tasks, catalogs, calls and replies.
     pub const MESSAGE_BYTES: usize = 64 * 1024;
     // Per direction and pending call table per VM. Up to 512 KiB serialized

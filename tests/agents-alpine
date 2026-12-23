@@ -1,0 +1,31 @@
+#!/bin/sh
+# Isolate the development server and guest data from the normal Debian build.
+set -eu
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d "$PWD/build/alpine-agents.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin" "$tmp/claude-linux" "$tmp/nanoagent"
+cp build/bin/nanoagent "$tmp/bin/"
+ln -s "$PWD/build/nanokern" "$tmp/nanokern"
+ln -s "$PWD/build/borderguard" "$tmp/borderguard"
+cp -c build/nanoagent/codex build/nanoagent/codex-code-mode-host "$tmp/nanoagent/"
+(
+    cd "$tmp"
+    archive=$(mise exec node@24.12.0 -- npm pack @anthropic-ai/claude-code-linux-arm64-musl@2.1.353 --ignore-scripts --silent)
+    tar -xOf "$archive" package/claude > claude-linux/claude
+    chmod +x claude-linux/claude
+)
+
+root=$tmp/root
+mkdir -p "$root/bin" "$root/usr/bin" "$root/etc" "$root/root" "$root/work" "$root/mnt" "$root/opt"
+for name in cat cp env ls mkdir rm uname; do ln -s busybox "$root/bin/$name"; done
+ln -s /opt/claude/claude "$root/usr/bin/claude"
+echo '{"hasCompletedOnboarding":true,"numStartups":1,"bypassPermissionsModeAccepted":true}' > "$root/root/.claude.json"
+echo 'nameserver 127.0.0.80' > "$root/etc/resolv.conf"
+printf '127.0.0.1 localhost\n::1 localhost\n' > "$root/etc/hosts"
+# Use the same sparse volume size as examples/guest-shell.
+python3 src/nanofs/pack.py create "$tmp/agent.nfs" 1 build/python-root:/ "$root:/" src/nanolin/ext:/linux/service
+du -h "$tmp/agent.nfs"
+export NANOAGENT_TEST_BIN="$tmp/bin/nanoagent"
+mise exec -- uv run --locked --project src/nanoagent src/nanoagent/test_server.py
+mise exec -- uv run --locked --project src/nanoagent src/nanoagent/test_cli.py

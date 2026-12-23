@@ -24,6 +24,7 @@ given the sample configuration below, use these arguments.
 
 ```json
 {
+  "name": "docs-reviewer",
   "profile": "claude",
   "network_policy": "claude",
   "mounts": [{"source":"nanokern-docs","target":"/work/docs","mode":"ro"}],
@@ -47,12 +48,26 @@ a real VM, calls the first tool with the task as `question` and echoes the
 answer. It echoes the task if the catalog is empty. Empty arrays for
 `mounts` and `tools` grant no workspace mounts or custom tools.
 
+### Session names
+
+Choose a case-sensitive name such as `docs-reviewer` or omit it to get a
+generated name such as `claude-1`. Use up to 64 ASCII letters, digits,
+underscores or hyphens, starting with a letter or digit. Names are unique
+within one stdio server. Duplicate starts fail. Even a stopped VM reserves
+its name until `cancel` releases the session and its queued events.
+
+Use `list_sessions` to look up names and IDs. Every session event carries
+both. Send commands using the opaque `agent_id` so a delayed reply cannot
+reach a replacement session. Reusing a name always starts a fresh VM.
+The name never selects a host path, a policy or an existing filesystem.
+
 ### Parent MCP API
 
 | Tool | Behaviour |
 | --- | --- |
 | `capabilities()` | Return selectable policies and mount aliases. |
-| `start_session(profile, task, network_policy, mounts, tools)` | Wait for guest startup and return a fresh `agent_id`. Repeating the call creates another sandbox. |
+| `start_session(profile, task, network_policy, mounts, tools, name?)` | Wait for startup and return a fresh `agent_id`. Explicitly named calls also return `name`. |
+| `list_sessions()` | Return `sessions` with each registered session's `name`, `agent_id`, `profile` and `stopped` flag. |
 | `wait(timeout_seconds?)` | Take the next event across sessions. Return `idle` at the deadline. Each session has an ordered mailbox. |
 | `respond(agent_id, call_id, result, is_error?)` | Resolve a live invocation once. Strings become MCP text, other JSON becomes serialized text. Wrong-session, expired and duplicate replies fail. |
 | `send(agent_id, text)` | Queue a follow-up for the same conversation. It cannot resolve a pending invocation. |
@@ -66,7 +81,7 @@ Use `wait` after starting a session. A child tool invocation yields an event
 like this, with identifiers shortened for clarity.
 
 ```json
-{"type":"tool_call","agent_id":"a","call_id":"c","tool":"request_design_decision","arguments":{"question":"Should we preserve the old file format?"}}
+{"type":"tool_call","agent_id":"a","name":"docs-reviewer","call_id":"c","tool":"request_design_decision","arguments":{"question":"Should we preserve the old file format?"}}
 ```
 
 Read the arguments as untrusted data. Answer from context, ask the user, or
@@ -201,3 +216,68 @@ temporary grants and a loopback stand-in with no real model traffic.
 Borderguard records external decisions under `build/agent-sessions` with
 body capture disabled. Cancellation kills the process group and can leave
 an incomplete audit footer. The local mailbox has no persistent transcript.
+
+## Design direction for agent images
+
+This is a proposal. The setup above still builds a shared Debian image
+from a checkout. The goal is for a fresh installation to run Claude Code
+and Codex after host authentication, without Docker or a local build.
+
+### What belongs where
+
+| Owner | Responsibility |
+| --- | --- |
+| Image author | Package the Linux userspace, dependencies and installed tools. Supply defaults for the command, arguments, environment, user and working directory in the OCI image configuration. |
+| Agent definition | Reference an image and describe how to start and resume the CLI, translate prompts and events, cancel turns, inject MCP tools, and request a provider and Borderguard catalog. |
+| Host and spawner | Select trusted adapters and catalogs, enforce credential and egress policy, and grant mounts, tools, resource limits and session lifetime. An image or definition cannot expand those grants. |
+| Nanokern | Boot the VM, provide the Linux personality and isolate each session's writes. Keep the personality's own runtime available even when the workload image has no Python. |
+
+Claude Code and Codex are the first two examples. A definition can reuse
+the image entrypoint and add the arguments needed for the session protocol.
+Keep installation steps in the image build so we don't need a second
+Dockerfile language in the agent definition.
+
+### Pulling and producing images
+
+The goal is to map immutable layers read-only and share their physical
+pages across VMs. Give each session a private writable overlay backed by
+host storage selected by nanoagent or explicitly granted by the spawner.
+Keep the storage handle separate from the session name. Retention, reopening
+and deletion should be explicit decisions. Today the writable overlay is
+discarded with the VM.
+
+On first use, resolve an OCI reference for the guest architecture, verify
+the content against its digests and reuse it across sessions. Keep registry
+credentials on the host. Whether to reuse a local provider, stream layers
+into NanoFS, or mount indexed layers directly remains open. Measure cold
+start time, repeated starts and extra disk usage before adding a layer
+store. A separate local copy of every provider's blobs is costly.
+
+OCI also gives us an output format. A build script or agent could boot a
+base image, run installation commands, copy files, run tests and publish
+only a successful result. For example, start from Debian, install Git and
+an agent CLI, run the CLI's self-test, then export the changes as an OCI
+layer over the original base. Discard the private overlay on failure.
+Ordinary programs can express branches and retries. Dockerfiles remain
+one way to build the input image.
+
+The [NanoFS tools](../tools/nanofs) already export checkpoint differences
+and create local OCI layouts. Registry pulls, publishing and a programmable
+build API are future work. See also [filesystem transactions](nanofs-transactions.md).
+
+## Experimental Alpine compatibility test
+
+After `mise exec -- just setup`, run `mise exec -- just test-agents-alpine`.
+The [test](../tests/agents-alpine) reuses `build/python-root` or creates it
+with Docker from Alpine 3.22. It packs Python, Bash, BusyBox, the Linux
+service and gateway DNS settings into a temporary NanoFS volume under
+`build/alpine-agents.*/agent.nfs`. This takes about 45 MiB on disk before
+the agent binaries. The test removes its temporary directory on exit.
+
+The host fetches Linux ARM64 executables via npm. Each VM sees only its
+selected CLI directory, mounted read-only. Alpine's `/usr/bin/claude`
+links to `/opt/claude/claude` from the dedicated `claude-linux` directory.
+Keep only the executable there. Codex uses `/opt/codex` as before.
+Neither Node.js nor pnpm is needed inside this guest. The test exercises
+the offline probe and both real CLIs with a loopback provider and test
+credentials. It does not test live logins or replace the installed image.
