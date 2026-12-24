@@ -89,6 +89,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                       {"type": "response.completed", "response": {"id": "resp_test", "status": "completed"}}]
             return self.answer("text/event-stream", "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode())
         if host == "bedrock-runtime.us-east-1.amazonaws.com":
+            if json.loads(body).get("metadata", {}).get("user_id", "").lstrip().startswith("{"):
+                return self.send_error(400, "request metadata contains a value that violates the regular expression")
             if token != "Bearer stand-in-bedrock" or not self.path.startswith("/anthropic/v1/messages") or json.loads(body)["model"] != "us.anthropic.claude-sonnet-4-6":
                 return self.send_error(403)
             self.path = self.path.removeprefix("/anthropic")

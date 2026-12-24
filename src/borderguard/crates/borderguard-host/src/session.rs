@@ -324,12 +324,23 @@ impl Session {
     /// Answers one request. `Ok` means that the reply is whole; after an error
     /// the guest must see that it is not.
     pub fn handle(&self, parts: Parts, body: impl Read, reply: &mut impl Reply) -> io::Result<()> {
+        self.handle_with(parts, body, reply, |_| {})
+    }
+
+    /// Adapt a validated transport request before policy, audit and authentication.
+    pub fn handle_with(
+        &self,
+        parts: Parts,
+        body: impl Read,
+        reply: &mut impl Reply,
+        adapt: impl FnOnce(&mut Request),
+    ) -> io::Result<()> {
         let mut bytes = Vec::new();
         body.take(MAX_BODY_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         let id = format!("req-{}", self.counter.fetch_add(1, SeqCst) + 1);
         let principal = self.principal.as_deref();
-        let request = match Request::new(parts, bytes, principal) {
+        let mut request = match Request::new(parts, bytes, principal) {
             Ok(request) => request,
             Err(refusal) => {
                 return deny(
@@ -339,6 +350,7 @@ impl Session {
                 );
             }
         };
+        adapt(&mut request);
         let verdict = self.gate.decide(&id, &request);
         if verdict.audited
             && verdict.decision.outcome == Outcome::Responded

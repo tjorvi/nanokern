@@ -1356,6 +1356,7 @@ dependencies = [
  "borderguard-engine",
  "borderguard-host",
  "nano-http",
+ "serde",
  "serde_json",
  "tokio",
 ]

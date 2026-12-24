@@ -441,6 +441,9 @@ denied. `--agent claude` adds Claude Code's policy and swaps the credential from
 a placeholder, which comes as an argument to the owner, the gateway below.
 `--bedrock REGION:MODEL` uses Claude's Messages policy with the two Messages
 paths under `https://bedrock-runtime.REGION.amazonaws.com/anthropic`.
+On uncompressed Messages POSTs, the host replaces Claude Code's JSON-encoded
+`metadata.user_id` with its plain alphanumeric or hyphenated session ID
+before policy evaluation, audit and signing. Plain IDs pass through unchanged.
 After policy evaluation the host replaces the placeholder with an explicit
 `AWS_BEARER_TOKEN_BEDROCK` or signs the request with SigV4 using `AWS_PROFILE`.
 The built-in nanoagent `bedrock` policy uses `--bedrock auto:MODEL` for

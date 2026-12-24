@@ -54,7 +54,7 @@ impl Reply for Guest<'_> {
 
 // An error drops the exchange, which tells the guest that the reply is not
 // whole.
-fn answer(session: &Session, layers: &layers::Layers, socket: Option<&Path>, exchange: Exchange) -> io::Result<()> {
+fn answer(session: &Session, layers: &layers::Layers, socket: Option<&Path>, bedrock: Option<&bedrock::Bedrock>, exchange: Exchange) -> io::Result<()> {
     let Some((exchange, request)) = exchange.gateway_request()? else { return Ok(()) };
     if let Some(path) = socket {
         if request.method == "POST" && request.url == "http://nanoagent.invalid/rpc" {
@@ -62,7 +62,9 @@ fn answer(session: &Session, layers: &layers::Layers, socket: Option<&Path>, exc
         }
     }
     let parts = Parts { method: &request.method, url: &request.url, headers: &request.headers };
-    session.handle(parts, &exchange, &mut Guest(&exchange))?;
+    session.handle_with(parts, &exchange, &mut Guest(&exchange), |request| {
+        if let Some(backend) = bedrock { backend.adapt(request); }
+    })?;
     exchange.finish();
     Ok(())
 }
@@ -232,7 +234,7 @@ fn run() -> io::Result<i32> {
         impl Drop for Leave<'_> { fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); } }
         handling.fetch_add(1, SeqCst);
         let _leave = Leave(&handling);
-        let _ = answer(&judge, &layers, socket.as_deref(), exchange); // The audit has what went wrong, and the guest sees it.
+        let _ = answer(&judge, &layers, socket.as_deref(), bedrock.as_ref(), exchange); // The audit has what went wrong, and the guest sees it.
     });
     let status = child.wait()?;
     session.gate().stop_admission();
