@@ -1347,7 +1347,7 @@ dependencies = [
 
 [[package]]
 name = "nano-borderguard"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "aws-config",
  "aws-credential-types",
