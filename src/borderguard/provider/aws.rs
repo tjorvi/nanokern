@@ -1,7 +1,8 @@
 // The SDK owns profile resolution, role assumption and SSO token rotation.
 // Keep the provider alive across requests so its SSO cache survives a role refresh.
 use aws_config::{
-    Region, profile::ProfileFileCredentialsProvider, provider_config::ProviderConfig,
+    Region, meta::region::ProvideRegion, profile::ProfileFileCredentialsProvider,
+    profile::ProfileFileRegionProvider, provider_config::ProviderConfig,
 };
 use aws_credential_types::{Credentials, provider::ProvideCredentials};
 use aws_sigv4::{
@@ -16,6 +17,26 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::runtime::{Builder, Runtime};
+
+// Resolve locally, without probing instance metadata.
+pub fn region() -> io::Result<String> {
+    for name in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
+        if let Ok(value) = std::env::var(name)
+            && !value.is_empty()
+        {
+            return Ok(value);
+        }
+    }
+    let provider = ProfileFileRegionProvider::builder().build();
+    Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(provider.region())
+        .map(|region| region.as_ref().to_owned())
+        .ok_or_else(|| {
+            io::Error::other("set AWS_REGION or configure region in the selected AWS profile")
+        })
+}
 
 fn unavailable() -> io::Error {
     io::Error::other(
@@ -56,10 +77,17 @@ impl<P: ProvideCredentials> Profile<P> {
                 )
                 .await
             })
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?;
+            .map_err(|_| io::Error::other("AWS credential lookup timed out"))?
+            .map_err(|err| match err {
+                aws_credential_types::provider::error::CredentialsError::InvalidConfiguration(
+                    _,
+                ) => io::Error::other(
+                    "invalid AWS profile configuration, check AWS_PROFILE and AWS_CONFIG_FILE",
+                ),
+                _ => unavailable(),
+            })?;
         if creds.expiry().is_some_and(|end| end <= SystemTime::now()) {
-            return Err(unavailable());
+            return Err(io::Error::other("AWS profile returned expired credentials"));
         }
         *cached = Some(creds.clone());
         Ok(creds)

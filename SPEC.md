@@ -443,6 +443,9 @@ a placeholder, which comes as an argument to the owner, the gateway below.
 paths under `https://bedrock-runtime.REGION.amazonaws.com/anthropic`.
 After policy evaluation the host replaces the placeholder with an explicit
 `AWS_BEARER_TOKEN_BEDROCK` or signs the request with SigV4 using `AWS_PROFILE`.
+The built-in nanoagent `bedrock` policy uses `--bedrock auto:MODEL` for
+profile-only signing. It ignores the bearer token and resolves the region
+from `AWS_REGION`, `AWS_DEFAULT_REGION`, then the selected profile.
 The AWS SDK resolves the named profile and renews eligible SSO sessions.
 The host checks role credential expiry on each request. Profile signing is
 disabled with `--stand-in`.

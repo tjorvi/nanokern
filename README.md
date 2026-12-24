@@ -41,9 +41,39 @@ For Claude work SSO, run `nanoagent login claude --sso --email you@company.com`.
 The email hint is optional. Add `--force` to replace a saved login after
 successful authorization.
 
-For [Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-messages-api.html),
-set the region and model ID to ones enabled for your account in the host's
+For [Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-messages-api.html)
+start the MCP server with a named AWS profile. Skip the first
+command unless the profile uses IAM Identity Center.
+
+```sh
+aws sso login --profile work
+AWS_PROFILE=work nanoagent mcp
+```
+
+If a desktop client starts nanoagent, set `AWS_PROFILE` in its MCP server
+environment and restart the server. No Claude login or nanoagent config file
+is required. Call `start_session` with a model enabled for your account.
+
+```json
+{
+  "profile": "claude",
+  "network_policy": "bedrock",
+  "model": "us.anthropic.claude-sonnet-4-6",
+  "task": "Reply with OK",
+  "mounts": [],
+  "tools": []
+}
+```
+
+Setting `AWS_PROFILE` allows MCP callers to use the built-in `bedrock` policy
+with that profile. It ignores `AWS_BEARER_TOKEN_BEDROCK` and looks for the
+region in `AWS_REGION`, then `AWS_DEFAULT_REGION`, then the profile's `region`.
+The SSO login region can differ. Use separate profile names for static keys
+and SSO. Use IAM to restrict model access.
+
+To pin the region and default model, add a policy in the host's
 `~/.config/nanoagent/config.toml` (or the file named by `NANOAGENT_CONFIG`).
+Any configured Bedrock policy or policy named `bedrock` disables the shortcut.
 
 ```toml
 [network.work]
@@ -51,27 +81,17 @@ agent = "claude"
 bedrock = { region = "us-east-1", model = "us.anthropic.claude-sonnet-4-6" }
 ```
 
-For an existing AWS IAM Identity Center profile named `work`, run
-
-```sh
-export AWS_PROFILE=work
-unset AWS_BEARER_TOKEN_BEDROCK
-aws sso login --profile "$AWS_PROFILE"
-nanoagent mcp
-```
-
-If a desktop client starts nanoagent, set `AWS_PROFILE` in its MCP server
-environment. The AWS profile and network policy names are independent.
-Start a session with `profile="claude"` and `network_policy="work"`.
-No Claude login is required. Borderguard signs Bedrock requests on the Mac
+For this policy, use `network_policy="work"` and omit `model`. Configured
+policies prefer `AWS_BEARER_TOKEN_BEDROCK` when set. Unset it to use
+`AWS_PROFILE`. The AWS profile and network policy names are independent.
+With a profile, Borderguard signs Bedrock requests on the Mac
 and refreshes temporary credentials on the next request within five minutes
 of expiry. Use an [SSO session profile](https://docs.aws.amazon.com/sdkref/latest/guide/feature-sso-credentials.html)
 for automatic SSO token renewal. Repeat the AWS login when the underlying
 session expires. Named profiles with static keys or assumed roles also work.
 
-An explicit `AWS_BEARER_TOKEN_BEDROCK` takes precedence over `AWS_PROFILE`.
 For a short-lived bearer token, restart the MCP server with a fresh token
-when it expires. The model is a CLI default. Use IAM to restrict model access.
+when it expires.
 
 ## Pull and inspect OCI images with nanostore
 

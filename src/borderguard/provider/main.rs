@@ -30,6 +30,7 @@ const USAGE: &str = "usage: nano-borderguard [option...] OWNER nano [option...] 
   --agent-socket PATH   private nanoagent mailbox for this VM
   --agent claude|codex  Agent policy, with the credential outside the VM.
   --bedrock REGION:MODEL Claude with a host Bedrock bearer token or AWS_PROFILE.
+                         auto:MODEL uses AWS_PROFILE only and resolves the AWS region.
                         OWNER is nanogate/gateway, which gives Claude a placeholder
   --catalog DIR         more mappings and actions than Borderguard's own
   --sessions DIR        where the audit goes (default: .borderguard/sessions)

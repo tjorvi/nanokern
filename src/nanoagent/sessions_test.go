@@ -217,3 +217,51 @@ func TestBedrockPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestBuiltinBedrock(t *testing.T) {
+	rt := runtimePaths{data: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(rt.data, "agent.nfs"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	in := startRequest{Profile: "claude", NetworkPolicy: "bedrock", Model: "us.anthropic.claude-sonnet-4-6"}
+	check := func(want bool) {
+		t.Helper()
+		caps, err := rt.capabilities()
+		if err != nil {
+			t.Fatal(err)
+		}
+		available := caps["network"].(map[string]string)["bedrock"] == "claude"
+		p, err := rt.plan(in)
+		if available != want || (err == nil) != want {
+			t.Fatalf("available=%v plan=%v want=%v", available, err, want)
+		}
+		if want && (!p.bedrock || p.model != "" || strings.Join(p.options, " ") != "--bedrock auto:"+in.Model) {
+			t.Fatalf("unexpected launch %+v", p)
+		}
+	}
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_BEARER_TOKEN_BEDROCK", "ignored")
+	check(false)
+	t.Setenv("AWS_PROFILE", "work")
+	check(true)
+	for _, model := range []string{"", "opus", "us.anthropic.claude-x/bad"} {
+		bad := in
+		bad.Model = model
+		if _, err := rt.plan(bad); err == nil {
+			t.Fatalf("accepted model %q", model)
+		}
+	}
+	rt.upstream = "fixture"
+	check(false)
+	rt.upstream = ""
+	rt.config = filepath.Join(rt.data, "config.toml")
+	for _, config := range []string{
+		"[network.work]\nagent='claude'\nbedrock={region='us-east-1',model='anthropic.claude-pinned'}",
+		"[network.bedrock]\nagent='codex'",
+	} {
+		if err := os.WriteFile(rt.config, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		check(false)
+	}
+}

@@ -133,6 +133,20 @@ func (rt runtimePaths) settings() (settings, error) {
 	}
 	return cfg, nil
 }
+
+// Never offer a shortcut around a host's model pin or Bedrock policy layers.
+func (cfg settings) builtinBedrock() bool {
+	if strings.TrimSpace(os.Getenv("AWS_PROFILE")) == "" {
+		return false
+	}
+	for name, policy := range cfg.Network {
+		if name == "bedrock" || policy.Bedrock != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func (rt runtimePaths) capabilities() (object, error) {
 	cfg, err := rt.settings()
 	if err != nil {
@@ -143,6 +157,9 @@ func (rt runtimePaths) capabilities() (object, error) {
 		policies[name] = p.Agent
 	}
 	policies["offline"] = "probe"
+	if cfg.builtinBedrock() && rt.upstream == "" {
+		policies["bedrock"] = "claude"
+	}
 	mounts := slices.Sorted(maps.Keys(cfg.Mounts))
 	for name := range cfg.Filesystem {
 		mounts = append(mounts, name)
@@ -220,6 +237,15 @@ func (rt runtimePaths) plan(in startRequest) (launch, error) {
 			return p, errors.New("probe requires offline policy")
 		}
 	case "claude", "codex":
+		if in.NetworkPolicy == "bedrock" && in.Profile == "claude" && cfg.builtinBedrock() && rt.upstream == "" {
+			if !claudeModel.MatchString(in.Model) {
+				return p, errors.New("built-in bedrock requires a Claude Bedrock model ID in model")
+			}
+			p.bedrock = true
+			p.model = ""
+			p.options = []string{"--bedrock", "auto:" + in.Model}
+			break
+		}
 		policy := cfg.Network[in.NetworkPolicy]
 		if in.NetworkPolicy == "offline" || policy.Agent != in.Profile {
 			return p, errors.New("network policy unavailable for this profile")

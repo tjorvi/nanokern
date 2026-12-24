@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::io;
 
 pub struct Bedrock {
+    profile_only: bool,
     region: String,
     authority: String,
     model: String,
@@ -13,22 +14,29 @@ pub struct Bedrock {
 
 impl Bedrock {
     pub fn load(spec: &str) -> io::Result<Self> {
-        let (region, model) = spec
-            .split_once(':')
-            .filter(|(region, model)| {
-                !region.is_empty()
-                    && region
-                        .bytes()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-                    && !model.is_empty()
-                    && model
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b".:-".contains(&c))
-            })
-            .ok_or_else(|| io::Error::other("expected Bedrock REGION:MODEL"))?;
+        let invalid = || io::Error::other("expected Bedrock REGION:MODEL");
+        let (region, model) = spec.split_once(':').ok_or_else(invalid)?;
+        let profile_only = region == "auto";
+        let region = if profile_only {
+            crate::aws::region()?
+        } else {
+            region.to_owned()
+        };
+        if region.is_empty()
+            || !region
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            || model.is_empty()
+            || !model
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".:-".contains(&c))
+        {
+            return Err(invalid());
+        }
         let authority = format!("bedrock-runtime.{region}.amazonaws.com");
         Ok(Self {
-            region: region.into(),
+            profile_only,
+            region,
             authority,
             model: model.into(),
         })
@@ -36,7 +44,7 @@ impl Bedrock {
 
     pub fn credentials(&self, stand_in: bool) -> io::Result<Auth> {
         let token = std::env::var("AWS_BEARER_TOKEN_BEDROCK").unwrap_or_default();
-        if !token.is_empty() {
+        if !self.profile_only && !token.is_empty() {
             if !token.bytes().all(|c| c.is_ascii_graphic()) {
                 return Err(io::Error::other("invalid AWS_BEARER_TOKEN_BEDROCK"));
             }

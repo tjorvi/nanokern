@@ -53,7 +53,10 @@ answer. It echoes the task if the catalog is empty. Empty arrays for
 Set `model` in `start_session` to pass a model ID or alias to the Claude or
 Codex CLI on every turn, including resumed turns. For example, add
 `"model": "sonnet"` to the Claude request above. Omit it for the CLI default.
-Bedrock policies pin the model on the host and reject conflicting requests.
+With `AWS_PROFILE` set on the MCP server, the built-in `bedrock` policy
+requires a Claude Bedrock model ID in `model`. A configured Bedrock policy
+replaces the shortcut and rejects requests that conflict with its model.
+See [Bedrock setup](../README.md#claude-work-sso-and-amazon-bedrock).
 The offline probe takes no model.
 
 ### Session names
