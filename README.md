@@ -379,12 +379,12 @@ Requires **macOS on Apple Silicon**, Xcode Command Line Tools, and [`mise`](http
 
 ```sh
 mise install
-mise exec -- just setup
 mise exec -- just test
 ```
 
 [.tool-versions](.tool-versions) pins the tools. Setup installs the Rust targets
-and prepares a host Python environment with uv. With mise activated in your
+and prepares a host Python environment with uv. Both `just test` and
+`just test-k8s` run setup automatically. With mise activated in your
 shell you can use `just` directly. Otherwise prefix the commands below with
 `mise exec --`. Run `just` to list the [recipes](Justfile).
 
@@ -401,6 +401,7 @@ child exited with 42
 | `just build` | Boot and build NanoFS tools, nanogate and Borderguard |
 | `just check` | Run host Python checks without a VM |
 | `just test` | Build, check, and run filesystem, HTTP, Borderguard and metrics tests |
+| `just test-k8s` | Boot a single-node Kubernetes cluster and exercise pods, DNS, services, scaling and rollout |
 | `just test-fs` / `just test-network` | Run a focused group of VM tests |
 | `just bench` | Run the NanoFS microbenchmark |
 | `just shell` | Open Alpine Bash with the Linux dispatcher in guest CPython |
@@ -408,6 +409,20 @@ child exited with 42
 The main suite needs neither Docker nor provider accounts. Initial tool and
 dependency downloads require network access. The interactive shell needs a
 running Docker daemon to build its Alpine root the first time.
+
+### Kubernetes smoke test
+
+Run `just test-k8s` after `mise install`. The first run downloads about
+567 MiB of [pinned Linux ARM64 fixtures](tests/k8s.lock) into
+`build/k8s/`. Subsequent runs verify the cached files by SHA-256 and
+fetch only missing or damaged files. No Docker daemon, host Kubernetes
+installation or kubeconfig is needed.
+
+The [node test](tests/python-node.py) creates a fresh 4 GiB sparse NanoFS
+disk and a temporary service-account key. It boots Kubernetes 1.31.2,
+waits for the node to become ready, runs workloads through containerd and
+runc, then checks CoreDNS and a rolling deployment. Look for
+`node checks passed`. The test removes its disk and key on exit.
 
 ### Bundle the guest runtime
 

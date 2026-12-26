@@ -2,19 +2,9 @@
 # tests/python-control.py, with a kubelet that runs pods through containerd and
 # runc on a bridge network. Pods with probes, configuration, secrets and a
 # token, one that fails, and their removal; then CoreDNS and a deployment
-# behind a service, found by name, scaled and replaced. Not part of
-# tests/processes, as it needs all these programs (Linux, arm64) and takes two
-# minutes. Known to work are Kubernetes 1.31.2, CoreDNS 1.11.3, containerd
-# 1.7.18, runc 1.1.13 and the network plugins 1.10.0. Pack them as that test
-# says, at 4 GB, and add
-#
-#   kubelet:/kubelet kube-proxy:/kube-proxy coredns:/coredns pause:/pause
-#   containerd, containerd-shim-runc-v2, ctr and runc in /usr/bin
-#   bridge, host-local, loopback and portmap in /opt/cni/bin
-#   iptables (nft) in /usr/sbin, and the glibc and libseccomp these link to
-#   build/python-root/lib/ld-musl-aarch64.so.1:/lib/ld-musl-aarch64.so.1
-#
-# The images are made in the guest, so nothing is fetched.
+# behind a service, found by name, scaled and replaced.
+# Run with `just test-k8s`. tests/run-k8s.py packs the pinned Linux ARM64
+# tools into a disposable guest. Pod images are made entirely in the guest.
 import hashlib, io, tarfile, threading
 from kubernetes import *
 os.environ["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -75,6 +65,8 @@ def runtime():
 [plugins."io.containerd.grpc.v1.cri"]
   sandbox_image = "{REGISTRY}/pause:3.10"
   tolerate_missing_hugetlb_controller = true
+[plugins."io.containerd.grpc.v1.cri".cni]
+  bin_dir = "/opt/cni/bin"
 """)
     write("/etc/cni/net.d/10-pods.conflist", json.dumps({"cniVersion": "1.0.0", "name": "pods", "plugins": [
         {"type": "bridge", "bridge": "cni0", "isGateway": True, "ipMasq": True, "hairpinMode": True,
@@ -240,4 +232,10 @@ def checks():
     for work in (one_pod, settings, failures, deletion, proxy, dns, workload): step(work.__name__.replace("_", " "), work)
 
 
-check(checks, "node")
+try:
+    check(checks, "node")
+except Exception:
+    import traceback
+    traceback.print_exc(file=sys.stdout)
+    print("node checks failed", flush=True)
+    sys.exit(1)

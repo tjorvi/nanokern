@@ -56,8 +56,12 @@ check:
     done
 
 # Build and run local checks and VM suites. No Docker or provider account required.
-test: build check test-fs test-network test-nanostore
+test: setup build check test-fs test-network test-nanostore
     ./tests/metrics
+
+# Boot a disposable Kubernetes node with cached, pinned Linux ARM64 fixtures.
+test-k8s: setup boot
+    build/host-python/bin/python tests/run-k8s.py
 
 # Exercise host mounts, persistence, checkpoints, mapping and sharing.
 test-fs: build
