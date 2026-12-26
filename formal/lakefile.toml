@@ -1,0 +1,6 @@
+name = "pipelines"
+defaultTargets = ["Pipelines"]
+
+[[lean_lib]]
+name = "Pipelines"
+roots = ["Pipelines", "Windows", "Tickets", "Scheduler", "Locks", "Interlock", "Transfer"]
