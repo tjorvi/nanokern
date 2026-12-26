@@ -275,6 +275,12 @@ def verify_dependencies():
     vfs_data = tomllib.loads((SRC / "nanolin/core/vfs/Cargo.toml").read_text())
     vfs_deps = sorted(vfs_data.get("dependencies", {}).keys())
     check(vfs_deps == ["smoltcp"], f"VFS should depend only on smoltcp, found: {vfs_deps}")
+    vfs = SRC / "nanolin/core/vfs"
+    udp = re.sub(r"//.*", "", (vfs / "udp.rs").read_text())
+    check(not re.search(r"\b(Vfs|Request|Token|Call|Iovs|Provenance|ipc)\b", udp),
+          "UDP transport must accept ordinary buffers and endpoints, independent of Linux requests")
+    check("smoltcp::socket::udp" not in (vfs / "inet.rs").read_text(),
+          "Keep smoltcp UDP sockets and metadata inside the datagram provider")
 
     # 6. nanogate must never mention borderguard in code
     for rs in (SRC / "nanogate").rglob("*.rs"):

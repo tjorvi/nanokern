@@ -132,6 +132,8 @@ def fork(call, thread, flags, stack, tls, parent_tid=0, child_tid=0):
 def clone(call, thread):
     flags, stack, parent_tid, tls, child_tid = call.args[:5]
     if not flags & CLONE_THREAD:
+        if flags & CLONE_NEWUTS and not thread.ns.uts.managed:
+            return -ENOSYS
         # The exit signal is accepted; children always send SIGCHLD.
         allowed = (CLONE_VFORK | CLONE_PARENT | CLONE_SETTLS | CLONE_PARENT_SETTID |
                    CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID |
@@ -179,6 +181,8 @@ def unshare_call(thread, flags):
     if flags & ~allowed:
         return -EINVAL
     ns_flags = flags & CLONE_NS_SUPPORTED
+    if ns_flags & CLONE_NEWUTS and not thread.ns.uts.managed:
+        return -ENOSYS
     group = thread.group
     if (flags & (CLONE_FS | CLONE_NEWNS)) and not ns_flags:
         with service.records_lock:
@@ -236,6 +240,8 @@ def setns_call(thread, fd, nstype):
         handle = description.anon
         if not isinstance(handle, linux_ns.NsHandle):
             return -EINVAL
+        if handle.flag == CLONE_NEWUTS and not thread.ns.uts.managed:
+            return -ENOSYS
         if nstype and nstype != handle.flag:
             return -EINVAL
         with service.records_lock:

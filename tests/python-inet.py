@@ -212,8 +212,13 @@ def backlog():
 def datagrams():
     a, b = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
     a.bind((HOST, 0))
-    assert b.sendto(b"", a.getsockname()) == 0 and b.sendto(b"two", a.getsockname()) == 3
+    assert b.sendto(b"", a.getsockname()) == 0
+    assert select.select([a], [], [], 0)[0] == [a]
+    assert a.recv(8, socket.MSG_PEEK) == b""
     assert a.recvfrom(8) == (b"", (HOST, b.getsockname()[1]))
+    assert not select.select([a], [], [], 0)[0]
+    assert b.sendto(b"two", a.getsockname()) == 3
+    assert a.recv(1, socket.MSG_PEEK) == b"t"
     data, _, flags, address = a.recvmsg(2)
     assert data == b"tw" and flags == socket.MSG_TRUNC and address[1] == b.getsockname()[1]
     fails(errno.EDESTADDRREQ, a.send, b"x")

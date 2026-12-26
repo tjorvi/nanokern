@@ -391,16 +391,15 @@ def dispatch(call, backend):
         return credentials(call)
     if number == 160:
         # struct utsname: six NUL-padded 65-byte fields.
-        uts = thread_for(call).group.ns.uts
-        with uts.lock:
-            nodename = uts.nodename.encode("utf-8", errors="surrogateescape")[:64]
-            domainname = (uts.domainname or "(none)").encode("utf-8", errors="surrogateescape")[:64]
+        uts = thread_for(call).ns.uts.read()
+        nodename = uts.nodename.encode("utf-8", errors="surrogateescape")[:64]
+        domainname = (uts.domainname or "(none)").encode("utf-8", errors="surrogateescape")[:64]
         fields = (b"Linux", nodename, b"6.1.0-nano", b"#1 Nano", b"aarch64", domainname)
         return 0 if memory.write(root, args[0], b"".join(f.ljust(65, b"\0") for f in fields)) else -EFAULT
     if number in (161, 162):
         # sethostname (161) / setdomainname (162).
         thread = thread_for(call)
-        if not has_sys_admin(thread):
+        if not thread.ns.uts.managed or not has_sys_admin(thread):
             return -EPERM
         length = linux_files.signed(args[1], 64)
         if not 0 <= length <= 64:
@@ -409,12 +408,7 @@ def dispatch(call, backend):
         if data is None:
             return -EFAULT
         value = data.decode("utf-8", errors="surrogateescape")
-        uts = thread.group.ns.uts
-        with uts.lock:
-            if number == 161:
-                uts.nodename = value
-            else:
-                uts.domainname = value
+        thread.ns.uts.set_name("nodename" if number == 161 else "domainname", value)
         return 0
     if number == 178:
         with records_lock:

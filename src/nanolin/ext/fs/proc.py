@@ -869,7 +869,8 @@ def thread_files(group, tid, *, include_task=False):
             "cwd": link(group.files.cwd), "root": link(group.files.chroot_path()),
             "ns": lambda parts: Node(parts, DIR, children=lambda: {
                 kind: ns_link(group, kind, tid)
-                for kind in ("mnt", "uts", "ipc", "net", "user", "pid", "pid_for_children", "cgroup")}),
+                for kind in ("mnt", "uts", "ipc", "net", "user", "pid", "pid_for_children", "cgroup")
+                if kind != "uts" or group.ns.uts.managed}),
             "fd": lambda parts: Node(parts, DIR, children=lambda: {
                 str(fd): fd_link(group, fd) for fd in fd_numbers(group)}),
             "fdinfo": lambda parts: Node(parts, DIR, children=lambda: {
@@ -1242,29 +1243,30 @@ def _sys_net_dir():
     })
 
 
-def _uts_field(field, default):
-    call = getattr(caller, "call", None)
-    if call is not None and service is not None:
-        with service.records_lock:
-            group = service.groups.get(call.tgid)
-        if group is not None and group.ns is not None:
-            return getattr(group.ns.uts, field)
-    return default
+def _caller_uts():
+    group = _caller_group()
+    if group is None or group.ns is None:
+        return None
+    thread = service.threads.get(caller.call.tid)
+    return (thread.ns if thread is not None else group.ns).uts
 
 
 def _uts_file(field, default):
-    """The host or domain name, which a privileged process may set."""
+    """Resolve the calling thread's view even for an inherited descriptor."""
+    def read_name():
+        uts = _caller_uts()
+        value = getattr(uts.read(), field) if uts is not None else None
+        return ((value or default) + "\n").encode("utf-8", errors="surrogateescape")
+
     def write_name(data):
-        group = _caller_group()
-        thread = service.threads.get(caller.call.tid) if group is not None else None
-        if thread is None or not service.has_sys_admin(thread):
+        uts = _caller_uts()
+        thread = service.threads.get(caller.call.tid) if uts is not None else None
+        if thread is None or not uts.managed or not service.has_sys_admin(thread):
             return -1
         value = bytes(data).split(b"\0")[0].split(b"\n")[0][:64]
-        with group.ns.uts.lock:
-            setattr(group.ns.uts, field, value.decode("utf-8", errors="surrogateescape"))
+        uts.set_name(field, value.decode("utf-8", errors="surrogateescape"))
         return len(data)
-    return lambda parts: Node(parts, WRITABLE_FILE, writer=write_name, content=lambda: (
-        (_uts_field(field, "") or default) + "\n").encode("utf-8", errors="surrogateescape"))
+    return lambda parts: Node(parts, WRITABLE_FILE, writer=write_name, content=read_name)
 
 
 def top():

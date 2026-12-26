@@ -733,9 +733,16 @@ actual path resolution. PID translation reaches signals, waiting, terminal
 groups, locks, peer credentials and procfs. Moving only the syscall names
 would leave most of the implementation in place.
 
-Use UTS as a small independent test. Give two sibling groups different
-hostnames, verify inheritance across exec and test changes within a shared
-group. Pair this with the network context test below. Try a private mount
+The [UTS experiment](../src/nanolin/ext/core/uts.py) separates reading a
+machine name from managing a namespace. The launcher can supply a fixed
+view with `guest.py --fixed-hostname orchard PROGRAM`. Descendants inherit
+it across fork and exec without a UTS handle. The default Linux adapter
+adds a namespace ID, shared updates, copies and joins. [Guest tests](../tests/python-namespaces.py)
+exercise both modes, including a worker sharing and then unsharing a name.
+The supervisor must reject disabled clone flags before fork because the
+dispatcher receives the fork notice after the child has been created.
+
+Pair this with the network context test below. Try a private mount
 view to test a real authority boundary. Require an unmodified guest tool to
 exercise the Linux API separately. Compare the same base image with and
 without each adapter, measuring loaded code, resident state and extra calls
@@ -1088,11 +1095,12 @@ needed for this experiment.
    calling thread's context for Internet, Unix and netlink sockets. The
    socket keeps it through duplication and transfer. Pathname resolution
    and the scope of abstract Unix names remain unchanged.
-4. **Extract one operation end to end.** Try UDP loopback with an in-process
-   interface for create, bind, send, receive, readiness and close. Keep
-   Linux flags, guest pointers and descriptor allocation in the adapter.
-   Keep the existing shared packet pump during this step. Use concrete
-   calls until a second implementation requires an abstraction.
+4. **Extract one operation end to end.** The [in-process UDP provider](../src/nanolin/core/vfs/udp.rs)
+   creates a socket lazily at bind and accepts byte slices and IP endpoints.
+   It lends the head packet until the adapter consumes it, so a failed copy
+   or peek leaves it queued. Readiness distinguishes an empty datagram from
+   an empty queue. Linux flags, guest pointers, descriptors, port selection
+   and policy remain in the adapter. TCP and UDP share the packet pump.
 
 **Provenance travels separately.** The [VFS](../src/nanolin/core/vfs/provenance.rs)
 retains the image that created an Internet socket and the one that connected
@@ -1110,9 +1118,10 @@ with `fd=fd` is a snapshot and can race with descriptor reuse. Both queries
 are optional and restricted to the bound dispatcher. Policies requiring
 provenance must reject unavailable identity. No lookup runs in smoltcp.
 
-The next test is a UDP round trip without handing the transport a VFS, process
-table or Linux request. Use the next independent binding (for example UTS)
-to discover which inheritance operations actually repeat.
+Both experiments inherit the calling thread's selection. They differ in
+when it matters. A socket captures a network once, while uname reads the
+current view on every call. Keep these choices explicit as more providers
+move behind interfaces.
 
 #### Longer-term targets
 

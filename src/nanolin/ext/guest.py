@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import main as service
 import limits
+from core.uts import FixedNames
 from fs import guest_cgroups, guest_nodes
 from net import guest_nat, guest_netlink
 from process import guest_namespaces
@@ -26,6 +27,7 @@ _syscall = ctypes.CDLL(None, use_errno=True).syscall
 _syscall.restype = ctypes.c_long
 TIMER_SIGNAL, SIGNAL_STATE, METADATA, RECEIVE_IMAGE, AREAS = 10, 11, 12, 13, 14
 ADOPT, MOURN, SECCOMP, CGROUP, SET_IDS, LIMITS = 16, 17, 18, 19, 20, 21
+DROP_NAMESPACES = 22
 PR_NANO = 0x4e414e4f
 BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC, BIND_LIFECYCLE, BIND_SERVICE = range(1, 10)
 CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC, INTERRUPT, IO_READY, IO_INTERRUPTED, JOB_CHANGE, REAPED = range(1, 14)
@@ -491,14 +493,14 @@ def dispatch(call):
     return service.dispatch(call, guest_backend)
 
 
-def serve(pid):
+def serve(pid, uts=None):
     guest_namespaces.service, guest_namespaces.control = service, control
     guest_namespaces.networks = guest_netlink
     guest_cgroups.service, guest_cgroups.notify = service, guest_nodes.notify
     guest_cgroups.enforce = lambda sub, a, b: control(CGROUP, pid, sub, a, b)
     guest_cgroups.move(pid, guest_cgroups.root)
     service.control.install = install_filter
-    service.root_ns = service.linux_ns.Namespaces(mnt=guest_namespaces.MountNamespace(guest_namespaces.MOUNTS_OF + pid))
+    service.root_ns = service.linux_ns.Namespaces(uts=uts, mnt=guest_namespaces.MountNamespace(guest_namespaces.MOUNTS_OF + pid))
     guest_netlink.serve(service)
     me = os.getpid()
     root = service.groups[pid] = service.Group(pid)
@@ -656,7 +658,7 @@ def serve(pid):
             call.reply(result)
 
 
-def run(argv):
+def run(argv, *, uts=None):
     # Hold the child until BIND so even its loader sees the same chain.
     read, write = os.pipe()
     pid = os.fork()
@@ -670,13 +672,21 @@ def run(argv):
     os.close(read)
     try:
         control(BIND_SERVICE, pid)
+        if uts is not None and not uts.managed:
+            control(DROP_NAMESPACES, pid, service.linux_ns.CLONE_NEWUTS)
         os.write(write, b'!')
     finally:
         os.close(write)
-    result = serve(pid)
+    result = serve(pid, uts)
     status = os.waitstatus_to_exitcode(result if result is not None else os.waitpid(pid, 0)[1])
     return status if status >= 0 else 128 - status
 
 
 if __name__ == '__main__':
-    sys.exit(run(sys.argv[1:]))
+    argv = sys.argv[1:]
+    uts = None
+    if argv[:1] == ["--fixed-hostname"]:
+        if len(argv) < 3 or not 0 < len(os.fsencode(argv[1])) <= 64 or "\n" in argv[1]:
+            sys.exit("usage: guest.py --fixed-hostname NAME PROGRAM [ARG ...] (1-64 bytes)")
+        uts, argv = FixedNames(argv[1]), argv[2:]
+    sys.exit(run(argv, uts=uts))

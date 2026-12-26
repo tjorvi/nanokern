@@ -539,8 +539,8 @@ pub const CLONE_NEWPID: usize = 0x2000_0000;
 pub const NAMESPACES: usize = CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWPID | 0x0200_0000 | 0x0400_0000 | 0x0800_0000 | CLONE_NEWNET;
 pub const CLONE_NEWNET: usize = 0x4000_0000;
 
-pub fn unsupported(flags: usize, bound: bool, euid: u32) -> Option<usize> {
-    let known = if bound { FORK_FLAGS | CLONE_PARENT | NAMESPACES } else { FORK_FLAGS };
+pub fn unsupported(flags: usize, namespaces: Option<usize>, euid: u32) -> Option<usize> {
+    let known = FORK_FLAGS | namespaces.map_or(0, |mask| CLONE_PARENT | mask);
     if flags & !known != 0 { return Some(ENOSYS) }
     // A new user namespace gives its creator the right to the others.
     if flags & NAMESPACES != 0 && flags & CLONE_NEWUSER == 0 && euid != 0 { return Some(EPERM) }

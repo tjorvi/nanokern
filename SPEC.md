@@ -709,6 +709,19 @@ rt_sigsuspend (133) installs its mask and waits until a signal is acted on; the 
 
 ### Namespaces without the service
 
+`guest.py --fixed-hostname orchard PROGRAM [ARG ...]` gives the entire tree
+an immutable UTS view. Both uname and /proc/sys/kernel/hostname report
+`orchard` through fork and exec. The domain remains unset. Writes to either
+name through syscalls or procfs return EPERM. There is no /proc/PID/ns/uts
+handle. Clone and unshare with CLONE_NEWUTS return ENOSYS, including when
+combined with other namespace flags. Other namespace kinds remain available.
+Without this option the dispatcher provides mutable Linux UTS namespaces.
+
+Before releasing the child, the dispatcher calls PR_NANO operation 22
+(DROP_NAMESPACES) with the bound root PID and CLONE_NEWUTS. Only the
+dispatcher for that tree may remove namespace creation flags. The supervisor
+rejects those flags before fork. The dispatcher handles unshare and setns.
+
 A process tree under `guest.py` can make, share and enter namespaces with clone (220), unshare (97) and setns (268), which takes a descriptor of a `/proc/<pid>/ns/` file; there are no pidfds. Processes outside the dispatcher cannot. There are no time namespaces.
 
 - **Mount** namespaces are the VFS's (`src/nanolin/core/vfs/namespaces.rs`), with bind and recursive binds, propagation, remounts and pivot_root (41). The dispatcher's file systems are real mounts there, of a kind whose second byte picks one of `KINDS` in `src/nanolin/core/vfs/synthetic.rs`: proc, devtmpfs, devpts, sysfs, cgroup2, mqueue and nsfs. They can be mounted, bound (single files too), hidden and unmounted anywhere. Mounting on one of their nodes first asks the dispatcher whether it is there and a directory, then starts the call over. The first process bound gets its own namespace with `/proc`, `/dev`, `/dev/pts`, `/sys` and `/sys/fs/cgroup` in place.

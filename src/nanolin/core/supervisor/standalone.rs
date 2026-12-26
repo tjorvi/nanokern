@@ -1042,7 +1042,7 @@ static mut CHILD_TID: [[u8; 4]; 2] = [[0; 4]; 2];
 fn fork(req: Request, flags: usize, stack: usize, parent_tid: usize, tls: usize, child_tid: usize) -> Message {
     let token = req.token;
     let table = processes();
-    if let Some(error) = process::unsupported(flags, delegate::service(req.group), table.ids(req.group)[1]) { return token.reply_and_receive(error, &[]) }
+    if let Some(error) = process::unsupported(flags, delegate::fork_namespaces(req.group), table.ids(req.group)[1]) { return token.reply_and_receive(error, &[]) }
     let pid = req.reserved;
     if pid == 0 { return token.reply_and_receive(EAGAIN, &[]) }
     let family = if flags & process::CLONE_PARENT != 0 { table.parent(req.group) } else { req.group };

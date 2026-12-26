@@ -206,7 +206,32 @@ def root():
 
 def names():
     here = os.uname().nodename
-    run(lambda: (socket.sethostname("box"), os.uname().nodename == "box" or 1 / 0)[0], UTS)
+
+    def managed():
+        socket.sethostname("box")
+        assert os.uname().nodename == "box"
+        assert open("/proc/sys/kernel/hostname").read() == "box\n"
+        home = os.open("/proc/self/ns/uts", os.O_RDONLY)
+        unshare(UTS)
+        socket.sethostname("other")
+        assert os.uname().nodename == "other"
+        setns(home, UTS)
+        assert os.uname().nodename == "box"
+        seen = []
+
+        def worker():
+            socket.sethostname("shared")
+            unshare(UTS)
+            socket.sethostname("worker")
+            seen.append((os.uname().nodename, open("/proc/sys/kernel/hostname").read()))
+
+        child = threading.Thread(target=worker)
+        child.start()
+        child.join()
+        assert seen == [("worker", "worker\n")], seen
+        assert os.uname().nodename == "shared"
+
+    run(managed, UTS)
     assert os.uname().nodename == here
     for kind, flag in (("uts", UTS), ("ipc", IPC), ("user", USER), ("cgroup", CGROUP), ("net", NET)):
         old = label(kind)
@@ -217,6 +242,23 @@ def names():
     call(190, key, 1, 0o1600)
     run(lambda: fails(errno.ENOENT, call, 190, key, 1, 0), IPC)
     call(190, key, 1, 0)
+
+
+def fixed():
+    """Run under guest.py --fixed-hostname orchard."""
+    assert os.uname().nodename == "orchard"
+    assert open("/proc/sys/kernel/hostname").read() == "orchard\n"
+    assert "uts" not in os.listdir("/proc/self/ns")
+    fails(errno.ENOENT, os.open, "/proc/self/ns/uts", os.O_RDONLY)
+    fails(errno.EPERM, socket.sethostname, "other")
+    fails(errno.EPERM, call, 162, b"other", 5)
+    for field in ("hostname", "domainname"):
+        fd = os.open("/proc/sys/kernel/" + field, os.O_WRONLY)
+        fails(errno.EPERM, os.write, fd, b"other")
+        os.close(fd)
+    fails(errno.ENOSYS, unshare, UTS | USER)
+    fails(errno.ENOSYS, call, 220, UTS | CHLD, 0, 0, 0, 0)
+    assert os.uname().nodename == "orchard"
 
 
 def unprivileged():
@@ -412,6 +454,15 @@ def mourning():
     os.close(held[1])
     assert os.read(held[0], 2) == b"m"
 
+
+if sys.argv[1:] == ["fixed"]:
+    fixed()
+    run(lambda: os.execv("/usr/bin/python3.12", ["python3", __file__, "inherited"]), IPC)
+    print("fixed hostname checks passed")
+    sys.exit(0)
+if sys.argv[1:] == ["inherited"]:
+    fixed()
+    sys.exit(0)
 
 for check in (targets, mounts, threads, root, names, unprivileged, numbers, later, joined, siblings,
               endings, senders, orphans, mourning):

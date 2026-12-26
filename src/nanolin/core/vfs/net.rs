@@ -12,12 +12,12 @@ use super::*;
 use core::mem::MaybeUninit;
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{tcp, udp};
+use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
 
 pub(super) use crate::limits::net::{BUFFER_BYTES as BUFFER, SOCKETS};
-use crate::limits::net::DATAGRAMS;
+#[path = "udp.rs"] mod datagrams;
 const FRAME: usize = 65536;
 const FRAMES: usize = 8;
 
@@ -126,24 +126,9 @@ impl Stack {
         self.handles[i]=Some(self.sets[i].add(s));
     }
 
-    pub fn add_udp(&mut self,i:usize) {
-        // Empty records are not all zeros, and would fill the program's file.
-        static mut RECORDS:MaybeUninit<[[[udp::PacketMetadata;DATAGRAMS];2];SOCKETS]>=MaybeUninit::uninit();
-        let [rx,tx]=unsafe {
-            let own=(&raw mut RECORDS).cast::<[[udp::PacketMetadata;DATAGRAMS];2]>().add(i);
-            own.write([[udp::PacketMetadata::EMPTY;DATAGRAMS];2]);
-            &mut *own
-        };
-        self.handles[i]=Some(self.sets[i].add(udp::Socket::new(
-            udp::PacketBuffer::new(rx.as_mut_slice(),buffer(i,0)),udp::PacketBuffer::new(tx.as_mut_slice(),buffer(i,1)))));
-    }
-
     pub fn remove(&mut self,i:usize) { if let Some(h)=self.handles[i].take() { self.sets[i].remove(h); } }
     pub fn tcp(&self,i:usize)->&tcp::Socket<'static> { self.sets[i].get(self.handles[i].unwrap()) }
     pub fn tcp_mut(&mut self,i:usize)->&mut tcp::Socket<'static> { self.sets[i].get_mut(self.handles[i].unwrap()) }
-    pub fn udp(&self,i:usize)->&udp::Socket<'static> { self.sets[i].get(self.handles[i].unwrap()) }
-    pub fn udp_mut(&mut self,i:usize)->&mut udp::Socket<'static> { self.sets[i].get_mut(self.handles[i].unwrap()) }
-
     pub fn connect(&mut self,i:usize,to:IpEndpoint,from:IpListenEndpoint)->bool {
         let h=self.handles[i].unwrap();
         self.sets[i].get_mut::<tcp::Socket>(h).connect(self.iface.context(),to,from).is_ok()

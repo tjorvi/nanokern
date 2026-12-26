@@ -262,7 +262,9 @@ impl Inet {
     }
 
     fn free(&mut self,i:usize) {
-        if core::mem::take(&mut self.list[i].made) { self.stack.remove(i); }
+        if core::mem::take(&mut self.list[i].made) {
+            if self.list[i].udp { self.stack.close_udp(i); } else { self.stack.remove(i); }
+        }
         self.list[i].used=false;
         self.room=true;
         if !self.list[i].udp { flows().drop(|f|f.owner==Some(i)); }
@@ -318,13 +320,12 @@ impl Inet {
         let port=if port==0 { self.pick_port(i)? } else { port };
         if self.conflict(i,address,port,false) { return Err(EADDRINUSE) }
         let s=&mut self.list[i];
+        if s.udp {
+            if !self.stack.open_udp(i,address.map(Into::into),port) { return Err(EADDRINUSE) }
+            s.made=true;
+        }
         s.address=address;
         s.port=port;
-        if s.udp {
-            s.made=true;
-            self.stack.add_udp(i);
-            let _=self.stack.udp_mut(i).bind(s.local());
-        }
         Ok(())
     }
 
@@ -475,8 +476,8 @@ impl Inet {
         let seen=if s.phase==Phase::Listening {
             self.ready(i).map_or(0,|c|self.list[c].order as u64+1)
         } else if !s.made { s.phase as u64 } else if s.udp {
-            let u=self.stack.udp(i);
-            (u.recv_queue() as u64)<<1 | u.can_recv() as u64
+            let (bytes,readable)=self.stack.udp_queue(i);
+            (bytes as u64)<<1 | readable as u64
         } else {
             let t=self.stack.tcp(i);
             (t.recv_queue() as u64)<<32 | (t.send_queue() as u64)<<8 | t.state() as u64 | 0x80
@@ -568,7 +569,7 @@ impl Inet {
         let mut r=if s.error!=0 { IN|RDNORM|ERR } else { 0 };
         let shut=if s.shut_rd { IN|RDNORM|RDHUP } else { 0 };
         if s.udp {
-            let waiting=s.made && self.stack.udp(i).can_recv();
+            let waiting=s.made && self.stack.udp_queue(i).1;
             return r|shut|OUT|WRNORM|if waiting {IN|RDNORM} else {0}
         }
         match s.phase {
@@ -896,7 +897,7 @@ impl Vfs {
             let (mut rx,mut tx)=(0,0);
             let state=match (s.phase,s.made) {
                 (Phase::Listening,_)=>{ rx=net.children(i).count(); 10 }
-                (_,true) if s.udp=>{ rx=net.stack.udp(i).recv_queue(); if s.peer.is_some() {1} else {7} }
+                (_,true) if s.udp=>{ rx=net.stack.udp_queue(i).0; if s.peer.is_some() {1} else {7} }
                 (_,true)=>{
                     let t=net.stack.tcp(i);
                     (rx,tx)=(t.recv_queue(),t.send_queue());
@@ -986,8 +987,8 @@ impl Vfs {
                     _=>{ let (v,_)=Iovs::message(token,b)?; (v,cc,b) }
                 };
                 // Where the datagram came to, for IP_PKTINFO.
-                let to=if header!=0 && s.made && s.tells!=[false;2] {
-                    inet().stack.udp_mut(i).peek().ok().and_then(|(_,m)|m.local_address)
+                let to=if header!=0 && s.udp && s.made && s.tells!=[false;2] {
+                    inet().stack.peek_udp(i).and_then(|p|p.local).map(Into::into)
                 } else { None };
                 let received=if s.udp { self.datagram_in(token,i,&iovs,message) }
                     else { self.stream_in(token,i,&iovs,message,wait(message)) };
@@ -1058,7 +1059,7 @@ impl Vfs {
                 0x541b=>{
                     if s.phase==Phase::Listening { return Err(EINVAL) }
                     let n=if !s.made {0}
-                        else if s.udp { inet().stack.udp_mut(i).peek().map_or(0,|(p,_)|p.len()) }
+                        else if s.udp { inet().stack.peek_udp(i).map_or(0,|p|p.bytes.len()) }
                         else { inet().stack.tcp(i).recv_queue() };
                     put(token,cc,&(n as u32).to_le_bytes())
                 }
@@ -1231,13 +1232,12 @@ impl Vfs {
             return Ok((n,size,Some(IpEndpoint::new(topology::address(from),0))))
         }
         if !s.made { return none }
-        let u=net.stack.udp_mut(i);
-        let Ok((bytes,meta))=u.peek() else { return none };
-        let (size,from)=(bytes.len(),meta.endpoint);
+        let Some(packet)=net.stack.peek_udp(i) else { return none };
+        let (size,from)=(packet.bytes.len(),packet.from.into());
         let n=size.min(iovs.total);
-        iovs.scatter(token,0,&bytes[..n])?;
+        iovs.scatter(token,0,&packet.bytes[..n])?;
         if message&MSG_PEEK==0 {
-            let _=u.recv();
+            net.stack.consume_udp(i);
             net.list[i].seen=TAKEN;
         }
         Ok((n,size,Some(from)))
@@ -1315,8 +1315,7 @@ impl Vfs {
         }
         let out=&mut net::staging()[..iovs.total];
         iovs.gather(c.token,0,out)?;
-        let to=smoltcp::socket::udp::UdpMetadata{local_address:Some(here),..to.into()};
-        if net.stack.udp_mut(i).send_slice(out,to).is_err() { return Err(BLOCK) }
+        if !net.stack.send_udp(i,here.into(),to.into(),out) { return Err(BLOCK) }
         net.marks.add(i);
         self.pump();
         Ok(iovs.total as i64)

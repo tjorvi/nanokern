@@ -17,6 +17,8 @@ import tempfile
 import threading
 import time
 
+from core.uts import ManagedNames
+
 CLONE_NEWNS     = 0x00020000
 CLONE_NEWCGROUP = 0x02000000
 CLONE_NEWUTS    = 0x04000000
@@ -52,18 +54,15 @@ def _alloc_id():
         return ns_id
 
 
-class UtsNamespace:
-    """Hostname and domainname (UTS namespace)."""
+class UtsNamespace(ManagedNames):
+    """Linux adds a handle identity and copy-on-unshare to shared names."""
 
     def __init__(self, nodename="nano", domainname=""):
+        super().__init__(nodename, domainname)
         self.id = _alloc_id()
-        self.lock = threading.Lock()
-        self.nodename = nodename
-        self.domainname = domainname
 
     def copy(self):
-        with self.lock:
-            return UtsNamespace(self.nodename, self.domainname)
+        return UtsNamespace(*self.read())
 
 
 class IpcNamespace:

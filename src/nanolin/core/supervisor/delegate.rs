@@ -33,6 +33,9 @@ const SECCOMP: usize = 18;
 const CGROUP: usize = 19;
 const SET_IDS: usize = 20;
 const LIMITS: usize = 21;
+// Drop namespace creation flags the dispatcher does not implement.
+// Fork is committed before its notice can reach the dispatcher.
+const DROP_NAMESPACES: usize = 22;
 // RECEIVE results. INTERRUPT completes an already delivered CALL.
 const CALL: usize = 1;
 const FORK: usize = 2;
@@ -67,12 +70,13 @@ struct Link {
     asynchronous: bool,
     lifecycle: bool,
     service: bool,
+    disabled_ns: u32,
     exec_buffer: usize,
     turn: Turn, // What Python is busy with.
     starting: usize, // The process whose exec it heard of last
 }
 
-const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false, lifecycle: false, service: false, exec_buffer: 0, turn: Turn::NONE, starting: 0 };
+const EMPTY: Link = Link { parent: 0, child: 0, tree: false, receiver: Token::NONE, address: 0, asynchronous: false, lifecycle: false, service: false, disabled_ns: 0, exec_buffer: 0, turn: Turn::NONE, starting: 0 };
 use crate::limits::dispatcher::{CALLS as MOST_CALLS, EXEC_RECORD_BYTES as EXEC_BYTES, TASKS, TREES};
 static mut LINKS: [Link; TREES] = [const { EMPTY }; TREES];
 
@@ -477,10 +481,13 @@ pub fn thread_name(group: usize, option: usize) -> bool {
     links().iter().any(|l| l.child == child && l.lifecycle)
 }
 
-pub fn service(group: usize) -> bool {
+pub fn fork_namespaces(group: usize) -> Option<usize> {
     let child = root(group);
-    links().iter().any(|l| l.child == child && l.service)
+    links().iter().find(|l| l.child == child && l.service)
+        .map(|l| crate::process::NAMESPACES & !(l.disabled_ns as usize))
 }
+
+pub fn service(group: usize) -> bool { fork_namespaces(group).is_some() }
 
 pub fn asynchronous(group: usize) -> bool {
     let child = root(group);
@@ -711,6 +718,10 @@ pub fn control(req: Request) -> Message {
                 },
                 None => ESRCH,
             },
+            DROP_NAMESPACES if link.service && address & !crate::process::NAMESPACES == 0 => {
+                link.disabled_ns |= address as u32;
+                0
+            }
             CGROUP if !link.service => EINVAL,
             CGROUP => crate::cgroup::control(&req) as usize,
             // A member's resource limits, for /proc/<pid>/limits.
