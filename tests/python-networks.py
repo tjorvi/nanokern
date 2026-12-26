@@ -145,6 +145,28 @@ def separate():
     run(move)
 
 
+def transfer():
+    """Even an unconnected socket retains its creator's network after exit."""
+    left, right = socket.socketpair()
+    local = socket.create_server(HERE)
+
+    def create():
+        Netlink().set(1, True)
+        server, client = socket.create_server(HERE), socket.socket()
+        socket.send_fds(right, [b"x"], [server.fileno(), client.fileno()])
+
+    run(create, NET)
+    right.close()
+    _, fds, _, _ = socket.recv_fds(left, 1, 2)
+    remote, passed = (socket.socket(fileno=fd) for fd in fds)
+    for client, server, byte in ((passed, remote, b"A"), (socket.socket(), local, b"B")):
+        client.connect(HERE)
+        assert select.select([local, remote], [], [], 0)[0] == [server]
+        with server.accept()[0] as peer:
+            peer.sendall(byte)
+            assert client.recv(1) == byte
+
+
 def threads():
     """Only the thread that asks moves, and so do its children."""
     taken = socket.create_server(HERE)
@@ -642,6 +664,6 @@ def many():
     for _ in range(300): run(lambda: Netlink().set(1, True), NET)
 
 
-for check in (separate, threads, execs, names, permission, devices, pair, bridges, translated, ioctls, replaced, sockets, many):
+for check in (separate, transfer, threads, execs, names, permission, devices, pair, bridges, translated, ioctls, replaced, sockets, many):
     if len(sys.argv) < 2 or check.__name__ in sys.argv[1:]: run(check)
 print("network checks passed")

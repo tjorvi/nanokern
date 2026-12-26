@@ -389,6 +389,11 @@ pub mod ipc {
 
 // TCP and UDP without the host service.
 pub mod net {
+    // VFS origin records: 40 bytes per retained process image plus 4 bytes
+    // per group and 8 per socket. O(1) capture, O(depth) query or last drop.
+    // Exhaustion makes affected origin queries fail with ENOMEM, never a
+    // partial lineage. Existing socket I/O does not require a policy query.
+    pub const ORIGINS: usize = 8 * super::processes::PROCESSES;
     // Counting connections not yet accepted and closed ones with bytes left.
     // RAM: 6.8 KB each, nearly all DATAGRAMS. Window: two BUFFER_BYTES each,
     // at most 1399. Time, per connect, accept and close together: 10 ns

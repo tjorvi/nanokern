@@ -640,7 +640,7 @@ impl Vfs {
     }
 
     // The socket a descriptor is, by its family's kind.
-    fn socket_index(&self,t:usize,fd:usize,family:i64)->Option<usize> {
+    pub(super) fn socket_index(&self,t:usize,fd:usize,family:i64)->Option<usize> {
         let (kind,s,_)=decode(self.files[self.ipc_index(t,fd)?].ino);
         s.filter(|_|kind==family)
     }
@@ -689,10 +689,10 @@ impl Vfs {
             63|65 if self.tables[t].index(a)==Ok(1) && terminal()!=0 && self.tables[t].dispatcher!=0=>self.console_read(&call),
             59=>self.pipe(t,r.token,a,b),
             116=>self.syslog(&call),
-            198 if a==1=>self.unix_socket(t,r),
-            198 if a==16 && self.tables[t].dispatcher!=0=>self.netlink_socket(t,r),
-            198=>return self.inet_socket(t,r),
-            199=>self.socketpair(t,r),
+            198 if a==1=>self.unix_socket(t,r,self.network(t,r.tid)),
+            198 if a==16 && self.tables[t].dispatcher!=0=>self.netlink_socket(t,r,self.network(t,r.tid)),
+            198=>return self.inet_socket(t,r,self.network(t,r.tid)),
+            199=>self.socketpair(t,r,self.network(t,r.tid)),
             200 if on_unix.is_some()=>self.unix_bind(t,r,on_unix.unwrap()),
             19=>self.eventfd(t,a,b),
             20=>self.epoll_create(t,a),

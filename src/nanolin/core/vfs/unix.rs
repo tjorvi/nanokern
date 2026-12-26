@@ -200,8 +200,8 @@ impl Vfs {
 
     // A datagram socket's channel has no end of file, so it counts itself
     // as a writer.
-    fn unix_add(&mut self,t:usize,tid:usize,kind:u8)->Result<usize,i64> {
-        let i=unix().add(Socket{kind,creds:self.creds(t),net:self.net_of(t,tid),..UNUSED})?;
+    fn unix_add(&mut self,t:usize,context:NetworkContext,kind:u8)->Result<usize,i64> {
+        let i=unix().add(Socket{kind,creds:self.creds(t),net:context.id(),..UNUSED})?;
         if kind==DATAGRAM {
             match self.channel(true) {
                 Ok(c)=>{
@@ -234,19 +234,19 @@ impl Vfs {
         Ok(())
     }
 
-    pub(super) fn unix_socket(&mut self,t:usize,r:&Request)->Reply {
+    pub(super) fn unix_socket(&mut self,t:usize,r:&Request,context:NetworkContext)->Reply {
         let [_,kind,protocol,..]=r.args;
-        let i=self.unix_kind(kind,protocol).and_then(|k|self.unix_add(t,r.tid,k))?;
+        let i=self.unix_kind(kind,protocol).and_then(|k|self.unix_add(t,context,k))?;
         self.install(t,encode(SOCKET,Some(i),None),2|kind&O_NONBLOCK,kind&O_CLOEXEC!=0,b"")
             .inspect_err(|_|self.unix_release(i))
     }
 
-    pub(super) fn socketpair(&mut self,t:usize,r:&Request)->Reply {
+    pub(super) fn socketpair(&mut self,t:usize,r:&Request,context:NetworkContext)->Reply {
         let [domain,kind,protocol,address,..]=r.args;
         if domain!=1 { return Err(EAFNOSUPPORT) }
         let k=self.unix_kind(kind,protocol)?;
-        let a=self.unix_add(t,r.tid,k)?;
-        let b=self.unix_add(t,r.tid,k).inspect_err(|_|self.unix_release(a))?;
+        let a=self.unix_add(t,context,k)?;
+        let b=self.unix_add(t,context,k).inspect_err(|_|self.unix_release(a))?;
         let joined=if k==DATAGRAM {
             for (i,other) in [(a,b),(b,a)] {
                 let creds=unix().list[other].creds;

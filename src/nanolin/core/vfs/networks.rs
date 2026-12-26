@@ -12,7 +12,6 @@
 use super::*;
 use super::ipc::*;
 use super::synthetic::PAYLOAD;
-use crate::limits::processes::THREADS;
 use crate::limits::net::{ANSWERS, NETFILTER_BYTES};
 
 const EINVAL: i64 = -22;
@@ -25,9 +24,6 @@ const ESPIPE: i64 = -29;
 const MSG_PEEK: usize = 2;
 const MSG_TRUNC: usize = 0x20;
 const MSG_DONTWAIT: usize = 0x40;
-// A namespace that clone made is this plus the child's PID. The dispatcher
-// names it alike.
-pub(super) const NETS_OF: u32 = 0xd000_0000;
 const O_NONBLOCK: usize = 0o4000;
 const O_CLOEXEC: usize = 0o2000000;
 const ADDRESS: usize = 12; // sockaddr_nl
@@ -40,11 +36,6 @@ struct Waiting { channel:usize, page:u32, pages:u32, at:usize, len:usize }
 static mut WAITING: [Option<Waiting>;ANSWERS] = [None;ANSWERS];
 fn waiting()->&'static mut [Option<Waiting>;ANSWERS] { unsafe { &mut *(&raw mut WAITING) } }
 
-pub(super) struct Networks {
-    // Threads in another namespace than their process: thread, process and
-    // namespace. The rest are where their descriptor table says.
-    threads:[[u32;3];THREADS], n:usize,
-}
 
 // The port in an address. Only the kernel's, zero, answers here.
 fn netlink_port(token:Token,address:usize,size:usize)->Result<u32,i64> {
@@ -56,38 +47,9 @@ fn netlink_port(token:Token,address:usize,size:usize)->Result<u32,i64> {
 }
 
 impl Vfs {
-    pub(super) fn net_of(&self,t:usize,tid:usize)->u32 {
-        self.nets.threads[..self.nets.n].iter().find(|x|x[0]==tid as u32).map_or(self.tables[t].net,|x|x[2])
-    }
-
-    // Threads of a process, or the one, go back to where their process is.
-    pub(super) fn forget_nets(&mut self,group:usize,tid:Option<usize>) {
-        let mut k=0;
-        while k<self.nets.n {
-            let x=self.nets.threads[k];
-            if x[1]==group as u32 && tid.is_none_or(|tid|x[0]==tid as u32) {
-                self.nets.n-=1;
-                self.nets.threads[k]=self.nets.threads[self.nets.n];
-            } else { k+=1; }
-        }
-    }
-
-    // A thread moves, and its process with it if it has no others.
-    pub(super) fn set_net(&mut self,t:usize,tid:usize,net:u32,alone:bool)->Reply {
-        self.forget_nets(self.tables[t].group,Some(tid));
-        if alone { self.tables[t].net=net; }
-        else {
-            if self.nets.n==THREADS { return Err(EAGAIN) }
-            self.nets.threads[self.nets.n]=[tid as u32,self.tables[t].group as u32,net];
-            self.nets.n+=1;
-        }
-        Ok(0)
-    }
-
     // Whether a process, a socket or a descriptor or mount of it is left.
     pub(super) fn net_used(&self,net:u32)->bool {
-        self.tables.iter().any(|t|t.group!=0 && t.net==net)
-            || self.nets.threads[..self.nets.n].iter().any(|x|x[2]==net)
+        self.network_bound(net)
             || inet::net_used(net) || unix::net_used(net)
             || self.files.iter().any(|f|f.refs>0 && f.backend==Backend::Ipc && decode(f.ino).0==NETLINK && f.cursor>>32==net as usize)
             || synthetic::named(|name|name.strip_prefix(b"/proc/.ns/net/")
@@ -96,12 +58,11 @@ impl Vfs {
 
     // The description keeps the port in the low half of its cursor and the
     // namespace in the high half.
-    pub(super) fn netlink_socket(&mut self,t:usize,r:&Request)->Reply {
+    pub(super) fn netlink_socket(&mut self,t:usize,r:&Request,context:NetworkContext)->Reply {
         let [_,kind,protocol,..]=r.args;
         if kind&!(0xf|O_NONBLOCK|O_CLOEXEC)!=0 { return Err(EINVAL) }
         if !matches!(kind&0xf,2|3) { return Err(ESOCKTNOSUPPORT) }
         if protocol!=0 && protocol!=NETFILTER { return Err(EPROTONOSUPPORT) }
-        let net=self.net_of(t,r.tid);
         let c=self.channel(true)?;
         let ch=&mut self.ipc.channels[c];
         (ch.readers,ch.writers,ch.ends)=(1,1,1);
@@ -109,7 +70,7 @@ impl Vfs {
         match made {
             Ok(fd)=>{
                 let i=self.tables[t].index(fd as usize)?;
-                self.files[i].cursor=(net as usize)<<32;
+                self.files[i].cursor=(context.id() as usize)<<32;
             }
             Err(_)=>self.netlink_release(c),
         }

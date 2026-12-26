@@ -717,7 +717,7 @@ fn told(token:Token,address:usize,len:usize,s:&Socket)->Result<Option<IpAddress>
 
 impl Vfs {
     // socket(2) for the families here. Others go on as before.
-    pub(super) fn inet_socket(&mut self,t:usize,r:&Request)->Result<Option<Step>,i64> {
+    pub(super) fn inet_socket(&mut self,t:usize,r:&Request,context:NetworkContext)->Result<Option<Step>,i64> {
         let [domain,kind,protocol,..]=r.args;
         if !matches!(domain,2|10) { return Ok(None) }
         if kind&!(0xf|O_NONBLOCK|O_CLOEXEC)!=0 { return Err(EINVAL) }
@@ -731,13 +731,13 @@ impl Vfs {
             _=>return Err(ESOCKTNOSUPPORT),
         };
         let icmp_rx=if icmp { Some(self.channel(true)? as u16) } else { None };
-        let s=Socket{udp,six:domain==10,uid:self.tables[t].creds.fs.0,net:self.net_of(t,r.tid),icmp,icmp_rx,..UNUSED};
+        let s=Socket{udp,six:domain==10,uid:self.tables[t].creds.fs.0,net:context.id(),icmp,icmp_rx,..UNUSED};
         let Some(i)=inet().add(s) else {
             if let Some(ch)=icmp_rx { self.ipc.free_channel(ch as usize); }
             return Err(ENOBUFS)
         };
         match self.inet_install(t,i,kind) {
-            Ok(fd)=>Ok(Some(Step::Reply(fd))),
+            Ok(fd)=>{ self.origins.created(i,t); Ok(Some(Step::Reply(fd))) },
             Err(e)=>{
                 if let Some(ch)=icmp_rx { self.ipc.free_channel(ch as usize); }
                 Err(e)
@@ -809,6 +809,7 @@ impl Vfs {
     }
 
     pub(super) fn inet_release(&mut self,i:usize) {
+        self.origins.closed(i);
         if let Some(ch)=inet().list[i].icmp_rx.take() { self.ipc.free_channel(ch as usize); }
         inet().close(i);
         self.pump();
@@ -822,17 +823,30 @@ impl Vfs {
         self.synthetic_send(r,i,QUESTION,b"/nat")
     }
 
+    // The staged open file, even if the caller has since reused the fd.
+    pub(super) fn inet_pending(&self,s:usize)->Option<usize> {
+        let h=head(s);
+        let file=self.files[h[4] as usize];
+        let (kind,i,_)=decode(file.ino);
+        i.filter(|_|file.refs>0 && file.serial==h[5] as u32 && file.backend==Backend::Ipc && kind==INET)
+    }
+
+    pub(super) fn inet_origin(&self,t:usize,i:usize,r:&Request)->Reply {
+        let socket=&inet().list[i];
+        // An asynchronous TCP attempt can have failed since connect.
+        let active=socket.udp || socket.icmp || !matches!(socket.phase,Phase::Open|Phase::Listening);
+        self.origins.describe(t,i,active,r.token,r.args[4],r.args[5])
+    }
+
     pub(super) fn inet_answer(&mut self,token:Token,s:usize,address:usize)->Reply {
         let mut raw=[0u8;QUESTION];
         if !token.read(address,&mut raw) { return Err(EFAULT) }
         let q=area(slot_base(s)+PATH,QUESTION);
-        let h=head(s);
-        let file=self.files[h[4] as usize];
         let number=|b:&[u8]|u32::from_le_bytes(b[..4].try_into().unwrap());
-        let (kind,i,_)=decode(file.ino);
-        h[0]=0;
+        let pending=self.inet_pending(s);
+        head(s)[0]=0;
         // Another thread may have closed the descriptor meanwhile.
-        let Some(i)=i.filter(|_|file.refs>0 && file.serial==h[5] as u32 && file.backend==Backend::Ipc && kind==INET) else { return Ok(0) };
+        let Some(i)=pending else { return Ok(0) };
         let status=number(&raw) as i32;
         inet().list[i].answer=Some(Flow{net:number(q),at:number(&raw[4..]),udp:q[4]!=0,plain:status<=0,
             owner:(q[4]==0).then_some(i),order:0,error:status.min(0) as i64,from:get_end(&q[8..]),to:get_end(&q[28..]),
@@ -951,6 +965,7 @@ impl Vfs {
                 let peer=inet().list[child].peer.unwrap();
                 return_address(token,b,cc,s.six,Some(peer.addr),peer.port)?;
                 let fd=self.inet_install(c.t,child,how)?;
+                self.origins.accepted(child,i,c.t);
                 inet().list[child].parent=None;
                 inet().room=true;
                 inet().marks.add(i);
@@ -1069,7 +1084,7 @@ impl Vfs {
             }
         }
         let Some((address,port))=read_address(c.token,c.args[1],c.args[2],&s)? else {
-            if s.udp { net.list[i].peer=None; net.list[i].address=s.bound.and_then(|b|b.0); }
+            if s.udp { self.origins.disconnected(i); net.list[i].peer=None; net.list[i].address=s.bound.and_then(|b|b.0); }
             return Ok(0)
         };
         // Any address means this host.
@@ -1084,12 +1099,14 @@ impl Vfs {
         if s.icmp {
             if s.port==0 { net.list[i].port=(i as u16).wrapping_add(1024); }
             net.list[i].peer=Some(to);
+            self.origins.connected(i,c.t);
             net.list[i].address=Some(here);
             return Ok(0)
         }
         if s.port==0 { net.bind(i,None,0)?; }
         if s.udp {
             net.list[i].peer=Some(to);
+            self.origins.connected(i,c.t);
             net.list[i].address=Some(here);
             return Ok(0)
         }
@@ -1109,6 +1126,7 @@ impl Vfs {
         let started=net.start(i);
         self.pump();
         started?;
+        self.origins.connected(i,c.t);
         let s=&mut inet().list[i];
         match s.phase {
             Phase::Connected=>{ s.told=true; Ok(0) }

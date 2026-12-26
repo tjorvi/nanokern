@@ -1,6 +1,8 @@
 import ctypes
 import errno
 import os
+import socket
+import struct
 import threading
 import time
 import warnings
@@ -199,4 +201,64 @@ assert receive(10) == pid and packet[2:4] == [73, 0]
 assert libc.syscall(167, pr_nano, 3, pid, ctypes.c_ulong(packet[0]), 0, 0) == 0
 assert receive(3) == pid and packet[3] == 0
 assert os.waitpid(pid, 0) == (pid, 0)
+# A sibling creates the socket and exits. A second child connects after
+# exec and then execs the same file again, keeping the descriptor open.
+left, right = socket.socketpair()
+creator = os.fork()
+if not creator:
+    sock = socket.socket(type=socket.SOCK_DGRAM)
+    socket.send_fds(right, [b"x"], [sock.fileno()])
+    os._exit(0)
+right.close()
+assert os.waitpid(creator, 0) == (creator, 0)
+fd, = socket.recv_fds(left, 1, 1)[1]
+ready, signal = os.pipe()
+read, write = os.pipe()
+pid = os.fork()
+if not pid:
+    for number in (fd, signal, read):
+        os.set_inheritable(number, True)
+    python = "/usr/bin/python3.12"
+    hold = f"import os; os.write({signal}, b'!'); os.read({read}, 1); os._exit(0)"
+    os.execv(python, [python, "-c", f"""
+import os, socket
+s = socket.socket(fileno={fd})
+s.connect(('127.0.0.1', 8080))
+os.execv('{python}', ['{python}', '-c', {hold!r}])
+"""])
+os.close(signal)
+os.close(fd)
+assert os.read(ready, 1)
+
+
+def origin(buffer=None, length=0):
+    return libc.syscall(25, pid, 0x4e505243, 25, fd, buffer, length)
+
+
+assert origin() == -1 and ctypes.get_errno() == errno.EPERM
+assert libc.syscall(167, pr_nano, 9, pid) == 0
+size = origin()
+assert size > 0, (size, ctypes.get_errno())
+raw = ctypes.create_string_buffer(size)
+assert origin(raw, size) == size
+records = struct.iter_unpack("<QQQQ", raw.raw)
+
+
+def lineage():
+    return list(iter(lambda: next(records), (0, 0, 0, 0)))
+
+
+opened, connected, current = lineage(), lineage(), lineage()
+assert not list(records)
+assert opened[0][0] == creator and connected[0][0] == current[0][0] == pid
+assert opened[1:] == connected[1:] == current[1:] and opened[1][0] == os.getpid()
+assert 0 < connected[0][1] < current[0][1], (connected, current)
+assert connected[0][2:] == current[0][2:] and all(current[0][2:]), current
+os.write(write, b"!")
+kind = libc.syscall(167, pr_nano, 2, pid, packet, 0)
+if kind == 10:
+    assert packet[2:4] == [63, 1]
+    assert libc.syscall(167, pr_nano, 3, pid, ctypes.c_ulong(packet[0]), 1, 0) == 0
+    kind = libc.syscall(167, pr_nano, 2, pid, packet, 0)
+assert kind == 3 and os.waitpid(pid, 0) == (pid, 0)
 print("delegate checks passed")

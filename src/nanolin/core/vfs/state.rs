@@ -181,6 +181,7 @@ impl Vfs {
         self.tables[t]=UNUSED;
         self.tables[t].slots[..3].fill(1);
         self.tables[t].group=group;
+        if self.alone && group&THREAD_FS==0 { self.origins.root(t,group); }
         self.tables[t].mask=0o22;
         store(cwd(t),b"/");
         store(root_path(t),b"/");
@@ -373,7 +374,8 @@ impl Vfs {
                 let child=self.table(arg);
                 self.tables[child]=self.tables[t];
                 self.tables[child].group=arg;
-                self.tables[child].net=self.net_of(t,kind);
+                self.inherit_network(t,kind,child);
+                if self.alone { self.origins.fork(t,child,arg); }
                 self.exe[child]=self.exe[t];
                 self.next_exe[child]=(Backend::None,0,false);
                 // The thread that forked may have a root of its own.
@@ -389,6 +391,10 @@ impl Vfs {
             2|3 => {
                 // An exec's program is the one it staged, if any.
                 self.exe[t]=if op==2 {self.next_exe[t]} else {(Backend::None,0,false)};
+                if self.alone && op==2 {
+                    let (fs,ino,_)=self.exe[t];
+                    self.origins.exec(t,group,self.dev(fs),ino);
+                }
                 self.next_exe[t]=(Backend::None,0,false);
                 for fd in 0..FDS {
                     let slot=self.tables[t].slots[fd];
@@ -404,6 +410,7 @@ impl Vfs {
                     self.unlock_owner(POSIX,group,None);
                     self.drop_groups(t);
                     self.forget_nets(group,None);
+                    if self.alone { self.origins.exit(t); }
                     self.tables[t]=UNUSED;
                     self.release_ns(self.tns[t] as usize);
                     self.tns[t]=0;
@@ -460,7 +467,7 @@ impl Vfs {
             NOTE_MOUNT => if arg<SLOTS { let c=self.fs_of(t,self.slot_tids[arg] as usize); self.mounted(c,arg) },
             crate::handoff::NOTE_NET => {
                 let target=self.table(arg);
-                self.tables[target].net=networks::NETS_OF+arg as u32;
+                self.new_network(target,arg);
                 if kind!=0 { self.notice_ns(arg,t,kind); }
             }
             NOTE_NS => self.notice_ns(arg,t,kind),

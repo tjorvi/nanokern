@@ -11,6 +11,7 @@ import ctypes
 import errno
 import os
 import struct
+from collections import namedtuple
 from types import SimpleNamespace
 
 import limits
@@ -54,6 +55,30 @@ def wide(address):
 
 def narrow(address):
     return address[12:] if address.startswith(bytes(10) + b"\xff\xff") else address
+
+
+Image = namedtuple("Image", "group generation device inode")
+Provenance = namedtuple("Provenance", "creator connection caller")
+
+
+def provenance(group, *, key=None, fd=None):
+    """Use key during a /nat decision, fd for a live descriptor snapshot.
+
+    Each tuple starts at the actor and runs back to its ancestors. During
+    connect the initiator is caller. Connection is empty until TCP starts.
+    """
+    if (key is None) == (fd is None):
+        raise ValueError("supply one pending key or descriptor")
+    op, target = (25, fd) if key is None else (26, key)
+    size = guest_nodes.control(group.tgid, op, target, ctypes.c_ulong())
+    data = ctypes.create_string_buffer(size)
+    used = guest_nodes.control(group.tgid, op, target, data, size)
+    records = struct.iter_unpack("<QQQQ", data.raw[:used])
+
+    def lineage():
+        return tuple(Image(*row) for row in iter(lambda: next(records), (0, 0, 0, 0)))
+
+    return Provenance(lineage(), lineage(), lineage())
 
 
 def handle(call, group, key):

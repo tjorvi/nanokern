@@ -246,6 +246,10 @@ impl Vfs {
             19=>{ let done=topology::replace(r.token,addr,len); self.inet_rerouted(); return done }
             20=>return Ok(self.net_used(key as u32) as i64),
             24=>{ inet::set_rules(key!=0); return Ok(0) }
+            25=>{
+                let i=self.socket_index(t,key,ipc::INET).ok_or(EBADF)?;
+                return self.inet_origin(t,i,r)
+            }
             11=>return self.list_ptys(r.token,addr,len),
             13=>return self.list_inet(r.token,addr,len,key as u32),
             12=>{
@@ -286,6 +290,11 @@ impl Vfs {
         if self.slot_groups[s]!=group as u32 || self.slot_tids[s]==u32::MAX ||
             h[0]!=handoff::SYNTHETIC as i64 || h[15] as u32!=(key>>12) as u32 { return Err(ENOENT) }
         let name=stored(pending(s));
+        if op==26 {
+            if name!=b"/nat" { return Err(EINVAL) }
+            let i=self.inet_pending(s).ok_or(EBADF)?;
+            return self.inet_origin(t,i,r)
+        }
         if op==0 {
             copy_out(r.token,addr,name)?;
             return Ok(name.len() as i64)

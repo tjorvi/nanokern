@@ -212,6 +212,9 @@ const EMPTY_ROOT:Location=Location{fs:Backend::None,ino:0};
 #[path = "net.rs"] mod net;              // The TCP/IP stack, smoltcp over loopback
 #[path = "inet.rs"] mod inet;            // Internet sockets without the service
 #[path = "topology.rs"] mod topology;    // Which namespace a packet goes to
+#[path = "network_context.rs"] mod network_context;
+use network_context::NetworkContext;
+#[path = "provenance.rs"] mod provenance;
 #[path = "networks.rs"] mod networks;    // Network namespaces and netlink sockets
 use {mount::*, inotify::*};
 
@@ -244,9 +247,9 @@ struct Table {
     creds: credentials::Credentials,
     slots: [u16; FDS],
     mask: usize,
-    net: u32, // Its network namespace (networks.rs)
+    net: NetworkContext,
 }
-const UNUSED: Table = Table {group:0,dispatcher:0,job:0,detached:false,creds:credentials::ROOT,slots:[0;FDS],mask:0,net:0};
+const UNUSED: Table = Table {group:0,dispatcher:0,job:0,detached:false,creds:credentials::ROOT,slots:[0;FDS],mask:0,net:NetworkContext::INITIAL};
 impl Table {
     fn free(&self, low:usize) -> Result<usize,i64> {
         (low..FDS).find(|&i| self.slots[i]==0).ok_or(-24)
@@ -339,7 +342,8 @@ struct Vfs {
     next_exe:[(Backend,i64,bool);GROUPS],
     threads_fs:usize,     // How many threads have their own
     real_access:bool,
-    nets:networks::Networks,
+    nets:network_context::Networks,
+    origins:provenance::Provenance,
     checked:usize, // The thread whose mount target the dispatcher just found fit
     caller:(usize,usize), // The request's descriptor table and filesystem table
     mount_id:u32,

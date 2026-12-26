@@ -36,6 +36,11 @@ cannot remove the namespace or acquire a direct VFS endpoint by installing
 a hook. An application can synthesize a successful response to its child,
 but the resource owner still decides whether to grant a real file handle.
 
+**Near-term priorities, equal weight.** Extract the smoltcp-backed Internet
+stack from the VFS and make namespacing an optional application. Use the
+[two workstreams](#two-near-term-workstreams) to discover which interfaces
+nanokern actually needs. Neither requires waiting for the WASM runtime.
+
 ## Decisions at a glance
 
 | Area | Direction | Consequence |
@@ -615,6 +620,15 @@ an operation that produces no event at all needs another observation point.
 Single-stepping, arbitrary instruction probes and scheduling policy still
 require their own control primitives.
 
+### Inherited state and compatibility adapters
+
+Inheritance applies to both behaviour and state. A pipeline answers
+“who handles this operation?” An inherited resource binding answers
+“which object does this process use?” A clock is a good test of the second
+question. Start with a nanolin-owned clock binding alongside its existing
+namespace records. Reuse ordinary mappings and lifecycle delivery. Add a
+generic kernel binding mechanism only if independent services need one.
+
 **Time.** A clock read can be a local computation. Linux
 [time namespaces](https://man7.org/linux/man-pages/man7/time_namespaces.7.html)
 offset monotonic and boot time while leaving wall time unchanged. Its
@@ -625,7 +639,10 @@ clock calls. Translate absolute deadlines back to the underlying clock.
 An optional wall-time offset could support tests. For arbitrary interception
 use a vDSO variant that forwards selected reads to the syscall pipeline.
 This still exposes raw counter reads unless EL0 counter access is controlled
-separately. Keep scheduler time independent.
+separately. Keep scheduler time independent. A page updated by the clock
+owner and mapped read-only by clients can support changing offsets without
+intercepting each read. Static offsets can use the existing loader path.
+Changing clock rate also requires reconciling already pending timers.
 
 **File events.** Mount namespaces determine resolution and visibility.
 The VFS can issue an access decision before an operation and publish a
@@ -636,6 +653,22 @@ A CPU store into an already writable shared mapping may produce no VFS
 event. [Linux inotify](https://man7.org/linux/man-pages/man7/inotify.7.html)
 has a similar limitation. If needed, specify a separate dirty-page or
 writeback event with explicit granularity and timing.
+
+Try a nanolin-only experiment first. The VFS already
+[compares cached pages with backing data](../src/nanolin/core/vfs/cache.rs#L230).
+When a comparison succeeds and differs, report the affected object and
+range after successful writeback. A failed comparison is inconclusive.
+Exclude private mappings. This misses transient changes and memory-only
+objects, and cannot identify a particular store or writer. Distinguish
+observed differences from first-write faults, durability and exact changes.
+If earlier notice proves useful, evaluate an opt-in generic first-write
+notification for watched shared pages, including alias and rearming costs.
+
+Publish richer facts before the compatibility adapter. Give native consumers
+the additional event. A Linux-compatible inotify view can omit it without
+suppressing ordinary write or close events. Test the same workload through
+both views. Once events are discarded at the source an adapter cannot
+recover them.
 
 **Signals.** Distinguish a sender's request from a pending signal and the
 recipient's delivery. The [signal supervisor](../SPEC.md#L704) can originate
@@ -648,6 +681,12 @@ scope. [Runner-provided devices](../src/nanokern/kernel/machine/device.rs)
 still issue interrupts and share memory. A driver can expose a completion
 message after acknowledging an interrupt. Keep interrupt handling, scheduler
 wakeups and memory ownership independent of application hooks.
+The [runner](../src/runner/macos/Block.swift) backs the virtual block
+device. The [native EL0 driver](../src/nanokern/guest/block.rs) understands
+the device protocol. Nanolin owns Linux descriptor, readiness and socket
+semantics. Use existing waits, grants and IPC first. A new EL1 primitive
+needs a concrete operation that an authorized service cannot safely observe
+or perform in EL0.
 
 **Existing Linux behaviour has gaps independent of middleware.** The
 [device BPF stub](../SPEC.md#L672) stores programs without enforcing them.
@@ -662,6 +701,87 @@ close the original descriptor and exit the sender. Check that the
 recipient's tracer follows the recipient, the file policy follows the open
 file and the last close releases its state. Keep this separate from the
 initial process-only milestone.
+
+### Explore namespaces as an optional application
+
+Split nanolin by what a workload chooses to run. A base environment can
+offer a single process view, filesystem root and network context. A launcher
+can derive a different view for its children without exposing the Linux
+namespace management API to them. A separate compatibility adapter can
+offer that API to an unmodified container runtime.
+
+```text
+ordinary compiler     → base nanolin
+isolated compiler     → launcher selects private resources → base nanolin
+container runtime     → Linux namespace adapter → same resource operations
+```
+
+These are deployment choices. Selecting a resource at setup need not add
+a handler call to every subsequent operation. An optional application can
+act as a launcher, own long-lived state or install hooks where needed.
+
+| Owner | Responsibility |
+|---|---|
+| Nanokern | Deliver messages, retain grants and isolate execution. |
+| Base nanolin services | Own tasks, files and sockets. Resolve operations against the selected resources and enforce authority. |
+| Namespace application | Create, share and select views within delegated authority. Maintain mappings and subscribe to lifecycle events where needed. |
+| Linux namespace adapter | Interpret namespace flags on clone, unshare and setns, and expose namespace handles through procfs. |
+
+The split has to respect [existing ownership](../SPEC.md#L710). A socket
+keeps the network context in which it was opened. A mount view must govern
+actual path resolution. PID translation reaches signals, waiting, terminal
+groups, locks, peer credentials and procfs. Moving only the syscall names
+would leave most of the implementation in place.
+
+Use UTS as a small independent test. Give two sibling groups different
+hostnames, verify inheritance across exec and test changes within a shared
+group. Pair this with the network context test below. Try a private mount
+view to test a real authority boundary. Require an unmodified guest tool to
+exercise the Linux API separately. Compare the same base image with and
+without each adapter, measuring loaded code, resident state and extra calls
+on unrelated paths.
+
+Make selection explicit at launch. An absent adapter must reject unsupported
+requests predictably, including optional flags on otherwise supported calls.
+Never acknowledge isolation that was not established. Installing a mandatory
+restriction binds the affected subtree. Losing its provider cannot restore
+the default view.
+
+### Optional subsystems as independent services
+
+A subsystem can own the entire operation. Its endpoint holds the state,
+accepts requests and produces replies or notifications. A Linux adapter
+packages those operations as syscalls. Middleware remains available for
+clients that need to observe or alter the requests. For example, a build
+can omit an Internet stack while keeping local pipes and Unix sockets.
+
+Two reasons justify investigating a split independently. A cohesive service
+may be useful to other personalities even when nearly every deployment uses
+it. A rarely used feature may save substantial code or state when omitted.
+Measure usage against representative workloads. For tightly coupled code
+consider optional packaging in an existing service before adding an IPC hop.
+
+| Candidate | What could leave the base | What has to cross the boundary |
+|---|---|---|
+| [System V message queues](../src/nanolin/ext/ipc/sysv.py) | Queue IDs, message selection, waiting senders and receivers | IPC namespace identity, credentials, data transfer, cancellation and namespace teardown |
+| [Pseudoterminals](../src/nanolin/core/vfs/pty.rs) | Terminal buffers, line discipline and terminal-specific ioctls | Descriptor lifetime, readiness, sessions, foreground groups and signals |
+| [Internet networking](../src/nanolin/core/vfs/net.rs) | TCP/UDP stack and packet processing | Socket handles, readiness, buffer grants and network context |
+| [Network filtering](../src/nanolin/ext/net/guest_nat.py) | Rule management and connection decisions | Network events and a trusted way to enforce mandatory decisions |
+| [Overlay volumes](../src/nanolin/core/vfs/overlay.rs) | Layer lookup and copy-up policy | Authorized backing volumes, stable object identity, rename and invalidation |
+
+Select providers when constructing the environment. Dispatch directly to
+the owner of a syscall family or object. An omitted subsystem should add no
+per-process tables, background work or catch-all handler on unrelated
+requests. A configured but dormant provider could start on demand if the
+startup and failure semantics are explicit.
+
+System V message queues are a later candidate. They use queue IDs, so an experiment
+can avoid designing a general remote file descriptor protocol. Run an
+unmodified sender and receiver with the provider installed. Test a blocked
+receiver interrupted by a signal, queue removal and isolation across IPC
+namespaces. Omit the provider and check the unsupported-call result and
+actual memory savings. Leave shared memory and semaphores alone until each
+has a reason to move.
 
 ## 12. One decision per invocation, several operations per request?
 
@@ -947,6 +1067,104 @@ in EL0 until the integration is sound.
 
 ## 16. Implementation plan
 
+### Two near-term workstreams
+
+#### First increment — make network inheritance explicit inside the VFS
+
+Start where both workstreams already meet. Keep one EL0 process, the current
+wire format, the existing Linux ABI and the existing smoltcp implementation.
+No new nanokern primitive, WASM engine or general pipeline registry is
+needed for this experiment.
+
+1. **Lock down the behaviour.** [The network tests](../tests/python-networks.py)
+   cover separate loopback listeners, thread-local selection, fork, exec
+   and setns. The transfer test passes a listener and an unconnected socket
+   from A to B. After the creator exits, the passed socket reaches A and a
+   fresh socket reaches B, with distinct replies at the same address.
+2. **Name the existing boundary.** [NetworkContext](../src/nanolin/core/vfs/network_context.rs)
+   wraps the existing wire identifier. The module handles selection,
+   inheritance, thread overrides and cleanup. The identifier grants no authority.
+3. **Pass context into socket creation.** The Linux adapter now resolves the
+   calling thread's context for Internet, Unix and netlink sockets. The
+   socket keeps it through duplication and transfer. Pathname resolution
+   and the scope of abstract Unix names remain unchanged.
+4. **Extract one operation end to end.** Try UDP loopback with an in-process
+   interface for create, bind, send, receive, readiness and close. Keep
+   Linux flags, guest pointers and descriptor allocation in the adapter.
+   Keep the existing shared packet pump during this step. Use concrete
+   calls until a second implementation requires an abstraction.
+
+**Provenance travels separately.** The [VFS](../src/nanolin/core/vfs/provenance.rs)
+retains the image that created an Internet socket and the one that connected
+it. An accepted socket retains the listener creator and acceptor. A policy
+can also ask who is calling now. These may be three different processes in
+different networks. Each image carries its kernel thread-group ID, exec
+generation and executable device/inode when known. Fork captures the
+parent's image then and there. Later execs and exits leave those snapshots
+intact. This is a record of actors at specific events, not a full exec log.
+
+During a pending network decision, use `guest_nat.provenance(group, key=key)`.
+The key identifies the staged open file and its serial. The caller is the
+prospective connector before a connection exists. A live descriptor lookup
+with `fd=fd` is a snapshot and can race with descriptor reuse. Both queries
+are optional and restricted to the bound dispatcher. Policies requiring
+provenance must reject unavailable identity. No lookup runs in smoltcp.
+
+The next test is a UDP round trip without handing the transport a VFS, process
+table or Linux request. Use the next independent binding (for example UTS)
+to discover which inheritance operations actually repeat.
+
+#### Longer-term targets
+
+**Internet stack.** The [VFS crate](../src/nanolin/core/vfs/Cargo.toml)
+links smoltcp directly. [net.rs](../src/nanolin/core/vfs/net.rs) wraps the
+loopback link and socket sets, but [inet.rs](../src/nanolin/core/vfs/inet.rs)
+also borrows raw sockets, drives the packet pump, inspects TCP states and
+implements Linux socket behaviour. [topology.rs](../src/nanolin/core/vfs/topology.rs)
+uses smoltcp addresses. Moving one file would leave both the dependency
+and the ownership problem in the VFS.
+
+1. Define a small in-process provider interface around socket operations
+   and readiness changes. Move transport state, packet pumping, clock input
+   and buffer ownership behind it. Keep implementation types private. Pass
+   an opaque network context at socket creation. Keep syscall decoding,
+   descriptor tables, duplication, descriptor passing and poll integration
+   with the Linux adapter and VFS.
+2. Make the provider independently buildable. Demonstrate a VFS build
+   without smoltcp that still supports files, pipes and Unix sockets.
+   Update the [architecture test](../tests/test_architecture.py) to check
+   the new dependency boundary. Measure image size, reserved address space
+   and resident memory separately.
+3. Compare colocated and separate EL0 deployments before choosing a default.
+   Prototype asynchronous readiness and batched data transfer. Avoid an IPC
+   round trip for each internal packet or TCP state transition.
+
+**Namespace application.** In parallel, separate creation and selection
+of inherited views from the Linux API that exposes them. Start with the
+UTS test and define the lifetime of a network context with the provider.
+Use [the current dispatcher](../src/nanolin/ext/process/guest_namespaces.py)
+and [VFS network state](../src/nanolin/core/vfs/networks.rs) as the behaviour
+baseline. A launcher should be able to provision an isolated view even
+when descendants have no namespace-management API. Test the Linux adapter
+separately with clone, unshare, setns and namespace handles. Include
+abstract Unix socket names even when Internet networking is omitted.
+
+**Joint acceptance test.** Bind the same loopback address and port in two
+independent network contexts. Show that connections reach the correct peer.
+Move one thread to the other context and create a new socket. Its old
+socket must retain its original context, including after transfer to a
+sibling with SCM_RIGHTS and exit of the creator. Check readiness, last
+close and context reclamation. Run [TCP/UDP](../tests/python-inet.py),
+[network namespace](../tests/python-networks.py) and
+[Linux socket](../tests/linux-net.c) coverage in their supported modes.
+
+This is a test of independent composition. The provider should work with
+one default network and no namespace application. The namespace application
+should be useful with no Internet provider. Their integration should require
+no Linux-specific EL1 operation.
+
+### Pipeline implementation sequence
+
 Each phase should leave the existing static environment usable. Keep the
 new path opt-in through the prototype. A failed installation leaves the
 parent and existing children unchanged. Failure of an active mandatory
@@ -1045,7 +1263,7 @@ hook must never silently fall through to a less restricted endpoint.
 | Trigger a timer, address-space stop and caller death during a hook | Bounded delay, safe teardown and no commit to a reused process slot. |
 | Compare native, EL0 and WASM chains of 1, 3 and 5 stages | Check output and effects first. Report p50/p99, CPU time, lock hold time, interrupt delay, image size and peak live memory. |
 
-**First milestone.** A parent installs an EL0 tracer for one child. That
+**First pipeline milestone.** A parent installs an EL0 tracer for one child. That
 child adds a second hook for a grandchild. Both share a terminal service.
 Demonstrate transformed input, a short-circuit answer, reverse replies,
 sibling isolation and safe cancellation. This tests the main architectural
