@@ -14,7 +14,8 @@ bench = false
 
 [features]
 default = ["internet"]
-internet = ["dep:smoltcp"]
+internet = ["dep:smoltcp", "public-service"]
+public-service = []
 
 [dependencies.smoltcp]
 optional = true

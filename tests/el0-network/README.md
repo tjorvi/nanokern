@@ -9,7 +9,10 @@ to benchmark in a child with 128 live ancestors occupying earlier VFS rows.
 
 The branch is for experiments only. The guest dispatcher internet test fails
 with EOPNOTSUPP. The worker lacks policy, full namespace topology and canonical
-process and exec provenance.
+process and exec provenance. On the reference and this version,
+the Kubernetes node test fails at `ip link set eth0 up`. BusyBox cannot
+open its AF_INET6 datagram socket under the dispatcher. Creating the
+dummy link and assigning the address via netlink both succeed.
 
 ## Opting in
 
@@ -18,29 +21,35 @@ guest without it. The launcher omits the worker image under `--no-network`.
 The loose runner checks for network.nano alongside its executable. The bundle
 checks for the embedded network section. Both use the same kernel and VFS.
 
-With `--scoped-network`, the wrapper submits the direct syscall mask and
-address families to the EL0 supervisor through guest syscall 3902. The
-supervisor validates the selectors, then attaches a fresh mailbox to the
-calling group. The caller must be single-threaded and have no previous
-binding. It cannot name a target worker or another group. Only the bundled
-worker image is supported. The wrapper execs the requested program.
-`--ipv4-only` excludes IPv6 and `--via-vfs` leaves the direct fd mask empty.
+With `--scoped-network`, the wrapper uses `nano_install_indexed` (3912).
+It submits an eight-byte image name, the address families to claim on
+`socket`, and a mask of direct operations. Nanolin validates the mask and
+reserves a fresh mailbox. A group must be single-threaded and have a free
+descriptor-service slot. Selecting an image always creates a new instance.
+`--ipv4-only` excludes IPv6 and `--via-vfs` leaves the direct mask empty.
 
-A fork inherits the endpoint. The VFS rebuilds the child's descriptor map
-and republishes surviving descriptors after exec. The first matching call
-starts a private worker with its own address space, smoltcp state and sparse
-packet buffers. VFS maps one metadata slice per worker. Socket descriptions
-identify the slice and retain the original key for last close. A queued
-SCM_RIGHTS transfer or pidfd_getfd can import a socket only into a group
-using that same initialized worker with the same live key.
+A fork inherits the endpoint. The VFS rebuilds the child's map on its fork
+notice and republishes surviving descriptors after exec. A lookup miss can
+reach the provider via VFS. The first matching call starts an independent
+EL0 process with private smoltcp state and sparse packet buffers. A
+description holds the pair (service identity, opaque key). SCM_RIGHTS
+and pidfd_getfd check that the recipient uses the same live service.
 
-Each worker has a dynamically allocated mailbox and a regular process ID.
-Only the supervisor and VFS have fixed mailboxes. Worker notice pages are
-allocated on demand. The VFS uses a separate metadata window large enough
-for all possible guest groups. Each description retains both its worker
-window and the local socket index. Last client exit retires the worker once
-its in-flight work drains. Reuse clears the metadata and continues the key
-sequence. VM-wide mode uses one inherited worker.
+Each service has its own mailbox and process. Only the supervisor and VFS
+have fixed mailboxes. The worker exports atomic readiness words. VFS can
+sample a word and subscribe to change notifications. The final client
+retires the worker once in-flight work drains. A new worker can start its
+local key sequence afresh because its service identity is never recycled.
+
+The [C provider test](provider.c) exercises the other installation form.
+A regular parent opens a listener and its child installs the inherited
+handle. No service image is present. It checks readiness, a retained
+ticket waking on a timer, dup, fork, changing flags, final close, owner
+death and a self-referential iovec that tries to expand the write window.
+The [hostname test](hostname.c) exercises exact-size and bounded replies,
+including copy-on-write pages, metadata, sibling scope, nested overrides,
+fork, exec and the command's exit status. The suite runs both wrapper
+orders and checks interrupted TCP I/O with and without SA_RESTART.
 
 The scope probe holds 14 independent listeners on the same address and
 port, checks per-worker counters, rejects cross-worker rights and tries
@@ -53,21 +62,76 @@ a real syscall through every handler, rejects duplicate replies, and kills
 a service with a delivered request. Both run with networking disabled.
 The zero build also checks EAFNOSUPPORT and working Unix sockets.
 
+## Public service measurements
+
+Apple silicon, Rust 1.98.1. The reference is a clean build of
+`37a172db`, which already runs smoltcp in a separate EL0 process with a
+private server API. The new worker uses the public service ABI. Both ran
+the same compiled probe with VM-wide networking and depth zero. Each row
+is the median of six runs per version, alternating order, after one warmup
+pair. Each 64-byte echo measures four syscalls, with 1,000 warmup echoes
+and 10,000 timed echoes. Bulk moves and checks 128 MiB in 32 KiB chunks.
+
+| vCPUs | Setup | TCP read/write µs | TCP send/recv µs | Unix read/write µs | TCP bulk MiB/s |
+|---:|---|---:|---:|---:|---:|
+| 1 | Fresh, reference | 4.47 | 4.19 | 3.49 | 1615 |
+| 1 | Fresh, public | 4.32 | 4.20 | 3.52 | 1610 |
+| 4 | Fresh, reference | 4.61 | 4.40 | 3.60 | 1570.5 |
+| 4 | Fresh, public | 4.43 | 4.23 | 3.56 | 1617 |
+| 1 | After poll, reference | 6.87 | 6.63 | 3.42 | 1543.5 |
+| 1 | After poll, public | 4.35 | 4.17 | 3.47 | 1641.5 |
+| 4 | After poll, reference | 6.91 | 6.69 | 3.44 | 1309.5 |
+| 4 | After poll, public | 4.44 | 4.25 | 3.50 | 1639 |
+
+The second setup adds one zero-timeout poll of the accepted socket before
+timing. The reference kept publishing readiness changes after that call.
+The new version samples a status word and subscribes only for a potentially
+blocking wait. While any poll, select or epoll wait is pending, the VFS
+conservatively keeps active subscriptions. A later update can release
+them. The status lookup currently searches live service owners.
+
+One public one-vCPU run after poll took 9.78 µs for TCP read/write. It is
+included in the median. These are loopback microbenchmarks with visible
+host scheduling noise. Small differences on fresh sockets are inconclusive.
+The runner prints the two VM-wide cases separately. To repeat a single
+case, run the probe with `bench verify 0` or `bench verify 0 observed`.
+
+In a separate one-vCPU profile, an initial implementation that brokered
+every buffer transfer cost about 9.5 µs per TCP read/write echo. Plain
+register bounds declared by EL0 and combined reply/receive removed these
+intermediate trips. After the nonblocking poll, VFS `serve.other` fell
+from 96,199 calls with a permanent subscription to 6 with a sample. All
+96,192 data calls reached the worker directly in both profiled cases.
+
+| Image | Reference bytes | Public bytes | Change in loadable bytes |
+|---|---:|---:|---:|
+| EL1 kernel.bin | 91,120 | 94,448 | +3,328 |
+| EL0 linux.bin | 622,744 | 639,840 | +3,368 |
+| EL0 files.nano | 523,760 | 540,272 | +1,544 |
+| EL0 network.nano | 670,416 | 669,976 | −3,312 |
+
+For the ELF images the last column counts file-backed PT_LOAD bytes,
+excluding file layout padding and zero-fill. The supervisor reserves a
+separate 1,138,688-byte zero-fill segment for the 1,024 indirect buffer
+snapshots, backed only on first access. Each worker has 8 KiB of private
+status words. The previous shared 32 KiB-per-worker slice is gone.
+The optional `withhostname` guest binary is 19,584 bytes.
+
 ## Lazy dense routes
 
 One map per group covers all selected fd calls. A zero entry falls through. EL1
-passes an opaque 64-bit value in x15, separately from the continuation tag.
+passes an opaque 64-bit key in x10 and a separate tag in x11.
 The VFS also supplies that value on fallback. The worker still checks the
 socket incarnation. This does not pin the socket through a blocked call.
 
 The map has 1024 entries. First insertion allocates an 8 KiB array. A failed
 allocation leaves the normal VFS path available. A group retains its array
 after last close and across exec until the binding drops. Lookup takes two
-loads. Last drop scans the free halves list. The worker no longer searches
-the shared 8 MiB table. Each metadata slice covers two 16 KiB pages.
+loads. Last drop scans the free halves list. Worker metadata stays private.
+A publisher that needs a descriptor's status reads one exported word.
 
 Host allocator test with 1024 bindings and no fragmentation, including slab
-metadata, excluding task records and the shared window:
+metadata and excluding task records, gave these totals.
 
 | Maps populated | EL1 KiB |
 |---:|---:|
@@ -119,7 +183,7 @@ binary. The image crosses the fifth 16 KiB executable page boundary.
 1. Gate the diagnostic syscall and exercise both build modes in CI.
 2. Pin socket identity across queued and blocked operations. Define ordering
    for last close, descriptor reuse, generation wrap, fork and exec. Add
-   deterministic races, readiness and signal restart tests. Stress notification
+   deterministic close races alongside the readiness and signal tests. Stress notification
    saturation with on-demand worker queues and 4096-entry boot rings.
 3. Restore dispatcher policy, namespace isolation and process ancestry across
    exec and descriptor transfer. Verify ICMP, compound calls and proc visibility.

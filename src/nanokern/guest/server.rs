@@ -3,7 +3,7 @@
 use core::arch::asm;
 #[path = "../abi/ipc.rs"]
 mod ipc;
-#[allow(unused_imports)] pub use ipc::{ATTACH,ATTACHED,POOL_FULL};
+#[allow(unused_imports)] pub use ipc::{ATTACH,ATTACHED,POOL_FULL,SERVICE_EXIT};
 #[path = "../abi/events.rs"]
 pub mod events;
 #[path = "panic.rs"]
@@ -39,10 +39,71 @@ pub struct Request {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Token(usize);
+pub struct Token(pub(crate) usize);
+
+#[cfg(feature="public-service")]
+#[path = "provider.rs"]
+pub mod provider;
 
 impl Token {
     pub const NONE: Token = Token(0); // Never names a caller.
+}
+
+// A trusted broker can inspect a service's live request and mediate
+// a transfer. The service is its caller and must own the given ticket.
+pub struct Peer {
+    owner: Token,
+    pub number: usize,
+    pub tid: usize,
+    pub group: usize,
+    pub args: [usize; 6],
+}
+impl Token {
+    pub fn sender(self) -> usize {
+        let id: usize;
+        unsafe { asm!("svc {op}", op=const ipc::SENDER, inlateout("x0") self.0 => id, options(nostack)); }
+        id
+    }
+
+    pub fn peer(self) -> Option<Peer> {
+        let (status, number, tid, group, a, b, c, d, e, f): (usize, _, _, _, _, _, _, _, _, _);
+        unsafe {
+            asm!("svc {op}", op=const ipc::PEER, inlateout("x0") self.0 => status,
+                 out("x1") number, out("x2") tid, out("x3") group, out("x4") a, out("x5") b,
+                 out("x6") c, out("x7") d, out("x8") e, out("x9") f, options(nostack));
+        }
+        (status == 0).then_some(Peer {owner:self, number, tid, group, args:[a,b,c,d,e,f]})
+    }
+}
+impl Peer {
+    pub fn read(&self, address: usize, out: &mut [u8]) -> bool {
+        let status: usize;
+        unsafe { asm!("svc {op}", op=const ipc::PEER_READ, inlateout("x0") self.owner.0 => status,
+            in("x1") address, in("x2") out.as_mut_ptr(), in("x3") out.len(), options(nostack)); }
+        status == 0
+    }
+
+    pub fn transfer(&self, address: usize, buffer: usize, len: usize, write: bool, reply: Option<usize>) -> usize {
+        let status: usize;
+        unsafe { asm!("svc {op}", op=const ipc::PEER_COPY, inlateout("x0") self.owner.0 => status,
+            in("x1") address, in("x2") buffer, in("x3") len, in("x4") write as usize,
+            in("x5") reply.is_some() as usize, in("x6") reply.unwrap_or(0), options(nostack)); }
+        status
+    }
+
+    pub fn forward_check(self, tag: usize) -> bool {
+        let status: usize;
+        unsafe { asm!("svc {op}", op=const ipc::PEER_CHECK, inlateout("x0") self.owner.0 => status,
+            in("x1") tag, options(nostack)); }
+        status == 0
+    }
+
+    pub fn reply(self, value: usize) -> bool {
+        let status: usize;
+        unsafe { asm!("svc {op}", op=const ipc::PEER_REPLY, inlateout("x0") self.owner.0 => status,
+            in("x1") value, options(nostack)); }
+        status == 0
+    }
 }
 
 // The last copy that failed: the caller, its address and whether it was a
@@ -57,6 +118,21 @@ pub fn set_member(group: usize, set: usize, key: usize, value: usize) -> bool {
              in("x1") key, in("x2") value, in("x3") set, options(nostack));
     }
     ok != 0
+}
+
+#[allow(dead_code)]
+pub fn observe(id: usize, offset: usize, watch: bool) -> Option<usize> {
+    let (ok, value): (usize, usize);
+    unsafe {
+        asm!("svc {op}", op=const ipc::OBSERVE, inlateout("x0") id => ok,
+             inlateout("x1") offset => value, in("x2") watch as usize, options(nostack));
+    }
+    (ok != 0).then_some(value)
+}
+
+#[allow(dead_code)]
+pub fn unobserve(id: usize) {
+    let _ = observe(id, usize::MAX, false);
 }
 
 #[allow(dead_code)]
@@ -142,6 +218,16 @@ impl Token {
         live != 0
     }
 
+    #[cfg(feature="public-service")]
+    pub fn read(self, address: usize, out: &mut [u8]) -> bool {
+        provider::read(self.0, address, out)
+    }
+    #[cfg(feature="public-service")]
+    pub fn write(self, address: usize, data: &[u8]) -> bool {
+        provider::write(self.0, address, data)
+    }
+
+    #[cfg(not(feature="public-service"))]
     pub fn read(self, address: usize, out: &mut [u8]) -> bool {
         let (status, missing): (usize, usize);
         unsafe {
@@ -152,6 +238,7 @@ impl Token {
         status == 0
     }
 
+    #[cfg(not(feature="public-service"))]
     pub fn write(self, address: usize, data: &[u8]) -> bool {
         let (status, missing): (usize, usize);
         unsafe {

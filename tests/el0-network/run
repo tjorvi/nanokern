@@ -10,8 +10,8 @@ mise exec rust@1.98.1 -- rustc --edition=2024 -Awarnings -O "$testdir/sets.rs" -
 . ./tools/build-rust.sh
 build_image src/nanokern/guest/app.ld "$testdir/native.rs" -o "$tmp/native.bin"
 build_image src/nanokern/guest/app.ld "$testdir/native.rs" --cfg client -o "$tmp/client.bin"
-set --
-for name in scope probe services; do
+set -- "$build/withhostname:/bin/withhostname"
+for name in scope probe services hostname provider; do
     mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -static -Os -s "$testdir/$name.c" -o "$tmp/$name"
     set -- "$@" "$tmp/$name:/bin/$name"
 done
@@ -26,6 +26,8 @@ for cpu in 1 4; do
     echo "$cpu vCPU"
     perl -e 'alarm 20; exec @ARGV or die $!' "$build/nano" --cpus "$cpu" "$build/kernel.bin" "native=$tmp/native.bin" "client=$tmp/client.bin"
     run_guest --no-network "$build/kernel.bin" services=/bin/services
+    run_guest --no-network "$build/kernel.bin" hostname=/bin/hostname
+    run_guest --no-network "$build/kernel.bin" provider=/bin/provider
     if [ ! -s "$build/network.nano" ]; then
         run_guest "$build/kernel.bin" scope=/bin/scope -- off
         if run_guest --scoped-network "$build/kernel.bin" scope=/bin/scope -- scoped 2>"$tmp/error"; then exit 1; fi
@@ -34,9 +36,15 @@ for cpu in 1 4; do
     fi
     run_guest --no-network "$build/kernel.bin" scope=/bin/scope -- off
     run_guest --scoped-network "$build/kernel.bin" scope=/bin/scope -- scoped
+    run_guest --scoped-network "$build/kernel.bin" withnetwork=/bin/withnetwork -- /bin/withhostname orchard /bin/hostname orchard network
+    run_guest --scoped-network "$build/kernel.bin" withhostname=/bin/withhostname -- orchard /bin/withnetwork /bin/hostname orchard network
     run_guest --scoped-network "$build/kernel.bin" withnetwork=/bin/withnetwork -- /bin/services mixed
     run_guest --scoped-network "$build/kernel.bin" withnetwork=/bin/withnetwork -- --ipv4-only --via-vfs /bin/scope narrow
+    echo "scoped network, fresh sockets"
     run_guest --scoped-network "$build/kernel.bin" withnetwork=/bin/withnetwork -- /bin/probe bench verify "${DEPTH:-0}"
+    echo "VM-wide network after nonblocking poll"
+    run_guest "$build/kernel.bin" probe=/bin/probe -- bench verify "${DEPTH:-0}" observed
+    echo "VM-wide network, fresh sockets"
     for mode in check inherit bench; do
         run_guest "$build/kernel.bin" probe=/bin/probe -- "$mode" verify "${DEPTH:-0}"
     done

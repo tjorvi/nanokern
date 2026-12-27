@@ -1,6 +1,6 @@
 // Guest services use the same pending-call queues as the boot servers.
 // They can answer a live token or continue that call. They never acquire
-// the server personality, memory operations or completion operations.
+// the private server personality or arbitrary completion operations.
 use super::*;
 use calls::{Call, Handler, Verdict};
 use server::Endpoint;
@@ -52,7 +52,7 @@ impl Drop for Port {
 
 enum Route {
     Number(usize, Port),
-    Indexed(pipeline::Binding),
+    Indexed(pipeline::Binding, Port),
 }
 struct Link {
     refs: usize,
@@ -108,7 +108,7 @@ pub struct State {
     source: Port,
     chain: Chain,
     // These are borrowed from chain only while a call is in flight.
-    pending: usize,
+    pub(super) pending: usize,
     cursor: usize,
 }
 impl Clone for State {
@@ -134,17 +134,27 @@ impl State {
         })
     }
     pub fn handles(&self, number: usize) -> bool {
-        self.routes()
-            .any(|r| matches!(r,Route::Number(n,_) if *n==number))
+        self.routes().any(|r| match r {
+            Route::Number(n, _) => *n == number,
+            Route::Indexed(b, _) => b.handles(number),
+        })
     }
     pub fn bindings(&self) -> impl Iterator<Item = pipeline::Binding> + '_ {
         self.routes().filter_map(|r| match r {
-            Route::Indexed(b) => Some(*b),
+            Route::Indexed(b, _keep_alive) => Some(*b),
             _ => None,
         })
     }
+    pub fn listener(&self) -> usize {
+        self.source.0
+    }
     pub fn attach(&mut self, b: pipeline::Binding) -> Option<()> {
-        self.chain.prepend(Route::Indexed(b))
+        let port = if b.managed() {
+            Port::default()
+        } else {
+            self.source.clone()
+        };
+        self.chain.prepend(Route::Indexed(b, port))
     }
     pub fn uses(&self, ep: usize) -> bool {
         self.bindings().any(|b| b.endpoint == ep)
@@ -156,22 +166,61 @@ impl State {
     }
     pub fn detach(&self, s: &mut Scheduler) {
         for b in self.bindings() {
-            if !s.has_clients(b.endpoint) {
+            if b.managed() && !s.has_clients(b.endpoint) {
                 s.retire_endpoint(b.endpoint)
             }
         }
     }
 }
 
-fn finish(s: &mut Scheduler, base: usize, result: usize) {
+fn complete(base: usize, result: usize) {
+    clear(base);
     unsafe {
-        let p = &mut *process(base);
-        p.services.pending = 0;
-        p.services.cursor = 0;
+        let p = &*process(base);
         (*saved(base)).frame.regs[0] = result;
         calls::complete(base, p.call);
     }
+}
+
+fn finish(s: &mut Scheduler, base: usize, result: usize) {
+    complete(base, result);
     s.enqueue(base)
+}
+
+pub(super) fn source(p: &Process) -> usize {
+    if p.personality == limits::native::INSTANCE_PERSONALITY {
+        p.mailbox
+    } else {
+        p.services.listener()
+    }
+}
+
+pub(super) fn sender(s: &Scheduler, owner: usize) -> Option<usize> {
+    let port = source(unsafe { &*process(owner) });
+    (port != 0 && s.servers[port].base == owner).then_some(port)
+}
+
+// Recheck the owner's mailbox and live ticket on every broker operation.
+pub(super) fn peer(s: &Scheduler, owner: usize) -> Option<(usize, usize)> {
+    let p = unsafe { &*process(owner) };
+    let port = source(p);
+    if port == 0 || s.servers[port].base != owner {
+        return None;
+    }
+    let client = s.servers[port].client(p.hooks[calls::ARG0], s.processes())?;
+    (unsafe { (*process(client)).services.pending } == port).then_some((port, client))
+}
+
+pub(super) fn clear(base: usize) {
+    let state = unsafe { &mut (*process(base)).services };
+    state.pending = 0;
+    state.cursor = 0;
+}
+
+pub(super) fn resolve(s: &mut Scheduler, port: usize, client: usize, value: usize) {
+    s.cancel_wait(client);
+    s.servers[port].forget(client);
+    finish(s, client, value);
 }
 
 // Called on exit and on replacement of the serving image. No caller
@@ -183,12 +232,10 @@ pub fn close(s: &mut Scheduler, base: usize) {
     }
     for b in s.processes() {
         if unsafe { (*process(b)).services.pending } == port {
-            s.servers[port].forget(b);
-            finish(s, b, GONE);
+            resolve(s, port, b, GONE);
         }
     }
-    s.servers[port].base = 0;
-    s.servers[port].receiving = false;
+    s.disconnect(port);
     unsafe { (*process(base)).services.source = Port::default() }
 }
 
@@ -197,6 +244,15 @@ fn interrupted(s: &mut Scheduler, base: usize, _: usize, _: usize) {
     s.servers[port].receiving = false;
     unsafe { (*saved(base)).frame.regs[0] = INTERRUPTED }
     s.enqueue(base);
+}
+
+pub(super) fn submit(s: &mut Scheduler, port: usize, frame: &mut Frame, call: &Call) -> Verdict {
+    unsafe { (*process(call.caller)).services.pending = port }
+    if s.servers[port].receiving {
+        s.cancel_wait(s.servers[port].base)
+    }
+    server::submit(s, port, frame, call);
+    Verdict::Pending
 }
 
 // The personality chooses where to expose these operations.
@@ -208,7 +264,7 @@ impl Handler for Services {
         }
         let base = call.caller;
         let p = unsafe { &mut *process(base) };
-        let source = p.services.source.0;
+        let source = source(p);
         let owner = source != 0 && s.servers[source].base == base;
         let [a, b] = call.args;
         match call.number.wrapping_sub(self.0) {
@@ -230,10 +286,10 @@ impl Handler for Services {
                 frame.regs[0] = id;
             }
             1 => {
-                frame.regs[0] = if source == 0
+                frame.regs[0] = if p.services.listener() == 0
                     || s.servers[source].service_id != a
                     || b >= calls::CHECK
-                    || (self.0..=self.0 + 4).contains(&b)
+                    || (self.0..=self.0 + 16).contains(&b)
                 {
                     INVALID
                 } else if s.servers[source].base == 0 {
@@ -249,24 +305,59 @@ impl Handler for Services {
                     0
                 };
             }
-            2 => {
+            op @ (2 | 16) => {
                 if !owner {
                     frame.regs[0] = INVALID;
                     return Verdict::Done;
                 }
+                // Atomically publish the next receive and return to the
+                // client, just as on a private server's reply/receive.
+                let ready = if op == 16 {
+                    let Some(client) = s.servers[source].client(a, s.processes()) else {
+                        frame.regs[0] = INVALID;
+                        return Verdict::Done;
+                    };
+                    s.cancel_wait(client);
+                    s.servers[source].forget(client);
+                    complete(client, b);
+                    Some(client)
+                } else {
+                    None
+                };
                 let ep = &mut s.servers[source];
-                if a != 0 && ep.queued.is_empty() {
+                if ready.is_none() && a != 0 && ep.empty() {
                     frame.regs[0] = AGAIN;
                     return Verdict::Done;
                 }
                 ep.receive(frame, false);
                 if !ep.receiving {
-                    *frame = unsafe { (*saved(base)).frame };
-                    return Verdict::Done;
+                    if ready.is_none() {
+                        *frame = unsafe { (*saved(base)).frame };
+                        return Verdict::Done;
+                    }
+                    s.enqueue(base);
+                    s.handoff = true;
+                } else if p.personality == limits::native::INSTANCE_PERSONALITY {
+                    if ep.retiring {
+                        memory::kernel_space();
+                        s.pay(0);
+                        s.set_current(0);
+                        s.retire_endpoint(source);
+                    }
+                } else {
+                    p.call = call.number;
+                    s.wait_for(base, waits::events::CHECK, 0, interrupted);
                 }
-                p.call = call.number;
-                s.wait_for(base, waits::events::CHECK, 0, interrupted);
-                s.resume_next(frame);
+                if let Some(client) = ready {
+                    if s.idle_cpus & s.capacity.allowed != 0 {
+                        unsafe {
+                            (*saved(client)).busy = false;
+                        }
+                    }
+                    s.switch_to(client, frame);
+                } else {
+                    s.resume_next(frame);
+                }
                 return Verdict::Pending;
             }
             op @ (3 | 4) => {
@@ -278,6 +369,7 @@ impl Handler for Services {
                     frame.regs[0] = INVALID;
                     return Verdict::Done;
                 };
+                s.cancel_wait(client);
                 s.servers[source].forget(client);
                 frame.regs[0] = 0;
                 if op == 3 {
@@ -300,9 +392,74 @@ impl Handler for Services {
                     return Verdict::Pending;
                 }
             }
+            op @ (6 | 7) if owner && frame.regs[4] == 0 => {
+                let write = op == 7;
+                let Some(client) = s.servers[source].client(a, s.processes()) else {
+                    frame.regs[0] = INVALID;
+                    return Verdict::Done;
+                };
+                let c = unsafe { &*process(client) };
+                if c.services.pending != source
+                    || !c.services.bindings().any(|binding| {
+                        binding.endpoint == source
+                            && binding.permits(client, b, frame.regs[3], write)
+                    })
+                {
+                    return Verdict::Next;
+                }
+                frame.regs[0] = if server::transfer(client, base, frame, write).is_ok() {
+                    0
+                } else {
+                    (-14isize) as usize
+                };
+            }
+            // Arm a retained token for an interrupt and optionally a timer.
+            // Wakeups reuse its ticket, so they can race with a normal reply.
+            12 | 13 => {
+                let client = owner
+                    .then(|| s.servers[source].client(a, s.processes()))
+                    .flatten();
+                if call.number == self.0 + 13 {
+                    frame.regs[0] = client.is_some() as usize;
+                } else if let Some(client) = client {
+                    s.cancel_wait(client);
+                    let timer = if b == usize::MAX {
+                        0
+                    } else {
+                        waits::events::TIMER
+                    };
+                    if unsafe { (*process(client)).hooks[calls::EVENT] } == 0 {
+                        s.wait_for(client, waits::events::CHECK | timer, b, server::wake)
+                    }
+                    frame.regs[0] = 0;
+                } else {
+                    frame.regs[0] = INVALID;
+                }
+            }
+            // Publish a read-only array of aligned words once per mailbox.
+            15 => {
+                let end = b
+                    .checked_mul(size_of::<usize>())
+                    .and_then(|n| a.checked_add(n));
+                if !owner
+                    || s.servers[source].words.1 != 0
+                    || b == 0
+                    || a == 0
+                    || a % size_of::<usize>() != 0
+                    || end.is_none_or(|n| n > 1 << 47)
+                {
+                    frame.regs[0] = INVALID;
+                } else {
+                    s.servers[source].words = (a, b);
+                    frame.regs[0] = 0;
+                }
+            }
+            // Only the personality brokers handle buffers and descriptors.
+            5..=11 | 14 => return Verdict::Next,
             _ => {
                 let mut at = core::mem::take(&mut p.services.cursor);
                 if at == 0 {
+                    p.hooks[calls::PAYLOAD] = 0;
                     at = p.services.chain.0
                 }
                 while at != 0 {
@@ -310,8 +467,9 @@ impl Handler for Services {
                     at = link.next;
                     let port = match &link.route {
                         Route::Number(number, port) if *number == call.number => port.0,
-                        Route::Indexed(binding) => {
-                            if binding.direct(p, call) {
+                        Route::Indexed(binding, _) => {
+                            if s.servers[binding.endpoint].base != base && binding.direct(p, call) {
+                                p.services.cursor = at;
                                 return binding.dispatch(s, frame, call);
                             }
                             continue;
@@ -322,13 +480,8 @@ impl Handler for Services {
                     if dst == 0 || dst == base {
                         continue;
                     }
-                    p.services.pending = port;
                     p.services.cursor = at;
-                    if s.servers[port].receiving {
-                        s.cancel_wait(dst)
-                    }
-                    server::submit(s, port, frame, call);
-                    return Verdict::Pending;
+                    return submit(s, port, frame, call);
                 }
                 return Verdict::Next;
             }
@@ -339,9 +492,9 @@ impl Handler for Services {
     fn cancel(&self, s: &mut Scheduler, caller: usize) {
         let state = unsafe { &mut (*process(caller)).services };
         let port = core::mem::take(&mut state.pending);
-        if port != 0 {
-            s.servers[port].forget(caller)
-        }
         state.cursor = 0;
+        if port != 0 {
+            s.cancel_request(port, caller);
+        }
     }
 }

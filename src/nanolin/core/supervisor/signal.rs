@@ -1023,6 +1023,12 @@ fn install_mask(tid: usize, mask: u64) -> usize {
     0
 }
 
+// Stable for a live thread. The service broker tags its slot with both
+// the serving mailbox identity and the current ticket.
+pub fn thread_slot(tid: usize) -> Option<usize> {
+    state().threads.iter().position(|t| t.tid == tid && tid != 0)
+}
+
 pub fn threads() -> usize { state().threads.iter().filter(|t| t.tid != 0).count() }
 
 // A thread's group, and what /proc/<pid>/status says of its signals: those

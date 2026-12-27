@@ -10,6 +10,7 @@ use crate::limits::files::{SYNTHETIC_BYTES as LIMIT, SYNTHETIC_FILES, SYNTHETIC_
 pub(super) const PAYLOAD:usize=2*PATH; // The most one write passes on
 struct Snapshot {
     used:bool,
+    fixed:bool, // A one-shot service reply needs no dispatcher on rewind.
     fresh:bool, // The contents just came, for the read that asked
     info:handoff::Metadata,
     len:usize,
@@ -17,7 +18,7 @@ struct Snapshot {
     pages:u32,
     name:[u8;NAME], // What the dispatcher calls it, wherever it is mounted
 }
-static mut POOL:[Snapshot;SYNTHETIC_FILES]=[const { Snapshot{used:false,fresh:false,info:[0;13],len:0,page:0,pages:0,name:[0;NAME]} };SYNTHETIC_FILES];
+static mut POOL:[Snapshot;SYNTHETIC_FILES]=[const { Snapshot{used:false,fixed:false,fresh:false,info:[0;13],len:0,page:0,pages:0,name:[0;NAME]} };SYNTHETIC_FILES];
 
 // The dispatcher's nodes are mounts of kind 3. The second byte of the kind
 // says which file system, whose nodes the dispatcher knows below this name.
@@ -426,6 +427,7 @@ impl Vfs {
         self.fill_contents(k,r.token,addr.checked_add(raw.len()).ok_or(EFAULT)?,len)?;
         let p=&mut pool[k];
         set_text(&mut p.name,name)?;
+        p.fixed=false;
         p.fresh=false;
         let i=match self.describe(Description{backend:Backend::Proc,ino:k as i64,handle:-1,flags:flags|if h[10]!=0 {VIA_RO} else {0},refs:1,..EMPTY}) {
             Ok(i)=>i,
@@ -444,6 +446,50 @@ impl Vfs {
         Ok(fd as i64)
     }
 
+    // A service may answer a pending openat with immutable bytes or an
+    // empty listing. It never names a client, an fd or a path in the VFS.
+    // In particular a listing does not grant a directory for path traversal.
+    pub(super) fn reply_file(&mut self, r: &Request) -> Reply {
+        let [_, inode, address, len, kind, _] = r.args;
+        let peer = r.token.peer().ok_or(EINVAL)?;
+        if peer.number != 56 || kind > 1 || kind == 1 && len != 0 || len > LIMIT {
+            return Err(EINVAL);
+        }
+        let t = self.tables.iter().position(|x| x.group == peer.group && peer.group != 0).ok_or(EINVAL)?;
+        let fd = self.snapshot(t, peer.args[2], kind == 1, inode, r.token, address, len);
+        if !peer.reply(fd.unwrap_or_else(|e| e) as usize) {
+            if let Ok(n) = fd { let _ = self.close(t, n as usize); }
+            return Err(EINVAL);
+        }
+        Ok(0)
+    }
+
+    fn snapshot(&mut self, t: usize, flags: usize, dir: bool, inode: usize, token: Token, addr: usize, len: usize) -> Reply {
+        if flags & 0o300 == 0o300 { return Err(EEXIST) }
+        if flags & O_PATH == 0 && flags & 3 == 3 { return Err(EINVAL) }
+        if dir && flags & O_PATH == 0 && flags & 3 != 0 { return Err(EISDIR) }
+        if !dir && flags & 0o40000 != 0 { return Err(ENOTDIR) }
+        let fd = self.tables[t].free(0)?;
+        let k = unsafe { &*(&raw const POOL) }.iter().position(|p| !p.used).ok_or(ENFILE)?;
+        self.fill_contents(k, token, addr, len)?;
+        let i = match self.describe(Description {
+            backend: Backend::Proc, ino: k as i64, handle: -1, flags, refs: 1, ..EMPTY
+        }) {
+            Ok(i) => i,
+            Err(e) => { self.drop_contents(k); return Err(e) }
+        };
+        let p = unsafe { &mut *(&raw mut POOL[k]) };
+        let mode = if dir { DIR | 0o555 } else { REG | 0o644 };
+        let ino = if inode == 0 { self.files[i].serial as u64 } else { inode as u64 };
+        p.info = [0, 0, PAGE, ino, mode as u64, 0, 0, 1, len as u64, 0, 0, 0, p.pages as u64];
+        p.used = true;
+        p.fixed = true;
+        p.name[0] = 0;
+        store(fd_path(i), b"");
+        self.tables[t].slots[fd] = i as u16 | if flags & 0o2000000 != 0 { CLOEXEC } else { 0 };
+        Ok(fd as i64)
+    }
+
     pub(super) fn release_synthetic(&mut self,f:Description) {
         self.drop_contents(f.ino as usize);
         unsafe { POOL[f.ino as usize].used=false; }
@@ -457,6 +503,15 @@ impl Vfs {
         let device=p.info[1];
         let n=match r.number {
             57=>return self.by_fd(t,r,i),
+            23..=25 if p.fixed=>return self.by_fd(t,r,i),
+            79|80|291 if p.fixed=>{
+                let stat=match r.number {
+                    291=>Self::put_statx(&p.info,r.token,r.args[4]),
+                    79=>Self::put_stat(&p.info,r.token,count),
+                    _=>Self::put_stat(&p.info,r.token,addr),
+                };
+                return stat.map(Step::Reply)
+            }
             79|80|291=>{
                 let s=self.stage(r)?;
                 head(s)[0]=handoff::STAGE_STAT;
@@ -481,6 +536,7 @@ impl Vfs {
                 self.files[i].cursor=pos as usize;
                 pos
             }
+            61 if p.fixed && p.info[4] as i64 & TYPE == DIR=>0,
             61=>{
                 if f.dir==0 { return Err(ENOTDIR) }
                 if f.cursor==0 && !p.fresh { return self.synthetic_call(r,i,0) }
@@ -502,7 +558,8 @@ impl Vfs {
             63..=70=>{
                 let write=r.number%2==0;
                 if f.flags&3==if write {0} else {1} { return Err(EBADF) }
-                if f.dir!=0 { return Err(EISDIR) }
+                if f.dir!=0 || p.fixed && p.info[4] as i64 & TYPE == DIR { return Err(EISDIR) }
+                if p.fixed && write { return Err(EPERM) }
                 let positional=r.number>=67;
                 if positional && (offset as i64)<0 { return Err(EINVAL) }
                 let mut pos=if positional {offset} else {f.cursor};
@@ -516,7 +573,7 @@ impl Vfs {
                     return self.synthetic_call(r,i,iovs.total)
                 }
                 if device==0 {
-                    if pos==0 && !p.fresh { return self.synthetic_call(r,i,0) }
+                    if pos==0 && !p.fixed && !p.fresh { return self.synthetic_call(r,i,0) }
                     p.fresh=false;
                 }
                 if !write && matches!(device,0x108|0x109) {

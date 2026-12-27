@@ -29,7 +29,8 @@ pub fn receive(nonblocking: bool) -> Result<Request, isize> {
     let (number, thread, group, a, b, c, d, e, f);
     unsafe {
         asm!("svc #3905",inout("x0") token,out("x1") number,out("x2") thread,out("x3") group,
-            out("x4") a,out("x5") b,out("x6") c,out("x7") d,out("x8") e,out("x9") f,options(nostack));
+            out("x4") a,out("x5") b,out("x6") c,out("x7") d,out("x8") e,out("x9") f,
+            out("x10") _,out("x11") _,out("x12") _,options(nostack));
     }
     if (token as isize) < 0 {
         return Err(token as isize);

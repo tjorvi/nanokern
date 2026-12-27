@@ -329,7 +329,17 @@ impl Vfs {
     }
 
     pub(super) fn notice(&mut self,[group,op,arg,kind]:[usize;4]) {
-        if group==0 && op==usize::MAX {bridge::ack(arg); self.ipc_touch(); return}
+        if group==0 && op==abi::SERVICE_EXIT {
+            // A dead provider can never update or reuse this identity.
+            for f in &mut self.files[..=self.max_file] {
+                if f.refs!=0 && f.route.0==arg {
+                    f.parent=0;
+                    f.cursor=0x18; // POLLHUP | POLLERR
+                }
+            }
+            self.ipc_touch();
+            return
+        }
         if op==0 && group==0 {
             self.nanofs_events();
             return

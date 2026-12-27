@@ -719,8 +719,8 @@ fn told(token:Token,address:usize,len:usize,s:&Socket)->Result<Option<IpAddress>
 
 impl Vfs {
     // socket(2) for the families here. Others go on as before.
-    pub(super) fn inet_socket(&mut self,t:usize,r:&Request,context:NetworkContext)->Result<Option<Step>,i64> {
-        let [domain,kind,protocol,..]=r.args;
+    pub(super) fn inet_socket(&mut self,t:usize,args:[usize;6],context:NetworkContext)->Result<Option<Step>,i64> {
+        let [domain,kind,protocol,..]=args;
         if !matches!(domain,2|10) { return Ok(None) }
         if kind&!(0xf|O_NONBLOCK|O_CLOEXEC)!=0 { return Err(EINVAL) }
         let (udp,icmp)=match (kind&0xf,protocol) {

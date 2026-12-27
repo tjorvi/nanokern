@@ -55,6 +55,22 @@ pub const POST_TO: usize = 27;
 // query a group's binding but cannot attach a service.
 pub const CONFIGURE: usize = 28;
 pub const BINDING: usize = 29;
+// The broker holds a delivered token. Its caller must own the ticket
+// in argument zero. A service never supplies a target process ID.
+pub const PEER: usize = 30;
+pub const PEER_READ: usize = 31;
+pub const PEER_COPY: usize = 32;
+pub const PEER_REPLY: usize = 33;
+// Non-reused identity of a delivered request's sender as a service owner.
+pub const SENDER: usize = 34;
+// Read an exported word. Nonzero x2 also subscribes before sampling.
+// Passing x1 = MAX ends this publisher's subscription to the mailbox.
+pub const OBSERVE: usize = 35;
+// Take a service's interrupted request back into the supervisor mailbox.
+// The service cannot originate a check or choose its continuation.
+pub const PEER_CHECK: usize = 36;
+// Descriptor publisher notice [0, SERVICE_EXIT, service_id, 0].
+pub const SERVICE_EXIT: usize = usize::MAX;
 pub const ATTACH: usize = 0;
 pub const ATTACHED: usize = 1;
 pub const POOL_FULL: usize = 2;

@@ -61,7 +61,7 @@ pub struct Personality {
     pub supervised: Option<Lifecycle>,
 }
 
-pub static PERSONALITIES: [&Personality; 6] = [&native::NATIVE, &linux::LINUX, &server::SERVER, &server::SERVER, &linux::LINUX_EL0, &server::SERVER];
+pub static PERSONALITIES: [&Personality; 6] = [&native::NATIVE, &linux::LINUX, &server::SERVER, &server::SERVER, &linux::LINUX_EL0, &linux::SERVICE];
 
 // Words of per-process data handlers may keep, assigned here.
 pub const PAYLOAD: usize = crate::limits::native::ROUTE_PAYLOAD;

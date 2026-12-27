@@ -6,7 +6,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
-#include <unistd.h>
+#include "../../src/nanokern/guest/services.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"line %d: %s (errno=%d)\n",__LINE__,#x,errno); _exit(2); } } while (0)
 static struct sockaddr_in addr;
@@ -45,12 +45,16 @@ static void join(int pid) {
     int st;
     CHECK(waitpid(pid,&st,0)==pid && st==0);
 }
-static long plan(unsigned long op) {
-    return syscall(3902,op,0UL,0UL,0UL,0UL,1UL<<AF_INET);
+static unsigned long image(void) {
+    unsigned long id;
+    memcpy(&id,"smoltcp",sizeof id);
+    return id;
 }
 static void denied(void) {
-    CHECK(plan(0)==-1 && errno==EPERM);
-    CHECK(plan(1)==-1 && errno==EINVAL);
+    const struct nano_selector mask={0};
+    CHECK(nano_install_indexed(0,image(),SYS_socket,1UL<<AF_INET,&mask)==-EPERM);
+    CHECK(nano_install_indexed(0,0,SYS_socket,1UL<<AF_INET,&mask)==-EINVAL);
+    CHECK(syscall(3902,0L,0L,0L,0L,0L,1UL<<AF_INET)==-1 && errno==ENOSYS);
     CHECK(syscall(3901)==-1);
 }
 static int launch(const char *mode) {
@@ -135,7 +139,8 @@ int main(int argc,char **argv) {
         close(listener());
     } else {
         offline();
-        CHECK(syscall(3902,0L,1UL,0UL,0UL,0UL,1UL<<AF_INET)==-1 && errno==EINVAL);
+        const struct nano_selector bad={.calls={1}};
+        CHECK(nano_install_indexed(0,image(),SYS_socket,1UL<<AF_INET,&bad)==-EINVAL);
         int pair[2];CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
         CHECK(dup2(pair[1],80)==80);close(pair[1]);
         int pid=launch("tree");

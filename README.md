@@ -7,7 +7,12 @@ A build. A test suite. A coding agent fixing a bug and running the tests. Most o
 
 The host already manages memory and caches files. How much of that machinery do you need to build twice?
 
-**nanokern** is an experimental microkernel built from scratch for microVMs on Apple Silicon Macs. It runs unmodified ARM64 Linux binaries, from Bash to Kubernetes, without booting a Linux kernel.
+**nanokern** is an experimental microkernel built from scratch for microVMs on Apple Silicon Macs. It runs unmodified ARM64 Linux binaries, including Bash and CPython, without booting a Linux kernel.
+
+**A guest process can extend the syscalls its children see.** In the
+experimental [inherited service API](#inherited-syscall-services-experimental),
+a launcher can give one subtree a hostname, another a private TCP/IP stack
+and a third both. The programs inside those trees use ordinary Linux calls.
 
 I’m looking for a handful of early experimenters. [Boot it](#quick-start), bring a workload and [tell me what breaks](https://github.com/tjorvi/nanokern/issues).
 
@@ -204,7 +209,7 @@ Despite being an experimental microkernel with zero Linux code in EL1, unmodifie
 - **Real dev & agent workflows:** `pnpm install` (47,000 files / 962 MiB — **faster than single-CPU Docker**), Node.js, Claude Code CLI, Python (including `asyncio` & `multiprocessing`), Go, GCC, Vim, `tmux`, interactive Bash with job control.
 - **Full distros & package builds:** Alpine 3.22 (musl), Ubuntu 24.04 (glibc), and Nix (`nix-build` / `nix run`).
 - **GUI & heavy tools:** FreeCAD and Blender rendering on a virtual display.
-- **Containers & Kubernetes:** Full Linux namespaces, cgroups v2, seccomp, veth/bridge CNI networking, `runc`, `containerd`, `etcd`, and a Kubernetes 1.31 control plane + `kubelet` running pods with CoreDNS.
+- **Containers and Kubernetes** use the guest dispatcher. The experimental split worker still needs managed networking before the [Kubernetes node test](#kubernetes-smoke-test) can pass on this branch.
 
 ---
 
@@ -309,8 +314,12 @@ build/nanofs-tool layer root.nfs 1 --to 2 change.tar
 I plan to let the host set a memory budget for each VM. With more information from the guest, the host could also take the requesting process, user or allocation rate into account. Those are ideas for future experiments.
 
 ### 2. Linux as a pluggable personality (`nanolin`)
-The EL1 core knows no Linux semantics — a 49-line `Personality` hook ([`src/nanokern/kernel/personality/linux.rs`](src/nanokern/kernel/personality/linux.rs)) decodes `svc #0` (`x8`) and sends calls down a composable middleware chain (profiler → seccomp → VFS → supervisor), while Linux itself lives in EL0.
-- **Hot paths live in `src/nanolin/core/` (Rust + vDSO):** ELF loading, futexes, signals, VFS, a vDSO for `clock_gettime`/`gettimeofday` that never traps, and `smoltcp` container networking where bridges, veth pairs, and `nftables` rules are boiled down into flat namespace-to-namespace tables (zero virtual-wire hops and zero per-packet rule cost).
+The [Linux personality](src/nanokern/kernel/personality/linux.rs) decodes
+`svc #0` and sends calls through profiling, seccomp, inherited handlers,
+the VFS and the supervisor. Guest-installed handlers run as separate processes.
+EL0 Rust implements the loader, futexes, signals, VFS and an optional
+smoltcp worker. The vDSO handles clock reads without a trap.
+
 - **The programmable layer lives in `src/nanolin/ext/` (Python):** Rarely-called Linux compatibility corners (netlink, cgroups, `/proc`, SysV IPC) and experimental microVM-native extensions run in a guest Python dispatcher — an ordinary Linux process inside the VM that binds its child tree via `BIND_SERVICE`, letting you prototype new syscalls or weird ideas in Python and port to Rust *only* when the profiler proves they matter.
 - **Pragmatic, not dogmatic:** Running `nanolin` in EL0 gives extra isolation for agentic/untrusted workloads and keeps the EL1 kernel tiny, while the chain architecture means hot paths can move into EL1 if profiler numbers ever justify it. Every chosen table size and constant lives in [`src/nanokern/limits.rs`](src/nanokern/limits.rs) with its measured memory/time cost and overflow behavior.
 
@@ -400,7 +409,7 @@ child exited with 42
 | --- | --- |
 | `just build` | Boot and build NanoFS tools, nanogate and Borderguard |
 | `just check` | Run host Python checks without a VM |
-| `just test` | Build, check, and run filesystem, HTTP, Borderguard and metrics tests |
+| `just test` | Build, check and run filesystem, inherited-service, networking, Borderguard, NanoStore and metrics tests |
 | `just test-k8s` | Boot a single-node Kubernetes cluster and exercise pods, DNS, services, scaling and rollout |
 | `just test-fs` / `just test-network` | Run a focused group of VM tests |
 | `just bench` | Run the NanoFS microbenchmark |
@@ -419,10 +428,28 @@ can answer or pass the call to the next handler. Fork and exec preserve the
 client's chain. The service runs as an ordinary process and can itself use
 the system calls it handles for its children.
 
-See the [Linux C API](src/nanokern/guest/services.h), [native Rust API](src/nanokern/guest/services.rs)
-and [five-process example](tests/el0-network/services.c). These scalar hooks
-work even with networking omitted. The [service ABI](SPEC.md#inherited-services)
-describes how they compose with the indexed socket handler.
+For example, on a NanoFS root containing Linux ARM64 `/bin/uname`, run the wrapper like this.
+
+```sh
+build/nano --no-network --nanofs root.nfs:/:ro build/kernel.bin \
+    withhostname=build/withhostname -- orchard /bin/uname -n
+# orchard
+```
+
+[withhostname](src/nanolin/core/withhostname.c) is an ordinary guest program.
+It answers `uname`, serves fixed hostname and domainname files under
+`/proc/sys/kernel`, and refuses attempts to change them. Nesting another
+wrapper overrides the view for that subtree. It recognises exact absolute
+paths and stays alive until the command exits. This demonstrates a fixed
+view. Mutable UTS namespaces and joining another namespace remain separate
+work.
+
+The [C API](src/nanokern/guest/services.h) includes bounded transfers and
+descriptor-backed services. An [ordinary guest device](tests/el0-network/provider.c)
+can return an fd and report readiness even in a build without smoltcp.
+See also the [native Rust API](src/nanokern/guest/services.rs),
+[five-process example](tests/el0-network/services.c) and
+[service ABI](SPEC.md#inherited-services).
 
 ### Optional guest networking (experimental)
 
@@ -449,14 +476,27 @@ buffers. Children inherit that worker across fork and exec. Independent
 trees can listen on the same port. Mailboxes and worker processes are
 allocated on demand and released when their last clients exit.
 
-Any single-threaded offline guest can opt in. Use the zero build or
-`--no-network` when opt-in must be impossible.
+With both guest executables installed on the disk, either order works.
+
+```sh
+withnetwork withhostname orchard /bin/my-program
+withhostname orchard withnetwork /bin/my-program
+```
+
+A single-threaded guest with an empty descriptor-service slot can request
+its own fresh stack. The service API cannot select a running stack by ID.
+Use the zero build or `--no-network` to omit the supplied stack entirely.
+An ordinary guest can still implement a device or protocol in its own tree.
 
 These options apply to the standalone in-guest Linux service. The guest
 dispatcher still lacks policy integration. The gateway requires VM-wide
 networking. See [routing tests and limitations](tests/el0-network/README.md).
 
 ### Kubernetes smoke test
+
+On this experimental branch the dispatcher cannot yet open Internet
+sockets through the separate worker. The node test currently stops while
+bringing up `eth0`. See the [network experiment notes](tests/el0-network/README.md).
 
 Run `just test-k8s` after `mise install`. The first run downloads about
 567 MiB of [pinned Linux ARM64 fixtures](tests/k8s.lock) into
@@ -465,9 +505,9 @@ fetch only missing or damaged files. No Docker daemon, host Kubernetes
 installation or kubeconfig is needed.
 
 The [node test](tests/python-node.py) creates a fresh 4 GiB sparse NanoFS
-disk and a temporary service-account key. It boots Kubernetes 1.31.2,
-waits for the node to become ready, runs workloads through containerd and
-runc, then checks CoreDNS and a rolling deployment. Look for
+disk and a temporary service-account key. After network setup it should
+boot Kubernetes 1.31.2, wait for the node to become ready, run workloads
+through containerd and runc, then check CoreDNS and a rolling deployment. Look for
 `node checks passed`. The test removes its disk and key on exit.
 
 ### Bundle the guest runtime

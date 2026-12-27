@@ -6,8 +6,7 @@ Each AArch64 vCPU boots in EL1h with interrupts masked. The default is one vCPU.
 | --- | --- |
 | 0x20000000–0x20007FFF | Native app code and data (EL0 virtual addresses) |
 | 0x20008000–0x2000BFFF | Native app's non-executable stack |
-| 0x20010000–0x2002FFFF | Private EL0 server's zero-initialized state (EL0 virtual addresses) |
-| 0x20030000–0x2FFFFFFF | Private EL0 server's code past its entry page (EL0 virtual addresses) |
+| 0x20010000–0x2FFFFFFF | Private EL0 server state, page-aligned code, constants and demand-backed service windows. The linker sizes each segment below the device pages |
 | 0x30000000–0x30003FFF | Optional device registers, mapped only to its native driver |
 | 0x30004000–0x30407FFF | Device DMA window, one queue page and 4 MiB of data |
 | 0x30408000–0x30427FFF | Optional 128 KiB transfer window shared by a private driver and its host client |
@@ -42,9 +41,16 @@ Each AArch64 vCPU boots in EL1h with interrupts masked. The default is one vCPU.
 | 0x7FFFFF7FC000–0x7FFFFF7FFFFF | Linux vDSO including signal return trampoline (read and execute) |
 | 0x7FFFFF800000–0x7FFFFFFFFFFF | Linux process's non-executable stack, mapped on demand |
 
-The catalog starts with a little-endian u64 total size including the header. Each consecutive record contains a little-endian u32 UTF-8 name length, a u32 region count, a u32 kind naming the app's personality (0 for a native app, 1 for a Linux app, 2 for the private EL0 server, 3 for the guest VFS, 4 for a Linux app with no host service, 5 for an instantiable EL0 server), the name bytes, and the regions, without padding. Linux records have no regions: the Linux service builds their images. Bit 8 of the kind word grants the block device's slot to a native app, and bit 9 the host service's, whose window is a region with flags 8 and its physical address as the bytes. The runner gives every native app other than a Linux one its metrics region the same way, at 0x38000000 with 8 pages; the kernel maps it without making it the process's own. Each region has a u64 page-aligned virtual address, a u32 page count, u32 flags (ELF PF_X = 1, PF_W = 2, PF_R = 4), a u32 byte count of at most the region's size, and those bytes. The rest of the region starts zeroed. The first entry is the initial process. For a catalog containing Linux apps, the runner appends an anonymous server record from `linux.bin`. Its empty name excludes it from app launches. The built server is a static ELF whose load segments become the record's regions, as for a `.nano` file (`src/nanolin/core/supervisor/server.ld`): a read-execute entry page at 0x20000000 holding only the entry point, a zeroed read-write completion page at 0x20004000, eight zeroed read-write pages of state at 0x20010000 for its `.data` and `.bss`, and its code and constants from 0x20030000, below 0x30000000. It also gets the usual native stack. A flat binary of at most one page is accepted instead, as one read-execute page at 0x20000000 with the same completion and state pages. The runner rejects empty or duplicate names, invalid image sizes, and catalogs that leave insufficient room for the first process.
+The catalog starts with a little-endian u64 total size including the header. Each consecutive record contains a little-endian u32 UTF-8 name length, a u32 region count, a u32 kind naming the app's personality (0 for a native app, 1 for a Linux app, 2 for the private EL0 server, 3 for the guest VFS, 4 for a Linux app with no host service, 5 for an instantiable public EL0 service), the name bytes, and the regions, without padding. Linux records have no regions: the Linux service builds their images. Bit 8 of the kind word grants the block device's slot to a native app, and bit 9 the host service's, whose window is a region with flags 8 and its physical address as the bytes. The runner gives every native app other than a Linux one its metrics region the same way, at 0x38000000 with 8 pages; the kernel maps it without making it the process's own. Each region has a u64 page-aligned virtual address, a u32 page count, u32 flags (ELF PF_X = 1, PF_W = 2, PF_R = 4), a u32 byte count of at most the region's size, and those bytes. The rest of the region starts zeroed. The first entry is the initial process. For a catalog containing Linux apps, the runner appends an anonymous server record from `linux.bin`. Its empty name excludes it from app launches. The built server is a static ELF whose load segments become the record's regions, as for a `.nano` file (`src/nanolin/core/supervisor/server.ld`): a read-execute entry page at 0x20000000 holding only the entry point, a zeroed read-write completion page at 0x20004000, read-write state starting at 0x20010000, then page-aligned code, constants and a zero-fill segment for request bounds, all below 0x30000000. It also gets the usual native stack. A flat binary of at most one page is accepted instead, as one read-execute page at 0x20000000 with the same completion and state pages. The runner rejects empty or duplicate names, invalid image sizes, and catalogs that leave insufficient room for the first process.
 
-For anonymous servers, flags 22 with an empty payload reserve private read-write pages backed on first access. A flags-8 region with two little-endian u64 words describes a shared array of equal slices. The words give the first physical address and slice count. The kernel maps one region-sized slice according to the instance index. The network image uses private buffers at 0x9A000000–0x9E1FFFFF and a 32 KiB slice at 0x9E200000. The VFS maps the sparse metadata window at 0x9A000000–0x9E1FFFFF. The first physical slice starts at sharedMemoryBase + 0x1A000000. Worker startup receives the public window index plus the boot endpoint count in x0. The kernel keeps mailbox addresses private.
+A named kind-5 image is available for fresh service instances. Ordinary
+native launches skip it. Flags 22 with an empty payload reserve private
+read-write pages backed on first access. The `smoltcp` image uses these at
+0x9A000000–0x9E1FFFFF for 66 MiB of packet storage per instance. The VFS
+has no mapping of this region. EL1 also backs the unused writable tail
+of a service image and multi-page zero-fill segments of anonymous servers
+on demand. The one-page completion area of a private server stays resident.
+Mailbox addresses stay private to EL1.
 
 ## Bundled guest images
 
@@ -155,7 +161,7 @@ existing dispatch path.
 |---|---|---|
 | 3903 listen | none | Open the calling thread's mailbox and return its handle. Repeated calls return that handle. |
 | 3904 install | x0 handle, x1 call number | Prepend a rule to this thread's inherited chain. |
-| 3905 receive | x0 nonzero for nonblocking | x0 single-use token, x1 number, x2 thread, x3 group, x4–x9 six arguments. Empty nonblocking receive returns −EAGAIN. |
+| 3905 receive | x0 nonzero for nonblocking | x0 single-use token, x1 number, x2 thread, x3 group, x4–x9 six arguments, x10 key, x11 tag, x12 event. Empty nonblocking receive returns −EAGAIN. |
 | 3906 reply | x0 token, x1 result | Complete the call and wake the client. |
 | 3907 next | x0 token | Resume the original request after this rule. |
 
@@ -168,20 +174,98 @@ receives requests and consumes tokens. Replies may arrive out of order.
 A second use of a token returns −EINVAL.
 
 The owner skips its own rules. Matching proceeds newest first. Service
-operations and internal events bypass scalar rules. Ordinary handlers see
-register words and have no client-memory or completion-operation interface.
-A client retains its chain across exec. When a serving thread exits or
-replaces its image, pending callers receive −EPIPE and future calls skip
-the closed endpoint. A dead client invalidates its token. Forwarding moves
-a saved cursor and transfers the pending request without nesting handlers.
+operations and internal events bypass scalar rules. A client retains its
+chain across exec. A serving thread's exit or exec completes pending
+requests with −EPIPE. Subsequent calls skip closed scalar rules. An indexed
+route to a dead owner fails with −EPIPE. A dead client invalidates its
+ticket. Forwarding moves a saved cursor without nesting handlers.
 
-The standalone Linux supervisor also installs indexed selectors through
-its private IPC interface. Linux call 3902 validates a network plan and
-attaches a fresh instance of the runner-supplied service image. Indexed
-and scalar rules share ordering, inheritance, mailboxes and reply queues.
-Only the trusted service image uses descriptor maps, VFS continuations
-and client memory transfers. Each network tree currently has one indexed
-binding. Other threads in a group must be absent during that installation.
+### Linux service operations
+
+[services.h](src/nanokern/guest/services.h) exposes these operations for
+standalone Linux. [provider.rs](src/nanokern/guest/provider.rs) uses the
+same ABI from the bundled worker. Its personality exposes these public
+controls and first-touch faults. It has no private server mailbox operations.
+
+| Operation | Inputs in order from x0 | Effect |
+|---|---|---|
+| 3908 reply bytes | ticket, zero, source, size | Complete an exact fixed-size result in the caller's output argument |
+| 3909 read | ticket, client address, destination, size, mode | Copy input. Mode 1 reads the path through its first NUL and returns the count including NUL |
+| 3910 write | ticket, client address, source, size, zero | Copy output without completing the request |
+| 3911 snapshot | ticket, optional inode, source, size, kind | Complete openat with immutable bytes (0) or an empty listing (1) |
+| 3912 install indexed | listener, image, mask pointer, creation call, values | Install a descriptor selector on the calling group |
+| 3913 reply fd | ticket, key, optional status index plus one, flags, initial readiness | VFS allocates the fd on the client's behalf |
+| 3914 ready | key, status | Update readiness. A zero key asks VFS to recheck exported words |
+| 3915 arm | ticket, absolute counter deadline | Retain for a supervisor check or timer. All bits set disables the timer |
+| 3916 live | ticket | Return 1 if still delivered to this owner, otherwise 0 |
+| 3917 interrupt | ticket, −EINTR or −EPIPE | Return an interrupted request to the Linux supervisor or apply SIGPIPE rules |
+| 3918 export | base, number of words | Publish one array of aligned status words for this mailbox |
+| 3919 reply and receive | ticket, result | Consume the ticket and enter blocking receive in one transition |
+
+A positive ticket names one delivered request in this mailbox. A wake
+redelivers the same ticket, original arguments, tag and key. Event 1 is a
+timer and 2 is a supervisor check. A pending wake goes away with the reply.
+A failed reply in 3919 leaves receive unarmed. When x0 is zero, x1 instead
+reports a revocation (0, recheck retained tickets), notice (1) or lost
+notices (2). Notice arguments in x4–x7 are `[key,0,0,0]` for last close,
+`[key,1,flags,0]` for changed file status flags or `[0,2,0,0]` for the
+first blocking readiness observer.
+
+### Transfer bounds
+
+The Linux supervisor chooses the direction, argument indices and sizes.
+Fixed replies accept uname (390 bytes), newfstatat (128) and statx (256).
+A rejected shape leaves the ticket live. An accepted fixed reply consumes
+it even if copying faults and the client receives −EFAULT. Path reads are
+limited to openat, faccessat, faccessat2, newfstatat and statx. A path
+without a terminator in the supplied capacity returns −ENAMETOOLONG.
+
+For data operations, the broker checks the requested interval against
+the original arguments. It snapshots indirect lengths, msghdr and up to
+64 iovecs at first use for each (owner, ticket), so an overlapping write
+cannot enlarge the permitted region. One transfer is at most 256 KiB.
+EL1 can check a simple register-delimited interval directly using a
+trusted plan. A miss returns to the EL0 broker. A guest handler cannot
+provide a target process, install its own window definitions, or request
+access to arbitrary client memory. These transfers copy bytes. They do
+not pin the caller's mappings or freeze payloads against concurrent writes.
+
+VFS owns a snapshot's fd, offset, duplicates and lifetime. The size limit
+is 4 MiB per file from the existing synthetic-file pool. An empty listing
+confers no directory traversal rights. [withhostname](src/nanolin/core/withhostname.c)
+uses these operations to answer exact absolute paths in a fixed UTS view.
+
+### Indexed services
+
+3912 takes exactly one of an inherited listener handle and an eight-byte
+catalog name. A name reserves a new instance, started on demand. The
+creation selector matches a value in the low 32 bits of the first argument
+by testing its bit in the 64-bit values mask. A four-word mask selects
+calls 0–255 by number for direct routing on published keys. Linux currently
+offers one descriptor slot per group and requires a single thread at
+installation. Scalar handlers still compose before and after that rule.
+
+VFS records the non-reused service identity and its nonzero local key on
+each description. Providers keep keys unique across delayed operations.
+VFS publishes the key on creation, duplication, eligible rights transfers,
+fork and exec. It clears the entry on close. A miss carries the matched
+slot bit in the untagged publisher payload, so VFS can resolve it while a
+map is being rebuilt. An explicit decline consumes the ticket and continues
+past that rule. Poll and epoll use the low 32 status bits as events and
+the high 32 as a generation. A provider can send status updates directly,
+or publish atomic words. Nonblocking polls only sample those words.
+A blocking observer subscribes before sampling. The provider must signal a
+recheck on each subscription and then on changes while 3914 with key zero
+returns 1. A zero result ends the subscription. VFS conservatively keeps
+it while any descriptor wait remains. Owner loss wakes waiters with HUP
+and ERR.
+
+The former network-specific installation call 3902 is gone. The
+[guest device test](tests/el0-network/provider.c) demonstrates the listener
+form without a catalog image. [withnetwork](src/nanolin/core/withnetwork.c)
+requests a new `smoltcp` instance. VFS still mediates bind credentials,
+descriptor ownership, readiness waits and rights transfer. The diagnostic
+call 3900 returns per-worker counters in the experimental build.
 
 ## Private driver port
 
@@ -237,7 +321,7 @@ SERVICE_BASE plus the same offset:
 | 0x15800000–0x177FFFFF | SQLite's 32 MiB heap; EL1 RAM is too small to hold it |
 | 0x17800000–0x1E6FFFFF | With the host service, the page cache and temporary buffers for cross-backend copies |
 | 0x17800000–0x199FFFFF | Without it, the paths (4 KiB each) and names (256 bytes each) of 8192 open descriptions |
-| 0x1A000000–0x1E08FFFF | Without it, internet sockets: 1024 pairs of 32 KiB buffers (receive, send), eight 64 KiB loopback frames and a 64 KiB copy buffer |
+| 0x1A000000–0x1E1FFFFF | Unmapped by the standalone VFS. Each optional service has private packet storage outside this grant |
 | 0x30000000–0x7FFFFFFF | Without it, the page cache, at EL0 address 0xB0000000: mapped files and shared memory |
 | 0x1F800000–0x1FFFFFFF | 512 parts of 16 KiB for the channels' bytes, used only without the host service (see Linux without the host service) |
 
@@ -722,9 +806,22 @@ bind (200) takes a path, which makes a socket inode with mode 0777 less the umas
 
 sendmsg (211) passes up to 253 descriptors with SCM_RIGHTS, of any kind including the console, guest files and internet sockets. They travel as references to open file descriptions, noted beside the channel with the stretch of bytes they came with, so closing the sender's descriptors does not matter. recvmsg (212) turns them into the lowest free descriptors, close-on-exec with MSG_CMSG_CLOEXEC; those that find no room in the control buffer or the table are closed and MSG_CTRUNC is set, and a plain read closes them all. On a stream a read ends with the message whose descriptors it took. MSG_PEEK makes descriptors too. Up to 512 such notes can be on their way at once (-ETOOMANYREFS). Sockets that only messages in each other's queues refer to are found when a descriptor of one closes, and released. With SO_PASSCRED the receiver gets SCM_CREDENTIALS with the sender's process and effective IDs, and stream bytes of different senders are not joined; a sender may state its own IDs, and user 0 any (-EPERM otherwise).
 
-**Internet sockets.** socket (198) with AF_INET or AF_INET6 and SOCK_STREAM or SOCK_DGRAM makes a TCP or UDP socket in the VFS, over smoltcp and a loopback link (`src/nanolin/core/vfs/net.rs`); `src/nanolin/core/vfs/inet.rs` has Linux's side. A host process sees none of this traffic, and none leaves the guest. Without the dispatcher only 127.0.0.0/8 and ::1 exist: binding another address returns -EADDRNOTAVAIL, and connecting or sending to one -ENETUNREACH. Under it there are the addresses and routes that netlink configures (see Traffic between network namespaces). The unspecified address connects to loopback. An IPv6 socket also takes IPv4, as mapped addresses, unless IPV6_V6ONLY is set. There are 1024 sockets in all, counting connections not yet accepted and closed ones with bytes still to deliver (-ENOBUFS when full); a closed connection whose peer stays open gives up its place when a new socket needs one. Local ports come from 32768–60999, and ports below 1024 need user 0.
+**Internet sockets.** In standalone mode the optional smoltcp service
+handles TCP and UDP over private loopback. With VM-wide networking,
+the initial tree inherits one service. In scoped mode each `withnetwork`
+tree gets a fresh service. Without a matching service IPv4 and IPv6 socket
+creation fails with −EAFNOSUPPORT. Unix sockets remain available in VFS.
+Only 127.0.0.0/8 and ::1 exist in this view. The unspecified address
+connects to loopback. An IPv6 socket also accepts mapped IPv4 addresses
+unless IPV6_V6ONLY is set. The 1024 sockets per worker include connections
+awaiting accept and closed ones with bytes still to deliver. A full table
+returns −ENOBUFS. Local ports come from 32768–60999.
 
-**Guest Internet socket provenance.** The bound dispatcher can query a descriptor with private control operation 25 or a pending /nat key with operation 26. The latter checks the staged file serial against reuse. A zero length returns the required byte count. The result contains three ancestry lists, starting with the socket creator, connector and queried process respectively. Accepted sockets use the listener creator and acceptor. Before connect the second list is empty. Each record holds four little-endian u64 values, the VM's kernel thread-group ID, exec generation, executable device and inode. A zero record ends each list. Generation zero denotes the initial image, and unavailable file identity is zero. A child inherits its parent's generation and retains the parent image at fork. Each successful exec gets a new generation even for the same file. ERANGE means the buffer is too small and ENOMEM means lineage could not be retained. Discard all output on error.
+**Dispatcher limitation.** The split worker has no integration with the
+guest dispatcher's managed topology, packet policy or process and executable
+lineage. Internet fd creation under that dispatcher returns −EOPNOTSUPP.
+The earlier provenance and NAT controls 25 and 26 are unavailable in this
+configuration. See [the experiment notes](tests/el0-network/README.md).
 
 Packets cross the link inside the call that sends them, with no checksums, delayed acknowledgements or Nagle delay, so the stack needs no timer, and a finished connection has no TIME_WAIT. listen (201) keeps up to 64 connections for accept (202, 242), one more than its backlog; connecting to a full listener waits, or returns -EINPROGRESS. TCP has 32 KiB of buffer each way. A waiting write or send returns once all its bytes are in, and MSG_WAITALL waits for all of its own. Closing with bytes unread, or with SO_LINGER at zero, resets the connection, and a peer sees -ECONNRESET once, then end of file. Datagrams hold up to 32 KiB (-EMSGSIZE), and ones that find their receiver's buffer or its 64 entries full are dropped. A datagram to a port nobody has makes a connected sender's next call return -ECONNREFUSED. SO_RCVTIMEO and SO_SNDTIMEO work, SO_REUSEADDR and SO_REUSEPORT relax port conflicts, and buffer sizes and most other options are accepted without effect; unknown ones return -ENOPROTOOPT. sendmmsg (269) and recvmmsg (243) work on Unix sockets too. With IP_PKTINFO or IPV6_RECVPKTINFO recvmsg tells which address and interface a datagram came to, and sendmsg takes the same message to choose the source (-EINVAL for an address the namespace does not have). Hop limits and traffic classes in control messages change nothing. There are no other control messages, raw or ICMP sockets, or multicast, and interface ioctls need the dispatcher. listen is in `routes::FILES` only for these sockets; with the service it goes on to Python.
 
@@ -988,7 +1085,7 @@ On a level-3 write permission fault with bit 57 set, the kernel makes the page w
 
 Demand paging reuses that path. To fill a page, Python sends a synchronous copyout whose VA has bit 0 set and the page flags (PF_X = 1, PF_W = 2, PF_R = 4) in bits 1–3. The vCPU creates any missing tables, and if the leaf is still empty it installs a fresh zeroed private window page with those flags and acknowledges with 1, or with 0 when the window is full. A leaf that some other call filled first also counts as done. Faults and copies go through the same idempotent fill, so racing threads never replace each other's page. Python's /proc counts no pages for demand-paged areas.
 
-Every process has a personality (`src/nanokern/kernel/chain/calls.rs`), chosen by its catalog record's kind and inherited by every thread and child it starts. A personality decodes its processes' SVCs into call numbers and arguments, and every trap, call or fault (FAULTED, with ESR and FAR), passes through the personality's handler chain, as does a supervisor's check (CHECK). The chain works like an HTTP server's middleware. Handlers run in order, and each one does one of three things: passes the call on (middleware, or an endpoint that declines it), answers it at EL1, or sends it to the supervisor, which answers it later. When a call completes, each entered handler's exit hook runs in reverse order: at once for an EL1 answer, or when the supervisor's completion is applied. Exit hooks see the call number as answered, which an endpoint may refine. Handlers keep per-call data in words of the caller's bookkeeping slot. A chain that answers nothing ends the caller. The kernel core knows no personality's call numbers. A supervised personality also names the calls whose completions create a thread (clone) or end the caller or its thread group (exit, exit_group). Its images start with an empty address space and a CHECK, and its supervisor hears of exits. There are three personalities. The native one (`src/nanokern/kernel/personality/native.rs`, kind 0) reads the call number from the SVC immediate and has one endpoint for the native calls above; faults end the process. The Linux one (`src/nanokern/kernel/personality/linux.rs`, kind 1) reads SVC #0 with the number in x8, treating any other SVC as a fault, and is supervised by the Linux service. Its chain is the profiler (middleware), then an EL1 endpoint for sched_yield, then the generic copy-on-write endpoint for write faults (which become the kernel-only pseudo call WRITE_FAULT), then the EL0 endpoint (`src/nanokern/kernel/chain/server.rs`), then the host endpoint (`src/nanokern/kernel/chain/supervisor.rs`). The private server personality (kind 2) accepts only the server operations described above. [ARCHITECTURE.md](ARCHITECTURE.md) describes where this is heading.
+Every process has a personality (`src/nanokern/kernel/chain/calls.rs`), chosen by its catalog record's kind and inherited by every thread and child it starts. A personality decodes its processes' SVCs into call numbers and arguments, and every trap, call or fault (FAULTED, with ESR and FAR), passes through the personality's handler chain, as does a supervisor's check (CHECK). The chain works like an HTTP server's middleware. Handlers run in order, and each one does one of three things: passes the call on (middleware, or an endpoint that declines it), answers it at EL1, or sends it to the supervisor, which answers it later. When a call completes, each entered handler's exit hook runs in reverse order: at once for an EL1 answer, or when the supervisor's completion is applied. Exit hooks see the call number as answered, which an endpoint may refine. Handlers keep per-call data in words of the caller's bookkeeping slot. A chain that answers nothing ends the caller. The kernel core knows no personality's call numbers. A supervised personality also names the calls whose completions create a thread (clone) or end the caller or its thread group (exit, exit_group). Its images start with an empty address space and a CHECK, and its supervisor hears of exits. The catalog distinguishes native and Linux callers, private servers, standalone Linux callers and restricted public service images. The native one (`src/nanokern/kernel/personality/native.rs`, kind 0) reads the call number from the SVC immediate and has one endpoint for the native calls above; faults end the process. The Linux one (`src/nanokern/kernel/personality/linux.rs`, kind 1) reads SVC #0 with the number in x8, treating any other SVC as a fault, and is supervised by the Linux service. Its chain is the profiler (middleware), then an EL1 endpoint for sched_yield, then the generic copy-on-write endpoint for write faults (which become the kernel-only pseudo call WRITE_FAULT), then the EL0 endpoint (`src/nanokern/kernel/chain/server.rs`), then the host endpoint (`src/nanokern/kernel/chain/supervisor.rs`). The private server personality (kinds 2 and 3) accepts server operations. Standalone Linux (kind 4) places inherited handlers after its filter and before the VFS. Kind 5 uses the public service ABI described above. [ARCHITECTURE.md](ARCHITECTURE.md) describes where this is heading.
 
 The profiler times every call in counter ticks, from chain entry to completion, so blocking calls count their wait. It keeps one slot of latency statistics per call number in RAM at 0x40090000 (`__profile` in `src/nanokern/kernel/kernel.ld`, `src/nanokern/kernel/chain/profile.rs`). Slots 0–499 are Linux calls. 500 is CHECK, 501 is FAULTED, 502 is WRITE_FAULT, 503 a synchronous copyout that made a page writable and 504 a demand-paged fill (both timed directly, since the service starts them), 505 the kernel's work for each interrupt (any polls and timer expiry), 506 how late the kernel handled each timer deadline, 507 the first touch of a reserved page, and 511 any other call. The first seven u64 header words are the magic `nanoprof`, version 1, the counter frequency, the slot count (512), the bucket count (64), the slot size (544), and the byte offset of slot 0 (256). Words 7 and 8 give the number and stride in bytes of the per-CPU yield slots after the table. On SMP both the profile and metrics readers sum those slots with slot 124 and take the largest maximum. Zero extra slots preserves the single-CPU format. Each slot holds a count, total ticks, maximum ticks, a reserved word, and 64 u64 buckets: bucket 2k counts durations from 2^k ticks and bucket 2k + 1 from 1.5 · 2^k, up to the next bucket, with bucket 0 also counting zero and bucket 63 everything longer. The kernel is the only writer and needs no exits to update it. The runner (`src/runner/macos/Profile.swift`) reads RAM directly, so a report costs the guest nothing. `SIGUSR1` produces one at any time and `NANO_PROFILE=<path>` sends it to that file (rewritten each time, and once more at exit) instead of stderr. A report lists each call by name with its count, total and mean time, p5, p50, p95, and p99 (as bucket upper bounds), and maximum in microseconds, most total time first.
 

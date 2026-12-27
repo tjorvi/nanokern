@@ -1,6 +1,6 @@
 // Each blocked caller owns its request. The receiving endpoint can reply
 // or forward it once. Only the server personality can submit completion
-// operations or access client buffers.
+// operations or inspect memory outside a declared request window.
 use super::*;
 #[path = "../../abi/ipc.rs"]
 pub mod ipc;
@@ -26,14 +26,16 @@ pub struct Endpoint {
     pub(super) failed:bool,
     pub(super) service_id:usize,
     pub(super) references:usize,
+    pub(super) words: (usize, usize),
+    observed: bool,
+    pub(super) attached: bool,
     index: usize,
-    slot: usize,
-    next: usize,
+
     pages: [usize;RING_PAGES],
     serial: usize,
     pub(super) receiving: bool,
     initialized: bool,
-    retiring: bool,
+    pub(super) retiring: bool,
     // A server continuing work after a requeue, even for another client,
     // runs on a normal, preemptible slice until its next receive.
     pub(super) own_turn: bool,
@@ -50,50 +52,24 @@ pub struct Endpoint {
 
 // Only the two boot endpoints have fixed addresses. Other endpoint
 // references are private slot addresses held by processes and bindings.
-// The directory orders service windows by offset. Their indices never
-// serve as internal references, even on messages from the file server.
+// EL0 sees only non-reused service identities, never slab addresses.
 use limits::native::ENDPOINTS as BOOT;
 const PER_PAGE:usize=PAGE/size_of::<Notice>();
 const RING_PAGES:usize=NOTICES.div_ceil(PER_PAGE);
 pub struct Directory {
     boot:[Endpoint;BOOT],
-    first:usize,
 }
 impl Directory {
-    pub const fn new()->Self {Self{boot:[Endpoint::new(0),Endpoint::new(1)],first:0}}
+    pub const fn new()->Self {Self{boot:[Endpoint::new(0),Endpoint::new(1)]}}
     pub fn iter(&self)->core::slice::Iter<'_,Endpoint>{self.boot.iter()}
-    pub fn allocate(&mut self)->Option<usize>{
+    pub fn allocate(&mut self, id: usize)->Option<usize>{
         let page=Endpoint::allocate()?;
-        let mut prev=0;
-        let mut next=self.first;
-        let mut slot=BOOT;
-        while next!=0 && self[next].slot==slot {
-            prev=next;
-            next=self[next].next;
-            slot+=1;
-        }
         let mut ep=Endpoint::new(page);
-        ep.slot=slot;
-        ep.next=next;
+        ep.service_id=id;
         unsafe{(page as *mut Endpoint).write(ep)}
-        if prev==0 {self.first=page} else {self[prev].next=page}
         Some(page)
     }
-    fn resolve(&self,slot:usize)->Option<usize>{
-        let mut at=self.first;
-        while at!=0 {
-            if self[at].slot==slot {return Some(at)}
-            at=self[at].next;
-        }
-        None
-    }
     pub fn remove(&mut self,index:usize){
-        let mut at=self.first;
-        let mut prev=0;
-        while at!=index {assert!(at!=0); prev=at; at=self[at].next;}
-        let next=self[index].next;
-        if prev==0 {self.first=next} else {self[prev].next=next}
-        for page in self[index].pages {if page!=0 {memory::free_page(page)}}
         unsafe{Endpoint::release(index)}
     }
 }
@@ -111,11 +87,22 @@ impl core::ops::IndexMut<usize> for Directory {
 static mut MAILBOXES: records::Pool<{size_of::<Endpoint>()}>=records::Pool::new();
 impl Endpoint {
     pub(super) fn allocate()->Option<usize>{unsafe{(*(&raw mut MAILBOXES)).alloc()}}
-    pub(super) unsafe fn release(index:usize){unsafe{(*(&raw mut MAILBOXES)).free(index)}}
+    pub(super) unsafe fn release(index: usize) {
+        unsafe {
+            for page in (*(index as *mut Endpoint)).pages {
+                if page != 0 { memory::free_page(page) }
+            }
+            (*(&raw mut MAILBOXES)).free(index)
+        }
+    }
+
+    pub(super) fn empty(&self) -> bool {
+        self.queued.is_empty() && self.pending_notices == 0 && !self.lost && !self.revoked
+    }
 }
 impl Endpoint {
     pub const fn new(index: usize) -> Self {
-        Self { base: 0, failed:false, service_id:0, references:0, index, slot:index, next:0, pages:[0;RING_PAGES], serial: 0, receiving: false, initialized: false, retiring: false, own_turn: false, queued: Queue::EMPTY, revoked: false, noticed: false,
+        Self { base: 0, failed:false, service_id:0, references:0, words:(0,0), observed:false, attached:false, index, pages:[0;RING_PAGES], serial: 0, receiving: false, initialized: false, retiring: false, own_turn: false, queued: Queue::EMPTY, revoked: false, noticed: false,
                first_notice: 0, pending_notices: 0, lost: false, recent: None }
     }
 
@@ -132,7 +119,12 @@ impl Endpoint {
         self.noticed = true;
         regs[0] = 0;
         regs[1] = kind;
-        regs[5..9].copy_from_slice(&words);
+        if self.service_id != 0 {
+            regs[2..13].fill(0);
+            regs[4..8].copy_from_slice(&words);
+        } else {
+            regs[5..9].copy_from_slice(&words);
+        }
         self.receiving = false;
     }
 
@@ -160,10 +152,17 @@ impl Endpoint {
         let p = unsafe { &mut *process(caller) };
         let regs = unsafe { &mut (*saved(self.base)).frame.regs };
         if self.service_id!=0 {
-            // Ordinary handlers receive scalars only. Never expose server
-            // continuations, reserved IDs, contexts or EL1 pointers.
+            // Only public arguments, routing metadata and wake reason.
+            // No private context, reserved child ID or kernel pointer.
             regs[..6].copy_from_slice(&[p.hooks[TICKET],p.call,p.id,p.group,p.hooks[ARG0],p.hooks[ARG1]]);
             regs[6..10].copy_from_slice(unsafe{&(&(*saved(caller)).frame.regs)[2..6]});
+            // Preserve the original key and tag across a wake on this token.
+            // Untagged misses belong only to the publisher. Preserve
+            // them across an intervening scalar service's next().
+            regs[10]=if p.hooks[HANDOFF] != 0 {p.hooks[calls::PAYLOAD]} else {0};
+            regs[11]=p.hooks[HANDOFF];
+            regs[12]=core::mem::take(&mut p.hooks[EVENT]);
+            p.hooks[DEADLINE]=0;
             p.hooks[DELIVERED]=1;
             self.recent=Some((p.hooks[TICKET],caller));
             self.receiving=false;
@@ -204,6 +203,10 @@ impl Endpoint {
         p.hooks[DEADLINE] = 0;
         p.hooks[TICKET] = 0;
         p.hooks[DELIVERED] = 0;
+        if self.service_id != 0 && p.hooks[HANDOFF] != 0 {
+            p.hooks[calls::PAYLOAD] = 0;
+            p.hooks[HANDOFF] = 0;
+        }
     }
 
     // The pending caller's queue link is free until we deliver it. A wait
@@ -228,15 +231,18 @@ impl Endpoint {
 
 // Deliver the selected message with the same token and original arguments.
 // A busy server picks it up through the ordinary pending request queue.
-fn wake(scheduler: &mut Scheduler, caller: usize, event: usize, deadline: usize) {
+pub(super) fn wake(scheduler: &mut Scheduler, caller: usize, event: usize, deadline: usize) {
     let p = unsafe { &mut *process(caller) };
-    let index=unsafe{(*process(p.hooks[calls::ENDPOINT])).mailbox};
+    let public = p.services.pending != 0;
+    let index = if public { p.services.pending }
+        else { unsafe { (*process(p.hooks[calls::ENDPOINT])).mailbox } };
     let server=&mut scheduler.servers[index];
     p.hooks[EVENT] = event;
     p.hooks[DEADLINE] = deadline;
     if server.receiving {
         server.deliver(caller);
         let dest = server.base;
+        if public { scheduler.cancel_wait(dest); }
         scheduler.enqueue(dest);
     } else {
         // Keep the original ticket order when waking an older call.
@@ -262,6 +268,32 @@ impl Scheduler {
         self.notice(0, ipc::EXITED, [id, status, 0, 0]);
     }
 
+    fn service(&self, id: usize) -> Option<usize> {
+        if id == 0 { return None }
+        self.processes().filter_map(|base| services::sender(self, base))
+            .find(|&ep| self.servers[ep].service_id == id)
+    }
+
+    fn observe(&mut self, id: usize, index: usize, watch: bool) -> Option<usize> {
+        let ep = self.service(id)?;
+        if index == usize::MAX {
+            self.servers[ep].observed = false;
+            return Some(0);
+        }
+        let (address, count) = self.servers[ep].words;
+        if index >= count { return None }
+        if watch && !self.servers[ep].observed {
+            self.servers[ep].observed = true;
+            self.notice(ep, ipc::NOTICE, [0, 2, 0, 0]);
+        }
+        // The publisher can change mappings at any time. Never cache a
+        // translation or lend the observer an alias of a service page.
+        let root = unsafe { (*process(self.servers[ep].base)).root };
+        let pa = memory::walk_user(root, address + index * size_of::<usize>(), false)?;
+        let value = unsafe { &*(pa as *const core::sync::atomic::AtomicUsize) };
+        Some(value.load(core::sync::atomic::Ordering::Acquire))
+    }
+
     pub(super) fn has_clients(&self,index:usize)->bool {
         self.processes().any(|base| unsafe {
             let p=&*process(base);
@@ -279,15 +311,27 @@ impl Scheduler {
             if p.hooks[calls::ENDPOINT]!=base || p.hooks[TICKET]==0 {continue}
             self.cancel_wait(b);
             self.servers[index].forget(b);
+            services::clear(b);
             unsafe{(*saved(b)).frame.regs[0]=(-32isize) as usize}
             calls::complete(b,unsafe{(*process(b)).call});
             self.enqueue(b);
         }
-        let ep=&mut self.servers[index];
-        ep.base=0;
-        ep.failed=true;
-        ep.initialized=false;
-        if ep.retiring {self.servers.remove(index)}
+        self.disconnect(index);
+        // The worker can still be on the process list during teardown.
+        unsafe { (*process(base)).mailbox = 0; }
+        if self.servers[index].retiring { self.servers.remove(index) }
+    }
+
+    pub(super) fn disconnect(&mut self, index: usize) {
+        let ep = &mut self.servers[index];
+        ep.base = 0;
+        ep.failed = true;
+        ep.initialized = false;
+        ep.receiving = false;
+        if ep.attached {
+            let id = ep.service_id;
+            self.lifecycle_notice([0, ipc::SERVICE_EXIT, id, 0]);
+        }
     }
 
     // Last client gone. Drain any in-flight server work before reclaiming
@@ -305,17 +349,14 @@ impl Scheduler {
     }
 
     pub fn start_endpoint(&mut self, index: usize, image: Image) -> Option<()> {
-        let slot=self.servers[index].slot;
         let base=if index<BOOT {
-            let base=Self::allocate_process(image,usize::MAX-index,0,0,0)?;
+            let base=Self::allocate_process(image,usize::MAX-index,0,0)?;
             assert!(self.devices_free(image.devices));
             self.own_devices(base,image.devices);
             self.enqueue(base);
             base
         } else {
-            let base=self.create_instance(image,0,0,slot-BOOT)?;
-            unsafe { (*saved(base)).frame.regs[0]=slot; }
-            base
+            self.create(image,0,0)?
         };
         self.servers[index].base=base;
         unsafe{(*process(base)).mailbox=index}
@@ -352,6 +393,7 @@ impl Scheduler {
         if server.receiving {
             server.deliver_notice();
             let dest = server.base;
+            if index >= BOOT { self.cancel_wait(dest); }
             self.enqueue(dest);
         }
     }
@@ -423,9 +465,15 @@ impl Handler for Forward {
     fn cancel(&self, scheduler: &mut Scheduler, caller: usize) {
         let p = unsafe { &*process(caller) };
         if p.hooks[TICKET] == 0 || p.hooks[calls::ENDPOINT] != scheduler.servers[self.0].base { return }
-        let delivered = p.hooks[DELIVERED] != 0;
-        scheduler.cancel_wait(caller);
-        let server = &mut scheduler.servers[self.0];
+        scheduler.cancel_request(self.0, caller)
+    }
+}
+
+impl Scheduler {
+    pub(super) fn cancel_request(&mut self, index: usize, caller: usize) {
+        let delivered = unsafe { (*process(caller)).hooks[DELIVERED] != 0 };
+        self.cancel_wait(caller);
+        let server = &mut self.servers[index];
         server.forget(caller);
         if !delivered { return }
         if server.receiving {
@@ -433,7 +481,8 @@ impl Handler for Forward {
             // cancellations can share a single notification.
             server.deliver_tokenless(ipc::REVOKED, [0; 4]);
             let dest = server.base;
-            scheduler.enqueue(dest);
+            if index >= BOOT { self.cancel_wait(dest) }
+            self.enqueue(dest);
         } else {
             server.revoked = true;
         }
@@ -444,18 +493,18 @@ impl Handler for Forward {
 // permissions. A missing page is left to the mapping owner. Writes to
 // inherited pages use the same private split as client stores.
 // Copies between the client's and the server's memory through the kernel's
-// alias of physical memory: the client's pages are translated (and made
-// writable) once in its address space, then copied in the server's.
+// alias of physical memory. Translate both ranges before writing any bytes.
 pub use limits::native::TRANSFER_BYTES as TRANSFER;
 
 // A failure names the client's address the copy could not reach.
-fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> Result<(), usize> {
+pub(super) fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> Result<(), usize> {
     let _in = accounts::enter(accounts::IN_COPY);
     let [_, address, buffer, len, ..] = frame.regs;
     if len > TRANSFER { return Err(0) }
     if len == 0 { return Ok(()) }
     let end = address.checked_add(len - 1).ok_or(0usize)?;
     let buf_end = buffer.checked_add(len - 1).ok_or(0usize)?;
+    if (end | buf_end) >> 47 != 0 { return Err(0) }
     let mut physical = [0usize; TRANSFER / PAGE + 1];
     let pages = end / PAGE - address / PAGE + 1;
     let client_root = unsafe { (*process(client)).root };
@@ -471,6 +520,10 @@ fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> Result<
     let buf_pages = buf_end / PAGE - buffer / PAGE + 1;
     for i in 0..buf_pages {
         let va = ((buffer & !(PAGE - 1)) + i * PAGE).max(buffer);
+        // A service can receive data on an inherited copy-on-write page.
+        if !write && memory::walk_user(server_root, va, true).is_none() {
+            memory::make_writable(server_root, va);
+        }
         // IPC can be the first access to a server's private lazy buffer.
         let pa = memory::walk_user(server_root, va, !write).or_else(|| {
             if matches!(memory::touch(server_root, va),memory::Touch::Backed) {
@@ -489,8 +542,9 @@ fn transfer(client: usize, server: usize, frame: &Frame, write: bool) -> Result<
         let there = (physical[cva / PAGE - address / PAGE] + cwithin) as *mut u8;
         let here = (buf_phys[sva / PAGE - buffer / PAGE] + swithin) as *mut u8;
         unsafe {
-            if write { core::ptr::copy_nonoverlapping(here, there, n) }
-            else { core::ptr::copy_nonoverlapping(there, here, n) }
+            // The two user mappings could alias the same physical page.
+            if write { core::ptr::copy(here, there, n) }
+            else { core::ptr::copy(there, here, n) }
         }
         done += n;
     }
@@ -568,9 +622,16 @@ impl Handler for Mailbox {
         let index = unsafe { (*process(call.caller)).mailbox };
         if call.number == ipc::POST_TO {
             let [a,b,c,d,to,..] = frame.regs;
-            if index==1 {
-                if let Some(dest)=scheduler.servers.resolve(to) {scheduler.notice(dest,ipc::NOTICE,[a,b,c,d])}
-            } else if index>=BOOT && to==1 {scheduler.notice(1,ipc::NOTICE,[a,b,c,d])}
+            if index == 1 && to != 0 {
+                let dest = scheduler.service(to);
+                if let Some(ep) = dest { scheduler.notice(ep, ipc::NOTICE, [a,b,c,d]); }
+            }
+            return Verdict::Done;
+        }
+        if call.number == ipc::OBSERVE {
+            let value = (index == 1).then(|| scheduler.observe(token, result, address != 0)).flatten();
+            frame.regs[0] = value.is_some() as usize;
+            frame.regs[1] = value.unwrap_or(0);
             return Verdict::Done;
         }
         if call.number == ipc::NUDGE {
@@ -588,7 +649,7 @@ impl Handler for Mailbox {
                 unsafe { (*process(base)).services.binding(result) }
             }).flatten();
             let (endpoint,context)=binding.unwrap_or_default();
-            frame.regs[0]=scheduler.servers[endpoint].slot;
+            frame.regs[0]=scheduler.servers[endpoint].service_id;
             frame.regs[1]=context;
             frame.regs[2]=(endpoint!=0 && scheduler.servers[endpoint].initialized) as usize;
             return Verdict::Done;
@@ -605,6 +666,62 @@ impl Handler for Mailbox {
         }
         let client = scheduler.servers[index].client(token, scheduler.processes());
         match call.number {
+            ipc::SENDER => {
+                frame.regs[0] = client.and_then(|owner| services::sender(scheduler, owner))
+                    .map_or(0, |port| scheduler.servers[port].service_id);
+                return Verdict::Done;
+            }
+            ipc::PEER | ipc::PEER_READ | ipc::PEER_COPY | ipc::PEER_REPLY | ipc::PEER_CHECK => {
+                let Some((owner, (port, peer))) = client.filter(|_| index < BOOT)
+                    .and_then(|owner| Some((owner, services::peer(scheduler, owner)?))) else {
+                    frame.regs[0] = (-22isize) as usize;
+                    return Verdict::Done
+                };
+                let p = unsafe { &*process(peer) };
+                let status = match call.number {
+                    ipc::PEER => {
+                        frame.regs[1..6].copy_from_slice(&[p.call, p.id, p.group, p.hooks[ARG0], p.hooks[ARG1]]);
+                        frame.regs[6..10].copy_from_slice(unsafe { &(&(*saved(peer)).frame.regs)[2..6] });
+                        0
+                    }
+                    ipc::PEER_CHECK => {
+                        if index != 0 || !p.check {
+                            (-22isize) as usize
+                        } else {
+                            // The broker is handling this control request,
+                            // so the original can wait for its next receive.
+                            scheduler.cancel_wait(peer);
+                            scheduler.servers[port].forget(peer);
+                            services::clear(peer);
+                            let next = &mut scheduler.servers[index];
+                            let p = unsafe { &mut *process(peer) };
+                            p.hooks[calls::ENDPOINT] = next.base;
+                            p.hooks[TICKET] = next.ticket();
+                            p.hooks[HANDOFF] = result;
+                            next.queued.push(peer);
+                            0
+                        }
+                    }
+                    ipc::PEER_REPLY => {
+                        services::resolve(scheduler, port, peer, result);
+                        0
+                    }
+                    _ => {
+                        let inspect = call.number == ipc::PEER_READ;
+                        let dst = if inspect { call.caller } else { owner };
+                        let write = !inspect && frame.regs[4] != 0;
+                        let status = if transfer(peer, dst, frame, write).is_ok() {0} else {(-14isize) as usize};
+                        // A combined copy and reply consumes the ticket even
+                        // when a page fault prevents the copy.
+                        if !inspect && frame.regs[5] != 0 {
+                            services::resolve(scheduler, port, peer, if status == 0 {frame.regs[6]} else {status});
+                            0
+                        } else {status}
+                    }
+                };
+                frame.regs[0] = status;
+                return Verdict::Done
+            }
             ipc::CONFIGURE => {
                 frame.regs[0] = client.filter(|_| index==0).map_or(0, |base|
                     pipeline::configure(scheduler,base,result,address));

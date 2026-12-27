@@ -11,6 +11,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <stdatomic.h>
+#include <signal.h>
+#include <sys/time.h>
 #include <time.h>
 #define CHECK(x) do {if(!(x)){printf("failed %d %s errno %d\n",__LINE__,#x,errno);_exit(2);}}while(0)
 #include <poll.h>
@@ -25,6 +27,29 @@ static int sendfd(int *pair,int fd) {
     memset(buf,0,sizeof(buf)); CHECK(recvmsg(pair[1],&h,0)==1);
     CHECK(CMSG_FIRSTHDR(&h)!=NULL);memcpy(&fd,CMSG_DATA(CMSG_FIRSTHDR(&h)),sizeof(fd));
     return fd;
+}
+static volatile sig_atomic_t caught;
+static void record(int sig) { caught = sig; }
+static void interruption(int reader, int writer, int restart) {
+    struct sigaction sa = {.sa_handler=record, .sa_flags=restart ? SA_RESTART : 0};
+    sigemptyset(&sa.sa_mask);
+    CHECK(!sigaction(SIGUSR1, &sa, NULL));
+    caught = 0;
+    pid_t parent = getpid();
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        usleep(15000);
+        CHECK(!kill(parent, SIGUSR1));
+        usleep(15000);
+        CHECK(write(writer, "s", 1) == 1);
+        _exit(0);
+    }
+    char b;
+    if (!restart) CHECK(read(reader, &b, 1) == -1 && errno == EINTR);
+    CHECK(read(reader, &b, 1) == 1 && b == 's' && caught == SIGUSR1);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && !status);
 }
 static int unixpair[2],peer;
 static void *writer(void *p){usleep(10000);CHECK(write(peer,"z",1)==1);return NULL;}
@@ -73,6 +98,10 @@ int main(int argc,char **argv){
     CHECK(!connect(c,(void*)&addr,sizeof(addr)));
     int s=accept(l,NULL,NULL);CHECK(s>=0);
     if(argc>1 && !strcmp(argv[1],"bench")){
+        if (argc > 4 && !strcmp(argv[4], "observed")) {
+            struct pollfd p = {.fd=s, .events=POLLIN};
+            CHECK(poll(&p, 1, 0) == 0);
+        }
         bench("unix",unixpair[0],unixpair[1],0);
         bench("tcp",c,s,0);bench("send",c,s,1);
         static unsigned char data[32768],dst[32768];
@@ -110,7 +139,28 @@ int main(int argc,char **argv){
     int pid=fork();CHECK(pid>=0);if(!pid){CHECK(write(x,"c",1)==1);_exit(0);}
     int st;CHECK(waitpid(pid,&st,0)==pid && st==0);CHECK(read(s,buf,1)==1 && buf[0]=='c');puts("fork passed");
     pthread_t th;peer=x;CHECK(!pthread_create(&th,NULL,writer,NULL));CHECK(read(s,buf,1)==1 && buf[0]=='z');CHECK(!pthread_join(th,NULL));puts("blocking passed");
-    CHECK(!shutdown(x,SHUT_WR));CHECK(read(s,buf,1)==0);close(x);close(s);close(l);
+    // A previous poll with no timeout sampled the state. Blocking
+    // poll must still subscribe, wake and rearm on each iteration.
+    for (int i=0; i<2; ++i) {
+        CHECK(!pthread_create(&th, NULL, writer, NULL));
+        CHECK(poll(&fd, 1, 1000) == 1 && fd.revents & POLLIN);
+        CHECK(read(s, buf, 1) == 1 && buf[0] == 'z');
+        CHECK(!pthread_join(th, NULL));
+    }
+    interruption(s, x, 0);
+    interruption(s, x, 1);
+    struct timeval tv = {.tv_usec=10000};
+    CHECK(!setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv));
+    CHECK(read(s, buf, 1) == -1 && errno == EAGAIN);
+    CHECK(!shutdown(x,SHUT_WR));CHECK(read(s,buf,1)==0);
+    struct sigaction sa = {.sa_handler=record};
+    sigemptyset(&sa.sa_mask);
+    CHECK(!sigaction(SIGPIPE, &sa, NULL));
+    caught = 0;
+    CHECK(send(x, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE && !caught);
+    CHECK(write(x, "x", 1) == -1 && errno == EPIPE && caught == SIGPIPE);
+    puts("EINTR, SA_RESTART, timeout and SIGPIPE passed");
+    close(x);close(s);close(l);
     int a=socket(AF_INET,SOCK_DGRAM,0),b=socket(AF_INET,SOCK_DGRAM,0);
     CHECK(!bind(a,(void*)&addr,sizeof addr));CHECK(sendto(b,"d",1,0,(void*)&addr,sizeof addr)==1);
     CHECK(recv(a,buf,1,0)==1 && buf[0]=='d');puts("shutdown UDP passed");

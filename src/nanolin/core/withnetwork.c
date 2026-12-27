@@ -1,6 +1,8 @@
 // Construct the direct routes in the guest. No endpoint ID is accepted.
 // An ordinary exec of this binary carries no authority on its own.
 #define _GNU_SOURCE
+#include "../../nanokern/guest/services.h"
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -9,7 +11,7 @@
 
 int main(int argc,char **argv) {
     unsigned long domains=(1UL<<AF_INET)|(1UL<<AF_INET6);
-    unsigned long calls[4]={0};
+    struct nano_selector mask={0};
     const unsigned int direct[]={
         SYS_read,SYS_readv,SYS_recvfrom,SYS_recvmsg,
         SYS_write,SYS_writev,SYS_sendto,SYS_sendmsg,
@@ -28,9 +30,13 @@ int main(int argc,char **argv) {
     }
     if(!via_vfs){
         for(unsigned int k=0;k<sizeof(direct)/sizeof(*direct);k++)
-            calls[direct[k]/64]|=1UL<<(direct[k]%64);
+            mask.calls[direct[k]/64]|=1UL<<(direct[k]%64);
     }
-    if(syscall(3902,0L,calls[0],calls[1],calls[2],calls[3],domains)<0){
+    unsigned long image;
+    memcpy(&image,"smoltcp",sizeof image);
+    long status=nano_install_indexed(0,image,SYS_socket,domains,&mask);
+    if(status<0){
+        errno=-status;
         perror("withnetwork");
         return 1;
     }

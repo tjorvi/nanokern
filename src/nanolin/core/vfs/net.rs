@@ -27,7 +27,7 @@ const FRAMES: usize = 8;
 pub(super) const MEMORY: usize = 0x1a00_0000;
 const LINK: usize = MEMORY+SOCKETS*2*BUFFER;
 const STAGING: usize = LINK+FRAMES*FRAME;
-const _: () = assert!(GRANT+STAGING+FRAME<=crate::limits::net::BRIDGE);
+const _: () = assert!(GRANT+STAGING+FRAME<=crate::limits::net::PACKET_END);
 
 fn frame(k:usize)->&'static mut [u8] { area(GRANT+LINK+k*FRAME,FRAME) }
 pub(super) fn staging()->&'static mut [u8] { area(GRANT+STAGING,FRAME) }

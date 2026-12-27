@@ -384,13 +384,10 @@ if guestFiles {
     let needsDevice = !exports.isEmpty || nanofsCoord != nil || nanofsDurable
     if internetAvailable {
         var network = nativeELF(serverImage("network.nano", section: "__network"))
-        // Private lazy RW packet buffers. The 16-byte grant selects one
-        // slice of the VFS metadata window per instance of this image.
+        // A public service image only has private, lazy packet buffers.
+        // The eight-byte name selects a new instance, never a running one.
         network.regions.append(Region(address: 0x9a00_0000, pages: 0x0420_0000 / pageSize, flags: 22, bytes: Data()))
-        var grant = withUnsafeBytes(of: (sharedMemoryBase + bridgeOffset).littleEndian) { Data($0) }
-        withUnsafeBytes(of: UInt64(bridgeBytes / bridgeStride).littleEndian) { grant.append(contentsOf: $0) }
-        network.regions.append(Region(address: 0x9e20_0000, pages: bridgeStride / pageSize, flags: 8, bytes: grant))
-        appendImage(Data(), network, kind: 5)
+        appendImage(Data("smoltcp\0".utf8), network, kind: 5)
     }
     appendImage(Data(), fileServer(),
                 kind: needsDevice ? 0x103 : 3)
@@ -434,8 +431,8 @@ func appendImage(_ name: Data, _ app: App, kind: UInt32) {
     // Every native program, servers included, gets a metrics region.
     let personality = kind & 0xff
     if personality != 1 && personality != 4 {
-        let owner = !name.isEmpty ? String(decoding: name, as: UTF8.self)
-            : personality == 2 ? "supervisor" : personality == 3 ? "vfs" : personality == 5 ? "network" : "driver"
+        let owner = personality == 5 ? "network" : !name.isEmpty ? String(decoding: name, as: UTF8.self)
+            : personality == 2 ? "supervisor" : personality == 3 ? "vfs" : "driver"
         app.regions.append(metricsRegion(owner: owner))
     }
     func put<T: FixedWidthInteger>(_ value: T) {

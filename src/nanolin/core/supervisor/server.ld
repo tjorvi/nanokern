@@ -10,6 +10,7 @@ PHDRS {
     replies PT_LOAD FLAGS(6);
     state PT_LOAD FLAGS(6);
     text PT_LOAD FLAGS(5);
+    windows PT_LOAD FLAGS(6);
 }
 SECTIONS {
     . = 0x20000000;
@@ -23,8 +24,11 @@ SECTIONS {
     . = ALIGN(16384);
     .text : { *(.text .text.*) } :text
     .rodata : { *(.rodata .rodata.*) } :text
+    /* Sparse bounds for service requests, separate from ordinary state. */
+    . = ALIGN(16384);
+    .windows (NOLOAD) : { *(.windows) } :windows
     /* panic=abort never unwinds. */
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr) }
 }
 ASSERT(SIZEOF(.entry) <= 16384, "the server's entry must fit its first page")
-ASSERT(ADDR(.rodata) + SIZEOF(.rodata) <= 0x30000000, "the server's code reaches the device pages")
+ASSERT(ADDR(.windows) + SIZEOF(.windows) <= 0x30000000, "the server reaches the device pages")

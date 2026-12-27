@@ -31,6 +31,10 @@ pub mod native {
     // immutable slab links, O(1) prepend and fork, O(depth) lookup.
     // Slab exhaustion refuses installation without changing the chain.
     pub const SELECTOR_WORDS:usize = 4;
+    // Four plain register-delimited windows per indexed rule. 24 bytes (padded)
+    // per link and up to four comparisons on a copy. Everything else
+    // goes to the EL0 broker, including complex or indirect arguments.
+    pub const FLAT_WINDOWS: usize = 4;
     // Two 8 KiB arrays per page. Allocate at first insertion, keep until drop.
     // A failed insertion or out-of-range key falls through to the normal route.
     // Lookup uses two loads. Snapshot and exec scan a populated array.
@@ -384,6 +388,13 @@ pub mod ipc {
     // takes 1024. The rest is left out: a short count on a stream, but a
     // message sent is cut. Stack: 16 bytes each.
     pub const BUFFERS_PER_CALL: usize = 64;
+    // A Linux broker retains one immutable copy of indirect buffer bounds
+    // per live thread. At 64 iovecs and a 56-byte msghdr this reserves
+    // about 1.1 MiB for 1024 slots, backed one page at a time on demand.
+    // First inspection copies the capped array once. Further checks
+    // scan at most BUFFERS_PER_CALL pairs. At THREADS the supervisor
+    // cannot admit another thread or allocate a further slot.
+    pub const WINDOW_SLOTS: usize = super::processes::THREADS;
     // Calls blocked in the VFS. A thread has one, so this cannot run out.
     // The separate network worker reserves another Call and key per thread.
     // Pending work is retried until stable. A full table returns EAGAIN.
@@ -410,14 +421,13 @@ pub mod ipc {
 pub mod net {
     // The network worker also tracks dirty sockets in three bytes per socket,
     // one entry per slot. Each changed socket is published once per batch.
-    // Two shared pages for 24 bytes per socket and five counters. A full
-    // table fails at build time. Lookup by socket index is constant time.
-    // File service view of the unused packet area. Each active endpoint
-    // touches two pages. The address range covers more than the maximum
-    // number of Linux clients, with no allocation for unused pages.
-    pub const BRIDGES: usize = 0x9a00_0000;
-    pub const BRIDGE: usize = 0x9e20_0000;
-    pub const END: usize = 0x9e20_8000;
+    // An atomic status word per socket adds 8 KiB at 1024 sockets.
+    // Poll reads a word through the mailbox, failing with HUP|ERR after
+    // owner death. Only observed workers signal changes to the VFS.
+    // Upper bound of a worker's private lazy packet region. The runner
+    // reserves 66 MiB per worker, backed only on first use. The packet
+    // layout is checked at compile time. Exhausted backing faults the worker.
+    pub const PACKET_END: usize = 0x9e20_0000;
     // VFS origin records: 40 bytes per retained process image plus 4 bytes
     // per group and 8 per socket. O(1) capture, O(depth) query or last drop.
     // Exhaustion makes affected origin queries fail with ENOMEM, never a

@@ -245,7 +245,7 @@ def names():
 
 
 def fixed():
-    """Run under guest.py --fixed-hostname orchard."""
+    """The same fixed view under guest.py and the standalone wrapper."""
     assert os.uname().nodename == "orchard"
     assert open("/proc/sys/kernel/hostname").read() == "orchard\n"
     assert "uts" not in os.listdir("/proc/self/ns")
@@ -455,6 +455,11 @@ def mourning():
     assert os.read(held[0], 2) == b"m"
 
 
+if sys.argv[1:] == ["standalone"]:
+    fixed()
+    run(lambda: os.execv("/usr/bin/python3.12", ["python3", __file__, "inherited"]))
+    print("standalone fixed hostname checks passed")
+    sys.exit(0)
 if sys.argv[1:] == ["fixed"]:
     fixed()
     run(lambda: os.execv("/usr/bin/python3.12", ["python3", __file__, "inherited"]), IPC)

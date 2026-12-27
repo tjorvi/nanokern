@@ -357,7 +357,7 @@ impl Link {
             (WRITE, 148 | 150) if (1..=3).contains(&selector) => (selector - 1, 4),
             (WRITE, 158) if length % 4 == 0 && length / 4 <= (a as u32 as usize).min(65536) => (1, length),
             (READ, 159) if a <= 65536 => (1, a * 4),
-            (WRITE, 160) => (0, 6 * 65),
+            (WRITE, 160) => crate::windows::UNAME,
             (READ, 161 | 162) if b <= 64 => (0, b),
             (WRITE, 165) => (1, 144),
             (READ, 167) if a as u32 == PR_SET_NAME => (1, 15),

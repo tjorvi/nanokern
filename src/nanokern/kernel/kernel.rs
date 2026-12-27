@@ -161,7 +161,7 @@ fn find_image(matches: impl Fn(u8, &[u8]) -> bool) -> Option<Image> {
 
 // Builds a fresh address space holding the image's regions and, for an
 // unsupervised app, a zeroed stack page. A supervised app's space starts empty.
-fn load_image(image: Image, instance: usize) -> Option<usize> {
+fn load_image(image: Image) -> Option<usize> {
     let root = memory::new_space()?;
     let map_all = || -> Option<()> {
         let mut cursor = image.regions;
@@ -185,25 +185,24 @@ fn load_image(image: Image, instance: usize) -> Option<usize> {
                 cursor += length;
                 continue;
             }
-            // Anonymous servers can request private zero-on-touch storage
-            // or one disjoint slice of a runner-provided shared region.
-            if flags == 22 && image.name_len == 0 && length == 0 {
+            // Public service images get private zero-on-touch storage.
+            if flags == 22 && image.personality == limits::native::INSTANCE_PERSONALITY && length == 0 {
                 memory::reserve(root, va, pages, memory::READ | memory::WRITE)?;
                 continue;
             }
-            if flags == 8 && image.name_len == 0 && matches!(length,8|16) {
-                let mut physical = read_u64(cursor);
-                if length == 16 {
-                    if instance >= read_u64(cursor + 8) {return None}
-                    physical = physical.checked_add(instance.checked_mul(pages.checked_mul(PAGE)?)?)?;
-                }
+            if flags == 8 && image.name_len == 0 && length == 8 {
+                let physical = read_u64(cursor);
                 if physical >= memory::NANOFS_BASE { memory::share_image(root, va, pages, physical)?; }
                 else { memory::share(root, va, pages, memory::READ | memory::WRITE, physical)?; }
                 cursor += length;
                 continue;
             }
-            // Instantiated services only pay for the BSS pages they touch.
-            let eager = if image.personality==limits::native::INSTANCE_PERSONALITY && flags==6 {
+            // Service images pay for BSS on first access. Anonymous
+            // servers can also set aside a separate zero-fill segment,
+            // keeping their one-page completion buffers resident.
+            let sparse = image.personality == limits::native::INSTANCE_PERSONALITY
+                || image.name_len == 0 && length == 0 && pages > 1;
+            let eager = if sparse && flags == 6 {
                 length.div_ceil(PAGE).min(pages)
             } else { pages };
             if eager<pages { memory::reserve(root,va+eager*PAGE,pages-eager,flags)?; }
@@ -534,14 +533,10 @@ impl Scheduler {
     }
 
     fn create(&mut self, image: Image, owner: usize, waiter: usize) -> Option<usize> {
-        self.create_instance(image,owner,waiter,0)
-    }
-
-    fn create_instance(&mut self, image: Image, owner: usize, waiter: usize, instance: usize) -> Option<usize> {
         let id = self.last_id.checked_add(1).filter(|&id| id != LAUNCH_ERROR)?;
         if !self.devices_free(image.devices) { return None }
         let devices = image.devices;
-        let base = Self::allocate_process(image, id, owner, waiter, instance)?;
+        let base = Self::allocate_process(image, id, owner, waiter)?;
         self.own_devices(base, devices);
         self.last_id = id;
         unsafe { (*process(base)).link = self.processes; }
@@ -550,14 +545,14 @@ impl Scheduler {
         Some(base)
     }
 
-    fn allocate_process(image: Image, id: usize, owner: usize, waiter: usize, instance: usize) -> Option<usize> {
+    fn allocate_process(image: Image, id: usize, owner: usize, waiter: usize) -> Option<usize> {
         let base = records::alloc()?;
         let modes = calls::PERSONALITIES[image.personality as usize].supervised.as_ref().map_or(&[][..], |l| l.sets);
         let Some(sets) = sets::Bindings::new(modes) else {
             records::free(base);
             return None;
         };
-        let Some(root) = load_image(image, instance) else {
+        let Some(root) = load_image(image) else {
             records::free(base);
             return None;
         };

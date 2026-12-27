@@ -99,7 +99,7 @@ impl Vfs {
         let t=self.table(r.group);
         self.caller=(t,self.fs_of(t,r.tid as usize));
         if r.handoff==ipc::INTERRUPTED_SYS {return r.token.forward_with(r.handoff)}
-        if self.alone && r.event==0 {if let Some(m)=self.network_route(t,&r){return m}}
+        if self.alone && r.event==0 {if let Some(m)=self.descriptor_route(t,&r){return m}}
         if r.event!=0 {
             if let Some(m)=self.ipc_event(&r) { return m }
             return self.woken(t,r)

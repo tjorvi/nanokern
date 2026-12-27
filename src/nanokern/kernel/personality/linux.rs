@@ -25,10 +25,20 @@ pub static LINUX_EL0: Personality = Personality {
     decode: |syndrome, frame| if syndrome & 0xffff == 16 { Some((calls::DEVICE_WAIT, [0; 2])) } else { decode(syndrome, frame) },
     handlers: &[&profile::Profile, &server::Filter(0), &services::Services(3903), &Yield, &calls::DeviceWait, &calls::FirstTouch, &calls::CopyOnWrite,
                 &server::Forward(1, Listed(routes::FILES)),
-                &pipeline::Stage::Relay, &pipeline::Stage::Return,
+                &pipeline::Relay,
                 &server::Forward(0, All), &server::Forward(1, All), &server::Forward(0, All)],
     supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94, server_exits: true,
         sets: &[sets::Inherit::Rebuild] }),
+};
+
+// A catalog service has the public guest API, without the private
+// mailbox, arbitrary memory access or server completion operations.
+pub static SERVICE: Personality = Personality {
+    decode,
+    handlers: &[&calls::FirstTouch, &services::Services(3903),
+                &server::Forward(1, Listed(&[3911, 3913, 3914])),
+                &server::Forward(0, Listed(&[3908, 3909, 3910, 3917]))],
+    supervised: None,
 };
 
 // Linux calls are SVC #0 with the number in x8. Any other SVC is a fault.
@@ -38,8 +48,8 @@ fn decode(syndrome: usize, frame: &Frame) -> Option<(usize, [usize; 2])> {
 
 pub const YIELD: usize = 124;
 
-// The only handlers before Yield are profiling and the optional filter.
-// Local execution records its own sample and is disabled for filtered calls.
+// Local execution records its own sample. Filters and inherited
+// selectors that can observe a yield require the ordinary chain.
 pub fn can_yield(p: &Process) -> bool {
     let kind = calls::personality(p);
     (core::ptr::eq(kind, &LINUX) || core::ptr::eq(kind, &LINUX_EL0))

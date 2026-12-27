@@ -232,7 +232,8 @@ impl Backend {
 
 #[derive(Clone,Copy)]
 struct Description {
-    // A nonzero key identifies an opaque, publisher-owned descriptor route.
+    // A provider ID and its opaque key. For these descriptions the
+    // otherwise unused cursor stores readiness and its generation.
     route: (usize,usize),
     view:Option<overlay::View>,
     backend: Backend,
@@ -491,6 +492,13 @@ pub fn run()->! {
     let mut msg=abi::receive();
     loop {
         msg=match msg {
+            // These operations address a ticket, so even a service with
+            // no Linux fd table of its own can answer a Linux caller.
+            Message::Request(r) if fs.alone && matches!(r.number, 3911 | 3913 | 3914) => {
+                let result = if r.number == 3911 { fs.reply_file(&r) } else { fs.descriptor_service(&r) };
+                let status = result.unwrap_or_else(|e| e);
+                r.token.reply_and_receive(status as usize, &[])
+            }
             Message::Request(r) if r.context!=0 => fs.dispatch(r),
             Message::Request(r)=>r.token.forward_and_receive(),
             Message::Notice(words)=>{
@@ -565,4 +573,4 @@ enum Step { Reply(i64), Snapshot(usize), Proxy(Backend,Option<usize>), Wait, Unt
 
 #[path="bridge.rs"] mod bridge;
 #[cfg(feature="internet")] #[path="worker.rs"] mod worker;
-#[cfg(feature="internet")] pub fn network_run(endpoint:usize)->! { worker::run(endpoint) }
+#[cfg(feature="internet")] pub fn network_run()->! { worker::run() }

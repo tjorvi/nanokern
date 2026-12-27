@@ -1,124 +1,133 @@
+// Linux descriptor broker. A route is the pair (service identity, key).
+// Only the VFS allocates file descriptions, publishes descriptor numbers,
+// or decides whether a right can cross into another process tree.
 use super::*;
-use crate::limits::net::{BRIDGE, END, SOCKETS};
 use crate::routes::*;
-use core::sync::atomic::{AtomicUsize as Word, Ordering::*};
 
-pub(super) struct Meta {
-    pub key: Word,
-    pub flags: Word,
-    pub ready: Word,
-}
-pub(super) struct Shared {
-    pub sockets: [Meta; SOCKETS],
-    pub watch: Word,
-    pub pulse: Word,
-    pub direct: Word,
-    pub slow: Word,
-    pub open: Word,
-    pub sequence: Word,
-}
-const _: () = assert!(size_of::<Shared>() <= END - BRIDGE);
-use crate::limits::{native::ENDPOINTS as FIRST_INSTANCE, net::BRIDGES};
-const STRIDE: usize = END - BRIDGE;
-const WINDOWS: usize = (BRIDGE - BRIDGES) / STRIDE;
-const _: () =
-    assert!(WINDOWS >= crate::limits::processes::PROCESSES && WINDOWS < u16::MAX as usize);
-fn region(index: usize) -> &'static Shared {
-    assert!(index < WINDOWS);
-    unsafe { &*((BRIDGES + index * STRIDE) as *const Shared) }
-}
-pub(super) fn shared() -> &'static Shared {
-    unsafe { &*(BRIDGE as *const Shared) }
-}
-pub(super) fn index(rx: Option<usize>, tx: Option<usize>) -> usize {
-    tx.unwrap() * SOCKETS + rx.unwrap()
-}
-fn instance(group: usize, slot: usize) -> Option<usize> {
-    let (ep, _, ready) = abi::binding(group, slot);
-    if !ready {
-        return None;
+pub(super) fn ready(file: Description, watch: bool) -> usize {
+    if file.parent == 0 {
+        return file.cursor;
     }
-    ep.checked_sub(FIRST_INSTANCE).filter(|&i| i < WINDOWS)
+    // One-based offset into the service's public status words. A dead
+    // owner or an invalid mapping reports POLLHUP | POLLERR.
+    abi::observe(file.route.0, file.parent as usize - 1, watch).unwrap_or(0x18)
 }
-fn meta(i: usize) -> &'static Meta {
-    &region(i / SOCKETS).sockets[i % SOCKETS]
+
+pub(super) fn close((owner, key): (usize, usize)) {
+    if owner != 0 {
+        abi::post_to(owner, [key, 0, 0, 0])
+    }
 }
-pub(super) fn same_worker(group: usize, slot: usize, i: usize, key: usize) -> bool {
-    instance(group, slot) == Some(i / SOCKETS) && meta(i).key.load(Acquire) == key
-}
-pub(super) fn close(i: usize, key: usize) {
-    abi::post_to(FIRST_INSTANCE + i / SOCKETS, [key, 0, 0, 0])
-}
-pub(super) fn ready(i: usize) -> usize {
-    region(i / SOCKETS).watch.store(1, SeqCst);
-    meta(i).ready.load(SeqCst)
-}
-pub(super) fn ack(endpoint: usize) {
-    region(endpoint - FIRST_INSTANCE).pulse.store(0, Release)
-}
+
 impl Vfs {
     pub(super) fn share_flags(&self, file: usize) {
-        if self.files[file].backend == Backend::Ipc {
-            if let (ipc::INET, rx, tx) = ipc::decode(self.files[file].ino) {
-                let i = index(rx, tx);
-                meta(i).flags.store(self.files[file].flags, Release);
-            }
+        let f = self.files[file];
+        if f.route.0 != 0 {
+            abi::post_to(f.route.0, [f.route.1, 1, f.flags & 0o6000, 0]);
         }
     }
-    pub(super) fn network_route(&mut self, t: usize, r: &Request) -> Option<Message> {
+
+    fn routed_file(&self, owner: usize, key: usize) -> Option<usize> {
+        self.files[..=self.max_file]
+            .iter()
+            .position(|f| f.refs != 0 && f.route == (owner, key))
+    }
+
+    pub(super) fn descriptor_service(&mut self, r: &Request) -> Reply {
+        let owner = r.token.sender();
+        if owner == 0 {
+            return Err(EPERM);
+        }
+        if r.number == 3914 {
+            let [key, bits, ..] = r.args;
+            if key == 0 {
+                self.ipc_touch();
+                self.ipc_settle();
+                if self.polling() {
+                    return Ok(1);
+                }
+                // The VFS processes one request at a time. A later wait
+                // subscribes afresh before its first sample, even if the
+                // service has not received this acknowledgement yet.
+                abi::unobserve(owner);
+                return Ok(0);
+            }
+            let i = self.routed_file(owner, key).ok_or(EBADF)?;
+            if self.files[i].cursor != bits {
+                self.files[i].cursor = bits;
+                self.ipc_touch();
+                self.ipc_settle();
+            }
+            return Ok(0);
+        }
+        let [_, key, offset, flags, ready, _] = r.args;
+        let peer = r.token.peer().ok_or(EINVAL)?;
+        if key == 0 || flags & !0o2004000 != 0 || self.routed_file(owner, key).is_some() {
+            return Err(EINVAL);
+        }
+        let (active, context, _) = abi::binding(peer.group, DESCRIPTORS);
+        if active != owner {
+            return Err(EPERM);
+        }
+        let kind = if context == GENERIC {
+            ipc::SERVICE
+        } else {
+            ipc::INET
+        };
+        let t = self
+            .tables
+            .iter()
+            .position(|x| x.group == peer.group && peer.group != 0)
+            .ok_or(EINVAL)?;
+        let result = if self.tables[t].dispatcher != 0 {
+            Err(EOPNOTSUPP)
+        } else {
+            self.install_routed(
+                (owner, key),
+                t,
+                ipc::encode(kind, None, None),
+                2 | (flags & 0o4000),
+                flags & 0o2000000 != 0,
+                b"",
+            )
+        };
+        if let Ok(fd) = result {
+            let i = self.tables[t].index(fd as usize)?;
+            self.files[i].cursor = ready;
+            self.files[i].parent = offset as i64;
+        } else {
+            close((owner, key));
+        }
+        if !peer.reply(result.unwrap_or_else(|e| e) as usize) {
+            if let Ok(n) = result {
+                let _ = self.close(t, n as usize);
+            }
+            return Err(EINVAL);
+        }
+        Ok(0)
+    }
+
+    pub(super) fn descriptor_route(&mut self, t: usize, r: &Request) -> Option<Message> {
         let n = r.number;
         if n == 3900 {
-            let (ep, _, ready) = abi::binding(r.group, INTERNET);
-            if ep == 0 {
+            let (ep, context, ready) = abi::binding(r.group, DESCRIPTORS);
+            if ep == 0 || context == GENERIC {
                 return Some(r.token.reply_and_receive((-38isize) as usize, &[]));
             }
             if !ready {
                 return Some(r.token.reply_and_receive(0, &[]));
             }
-            let s = region(ep - FIRST_INSTANCE);
-            let value = match r.args[0] {
-                0 => &s.direct,
-                1 => &s.slow,
-                _ => &s.open,
-            }
-            .load(Relaxed);
-            return Some(r.token.reply_and_receive(value, &[]));
+            return Some(r.token.forward_with(TO_PROVIDER));
         }
-        if r.handoff & TAG_MASK == INSTALL {
-            let key = r.payload;
-            let Some(index) = instance(r.group, INTERNET) else {
-                return Some(r.token.reply_and_receive(EBADF as usize, &[]));
-            };
-            let i = index * SOCKETS + key % SOCKETS;
-            if key == 0 || meta(i).key.load(Acquire) != key {
-                return Some(r.token.reply_and_receive(EBADF as usize, &[]));
-            }
-            if self.tables[t].dispatcher != 0 {
-                close(i, key);
-                return Some(r.token.reply_and_receive((-95isize) as usize, &[]));
-            }
-            let how = match n {
-                198 => r.args[1],
-                242 => r.args[3],
-                _ => 0,
-            };
-            let fd = self.install_routed(
-                (INTERNET, key),
-                t,
-                ipc::encode(ipc::INET, Some(i % SOCKETS), Some(index)),
-                2 | (how & 0o4000),
-                how & 0o2000000 != 0,
-                b"",
-            );
-            if let Ok(number) = fd {
-                self.share_flags(self.tables[t].index(number as usize).unwrap());
-            } else {
-                close(i, key)
-            }
-            return Some(
-                r.token
-                    .reply_and_receive(fd.unwrap_or_else(|e| e) as usize, &[]),
-            );
+        // On fork or exec the child can trap before the publication
+        // notice is processed. A miss carries its selector bit, whereas
+        // an explicit next() must never invoke the same handler twice.
+        if r.handoff == 0
+            && r.payload & (1 << DESCRIPTORS) != 0
+            && self.socket_index(t, r.args[0], ipc::SERVICE).is_some()
+        {
+            let file = self.tables[t].index(r.args[0]).ok()?;
+            return Some(r.token.forward_value(TO_PROVIDER, self.files[file].route.1));
         }
         let create = n == 198 && matches!(r.args[0], 2 | 10);
         if create
@@ -127,7 +136,7 @@ impl Vfs {
         {
             // Scoped creation is selected by the installed domain predicate.
             // Only the default VM-wide binding uses the VFS namespace path.
-            if create && abi::binding(r.group, INTERNET).1 != usize::MAX {
+            if create && abi::binding(r.group, DESCRIPTORS).1 != usize::MAX {
                 return Some(r.token.reply_and_receive((-97isize) as usize, &[]));
             }
             if self.tables[t].dispatcher != 0 || (create && matches!(r.args[2], 1 | 58)) {
@@ -145,7 +154,7 @@ impl Vfs {
                 let file = self.tables[t].index(r.args[0]).ok()?;
                 self.files[file].route.1
             };
-            return Some(r.token.forward_value(TO_NET | arg, key));
+            return Some(r.token.forward_value(TO_PROVIDER | arg, key));
         }
         None
     }

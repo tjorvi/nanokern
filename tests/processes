@@ -217,6 +217,12 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
         --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- /delegate-test.py > "$tmp/delegate"
     printf '%s\n' 'delegate checks passed' | diff -u - "$tmp/delegate"
 
+    # The same fixed hostname contract without starting the dispatcher.
+    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --no-network --nanofs "$tmp/python-volume:/:ro" \
+        --guest-tmpfs /tmp "$build_dir/kernel.bin" "withhostname=$build_dir/withhostname" -- \
+        orchard /usr/bin/python3.12 /namespaces-test.py standalone > "$tmp/withhostname"
+    printf '%s\n' "standalone fixed hostname checks passed" | diff -u - "$tmp/withhostname"
+
     # TCP and UDP over loopback, then Unix sockets, eventfd and descriptor
     # passing, timerfd and nested epoll, then busy processes beside waiting
     # ones, each by itself and under the dispatcher.

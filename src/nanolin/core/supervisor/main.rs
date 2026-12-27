@@ -12,6 +12,7 @@ pub mod routes;
 #[path="../network_routes.rs"] mod network_routes;
 #[path="../../../nanokern/abi/plan.rs"] mod plan;
 mod pipeline;
+mod windows;
 mod areas;
 mod cgroup;
 mod delegate;
@@ -37,6 +38,7 @@ fn handle(futexes: &mut futex::Futexes, req: abi::Request) -> abi::Message {
         _ => {}
     }
     match req.number {
+        3908..=3910 | 3917 if standalone::alone() => windows::handle(req),
         pipeline::CONTROL_CALL if standalone::alone() => pipeline::configure(req),
         routes::GETPID if req.context != 0 => req.token.reply_and_receive(req.context, &[]),
         routes::NANOSLEEP if req.context != 0 || req.event != 0 => sleep::handle(req),

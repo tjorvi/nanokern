@@ -18,6 +18,8 @@ mise exec rust@1.98.1 -- cargo rustc "$@" --quiet --locked --release \
     -C link-arg="-T$PWD/src/nanolin/core/vfs/vfs.ld"
 cp "$build/vfs-cargo/aarch64-unknown-none-softfloat/release/files" "$build/$server.nano"
 done
+mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -static -Os -s \
+    src/nanolin/core/withhostname.c -o "$build/withhostname"
 if [ "${NANO_INTERNET:-1}" = 1 ]; then
     mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -static -Os -s \
         src/nanolin/core/withnetwork.c -o "$build/withnetwork"

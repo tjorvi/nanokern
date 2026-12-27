@@ -181,9 +181,28 @@ inotify lives in EL0 for the same reason: guest file changes never reach Python,
 
 Local IPC belongs in the VFS too, since it owns the descriptors. Without the service the VFS serves pipes, Unix sockets, poll, select and epoll (`src/nanolin/core/vfs/ipc.rs`) from one object, the channel: a ring of bytes or messages with counts of its readers and writers. A pipe is one channel and a connected pair of sockets two, so each new kind of IPC is a way of naming or connecting channels, not new storage, and readiness and blocking come from the same counts and the same list of waiting calls for every kind. `src/nanolin/core/vfs/unix.rs` adds what is particular to sockets: names, accept queues, credentials and descriptors in messages. Those are references to open file descriptions kept beside a channel, so passing one needs no other server. An eventfd has no bytes to keep, only a count in its description and the shared waits. FIFOs should be built on channels as well, and Python's pipes and Unix sockets can move onto it, now that signals and fork work in EL0.
 
-Without the host service, TCP and UDP run in the VFS process. The Linux adapter (`src/nanolin/core/vfs/inet.rs`) handles descriptors, waiting, readiness, listening queues and packet delivery. The in-process providers (`tcp.rs` and `udp.rs`) own smoltcp socket operations. They share the loopback link and socket sets in `net.rs`. A stream operation borrows a ring segment for a copy callback. A datagram can be inspected before consumption. This keeps guest pointers and Linux errors in the adapter. The VFS retains process and executable provenance separately. The adapter and topology code still use smoltcp wire types.
+The experimental standalone Linux personality can run TCP and UDP in
+a separate EL0 process. [withnetwork](src/nanolin/core/withnetwork.c)
+installs an indexed service for its descendants. The supplied smoltcp
+image starts on demand. Its [adapter](src/nanolin/core/vfs/worker.rs)
+uses the same public request, transfer, reply and readiness operations as
+a guest listener. A restricted personality exposes these operations to the
+image. The build still shares the Linux adapter's source and crate with
+the VFS.
 
-A socket captures the calling thread's network context at creation. The VFS uses that context first when selecting the recipient of a packet. Private loopback is provisioned once by the launcher and needs no shared routing records. For managed networks the dispatcher turns interfaces, bridges and veth pairs into addresses and routes. `topology.rs` uses those records to find a packet's destination. The dispatcher runs nftables rules on the first exchange and the VFS remembers the outcome for subsequent packets. External traffic would need a device under `net.rs` and a timer. Move the transport into its own server if it needs separate authority or a profile shows it holding up file calls.
+The VFS owns file descriptions and publishes opaque keys to the inherited
+selector. It reports flag changes and last close to the owner. The worker
+keeps sockets, waiters, packet buffers and status words private. EL1 checks
+the live request and copies within register bounds declared by Nanolin.
+The EL0 supervisor checks indirect Linux data structures. The kernel
+interprets neither socket addresses nor iovecs. The same mechanism lets
+[withhostname](src/nanolin/core/withhostname.c) answer calls for a subtree
+with no networking image.
+
+Private loopback works independently in each worker. The split path lacks
+the guest dispatcher's topology, policy and per-exec provenance integration.
+It cannot yet replace managed networking for Kubernetes. See the
+[coverage and measurements](tests/el0-network/README.md).
 
 The log behind `/dev/kmsg` and the pseudoterminals (`src/nanolin/core/vfs/kmsg.rs`, `src/nanolin/core/vfs/pty.rs`) are further kinds of description there, so they share those waits and wakeups. The VFS decides which process group a terminal's signal is for, and the supervisor, which owns signals, delivers it. The kernel only carries the notice between the two servers and gives it no meaning.
 

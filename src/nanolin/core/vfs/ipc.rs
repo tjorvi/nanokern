@@ -51,6 +51,7 @@ pub(super) const INET: i64 = 7; // inet.rs: which socket
 const EVENT: i64 = 8; // Its count is the description's cursor, its generation the parent
 pub(super) const NETLINK: i64 = 11; // networks.rs: the channel of its answers
 const SIGNAL_FD: i64 = 12; // Its mask is cursor, its group is parent
+pub(super) const SERVICE: i64 = 14; // Opaque device owned by a guest listener
 const PID_FD: i64 = 13; // Its target group ID is cursor
 pub(super) const TIMER_FD: i64 = 9; // timer.rs: which timer
 pub(super) const PROGRAM: i64 = 10; // timer.rs
@@ -368,6 +369,7 @@ fn label(ino:i64,out:&mut [u8;40])->&[u8] {
     let head:&[u8]=match decode(ino).0 {
         PIPE=>b"pipe:[",
         SOCKET|INET|NETLINK=>b"socket:[",
+        SERVICE=>return b"anon_inode:[service]",
         EVENT=>return b"anon_inode:[eventfd]",
         TIMER_FD=>return b"anon_inode:[timerfd]",
         SIGNAL_FD=>return b"anon_inode:[signalfd]",
@@ -593,6 +595,12 @@ impl Vfs {
     pub(super) fn install_routed(&mut self,route:(usize,usize),t:usize,ino:i64,flags:usize,cloexec:bool,name:&[u8])->Reply {
         let fd=self.tables[t].free(0)?;
         let i=self.describe(Description{route,backend:Backend::Ipc,ino,handle:-1,flags,refs:1,..EMPTY})?;
+        // VFS inode numbers do not disclose the provider's internal keys.
+        let ino=if route.0!=0 {
+            let id=encode(decode(ino).0,Some(i),None);
+            self.files[i].ino=id;
+            id
+        } else { ino };
         self.tables[t].slots[fd]=i as u16|if cloexec {CLOEXEC} else {0};
         self.publish_route(t,fd,true);
         let mut own=[0;40];
@@ -616,10 +624,10 @@ impl Vfs {
             self.release_pty(kind,rx.unwrap());
         } else if kind==TIMER_FD {
             self.ipc.timers[rx.unwrap()]=timer::NO_TIMER;
-        } else if kind==INET {
+        } else if matches!(kind,INET|SERVICE) {
             #[cfg(feature = "internet")]
             self.inet_release(rx.unwrap());
-            #[cfg(not(feature="internet"))] bridge::close(bridge::index(rx,tx),f.route.1);
+            #[cfg(not(feature="internet"))] bridge::close(f.route);
         } else if kind==SOCKET {
             self.unix_release(rx.unwrap());
         } else if kind==NETLINK {
@@ -648,10 +656,10 @@ impl Vfs {
     }
 
     pub(super) fn may_receive(&self,t:usize,file:usize)->bool {
-        let (slot,key)=self.files[file].route;
+        let (owner,key)=self.files[file].route;
         if key==0 {return true}
-        let (_,rx,tx)=decode(self.files[file].ino);
-        bridge::same_worker(self.tables[t].group,slot,bridge::index(rx,tx),key)
+        let (active,_,ready)=abi::binding(self.tables[t].group,crate::routes::DESCRIPTORS);
+        ready && active==owner
     }
 
     // Route metadata belongs to the description. Duplicating, passing and
@@ -660,9 +668,9 @@ impl Vfs {
         const _: () = assert!(FDS <= crate::limits::native::ROUTE_KEYS);
         if !self.alone {return}
         let Ok(file)=self.tables[t].index(fd) else {return};
-        let (slot,key)=self.files[file].route;
+        let (_,key)=self.files[file].route;
         if key!=0 {
-            crate::abi::set_member(self.tables[t].group,slot,fd,if present {key}else{0});
+            crate::abi::set_member(self.tables[t].group,crate::routes::DESCRIPTORS,fd,if present {key}else{0});
         }
     }
 
@@ -723,7 +731,7 @@ impl Vfs {
             198 if a==1=>self.unix_socket(t,r,self.network(t,r.tid)),
             198 if a==16 && self.tables[t].dispatcher!=0=>self.netlink_socket(t,r,self.network(t,r.tid)),
             #[cfg(feature = "internet")]
-            198=>return self.inet_socket(t,r,self.network(t,r.tid)),
+            198=>return self.inet_socket(t,r.args,self.network(t,r.tid)),
             #[cfg(not(feature = "internet"))]
             198=>return if matches!(a,2|10) { Err(-97) } else { Ok(None) }, // EAFNOSUPPORT
             199=>self.socketpair(t,r,self.network(t,r.tid)),
@@ -842,6 +850,13 @@ impl Vfs {
             else { drop_mask(&self.ipc.pending[k]); }
         }
         self.ipc.npending=kept;
+    }
+
+    // A conservative subscription covers all pending descriptor waits,
+    // including nested epoll. A subsequent change rechecks the list.
+    pub(super) fn polling(&self) -> bool {
+        self.ipc.pending[..self.ipc.npending].iter()
+            .any(|c|matches!(c.number, 22|72|73|441))
     }
 
     // Something a call may wait for changed outside this module.
@@ -1282,7 +1297,7 @@ impl Vfs {
             PTM|PTS=>return self.ipc.ptys[rx.unwrap()].generation,
             #[cfg(feature = "internet")]
             INET=>return self.inet_generation(rx.unwrap()),
-            #[cfg(not(feature="internet"))] INET=>return (bridge::ready(bridge::index(rx,tx))>>32) as u32,
+            #[cfg(not(feature="internet"))] INET|SERVICE=>return (bridge::ready(f,false)>>32) as u32,
             SOCKET=>return self.unix_generation(rx.unwrap()),
             EVENT=>return f.parent as u32,
             SIGNAL_FD|PID_FD=>return self.ipc.signal_gen,
@@ -1293,7 +1308,7 @@ impl Vfs {
     }
 
     // What poll would report for descriptor fd, description i.
-    fn readiness(&self,fd:usize,i:usize)->u32 {
+    fn readiness(&self,fd:usize,i:usize,watch:bool)->u32 {
         let f=self.files[i];
         if i==1 && terminal()!=0 {
             return OUT|WRNORM|if self.ipc.input_ready { IN|RDNORM } else { 0 }
@@ -1308,7 +1323,7 @@ impl Vfs {
         if matches!(kind,PTM|PTS) { return self.pty_ready(kind,rx.unwrap()) }
         #[cfg(feature = "internet")]
         if kind==INET { return self.inet_ready(rx.unwrap()) }
-        #[cfg(not(feature="internet"))] if kind==INET {return bridge::ready(bridge::index(rx,tx)) as u32}
+        #[cfg(not(feature="internet"))] if matches!(kind,INET|SERVICE) {return bridge::ready(f,watch) as u32}
         if kind==SOCKET { return self.unix_ready(rx.unwrap()) }
         if kind==NETLINK { return self.netlink_ready(rx.unwrap()) }
         if kind==EVENT {
@@ -1323,7 +1338,7 @@ impl Vfs {
         if kind==EPOLL {
             let Some(e)=rx else { return 0 };
             let ep=&self.ipc.epolls[e];
-            let any=ep.list[..ep.n].iter().any(|x|!x.off && self.readiness(x.fd as usize,x.file as usize)&(x.events|ERR|HUP)!=0
+            let any=ep.list[..ep.n].iter().any(|x|!x.off && self.readiness(x.fd as usize,x.file as usize,watch)&(x.events|ERR|HUP)!=0
                 && (x.events&EPOLLET==0 || self.generation(x.file as usize)!=x.seen));
             return if any { IN|RDNORM } else { 0 }
         }
@@ -1382,6 +1397,7 @@ impl Vfs {
             TIMER_FD=>return self.timer_fd(c,i,rx.unwrap()),
             SIGNAL_FD=>return self.signalfd_fd(c,i),
             PID_FD=>return self.pidfd_fd(c,i),
+            SERVICE=>return Err(EOPNOTSUPP),
             EPOLL|PROGRAM=>return Err(EINVAL),
             _=>(),
         }
@@ -1544,6 +1560,7 @@ impl Vfs {
             }
             PIPE=>FIFO|pipe.map_or(0o600,|c|c.mode as i64),
             SOCKET|INET|NETLINK=>SOCK|0o777,
+            SERVICE=>CHR|0o600,
             _=>0o600,
         };
         [0,0,ATOMIC as u64,inode(f.ino),mode as u64,uid,gid,1,0,0,0,0,0]
@@ -1560,7 +1577,7 @@ impl Vfs {
             let events=u16::from_le_bytes([entry[4],entry[5]]) as u32;
             let revents=if fd<0 { 0 } else {
                 match self.tables[c.t].index(fd as usize) {
-                    Ok(i)=>self.readiness(fd as usize,i)&(events|ERR|HUP),
+                    Ok(i)=>self.readiness(fd as usize,i,c.deadline!=0)&(events|ERR|HUP),
                     Err(_)=>NVAL,
                 }
             };
@@ -1586,7 +1603,7 @@ impl Vfs {
             let (byte,bit)=(fd/8,1u8<<(fd%8));
             if !sets.iter().any(|s|s[byte]&bit!=0) { continue }
             let i=self.tables[c.t].index(fd)?;
-            let r=self.readiness(fd,i);
+            let r=self.readiness(fd,i,c.deadline!=0);
             if sets[0][byte]&bit!=0 && r&(IN|HUP|ERR)!=0 { out[0][byte]|=bit; ready+=1; }
             if sets[1][byte]&bit!=0 && r&(OUT|ERR)!=0 { out[1][byte]|=bit; ready+=1; }
         }
@@ -1607,7 +1624,7 @@ impl Vfs {
         for k in 0..n {
             let x=self.ipc.epolls[e].list[k];
             if x.off { continue }
-            let r=self.readiness(x.fd as usize,x.file as usize)&(x.events|ERR|HUP);
+            let r=self.readiness(x.fd as usize,x.file as usize,c.deadline!=0)&(x.events|ERR|HUP);
             if r==0 { continue }
             let generation=self.generation(x.file as usize);
             if x.events&EPOLLET!=0 && generation==x.seen { continue }
