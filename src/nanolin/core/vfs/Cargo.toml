@@ -12,7 +12,12 @@ path = "main.rs"
 test = false
 bench = false
 
+[features]
+default = ["internet"]
+internet = ["dep:smoltcp"]
+
 [dependencies.smoltcp]
+optional = true
 version = "=0.14.0"
 default-features = false
 features = ["medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"]

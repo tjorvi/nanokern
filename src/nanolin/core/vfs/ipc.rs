@@ -33,6 +33,7 @@ pub(super) const BLOCK: i64 = i64::MIN;
 // Job control has a say in a call on a terminal.
 pub(super) const BACKGROUND_IO: i64 = i64::MIN+1;
 // The dispatcher's rules decide about a connection or datagram first.
+#[cfg(feature = "internet")]
 pub(super) const ASK: i64 = i64::MIN+2;
 // A signalfd read that the supervisor answers by dequeuing pending signals.
 const SIGNAL_READ: i64 = i64::MIN+3;
@@ -611,6 +612,7 @@ impl Vfs {
         } else if kind==TIMER_FD {
             self.ipc.timers[rx.unwrap()]=timer::NO_TIMER;
         } else if kind==INET {
+            #[cfg(feature = "internet")]
             self.inet_release(rx.unwrap());
         } else if kind==SOCKET {
             self.unix_release(rx.unwrap());
@@ -666,6 +668,7 @@ impl Vfs {
             _=>-1,
         };
         let timeout=match (on_inet,self.ipc_index(t,a)) {
+            #[cfg(feature = "internet")]
             (Some(s),_) if fd_call=>self.inet_timeout(s,n),
             _ if fd_call && on_unix.is_some()=>self.unix_timeout(on_unix.unwrap(),n),
             (None,Some(i)) if matches!(n,63|65)=>self.pty_timeout(i),
@@ -677,8 +680,12 @@ impl Vfs {
         if matches!(n,64|66|206|211) && self.socket_index(t,a,NETLINK).is_some() {
             return self.netlink_send(t,r,self.ipc_index(t,a).unwrap()).map(Some)
         }
+        #[cfg(not(feature = "internet"))]
+        let net=on_unix.map(unix::net_at);
         // Interfaces are the dispatcher's, whatever the socket is.
+        #[cfg(feature = "internet")]
         let net=on_inet.map(inet::net_at).or(on_unix.map(unix::net_at));
+        #[cfg(feature = "internet")]
         if let Some(net)=net && n==29 && b==0x8912 {
             return self.inet_ioctl(net,b,r.token,r.args[2]).map(|v|Some(Step::Reply(v)))
         }
@@ -691,7 +698,10 @@ impl Vfs {
             116=>self.syslog(&call),
             198 if a==1=>self.unix_socket(t,r,self.network(t,r.tid)),
             198 if a==16 && self.tables[t].dispatcher!=0=>self.netlink_socket(t,r,self.network(t,r.tid)),
+            #[cfg(feature = "internet")]
             198=>return self.inet_socket(t,r,self.network(t,r.tid)),
+            #[cfg(not(feature = "internet"))]
+            198=>return if matches!(a,2|10) { Err(-97) } else { Ok(None) }, // EAFNOSUPPORT
             199=>self.socketpair(t,r,self.network(t,r.tid)),
             200 if on_unix.is_some()=>self.unix_bind(t,r,on_unix.unwrap()),
             19=>self.eventfd(t,a,b),
@@ -740,6 +750,7 @@ impl Vfs {
             }
             Err(BACKGROUND_IO)=>Ok(Some(Step::Snapshot(self.background_word(&call)))),
             Err(SIGNAL_READ)=>Ok(Some(Step::Snapshot(self.signalfd_handoff(t,r.tid,self.ipc_index(t,a).ok_or(EBADF)?)?))),
+            #[cfg(feature = "internet")]
             Err(ASK)=>self.inet_ask(r,self.ipc_index(t,a).ok_or(EBADF)?).map(Some),
             Ok(v)=>Ok(Some(Step::Reply(v))),
             Err(e)=>Err(e),
@@ -778,6 +789,7 @@ impl Vfs {
         let result=match tried {
             Ok(v)=>v,
             // What a write or MSG_WAITALL managed, or that time ran out.
+            #[cfg(feature = "internet")]
             Err(BLOCK) if !matches!(w.number,22|441|72|73) && self.socket_index(w.t,w.args[0],INET).is_some()=>
                 if self.ipc.progress>0 { self.ipc.progress as i64 } else { Vfs::inet_timed_out(w.number) },
             Err(BLOCK) if !matches!(w.number,22|441|72|73) && self.socket_index(w.t,w.args[0],SOCKET).is_some()=>
@@ -1242,6 +1254,7 @@ impl Vfs {
             PROGRAM=>return 0,
             KMSG=>return self.ipc.log.next as u32,
             PTM|PTS=>return self.ipc.ptys[rx.unwrap()].generation,
+            #[cfg(feature = "internet")]
             INET=>return self.inet_generation(rx.unwrap()),
             SOCKET=>return self.unix_generation(rx.unwrap()),
             EVENT=>return f.parent as u32,
@@ -1266,6 +1279,7 @@ impl Vfs {
         if kind==TIMER_FD { return if self.ipc.timers[rx.unwrap()].due()>0 {IN|RDNORM} else {0} }
         if kind==PROGRAM { return 0 }
         if matches!(kind,PTM|PTS) { return self.pty_ready(kind,rx.unwrap()) }
+        #[cfg(feature = "internet")]
         if kind==INET { return self.inet_ready(rx.unwrap()) }
         if kind==SOCKET { return self.unix_ready(rx.unwrap()) }
         if kind==NETLINK { return self.netlink_ready(rx.unwrap()) }
@@ -1330,6 +1344,7 @@ impl Vfs {
         if c.number==52 && !matches!(kind,PTM|PTS) { return self.ipc_own(c.t,f,Some(b),usize::MAX,usize::MAX) }
         if c.number==55 && !matches!(kind,PTM|PTS) { return self.ipc_own(c.t,f,None,b,cc) }
         match kind {
+            #[cfg(feature = "internet")]
             INET=>return self.inet_fd(c,i,rx.unwrap()),
             SOCKET=>return self.unix_fd(c,i,rx.unwrap()),
             NETLINK=>return self.netlink_fd(c,i,rx.unwrap()),

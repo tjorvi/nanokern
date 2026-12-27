@@ -116,7 +116,10 @@ const LARGE_OFFSET: usize = 0x3000_0000;
 // without it more, whose paths and names take the smaller cache's place.
 const LARGE_PATHS: usize = GRANT + CACHE_OFFSET;
 const LARGE_NAMES: usize = LARGE_PATHS + DESCRIPTIONS*PATH;
+#[cfg(feature = "internet")]
 const _: () = assert!(LARGE_NAMES + DESCRIPTIONS*256 <= GRANT + net::MEMORY);
+#[cfg(not(feature = "internet"))]
+const _: () = assert!(LARGE_NAMES + DESCRIPTIONS*256 <= GRANT + ipc::BUFFERS);
 // Each table in the grant ends before the next begins, and the numbers
 // stored elsewhere fit their fields.
 const _: () = {
@@ -209,11 +212,15 @@ const EMPTY_ROOT:Location=Location{fs:Backend::None,ino:0};
 #[path = "timer.rs"] mod timer;          // timerfd and the cgroup device programs of bpf(2)
 #[path = "ipc.rs"] mod ipc;              // Pipes, socketpairs, poll and epoll without the service
 #[path = "unix.rs"] mod unix;            // Unix sockets without the service
+#[cfg(feature = "internet")]
 #[path = "net.rs"] mod net;              // The TCP/IP stack, smoltcp over loopback
+#[cfg(feature = "internet")]
 #[path = "inet.rs"] mod inet;            // Internet sockets without the service
+#[cfg(feature = "internet")]
 #[path = "topology.rs"] mod topology;    // Which namespace a packet goes to
 #[path = "network_context.rs"] mod network_context;
 use network_context::NetworkContext;
+#[cfg(feature = "internet")]
 #[path = "provenance.rs"] mod provenance;
 #[path = "networks.rs"] mod networks;    // Network namespaces and netlink sockets
 use {mount::*, inotify::*};
@@ -343,6 +350,7 @@ struct Vfs {
     threads_fs:usize,     // How many threads have their own
     real_access:bool,
     nets:network_context::Networks,
+    #[cfg(feature = "internet")]
     origins:provenance::Provenance,
     checked:usize, // The thread whose mount target the dispatcher just found fit
     caller:(usize,usize), // The request's descriptor table and filesystem table

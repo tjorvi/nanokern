@@ -242,15 +242,25 @@ impl Vfs {
             return Ok(0)
         }
         match op {
+            #[cfg(not(feature = "internet"))]
+            13=>return Ok(0), // No Internet sockets to enumerate.
+            #[cfg(not(feature = "internet"))]
+            19|24=>return Ok(0), // Topology and rule notifications have no packet consumer.
+            #[cfg(not(feature = "internet"))]
+            21|25|26=>return Err(EOPNOTSUPP),
             10=>return self.list_unix(r.token,addr,len,key as u32),
+            #[cfg(feature = "internet")]
             19=>{ let done=topology::replace(r.token,addr,len); self.inet_rerouted(); return done }
             20=>return Ok(self.net_used(key as u32) as i64),
+            #[cfg(feature = "internet")]
             24=>{ inet::set_rules(key!=0); return Ok(0) }
+            #[cfg(feature = "internet")]
             25=>{
                 let i=self.socket_index(t,key,ipc::INET).ok_or(EBADF)?;
                 return self.inet_origin(t,i,r)
             }
             11=>return self.list_ptys(r.token,addr,len),
+            #[cfg(feature = "internet")]
             13=>return self.list_inet(r.token,addr,len,key as u32),
             12=>{
                 let mut raw=[0u8;12];
@@ -290,6 +300,7 @@ impl Vfs {
         if self.slot_groups[s]!=group as u32 || self.slot_tids[s]==u32::MAX ||
             h[0]!=handoff::SYNTHETIC as i64 || h[15] as u32!=(key>>12) as u32 { return Err(ENOENT) }
         let name=stored(pending(s));
+        #[cfg(feature = "internet")]
         if op==26 {
             if name!=b"/nat" { return Err(EINVAL) }
             let i=self.inet_pending(s).ok_or(EBADF)?;
@@ -343,6 +354,7 @@ impl Vfs {
             copy_out(r.token,addr,area(slot_base(s)+PATH,n))?;
             return Ok(n as i64)
         }
+        #[cfg(feature = "internet")]
         if op==21 { return self.inet_answer(r.token,s,addr) }
         if op==22 { return self.netlink_rest(r.token,s,addr,len) }
         if op==17 || op==23 {

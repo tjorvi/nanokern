@@ -49,8 +49,9 @@ fn netlink_port(token:Token,address:usize,size:usize)->Result<u32,i64> {
 impl Vfs {
     // Whether a process, a socket or a descriptor or mount of it is left.
     pub(super) fn net_used(&self,net:u32)->bool {
-        self.network_bound(net)
-            || inet::net_used(net) || unix::net_used(net)
+        #[cfg(feature = "internet")]
+        if inet::net_used(net) { return true }
+        self.network_bound(net) || unix::net_used(net)
             || self.files.iter().any(|f|f.refs>0 && f.backend==Backend::Ipc && decode(f.ino).0==NETLINK && f.cursor>>32==net as usize)
             || synthetic::named(|name|name.strip_prefix(b"/proc/.ns/net/")
                 .is_some_and(|n|n.iter().fold(0u64,|v,&d|v.wrapping_mul(10).wrapping_add(d.wrapping_sub(b'0') as u64))==net as u64))
