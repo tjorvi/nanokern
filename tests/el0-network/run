@@ -1,0 +1,17 @@
+#!/bin/sh
+# Run ./boot once, then run this from the project root on Apple silicon.
+set -eu
+build=${BUILD_DIR:-build}
+testdir=tests/el0-network
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mise exec rust@1.98.1 -- rustc --edition=2024 -Awarnings -O "$testdir/sets.rs" -o "$tmp/sets"
+"$tmp/sets"
+mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -static -Os -s "$testdir/probe.c" -o "$tmp/probe"
+mise exec uv -- uv --no-cache run --offline --no-project src/nanofs/pack.py create "$tmp/disk" 1 "$tmp/probe:/bin/probe"
+for cpu in 1 4; do
+    for mode in check inherit bench; do
+        echo "$cpu vCPU $mode"
+        perl -e 'alarm 20; exec @ARGV' "$build/nano" --cpus "$cpu" --nanofs "$tmp/disk:/:ro" "$build/kernel.bin" probe=/bin/probe -- "$mode" verify
+    done
+done
