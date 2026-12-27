@@ -145,12 +145,12 @@ impl Scheduler {
         smp::visit(id, |c| c.busy.pop())
     }
 
-    fn serves(&self, base: usize) -> bool { base != 0 && self.servers.iter().any(|s| s.base == base) }
+    fn serves(&self, base: usize) -> bool { base != 0 && (self.servers.iter().any(|s| s.base == base) || unsafe{(*process(base)).personality==limits::native::INSTANCE_PERSONALITY}) }
 
     // A synchronous server normally borrows the caller's remaining slice.
     // Receiving work after a requeue opts into ordinary preemption.
     pub(super) fn borrows_turn(&self, base: usize) -> bool {
-        base != 0 && self.servers.iter().any(|s| s.base == base && !s.own_turn)
+        self.serves(base) && !self.servers[unsafe{(*process(base)).mailbox}].own_turn
     }
 
     // Takes the time since the last charge off the paying thread's slice.

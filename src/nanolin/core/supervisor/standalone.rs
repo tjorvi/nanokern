@@ -1193,6 +1193,9 @@ fn launch(req: Request) -> Message {
     if !strings.block(window(args, args_size), argc) || !strings.block(window(env, env_size), envc) {
         return kill(req.token)
     }
+    // The catalog may request automatic installation for the initial app.
+    // In scoped mode it retains the uninstalled grant instead.
+    if flags & 2 != 0 && !crate::pipeline::automatic(&req) {return kill(req.token)}
     let guest = flags & 1 != 0;
     let program = if guest {
         let path = window(file_at, size);

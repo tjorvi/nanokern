@@ -22,7 +22,7 @@ Each AArch64 vCPU boots in EL1h with interrupts masked. The default is one vCPU.
 | 0x400F0000–0x400F0007 | EL1 demand sample for the optional host CPU controller (`__capacity`) |
 | 0x40100000–0x4010BFFF | Shared kernel translation tables |
 | 0x40140000–0x4017FFFF | Per-vCPU EL1 stacks (16 × 16 KiB, indexed by `MPIDR_EL1 & 0xff`) |
-| 0x40180000–0x401CFFFF | Notices waiting for the EL0 servers, 160 KiB each (`__notices`) |
+| 0x40180000–0x401CFFFF | Notices waiting for the EL0 servers, two 160 KiB boot rings (`__notices`) |
 | 0x401D0000–0x401EFFFF | Answers the VFS lets EL1 repeat, 1024 of 128 bytes (`__answers`) |
 | 0x40200000–0x41FFFFFF | EL1 app catalog followed by the page pool |
 | 0x50000000–0x503FFFFF | Native programs' metrics regions, 128 KiB each, in the runner's memory |
@@ -42,7 +42,9 @@ Each AArch64 vCPU boots in EL1h with interrupts masked. The default is one vCPU.
 | 0x7FFFFF7FC000–0x7FFFFF7FFFFF | Linux vDSO including signal return trampoline (read and execute) |
 | 0x7FFFFF800000–0x7FFFFFFFFFFF | Linux process's non-executable stack, mapped on demand |
 
-The catalog starts with a little-endian u64 total size including the header. Each consecutive record contains a little-endian u32 UTF-8 name length, a u32 region count, a u32 kind naming the app's personality (0 for a native app, 1 for a Linux app, 2 for the private EL0 server, 3 for the guest VFS, 4 for a Linux app with no host service), the name bytes, and the regions, without padding. Linux records have no regions: the Linux service builds their images. Bit 8 of the kind word grants the block device's slot to a native app, and bit 9 the host service's, whose window is a region with flags 8 and its physical address as the bytes. The runner gives every native app other than a Linux one its metrics region the same way, at 0x38000000 with 8 pages; the kernel maps it without making it the process's own. Each region has a u64 page-aligned virtual address, a u32 page count, u32 flags (ELF PF_X = 1, PF_W = 2, PF_R = 4), a u32 byte count of at most the region's size, and those bytes. The rest of the region starts zeroed. The first entry is the initial process. For a catalog containing Linux apps, the runner appends an anonymous server record from `linux.bin`. Its empty name excludes it from app launches. The built server is a static ELF whose load segments become the record's regions, as for a `.nano` file (`src/nanolin/core/supervisor/server.ld`): a read-execute entry page at 0x20000000 holding only the entry point, a zeroed read-write completion page at 0x20004000, eight zeroed read-write pages of state at 0x20010000 for its `.data` and `.bss`, and its code and constants from 0x20030000, below 0x30000000. It also gets the usual native stack. A flat binary of at most one page is accepted instead, as one read-execute page at 0x20000000 with the same completion and state pages. The runner rejects empty or duplicate names, invalid image sizes, and catalogs that leave insufficient room for the first process.
+The catalog starts with a little-endian u64 total size including the header. Each consecutive record contains a little-endian u32 UTF-8 name length, a u32 region count, a u32 kind naming the app's personality (0 for a native app, 1 for a Linux app, 2 for the private EL0 server, 3 for the guest VFS, 4 for a Linux app with no host service, 5 for an instantiable EL0 server), the name bytes, and the regions, without padding. Linux records have no regions: the Linux service builds their images. Bit 8 of the kind word grants the block device's slot to a native app, and bit 9 the host service's, whose window is a region with flags 8 and its physical address as the bytes. The runner gives every native app other than a Linux one its metrics region the same way, at 0x38000000 with 8 pages; the kernel maps it without making it the process's own. Each region has a u64 page-aligned virtual address, a u32 page count, u32 flags (ELF PF_X = 1, PF_W = 2, PF_R = 4), a u32 byte count of at most the region's size, and those bytes. The rest of the region starts zeroed. The first entry is the initial process. For a catalog containing Linux apps, the runner appends an anonymous server record from `linux.bin`. Its empty name excludes it from app launches. The built server is a static ELF whose load segments become the record's regions, as for a `.nano` file (`src/nanolin/core/supervisor/server.ld`): a read-execute entry page at 0x20000000 holding only the entry point, a zeroed read-write completion page at 0x20004000, eight zeroed read-write pages of state at 0x20010000 for its `.data` and `.bss`, and its code and constants from 0x20030000, below 0x30000000. It also gets the usual native stack. A flat binary of at most one page is accepted instead, as one read-execute page at 0x20000000 with the same completion and state pages. The runner rejects empty or duplicate names, invalid image sizes, and catalogs that leave insufficient room for the first process.
+
+For anonymous servers, flags 22 with an empty payload reserve private read-write pages backed on first access. A flags-8 region with two little-endian u64 words describes a shared array of equal slices. The words give the first physical address and slice count. The kernel maps one region-sized slice according to the instance index. The network image uses private buffers at 0x9A000000–0x9E1FFFFF and a 32 KiB slice at 0x9E200000. The VFS maps the sparse metadata window at 0x9A000000–0x9E1FFFFF. The first physical slice starts at sharedMemoryBase + 0x1A000000. Worker startup receives the public window index plus the boot endpoint count in x0. The kernel keeps mailbox addresses private.
 
 ## Bundled guest images
 
@@ -141,6 +143,45 @@ For host messaging, the program launching the runner supplies a connected Unix d
 EL1 reuses the console scratch page at 0x40084000 while interrupts are masked. A 32-bit store to 0x7000000C sends the PID and payload in the page, using the store value as the payload length. The runner writes the syscall status to the first word. A 32-bit store to 0x70000010 polls input and returns a 64-bit length, destination PID, and payload in the page (usize::MAX length for no packet). A poll value of 1 retries the previous packet. The kernel polls up to eight times per interrupt, when SPI 33 fires, and on later interrupts while its last poll stopped early, for a full inbox or the budget. A full guest inbox holds up subsequent host input until that inbox drains or its process exits. Malformed datagrams and destinations that are no longer live are discarded. A 32-bit store of a vCPU bitmask to 0x70000034 wakes any targeted vCPU parked in a host WFI wait so it re-enters `hv_vcpu_run` to take a pending GICv3 SGI.
 
 The wire protocol has no delivery acknowledgement.
+
+## Inherited services
+
+Native callers use the SVC immediate. Standalone Linux callers use SVC 0
+with the operation in x8. Success returns a nonnegative value in x0.
+Failures return a negative error. The host Linux personality retains its
+existing dispatch path.
+
+| Operation | Inputs | Result |
+|---|---|---|
+| 3903 listen | none | Open the calling thread's mailbox and return its handle. Repeated calls return that handle. |
+| 3904 install | x0 handle, x1 call number | Prepend a rule to this thread's inherited chain. |
+| 3905 receive | x0 nonzero for nonblocking | x0 single-use token, x1 number, x2 thread, x3 group, x4–x9 six arguments. Empty nonblocking receive returns −EAGAIN. |
+| 3906 reply | x0 token, x1 result | Complete the call and wake the client. |
+| 3907 next | x0 token | Resume the original request after this rule. |
+
+One thread owns a mailbox. Fork, clone and native spawn copy the current
+mailbox reference and share the immutable list head. A descendant can
+attach a rule to that inherited reference. Opening its own mailbox replaces
+the reference available for new rules and leaves installed rules intact.
+A handle alone cannot select another process's mailbox. Only the owner
+receives requests and consumes tokens. Replies may arrive out of order.
+A second use of a token returns −EINVAL.
+
+The owner skips its own rules. Matching proceeds newest first. Service
+operations and internal events bypass scalar rules. Ordinary handlers see
+register words and have no client-memory or completion-operation interface.
+A client retains its chain across exec. When a serving thread exits or
+replaces its image, pending callers receive −EPIPE and future calls skip
+the closed endpoint. A dead client invalidates its token. Forwarding moves
+a saved cursor and transfers the pending request without nesting handlers.
+
+The standalone Linux supervisor also installs indexed selectors through
+its private IPC interface. Linux call 3902 validates a network plan and
+attaches a fresh instance of the runner-supplied service image. Indexed
+and scalar rules share ordering, inheritance, mailboxes and reply queues.
+Only the trusted service image uses descriptor maps, VFS continuations
+and client memory transfers. Each network tree currently has one indexed
+binding. Other threads in a group must be absent during that installation.
 
 ## Private driver port
 

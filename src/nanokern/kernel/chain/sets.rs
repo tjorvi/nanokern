@@ -207,8 +207,8 @@ impl Bindings {
         Some(out)
     }
 
-    // Rebuild slots start unbound. The publisher selects which process
-    // trees use them. Existing threads share the newly attached set.
+    // Rebuild slots start unbound. The installer selects which process
+    // trees use them before creating any sibling threads.
     pub fn activate(&mut self, i: usize, modes: &[Inherit]) -> Option<()> {
         if !matches!(modes.get(i), Some(Inherit::Rebuild)) {
             return None;
@@ -219,10 +219,6 @@ impl Bindings {
         }
         Some(())
     }
-    pub fn attach(&mut self, i: usize, source: &Self) {
-        self.0[i] = source.0[i].clone();
-    }
-
     // After sibling threads stop, before the new image runs. Rebuild
     // slots are private to this group. Exec may discard some keys.
     pub fn exec(&self, modes: &[Inherit]) {

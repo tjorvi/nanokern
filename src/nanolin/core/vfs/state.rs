@@ -14,8 +14,6 @@ impl Vfs {
         self.boot=word(&mut p) as i64;
         self.ticks=counter();
         self.alone=word(&mut p)!=0;
-        self.internet_available=word(&mut p)!=0;
-        self.internet_scoped=word(&mut p)!=0;
         if self.alone {
             unsafe { CACHE=LARGE_CACHE; PATHS=(LARGE_PATHS,LARGE_NAMES); }
             self.log_boot();
@@ -183,11 +181,6 @@ impl Vfs {
         self.tables[t]=UNUSED;
         self.tables[t].slots[..3].fill(1);
         self.tables[t].group=group;
-        if self.internet_available && !self.internet_scoped && group==self.init_group {
-            // In VM-wide mode retain the VFS fallback even if allocation fails.
-            abi::bind_set(group,crate::routes::INTERNET);
-            self.tables[t].internet=Some(NetworkContext::INITIAL);
-        }
         #[cfg(feature = "internet")]
         if self.alone && group&THREAD_FS==0 { self.origins.root(t,group); }
         self.tables[t].mask=0o22;
@@ -218,7 +211,7 @@ impl Vfs {
 
     pub(super) fn close(&mut self,t:usize,fd:usize)->Reply {
         let i=self.tables[t].index(fd)?;
-        self.publish_socket(t,fd,false);
+        self.publish_route(t,fd,false);
         self.tables[t].slots[fd]=0;
         if i<=2 { return Ok(0) }
         let f=self.files[i];
@@ -336,7 +329,7 @@ impl Vfs {
     }
 
     pub(super) fn notice(&mut self,[group,op,arg,kind]:[usize;4]) {
-        if group==0 && op==usize::MAX {bridge::ack(); self.ipc_touch(); return}
+        if group==0 && op==usize::MAX {bridge::ack(arg); self.ipc_touch(); return}
         if op==0 && group==0 {
             self.nanofs_events();
             return
@@ -400,7 +393,7 @@ impl Vfs {
                     let i=(slot & !CLOEXEC) as usize;
                     if i>2 {
                         self.files[i].refs+=1;
-                        self.publish_socket(child,fd,true);
+                        self.publish_route(child,fd,true);
                     }
                 }
             }
@@ -416,7 +409,7 @@ impl Vfs {
                 for fd in 0..FDS {
                     let slot=self.tables[t].slots[fd];
                     if slot!=0 && (op==3 || slot&CLOEXEC!=0) { let _=self.close(t,fd); }
-                    else if slot!=0 { self.publish_socket(t,fd,true); }
+                    else if slot!=0 { self.publish_route(t,fd,true); }
                 }
                 if op==3 {
                     for c in 0..GROUPS {
@@ -463,7 +456,7 @@ impl Vfs {
                         let d=self.keep_dir(path);
                         if d!=0 {
                             let flags=0;
-                            if let Ok(idx)=self.describe(Description{view:None,backend,ino:0,handle:if kind&hostfs::FD_FILE!=0 {hostfs::FILE} else {-1},flags,refs:1,cursor:0,dir:d,serial:0,parent:0}) {
+                            if let Ok(idx)=self.describe(Description{view:None,backend,ino:0,handle:if kind&hostfs::FD_FILE!=0 {hostfs::FILE} else {-1},flags,refs:1,cursor:0,dir:d,serial:0,parent:0,..EMPTY}) {
                                 self.tables[t].slots[arg]=idx as u16 | (value&CLOEXEC);
                                 return
                             }

@@ -384,8 +384,12 @@ if guestFiles {
     let needsDevice = !exports.isEmpty || nanofsCoord != nil || nanofsDurable
     if internetAvailable {
         var network = nativeELF(serverImage("network.nano", section: "__network"))
-        let base = withUnsafeBytes(of: (sharedMemoryBase + 0x1a00_0000).littleEndian) { Data($0) }
-        network.regions.append(Region(address: 0x9a00_0000, pages: 0x0420_8000 / pageSize, flags: 8, bytes: base))
+        // Private lazy RW packet buffers. The 16-byte grant selects one
+        // slice of the VFS metadata window per instance of this image.
+        network.regions.append(Region(address: 0x9a00_0000, pages: 0x0420_0000 / pageSize, flags: 22, bytes: Data()))
+        var grant = withUnsafeBytes(of: (sharedMemoryBase + bridgeOffset).littleEndian) { Data($0) }
+        withUnsafeBytes(of: UInt64(bridgeBytes / bridgeStride).littleEndian) { grant.append(contentsOf: $0) }
+        network.regions.append(Region(address: 0x9e20_0000, pages: bridgeStride / pageSize, flags: 8, bytes: grant))
         appendImage(Data(), network, kind: 5)
     }
     appendImage(Data(), fileServer(),

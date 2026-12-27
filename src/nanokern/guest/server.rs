@@ -3,6 +3,7 @@
 use core::arch::asm;
 #[path = "../abi/ipc.rs"]
 mod ipc;
+#[allow(unused_imports)] pub use ipc::{ATTACH,ATTACHED,POOL_FULL};
 #[path = "../abi/events.rs"]
 pub mod events;
 #[path = "panic.rs"]
@@ -59,13 +60,23 @@ pub fn set_member(group: usize, set: usize, key: usize, value: usize) -> bool {
 }
 
 #[allow(dead_code)]
-pub fn bind_set(group: usize, slot: usize) -> bool {
-    let ok: usize;
+pub fn binding(group:usize,slot:usize)->(usize,usize,bool) {
+    let (endpoint,context,ready):(usize,usize,usize);
     unsafe {
-        asm!("svc {op}", op = const ipc::BIND_SET, inlateout("x0") group => ok,
-             in("x1") slot, options(nostack));
+        asm!("svc {op}",op=const ipc::BINDING,inlateout("x0") group=>endpoint,
+            inlateout("x1") slot=>context,out("x2") ready,options(nostack));
     }
-    ok != 0
+    (endpoint,context,ready!=0)
+}
+
+#[allow(dead_code)]
+pub fn configure(token:Token,op:usize,spec:usize)->usize {
+    let ok:usize;
+    unsafe {
+        asm!("svc {call}",call=const ipc::CONFIGURE,inlateout("x0") token.0=>ok,
+            in("x1") op,in("x2") spec,options(nostack));
+    }
+    ok
 }
 
 pub fn receive() -> Message {

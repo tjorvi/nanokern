@@ -26,6 +26,11 @@ pub mod native {
     // Each binding costs one pointer per task. No bindings above this count.
     // 1022 shared 16-byte records per page. Binding creation fails on exhaustion.
     pub const MEMBER_SETS: usize = 2;
+    // Each indexed selector stores a 32-byte mask. Calls above 255 miss
+    // the mask. Scalar hooks have no mask or membership set. Both use
+    // immutable slab links, O(1) prepend and fork, O(depth) lookup.
+    // Slab exhaustion refuses installation without changing the chain.
+    pub const SELECTOR_WORDS:usize = 4;
     // Two 8 KiB arrays per page. Allocate at first insertion, keep until drop.
     // A failed insertion or out-of-range key falls through to the normal route.
     // Lookup uses two loads. Snapshot and exec scan a populated array.
@@ -78,12 +83,12 @@ pub mod native {
     // One-way notices waiting for each EL0 server: forks, execs and exits
     // among them. All processes can exit at once, so the last EXIT_NOTICES
     // are kept for that: no fork succeeds (EAGAIN) while only they are left.
-    // RAM: 40 bytes each, 320 KiB for both servers, of which macOS commits
-    // what the longest queue so far took. Past it they are dropped and the
-    // server is told: the VFS cannot go on without them, and stops the VM.
-    pub const SERVER_NOTICES: usize = 2560; // Three 100 KiB rings in the existing window.
-    pub const ENDPOINTS: usize = 3; // One extra scheduler mailbox. No fourth image.
-    pub const NETWORK_PERSONALITY: u8 = 5; // Catalog ABI for the network worker.
+    // Boot services share the existing 320 KiB notice area. Dynamic
+    // mailboxes use slab slots, plus up to eleven 16 KiB pages on demand
+    // for notices. Constant-time enqueue. Overflow reports LOST.
+    pub const SERVER_NOTICES: usize = 4096;
+    pub const ENDPOINTS: usize = 2; // supervisor and VFS only
+    pub const INSTANCE_PERSONALITY: u8 = 5; // Catalog ABI for an instantiable EL0 server.
     pub const EXIT_NOTICES: usize = super::processes::PROCESSES;
     // Answers of the VFS's that the kernel gives again by itself: that there
     // is no such file, or that it is no symlink. RAM: 128 bytes each, 128 KiB.
@@ -407,6 +412,10 @@ pub mod net {
     // one entry per slot. Each changed socket is published once per batch.
     // Two shared pages for 24 bytes per socket and five counters. A full
     // table fails at build time. Lookup by socket index is constant time.
+    // File service view of the unused packet area. Each active endpoint
+    // touches two pages. The address range covers more than the maximum
+    // number of Linux clients, with no allocation for unused pages.
+    pub const BRIDGES: usize = 0x9a00_0000;
     pub const BRIDGE: usize = 0x9e20_0000;
     pub const END: usize = 0x9e20_8000;
     // VFS origin records: 40 bytes per retained process image plus 4 bytes

@@ -206,7 +206,7 @@ impl Vfs {
                 };
                 if i>2 { self.files[i].refs+=1; }
                 self.tables[t].slots[new]=slot;
-                self.publish_socket(t,new,true);
+                self.publish_route(t,new,true);
                 new as i64
             }
         }))

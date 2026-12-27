@@ -587,10 +587,14 @@ impl Vfs {
     // A new descriptor for an end or an instance; it counts as a reader
     // and writer of its channels from here on.
     pub(super) fn install(&mut self,t:usize,ino:i64,flags:usize,cloexec:bool,name:&[u8])->Reply {
+        self.install_routed((0,0),t,ino,flags,cloexec,name)
+    }
+
+    pub(super) fn install_routed(&mut self,route:(usize,usize),t:usize,ino:i64,flags:usize,cloexec:bool,name:&[u8])->Reply {
         let fd=self.tables[t].free(0)?;
-        let i=self.describe(Description{backend:Backend::Ipc,ino,handle:-1,flags,refs:1,..EMPTY})?;
+        let i=self.describe(Description{route,backend:Backend::Ipc,ino,handle:-1,flags,refs:1,..EMPTY})?;
         self.tables[t].slots[fd]=i as u16|if cloexec {CLOEXEC} else {0};
-        self.publish_socket(t,fd,true);
+        self.publish_route(t,fd,true);
         let mut own=[0;40];
         store(fd_path(i),if name.is_empty() {label(ino,&mut own)} else {name});
         let (kind,rx,tx)=decode(ino);
@@ -615,7 +619,7 @@ impl Vfs {
         } else if kind==INET {
             #[cfg(feature = "internet")]
             self.inet_release(rx.unwrap());
-            #[cfg(not(feature="internet"))] bridge::close(rx.unwrap());
+            #[cfg(not(feature="internet"))] bridge::close(bridge::index(rx,tx),f.route.1);
         } else if kind==SOCKET {
             self.unix_release(rx.unwrap());
         } else if kind==NETLINK {
@@ -643,11 +647,22 @@ impl Vfs {
         (self.files[i].backend==Backend::Ipc).then_some(i)
     }
 
-    // Publish only routing hints. The VFS still resolves the actual object.
-    pub(super) fn publish_socket(&self,t:usize,fd:usize,present:bool) {
+    pub(super) fn may_receive(&self,t:usize,file:usize)->bool {
+        let (slot,key)=self.files[file].route;
+        if key==0 {return true}
+        let (_,rx,tx)=decode(self.files[file].ino);
+        bridge::same_worker(self.tables[t].group,slot,bridge::index(rx,tx),key)
+    }
+
+    // Route metadata belongs to the description. Duplicating, passing and
+    // closing an fd all publish the same opaque key, regardless of its type.
+    pub(super) fn publish_route(&self,t:usize,fd:usize,present:bool) {
         const _: () = assert!(FDS <= crate::limits::native::ROUTE_KEYS);
-        if self.alone && self.tables[t].internet.is_some() && self.socket_index(t,fd,INET).is_some() {
-            self.publish_route(t,fd,present);
+        if !self.alone {return}
+        let Ok(file)=self.tables[t].index(fd) else {return};
+        let (slot,key)=self.files[file].route;
+        if key!=0 {
+            crate::abi::set_member(self.tables[t].group,slot,fd,if present {key}else{0});
         }
     }
 
@@ -1107,7 +1122,7 @@ impl Vfs {
         let fd=self.tables[t].free(0)?;
         if src_i>2 { self.files[src_i].refs+=1; }
         self.tables[t].slots[fd]=src_i as u16|CLOEXEC;
-        self.publish_socket(t,fd,true);
+        self.publish_route(t,fd,true);
         Ok(fd as i64)
     }
 
@@ -1267,7 +1282,7 @@ impl Vfs {
             PTM|PTS=>return self.ipc.ptys[rx.unwrap()].generation,
             #[cfg(feature = "internet")]
             INET=>return self.inet_generation(rx.unwrap()),
-            #[cfg(not(feature="internet"))] INET=>return (bridge::ready(rx.unwrap())>>32) as u32,
+            #[cfg(not(feature="internet"))] INET=>return (bridge::ready(bridge::index(rx,tx))>>32) as u32,
             SOCKET=>return self.unix_generation(rx.unwrap()),
             EVENT=>return f.parent as u32,
             SIGNAL_FD|PID_FD=>return self.ipc.signal_gen,
@@ -1293,7 +1308,7 @@ impl Vfs {
         if matches!(kind,PTM|PTS) { return self.pty_ready(kind,rx.unwrap()) }
         #[cfg(feature = "internet")]
         if kind==INET { return self.inet_ready(rx.unwrap()) }
-        #[cfg(not(feature="internet"))] if kind==INET {return bridge::ready(rx.unwrap()) as u32}
+        #[cfg(not(feature="internet"))] if kind==INET {return bridge::ready(bridge::index(rx,tx)) as u32}
         if kind==SOCKET { return self.unix_ready(rx.unwrap()) }
         if kind==NETLINK { return self.netlink_ready(rx.unwrap()) }
         if kind==EVENT {

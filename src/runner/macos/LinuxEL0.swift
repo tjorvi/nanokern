@@ -11,7 +11,7 @@ import Foundation
 // words per app: its catalog name address, file offset and size, arguments
 // offset and size (NUL-terminated strings) and count, the same three for its
 // environment, and flags. Flag 1 means the file is the program's path on a
-// guest volume rather than its bytes. The page's last 32 bytes seed the
+// guest volume rather than its bytes. Flag 2 requests initial route installation. The page's last 32 bytes seed the
 // server's random generator; it wipes them once read. The two words before
 // them are the wall clock in nanoseconds since 1970 and the guest's virtual
 // counter at the same moment.
@@ -52,8 +52,8 @@ func writeEL0Window(_ window: UnsafeMutableRawPointer, _ apps: [(name: UInt64, a
         let (fileOffset, fileSize) = place(file, mapped: entry.app.embedded != nil)
         let (argsOffset, argsSize) = strings(entry.app.arguments)
         let (envOffset, envSize) = strings(environment)
-        let fields = [entry.name, fileOffset, fileSize, argsOffset, argsSize, UInt64(entry.app.arguments.count),
-                      envOffset, envSize, UInt64(environment.count), entry.app.guest ? 1 : 0]
+        let fields: [UInt64] = [entry.name, fileOffset, fileSize, argsOffset, argsSize, UInt64(entry.app.arguments.count),
+                      envOffset, envSize, UInt64(environment.count), (entry.app.guest ? 1 : 0) | (i == 0 && internetAvailable && !scopedNetwork ? 2 : 0)]
         for (j, value) in fields.enumerated() { words[2 + 10 * i + j] = value }
     }
     words[1] = UInt64(offset)

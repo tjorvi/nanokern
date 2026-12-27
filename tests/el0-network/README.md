@@ -18,30 +18,44 @@ guest without it. The launcher omits the worker image under `--no-network`.
 The loose runner checks for network.nano alongside its executable. The bundle
 checks for the embedded network section. Both use the same kernel and VFS.
 
-With `--scoped-network`, guest syscall 3901 requests the predefined binding
-for the caller's group. The VFS asks EL1 to attach it to existing threads.
-The launcher replaces itself with the requested executable. Fork creates
-a private binding for each enabled child. The VFS rebuilds routes from its
-copied descriptor table and republishes surviving descriptors after exec.
-Exit releases the binding. The worker starts on the first forwarded internet
-socket request and remains available until VM exit. The rules are statically
-registered. A guest cannot supply arbitrary hook code or a target PID.
+With `--scoped-network`, the wrapper submits the direct syscall mask and
+address families to the EL0 supervisor through guest syscall 3902. The
+supervisor validates the selectors, then attaches a fresh mailbox to the
+calling group. The caller must be single-threaded and have no previous
+binding. It cannot name a target worker or another group. Only the bundled
+worker image is supported. The wrapper execs the requested program.
+`--ipv4-only` excludes IPv6 and `--via-vfs` leaves the direct fd mask empty.
 
-Each independently enabled group gets private loopback, inherited by its
-descendants. Nested opt-in within a tree is idempotent. This is a cooperative
-feature. Any offline group can request its own tree. Disabled groups cannot
-import an internet socket via SCM_RIGHTS or pidfd_getfd. Enabled groups can
-still explicitly exchange descriptors. The shared experimental counters
-are visible across enabled groups.
+A fork inherits the endpoint. The VFS rebuilds the child's descriptor map
+and republishes surviving descriptors after exec. The first matching call
+starts a private worker with its own address space, smoltcp state and sparse
+packet buffers. VFS maps one metadata slice per worker. Socket descriptions
+identify the slice and retain the original key for last close. A queued
+SCM_RIGHTS transfer or pidfd_getfd can import a socket only into a group
+using that same initialized worker with the same live key.
 
-The scope probe checks the offline parent, a sibling, an enabled descendant
-after exec, rejected descriptor transfer and simultaneous listeners on the
-same port in separate trees. The zero build checks EAFNOSUPPORT, rejected
-opt-in and working Unix sockets.
+Each worker has a dynamically allocated mailbox and a regular process ID.
+Only the supervisor and VFS have fixed mailboxes. Worker notice pages are
+allocated on demand. The VFS uses a separate metadata window large enough
+for all possible guest groups. Each description retains both its worker
+window and the local socket index. Last client exit retires the worker once
+its in-flight work drains. Reuse clears the metadata and continues the key
+sequence. VM-wide mode uses one inherited worker.
+
+The scope probe holds 14 independent listeners on the same address and
+port, checks per-worker counters, rejects cross-worker rights and tries
+stale rights queued across teardown and reuse. An ordinary Linux handler
+then forwards one socket creation and short-circuits the next one.
+
+The native service test replies to two clients in reverse order. The
+standalone Linux test stacks five handlers across fork and exec, forwards
+a real syscall through every handler, rejects duplicate replies, and kills
+a service with a delivered request. Both run with networking disabled.
+The zero build also checks EAFNOSUPPORT and working Unix sockets.
 
 ## Lazy dense routes
 
-One map per group is shared by all three socket rules. Zero misses. EL1
+One map per group covers all selected fd calls. A zero entry falls through. EL1
 passes an opaque 64-bit value in x15, separately from the continuation tag.
 The VFS also supplies that value on fallback. The worker still checks the
 socket incarnation. This does not pin the socket through a blocked call.
@@ -50,7 +64,7 @@ The map has 1024 entries. First insertion allocates an 8 KiB array. A failed
 allocation leaves the normal VFS path available. A group retains its array
 after last close and across exec until the binding drops. Lookup takes two
 loads. Last drop scans the free halves list. The worker no longer searches
-the shared 8 MiB table. The shared metadata window covers two 16 KiB pages.
+the shared 8 MiB table. Each metadata slice covers two 16 KiB pages.
 
 Host allocator test with 1024 bindings and no fragmentation, including slab
 metadata, excluding task records and the shared window:
@@ -106,7 +120,7 @@ binary. The image crosses the fifth 16 KiB executable page boundary.
 2. Pin socket identity across queued and blocked operations. Define ordering
    for last close, descriptor reuse, generation wrap, fork and exec. Add
    deterministic races, readiness and signal restart tests. Stress notification
-   saturation because the third endpoint reduces each ring from 4096 to 2560.
+   saturation with on-demand worker queues and 4096-entry boot rings.
 3. Restore dispatcher policy, namespace isolation and process ancestry across
    exec and descriptor transfer. Verify ICMP, compound calls and proc visibility.
 4. Slim down worker state, measure resident memory and recheck Unix sockets.

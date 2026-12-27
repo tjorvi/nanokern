@@ -23,25 +23,9 @@ pub static LINUX: Personality = Personality {
 // program that the catalog grants a device.
 pub static LINUX_EL0: Personality = Personality {
     decode: |syndrome, frame| if syndrome & 0xffff == 16 { Some((calls::DEVICE_WAIT, [0; 2])) } else { decode(syndrome, frame) },
-    handlers: &[&profile::Profile, &server::Filter(0), &Yield, &calls::DeviceWait, &calls::FirstTouch, &calls::CopyOnWrite,
-                &server::Forward(2, server::Routes::Member {
-                    numbers: routes::INPUT, set: routes::INTERNET,
-                    arg: 0, mask: u32::MAX as usize, tag: routes::MEMBER_TAG,
-                }),
-                &server::Forward(2, server::Routes::Member {
-                    numbers: routes::OUTPUT, set: routes::INTERNET,
-                    arg: 0, mask: u32::MAX as usize, tag: routes::MEMBER_TAG,
-                }),
-                &server::Forward(2, server::Routes::Member {
-                    numbers: routes::CONTROL, set: routes::INTERNET,
-                    arg: 0, mask: u32::MAX as usize, tag: routes::MEMBER_TAG,
-                }),
+    handlers: &[&profile::Profile, &server::Filter(0), &services::Services(3903), &Yield, &calls::DeviceWait, &calls::FirstTouch, &calls::CopyOnWrite,
                 &server::Forward(1, Listed(routes::FILES)),
-                &server::Forward(2, server::Routes::Launch {
-                    mask: routes::TAG_MASK, tag: routes::TO_NET,
-                    kind: limits::native::NETWORK_PERSONALITY, failure: (-12isize) as usize,
-                }),
-                &server::Forward(1, server::Routes::Tagged(routes::TAG_MASK, routes::INSTALL)),
+                &pipeline::Stage::Relay, &pipeline::Stage::Return,
                 &server::Forward(0, All), &server::Forward(1, All), &server::Forward(0, All)],
     supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94, server_exits: true,
         sets: &[sets::Inherit::Rebuild] }),
@@ -59,7 +43,7 @@ pub const YIELD: usize = 124;
 pub fn can_yield(p: &Process) -> bool {
     let kind = calls::personality(p);
     (core::ptr::eq(kind, &LINUX) || core::ptr::eq(kind, &LINUX_EL0))
-        && p.hooks[calls::FILTER] == 0 && p.hooks[calls::FILTER_STATE] == 0
+        && !p.services.handles(YIELD) && p.hooks[calls::FILTER] == 0 && p.hooks[calls::FILTER_STATE] == 0
 }
 
 #[inline]

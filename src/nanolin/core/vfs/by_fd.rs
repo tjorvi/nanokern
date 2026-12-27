@@ -25,7 +25,7 @@ impl Vfs {
                 }else{self.tables[t].free(if r.number==25{c}else{0})?};
                 self.files[i].refs+=1;
                 self.tables[t].slots[new]=i as u16|if (r.number==24&&c!=0)||(r.number==25&&b==1030){CLOEXEC}else{0};
-                self.publish_socket(t,new,true);
+                self.publish_route(t,new,true);
                 Ok(new as i64)
             }
             25=>match b {

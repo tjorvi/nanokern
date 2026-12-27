@@ -51,8 +51,13 @@ pub const CHANGED: usize = 25;
 // Private publisher. x0 = group, x1 = key, x2 = opaque value (0 removes), x3 = set slot.
 pub const SET_MEMBER: usize = 26;
 pub const POST_TO: usize = 27;
-// A trusted publisher enables a predeclared route binding for one group.
-pub const BIND_SET: usize = 28;
+// The supervisor acts on a live caller token. A descriptor publisher may
+// query a group's binding but cannot attach a service.
+pub const CONFIGURE: usize = 28;
+pub const BINDING: usize = 29;
+pub const ATTACH: usize = 0;
+pub const ATTACHED: usize = 1;
+pub const POOL_FULL: usize = 2;
 // With token zero, x1 says what a receive returned instead of a request.
 pub const REVOKED: usize = 0; // Recheck retained tokens.
 pub const NOTICE: usize = 1;  // A supervisor's notice in x5-x8.

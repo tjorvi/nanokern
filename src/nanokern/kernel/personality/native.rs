@@ -5,7 +5,7 @@ use calls::{Call, Handler, Personality, Verdict};
 
 pub static NATIVE: Personality = Personality {
     decode: |syndrome, frame| Some((syndrome & 0xffff, [frame.regs[0], frame.regs[1]])),
-    handlers: &[&Native],
+    handlers: &[&services::Services(3903), &Native],
     supervised: None,
 };
 
@@ -39,6 +39,7 @@ impl Handler for Native {
                     frame.regs[0] = LAUNCH_ERROR;
                     return Verdict::Done;
                 };
+                unsafe { (*process(child)).services=(*process(base)).services.clone(); }
                 if let Some(index) = pipe_index {
                     scheduler.pipes.slots[index].writer = child;
                     unsafe { (*saved(child)).frame.regs[0] = writer; }

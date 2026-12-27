@@ -836,7 +836,7 @@ impl Vfs {
                     return Err(e)
                 }
                 self.tables[c.t].slots[fd]=control.files[k]|cloexec;
-                self.publish_socket(c.t,fd,true);
+                self.publish_route(c.t,fd,true);
                 k+=1;
             }
             control.files.copy_within(k..n,0);

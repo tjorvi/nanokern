@@ -7,7 +7,7 @@ static mut DIRTY: inet::Marks = inet::Marks::NONE;
 pub(super) fn dirty(i: usize) {
     unsafe { (&mut *(&raw mut DIRTY)).add(i) }
 }
-fn publish(fs: &Vfs) {
+fn publish(fs: &Vfs, endpoint:usize) {
     let s = shared();
     let mut changed = false;
     while let Some(i) = unsafe { (&mut *(&raw mut DIRTY)).take() } {
@@ -17,7 +17,7 @@ fn publish(fs: &Vfs) {
         }
     }
     if changed && s.watch.load(SeqCst) != 0 && s.pulse.swap(1, AcqRel) == 0 {
-        abi::post_to(1, [0, usize::MAX, 0, 0]);
+        abi::post_to(1, [0, usize::MAX, endpoint, 0]);
     }
 }
 fn call(fs: &mut Vfs, c: &mut ipc::Call, key: usize) -> Reply {
@@ -40,6 +40,7 @@ fn finish(n: usize, result: Reply, seq: &mut usize) -> Result<usize, (usize, usi
         let i = i as usize;
         // Keep the low bits for the slot and the rest for the incarnation.
         *seq = (*seq % (usize::MAX / SOCKETS)) + 1;
+        shared().sequence.store(*seq,Release);
         let key = *seq * SOCKETS + i;
         shared().sockets[i].key.store(key, Release);
         dirty(i);
@@ -49,11 +50,21 @@ fn finish(n: usize, result: Reply, seq: &mut usize) -> Result<usize, (usize, usi
     Ok(result.unwrap_or_else(|e| e) as usize)
 }
 static mut WAIT: [Option<(ipc::Call, usize)>; WAITING_CALLS] = [None; WAITING_CALLS];
-pub(super) fn run() -> ! {
+pub(super) fn run(endpoint:usize) -> ! {
     let fs = unsafe { &mut *(&raw mut STATE).cast::<Vfs>() };
     let wait = unsafe { &mut *(&raw mut WAIT) };
     let mut count = 0;
-    let mut seq = 0;
+    // A delayed close can outlive the worker. Keep the sequence across
+    // reuse of this mailbox, and discard the retired worker's metadata.
+    let s=shared();
+    let mut seq = s.sequence.load(Acquire);
+    for m in &s.sockets {
+        m.key.store(0,Release);
+        m.ready.store(0,Release);
+        m.flags.store(0,Release);
+    }
+    for word in [&s.watch,&s.pulse,&s.direct,&s.slow,&s.open] {word.store(0,Release);}
+
     let mut msg = abi::receive();
     loop {
         let mut response = None;
@@ -87,7 +98,9 @@ pub(super) fn run() -> ! {
             Message::Request(r) => {
                 let direct = r.handoff == MEMBER_TAG;
                 let n = r.number;
-                let result = if n == 198 {
+                let result = if n == 198 && matches!(r.args[2],1|58) {
+                    Err(-95)
+                } else if n == 198 {
                     match fs.inet_socket(0, &r, NetworkContext(r.handoff as u32)) {
                         Ok(Some(Step::Reply(i))) => Ok(i),
                         Err(e) => Err(e),
@@ -200,7 +213,7 @@ pub(super) fn run() -> ! {
             }
             first = false;
         }
-        publish(fs);
+        publish(fs,endpoint);
         msg = if let Some((token, d)) = block {
             token.wait_and_receive(ipc::mask(d), d)
         } else if let Some((token, res)) = response {

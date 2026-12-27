@@ -106,13 +106,12 @@ fn main() {
     }
     let mut offline = Bindings::new(&[Rebuild]).unwrap();
     let sibling = offline.clone();
-    let mut thread = offline.clone();
     assert!(offline.fork(&[Rebuild]).unwrap().get(0).is_none());
     offline.exec(&[Rebuild]);
     assert_eq!(live(), 0);
     assert!(offline.activate(1, &[Rebuild]).is_none());
     assert!(offline.activate(0, &[Rebuild]).is_some());
-    thread.attach(0, &offline);
+    let thread = offline.clone();
     assert!(std::ptr::eq(
         thread.get(0).unwrap(),
         offline.get(0).unwrap()

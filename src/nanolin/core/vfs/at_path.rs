@@ -396,7 +396,7 @@ impl Vfs {
             self.call(fs,OPEN,node.ino,access,0,0)?
         };
         let dir=if node.dir() { self.keep_dir(name) } else { 0 };
-        let idx=match self.describe(Description{view,backend:fs,ino:node.ino,handle,flags:flags|if res.ro {VIA_RO} else {0},refs:1,cursor:0,dir,serial:0,parent:res.parent}) {
+        let idx=match self.describe(Description{route:(0,0),view,backend:fs,ino:node.ino,handle,flags:flags|if res.ro {VIA_RO} else {0},refs:1,cursor:0,dir,serial:0,parent:res.parent}) {
             Ok(i)=>i,
             Err(e)=>{
                 if handle>=0 { let _=self.call(fs,CLOSE,handle,0,0,0); }
@@ -461,7 +461,7 @@ impl Vfs {
         let _=self.call(fs,REMOVE,dir.ino,tlen as i64,0,0);
         let handle=handle?;
         let view=res.mount.and_then(|m|self.view(m)).map(|v|v.upper_file(ino));
-        let idx=match self.describe(Description{view,backend:fs,ino,handle,flags,refs:1,cursor:0,dir:0,serial:0,parent:dir.ino}) {
+        let idx=match self.describe(Description{route:(0,0),view,backend:fs,ino,handle,flags,refs:1,cursor:0,dir:0,serial:0,parent:dir.ino}) {
             Ok(i)=>i,
             Err(e)=>{ let _=self.call(fs,CLOSE,handle,0,0,0); return Err(e) }
         };

@@ -73,8 +73,9 @@ test-fs: build
     ./tests/nanofs-prefetch
     ./tests/nanofs-shared
 
-# Exercise the HTTP service and Borderguard with loopback stand-ins.
+# Exercise guest service hooks, isolated stacks, HTTP and Borderguard.
 test-network: build
+    ./tests/el0-network/run
     ./tests/http-service
     ./tests/borderguard
 

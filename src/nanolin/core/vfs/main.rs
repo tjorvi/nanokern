@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 #[path = "../../../nanokern/limits.rs"]
 mod limits;
-#[path = "../../../nanokern/abi/routes.rs"]
+#[path = "../network_routes.rs"]
 mod routes;
 #[path = "../handoff.rs"]
 mod handoff;
@@ -30,4 +30,4 @@ worker_start:
 "#);
 
 #[unsafe(no_mangle)]
-extern "C" fn user_main() -> ! { #[cfg(feature="internet")] {vfs::network_run()} #[cfg(not(feature="internet"))] {vfs::run()} }
+extern "C" fn user_main(_endpoint:usize) -> ! { #[cfg(feature="internet")] {vfs::network_run(_endpoint)} #[cfg(not(feature="internet"))] {vfs::run()} }

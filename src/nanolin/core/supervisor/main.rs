@@ -9,6 +9,9 @@ mod handoff;
 pub mod abi;
 #[path = "../../../nanokern/abi/routes.rs"]
 pub mod routes;
+#[path="../network_routes.rs"] mod network_routes;
+#[path="../../../nanokern/abi/plan.rs"] mod plan;
+mod pipeline;
 mod areas;
 mod cgroup;
 mod delegate;
@@ -34,6 +37,7 @@ fn handle(futexes: &mut futex::Futexes, req: abi::Request) -> abi::Message {
         _ => {}
     }
     match req.number {
+        pipeline::CONTROL_CALL if standalone::alone() => pipeline::configure(req),
         routes::GETPID if req.context != 0 => req.token.reply_and_receive(req.context, &[]),
         routes::NANOSLEEP if req.context != 0 || req.event != 0 => sleep::handle(req),
         // Not routed here in the service's chain: only when the server runs alone.

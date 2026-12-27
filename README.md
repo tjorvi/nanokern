@@ -410,6 +410,20 @@ The main suite needs neither Docker nor provider accounts. Initial tool and
 dependency downloads require network access. The interactive shell needs a
 running Docker daemon to build its Alpine root the first time.
 
+### Inherited syscall services (experimental)
+
+A guest can extend the system calls its children see. It opens a mailbox,
+prepends a handler for a call number, then starts a child. A matching call
+arrives with the caller's arguments and a single-use reply token. The handler
+can answer or pass the call to the next handler. Fork and exec preserve the
+client's chain. The service runs as an ordinary process and can itself use
+the system calls it handles for its children.
+
+See the [Linux C API](src/nanokern/guest/services.h), [native Rust API](src/nanokern/guest/services.rs)
+and [five-process example](tests/el0-network/services.c). These scalar hooks
+work even with networking omitted. The [service ABI](SPEC.md#inherited-services)
+describes how they compose with the indexed socket handler.
+
 ### Optional guest networking (experimental)
 
 There are two builds. `NANO_INTERNET=0 ./boot` omits smoltcp and the
@@ -429,9 +443,13 @@ build/nano --scoped-network --nanofs root.nfs:/:ro build/kernel.bin \
 
 For selective opt-in inside a guest, put `build/withnetwork` on the disk
 as `/bin/withnetwork` and run `withnetwork PROGRAM [ARG ...]` from an
-unwrapped parent. Each independently enabled tree has private loopback.
-A child inherits the binding across fork and exec. Any guest group can
-opt itself in under this launch option. Use the zero build or
+unwrapped parent. Each wrapper reserves its own mailbox. Its first internet
+socket starts a separate EL0 smoltcp process with private loopback and packet
+buffers. Children inherit that worker across fork and exec. Independent
+trees can listen on the same port. Mailboxes and worker processes are
+allocated on demand and released when their last clients exit.
+
+Any single-threaded offline guest can opt in. Use the zero build or
 `--no-network` when opt-in must be impossible.
 
 These options apply to the standalone in-guest Linux service. The guest

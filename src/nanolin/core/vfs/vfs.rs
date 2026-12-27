@@ -232,6 +232,8 @@ impl Backend {
 
 #[derive(Clone,Copy)]
 struct Description {
+    // A nonzero key identifies an opaque, publisher-owned descriptor route.
+    route: (usize,usize),
     view:Option<overlay::View>,
     backend: Backend,
     ino: i64,
@@ -243,7 +245,7 @@ struct Description {
     serial: u32,  // Tells flock and OFD lock owners apart across reuse
     parent: i64,  // The directory it was opened in; its name is in NAMES
 }
-const EMPTY: Description = Description { view:None, backend:Backend::None, ino:0, handle:0, flags:0, refs:0, cursor:0, dir:0, serial:0, parent:0 };
+const EMPTY: Description = Description { route:(0,0), view:None, backend:Backend::None, ino:0, handle:0, flags:0, refs:0, cursor:0, dir:0, serial:0, parent:0 };
 
 #[derive(Clone,Copy)]
 struct Table {
@@ -255,10 +257,8 @@ struct Table {
     slots: [u16; FDS],
     mask: usize,
     net: NetworkContext,
-    // None disables internet. Some(INITIAL) follows the normal namespace.
-    internet: Option<NetworkContext>,
 }
-const UNUSED: Table = Table {group:0,dispatcher:0,job:0,detached:false,creds:credentials::ROOT,slots:[0;FDS],mask:0,net:NetworkContext::INITIAL,internet:None};
+const UNUSED: Table = Table {group:0,dispatcher:0,job:0,detached:false,creds:credentials::ROOT,slots:[0;FDS],mask:0,net:NetworkContext::INITIAL};
 impl Table {
     fn free(&self, low:usize) -> Result<usize,i64> {
         (low..FDS).find(|&i| self.slots[i]==0).ok_or(-24)
@@ -358,8 +358,6 @@ struct Vfs {
     caller:(usize,usize), // The request's descriptor table and filesystem table
     mount_id:u32,
     init_group:usize,     // The initial process, whose exit ends the VM
-    internet_available:bool,
-    internet_scoped:bool,
     alone:bool,           // No host service: local IPC is served here
     ipc:ipc::State,
     // A redirect Python left for this call's path arguments: canonical
@@ -567,4 +565,4 @@ enum Step { Reply(i64), Snapshot(usize), Proxy(Backend,Option<usize>), Wait, Unt
 
 #[path="bridge.rs"] mod bridge;
 #[cfg(feature="internet")] #[path="worker.rs"] mod worker;
-#[cfg(feature="internet")] pub fn network_run()->! { worker::run() }
+#[cfg(feature="internet")] pub fn network_run(endpoint:usize)->! { worker::run(endpoint) }
