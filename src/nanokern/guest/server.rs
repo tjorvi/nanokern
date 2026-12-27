@@ -33,6 +33,7 @@ pub struct Request {
     pub reserved: usize,
     pub event: usize, // Zero for a new request.
     pub deadline: usize,
+    pub payload: usize, // Opaque route value, independent of the continuation.
     pub handoff: usize, // The continuation an earlier endpoint forwarded with.
 }
 
@@ -48,11 +49,11 @@ impl Token {
 static mut MISSING: (usize, usize, bool) = (0, 0, false);
 
 #[allow(dead_code)]
-pub fn set_member(group: usize, set: usize, key: usize, present: bool) -> bool {
+pub fn set_member(group: usize, set: usize, key: usize, value: usize) -> bool {
     let ok: usize;
     unsafe {
         asm!("svc {op}", op = const ipc::SET_MEMBER, inlateout("x0") group => ok,
-             in("x1") key, in("x2") present as usize, in("x3") set, options(nostack));
+             in("x1") key, in("x2") value, in("x3") set, options(nostack));
     }
     ok != 0
 }
@@ -83,13 +84,19 @@ impl Token {
     }
 
     pub fn forward_with(self, continuation: usize) -> Message {
-        exchange::<{ ipc::FORWARD_RECEIVE }>(self.0, continuation, 0)
+        self.forward_value(continuation, 0)
     }
 
-    pub fn forward(self, continuation: usize) {
+    pub fn forward_value(self, continuation: usize, value: usize) -> Message {
+        exchange::<{ ipc::FORWARD_RECEIVE }>(self.0, continuation, value)
+    }
+
+    pub fn forward(self, continuation: usize) { self.forward_async(continuation, 0) }
+
+    pub fn forward_async(self, continuation: usize, value: usize) {
         unsafe {
             asm!("svc {op}", op = const ipc::FORWARD, inlateout("x0") self.0 => _,
-                 in("x1") continuation, options(nostack));
+                 in("x1") continuation, in("x2") value, options(nostack));
         }
     }
 
@@ -367,7 +374,7 @@ mod served {
 }
 
 fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Message {
-    let (id, number, context, tid, group, a, b, c, d, e, f, reserved, event, deadline, handoff);
+    let (id, number, context, tid, group, a, b, c, d, e, f, reserved, event, deadline, handoff, payload);
     let asked = served::finish();
     unsafe {
         asm!("svc {op}", op = const OP,
@@ -375,7 +382,7 @@ fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Messag
              inlateout("x2") page => context, lateout("x3") tid, lateout("x4") group,
              lateout("x5") a, lateout("x6") b, lateout("x7") c, lateout("x8") d,
              lateout("x9") e, lateout("x10") f, lateout("x11") reserved,
-             lateout("x12") event, lateout("x13") deadline, lateout("x14") handoff, options(nostack));
+             lateout("x12") event, lateout("x13") deadline, lateout("x14") handoff, lateout("x15") payload, options(nostack));
     }
     served::start(asked, if id != 0 { served::slot(number) } else {
         match number { ipc::NOTICE => served::NOTICE, ipc::EXITED => served::EXITED, _ => served::REVOKED }
@@ -392,7 +399,7 @@ fn exchange<const OP: usize>(token: usize, result: usize, page: usize) -> Messag
         }
     }
     Message::Request(Request { token: Token(id), number, context, tid, group,
-                               args: [a, b, c, d, e, f], reserved, event, deadline, handoff })
+                               args: [a, b, c, d, e, f], reserved, event, deadline, handoff, payload })
 }
 
 // The runner reserves the second 16 KiB page for completion operations.

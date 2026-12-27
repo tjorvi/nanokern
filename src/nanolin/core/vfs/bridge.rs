@@ -9,7 +9,6 @@ pub(super) struct Meta {
     pub ready: Word,
 }
 pub(super) struct Shared {
-    pub fd: [[Word; FDS]; GROUPS],
     pub sockets: [Meta; SOCKETS],
     pub watch: Word,
     pub pulse: Word,
@@ -46,12 +45,12 @@ impl Vfs {
         let i = self.socket_index(t, fd, ipc::INET).unwrap();
         let value = if present {
             self.share_flags(self.tables[t].index(fd).unwrap());
-            group << 32 | shared().sockets[i].key.load(Acquire)
+            shared().sockets[i].key.load(Acquire)
         } else {
             0
         };
-        shared().fd[t][fd].store(value, Release);
-        abi::set_member(group, INTERNET, fd, present);
+        // Allocation failure leaves the key absent. The VFS handles misses.
+        abi::set_member(group, INTERNET, fd, value);
     }
     pub(super) fn network_route(&mut self, t: usize, r: &Request) -> Option<Message> {
         let n = r.number;
@@ -66,7 +65,7 @@ impl Vfs {
             return Some(r.token.reply_and_receive(value, &[]));
         }
         if r.handoff & TAG_MASK == INSTALL {
-            let key = r.handoff as u32 as usize;
+            let key = r.payload;
             let i = key % SOCKETS;
             if key == 0 || shared().sockets[i].key.load(Acquire) != key {
                 return Some(r.token.reply_and_receive(EBADF as usize, &[]));
@@ -105,7 +104,13 @@ impl Vfs {
             } else {
                 c.fs.0 as usize | ((c.caps as usize & 1024) << 32)
             };
-            return Some(r.token.forward_with(TO_NET | arg));
+            let key = if create {
+                0
+            } else {
+                let i = self.socket_index(t, r.args[0], ipc::INET)?;
+                shared().sockets[i].key.load(Acquire)
+            };
+            return Some(r.token.forward_value(TO_NET | arg, key));
         }
         None
     }

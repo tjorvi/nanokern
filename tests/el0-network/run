@@ -12,6 +12,6 @@ mise exec uv -- uv --no-cache run --offline --no-project src/nanofs/pack.py crea
 for cpu in 1 4; do
     for mode in check inherit bench; do
         echo "$cpu vCPU $mode"
-        perl -e 'alarm 20; exec @ARGV' "$build/nano" --cpus "$cpu" --nanofs "$tmp/disk:/:ro" "$build/kernel.bin" probe=/bin/probe -- "$mode" verify
+        perl -e 'alarm 20; exec @ARGV' "$build/nano" --cpus "$cpu" --nanofs "$tmp/disk:/:ro" "$build/kernel.bin" probe=/bin/probe -- "$mode" verify "${DEPTH:-0}"
     done
 done

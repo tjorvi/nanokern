@@ -20,22 +20,6 @@ fn publish(fs: &Vfs) {
         abi::post_to(1, [0, usize::MAX, 0, 0]);
     }
 }
-fn lookup(r: &Request) -> Option<usize> {
-    let fd = r.args[0] as u32 as usize;
-    if fd >= FDS {
-        return None;
-    }
-    for table in &shared().fd {
-        let pair = table[fd].load(Acquire);
-        if pair != 0 && pair >> 32 == r.group {
-            let k = pair as u32 as usize;
-            if k != 0 && shared().sockets[k % SOCKETS].key.load(Acquire) == k {
-                return Some(k);
-            }
-        }
-    }
-    None
-}
 fn call(fs: &mut Vfs, c: &mut ipc::Call, key: usize) -> Reply {
     let i = key % SOCKETS;
     let m = &shared().sockets[i];
@@ -49,17 +33,18 @@ fn call(fs: &mut Vfs, c: &mut ipc::Call, key: usize) -> Reply {
     c.done = fs.ipc.progress;
     result
 }
-fn finish(n: usize, result: Reply, seq: &mut usize) -> Result<usize, usize> {
+fn finish(n: usize, result: Reply, seq: &mut usize) -> Result<usize, (usize, usize)> {
     if let Ok(i) = result
         && matches!(n, 198 | 202 | 242)
     {
         let i = i as usize;
-        *seq = (*seq + 1) % (u32::MAX as usize / SOCKETS);
-        let key = (*seq + 1) * SOCKETS + i;
+        // Keep the low bits for the slot and the rest for the incarnation.
+        *seq = (*seq % (usize::MAX / SOCKETS)) + 1;
+        let key = *seq * SOCKETS + i;
         shared().sockets[i].key.store(key, Release);
         dirty(i);
         shared().open.fetch_add(1, Relaxed);
-        return Err(INSTALL | key);
+        return Err((INSTALL, key));
     }
     Ok(result.unwrap_or_else(|e| e) as usize)
 }
@@ -84,7 +69,7 @@ pub(super) fn run() -> ! {
                     count -= 1;
                     let value = if r.event & CHECK != 0 {
                         if c.done == 0 {
-                            Err(ipc::INTERRUPTED_SYS)
+                            Err((ipc::INTERRUPTED_SYS, 0))
                         } else {
                             ops = &[[ipc::CHECK_IN, 0, 0, 0]];
                             Ok(c.done)
@@ -109,14 +94,11 @@ pub(super) fn run() -> ! {
                         _ => Err(-97),
                     }
                 } else {
-                    let Some(key) = lookup(&r) else {
-                        msg = if direct {
-                            r.token.forward_and_receive()
-                        } else {
-                            r.token.reply_and_receive(EBADF as usize, &[])
-                        };
+                    let key = r.payload;
+                    if key == 0 {
+                        msg = r.token.reply_and_receive(EBADF as usize, &[]);
                         continue;
-                    };
+                    }
                     if n == 200 {
                         fs.tables[0].creds.fs.0 = r.handoff as u32;
                         fs.tables[0].creds.caps = ((r.handoff >> 32) & 1024) as u64;
@@ -208,7 +190,7 @@ pub(super) fn run() -> ! {
                                 c.token
                                     .reply(v, ipc::sigpipe(c.number, &c.args, c.tid, v as i64));
                             }
-                            Err(v) => c.token.forward(v),
+                            Err((tag, key)) => c.token.forward_async(tag, key),
                         }
                     }
                     again = true;
@@ -224,7 +206,7 @@ pub(super) fn run() -> ! {
         } else if let Some((token, res)) = response {
             match res {
                 Ok(v) => token.reply_and_receive(v, ops),
-                Err(v) => token.forward_with(v),
+                Err((tag, key)) => token.forward_value(tag, key),
             }
         } else {
             abi::receive()

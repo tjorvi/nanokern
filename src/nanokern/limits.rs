@@ -24,13 +24,15 @@
 // The kernel's own objects, for native programs and servers.
 pub mod native {
     // Each binding costs one pointer per task. No bindings above this count.
-    // One backing slot per set, shared on clone. Creation and snapshot fail
-    // on page exhaustion. A 16 KiB slab holds 120 slots of 136 bytes.
+    // 1022 shared 16-byte records per page. Binding creation fails on exhaustion.
     pub const MEMBER_SETS: usize = 2;
-    // 128 bytes per set for 1024 keys. One atomic load per lookup and
-    // one atomic word update after finding a group. Larger keys miss.
-    // Fork copies MEMBER_WORDS per snapshot and shares the other sets.
-    pub const MEMBER_WORDS: usize = 16;
+    // Two 8 KiB arrays per page. Allocate at first insertion, keep until drop.
+    // A failed insertion or out-of-range key falls through to the normal route.
+    // Lookup uses two loads. Snapshot and exec scan a populated array.
+    // Last release scans partially occupied pages for the free sibling.
+    pub const ROUTE_KEYS: usize = 1024;
+    // One opaque machine word per pending call. No payload on ordinary calls.
+    pub const ROUTE_PAYLOAD: usize = 14;
     // Host hello test only. One watchdog, one stage string, and one requested
     // vCPU exit per sample. Stop a stuck probe at the deadline (status 124).
     // Normal workloads have no timer. Mirrored in Diagnostics.swift.
@@ -403,10 +405,10 @@ pub mod ipc {
 pub mod net {
     // The network worker also tracks dirty sockets in three bytes per socket,
     // one entry per slot. Each changed socket is published once per batch.
-    // 14 MiB window shared only by the two trusted EL0 services in this experiment.
-    // One word per FD plus readiness and identity per socket. Build fails if full.
+    // Two shared pages for 24 bytes per socket and five counters. A full
+    // table fails at build time. Lookup by socket index is constant time.
     pub const BRIDGE: usize = 0x9e20_0000;
-    pub const END: usize = 0x9f00_0000;
+    pub const END: usize = 0x9e20_8000;
     // VFS origin records: 40 bytes per retained process image plus 4 bytes
     // per group and 8 per socket. O(1) capture, O(depth) query or last drop.
     // Exhaustion makes affected origin queries fail with ENOMEM, never a

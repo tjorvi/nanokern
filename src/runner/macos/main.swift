@@ -374,7 +374,7 @@ if guestFiles {
     if !hostLinuxService {
         var network = nativeELF(serverImage("network.nano", section: "__network"))
         let base = withUnsafeBytes(of: (sharedMemoryBase + 0x1a00_0000).littleEndian) { Data($0) }
-        network.regions.append(Region(address: 0x9a00_0000, pages: 0x0500_0000 / pageSize, flags: 8, bytes: base))
+        network.regions.append(Region(address: 0x9a00_0000, pages: 0x0420_8000 / pageSize, flags: 8, bytes: base))
         appendImage(Data(), network, kind: 5)
     }
     appendImage(Data(), fileServer(),

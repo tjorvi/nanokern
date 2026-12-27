@@ -645,7 +645,7 @@ impl Vfs {
 
     // Publish only routing hints. The VFS still resolves the actual object.
     pub(super) fn publish_socket(&self,t:usize,fd:usize,present:bool) {
-        const _: () = assert!(FDS <= crate::limits::native::MEMBER_WORDS * usize::BITS as usize);
+        const _: () = assert!(FDS <= crate::limits::native::ROUTE_KEYS);
         if self.alone && self.socket_index(t,fd,INET).is_some() {
             self.publish_route(t,fd,present);
         }

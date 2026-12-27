@@ -4,14 +4,55 @@ Run `./boot` and then `tests/el0-network/run` on Apple silicon. The probe exerci
 the standalone guest path, descriptor reuse, blocking, inheritance, TCP and UDP.
 It checks direct routing counts with a temporary diagnostic syscall (3900).
 The benchmark reports ns per 64-byte echo and MiB/s for the bulk transfer.
-The host test stresses the actual membership bitmap and allocator.
+The host test stresses the dense route map and allocator. Set `DEPTH=128`
+to benchmark in a child with 128 live ancestors occupying earlier VFS rows.
 
 The branch is for experiments only. The guest dispatcher internet test fails
 with EOPNOTSUPP. The worker lacks policy, full namespace topology and canonical
 process and exec provenance. The build always creates both images. Use the
 original implementation where those guarantees are needed.
 
-## Kernel size
+## Lazy dense routes
+
+One map per group is shared by all three socket rules. Zero misses. EL1
+passes an opaque 64-bit value in x15, separately from the continuation tag.
+The VFS also supplies that value on fallback. The worker still checks the
+socket incarnation. This does not pin the socket through a blocked call.
+
+The map has 1024 entries. First insertion allocates an 8 KiB array. A failed
+allocation leaves the normal VFS path available. A group retains its array
+after last close and across exec until the binding drops. Lookup takes two
+loads. Last drop scans the free halves list. The worker no longer searches
+the shared 8 MiB table. The shared metadata window covers two 16 KiB pages.
+
+Host allocator test with 1024 bindings and no fragmentation, including slab
+metadata, excluding task records and the shared window:
+
+| Maps populated | EL1 KiB |
+|---:|---:|
+| 0 | 32 |
+| 1 or 2 | 48 |
+| 10 | 112 |
+| 100 | 832 |
+| 1024 | 8224 |
+
+The bitmap allocator used 144 KiB for 1024 bindings. Dense routing adds an
+8-byte payload field per task. Reserved space and resident memory differ.
+The dense kernel is 85032 bytes, 112 bytes smaller than the bitmap build.
+
+Single-vCPU 64-byte echo in ns, medians of six alternating pairs after
+one warmup pair. Only the leaf process does timed I/O.
+
+| Ancestors | Bitmap read/write | Dense read/write | Bitmap send/recv | Dense send/recv |
+|---:|---:|---:|---:|---:|
+| 0 | 4450 | 4425 | 4228.5 | 4268.5 |
+| 32 | 4643 | 4448 | 4474.5 | 4230 |
+| 128 | 5222 | 4464 | 5026 | 4263.5 |
+
+The improvement includes replacing a linear EL0 scan. This comparison does
+not establish a speed advantage over an indexed EL0 table or a sparse map.
+
+## Historical bitmap kernel size
 
 Apple silicon build with rustc 1.98.1, opt-level=s, one codegen unit.
 Intermediate kernels are compile-only controls. Deltas depend on ordering,
@@ -34,8 +75,8 @@ binary. The image crosses the fifth 16 KiB executable page boundary.
 
 ## Before merging
 
-1. Restore the unsplit default, internet-off build and packaging. Gate the
-   experiment and its diagnostic syscall. Exercise each mode in CI.
+1. Support only internet-off and split networking in the build and packaging.
+   Gate the diagnostic syscall and exercise both modes in CI.
 2. Pin socket identity across queued and blocked operations. Define ordering
    for last close, descriptor reuse, generation wrap, fork and exec. Add
    deterministic races, readiness and signal restart tests. Stress notification

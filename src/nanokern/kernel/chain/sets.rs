@@ -1,68 +1,147 @@
-// Membership never locks. A binding keeps the bitmap alive for a reader.
-// The scheduler serializes allocation, handle lifetime, publication and fork.
-// In particular a snapshot cannot interleave with a publisher's update.
-use super::{limits::native::{MEMBER_WORDS, MEMBER_SETS}, memory, PAGE};
-use core::{cell::Cell, ptr::NonNull, sync::atomic::{AtomicUsize, Ordering}};
+// The scheduler serializes binding lifetime, first allocation, fork and exec.
+// Readers need no lock. A published array stays alive until the last Set drops.
+use super::{
+    PAGE,
+    limits::native::{MEMBER_SETS, ROUTE_KEYS},
+    memory,
+};
+use core::{
+    cell::Cell,
+    ptr::NonNull,
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*},
+};
+type Values = [AtomicUsize; ROUTE_KEYS];
+const HALF: usize = size_of::<Values>();
+const _: () = assert!(HALF * 2 == PAGE && PAGE.is_power_of_two());
 
-pub struct Bitmap([AtomicUsize; MEMBER_WORDS]);
-
-impl Bitmap {
-    pub fn empty() -> Self { Self([const { AtomicUsize::new(0) }; MEMBER_WORDS]) }
-
-    #[inline(always)]
-    fn locate(&self, key: usize) -> Option<(&AtomicUsize, usize)> {
-        let bits = usize::BITS as usize;
-        Some((self.0.get(key / bits)?, 1 << (key % bits)))
+// A free half stores its own link. The other half remains in use.
+// An empty page returns to the frame allocator on the last drop.
+static mut FREE_HALF: usize = 0;
+unsafe fn allocate() -> Option<*mut Values> {
+    unsafe {
+        let addr = if FREE_HALF == 0 {
+            let base = memory::alloc_page()?;
+            FREE_HALF = base + HALF;
+            (FREE_HALF as *mut usize).write(0);
+            base
+        } else {
+            let addr = FREE_HALF;
+            FREE_HALF = (addr as *const usize).read();
+            addr
+        };
+        (addr as *mut u8).write_bytes(0, HALF);
+        Some(addr as *mut Values)
     }
-
-    #[inline(always)]
-    pub fn contains(&self, key: usize) -> bool {
-        self.locate(key).is_some_and(|(word, mask)| word.load(Ordering::Acquire) & mask != 0)
-    }
-
-    pub fn publish(&self, key: usize, present: bool) -> bool {
-        let Some((word, mask)) = self.locate(key) else { return false };
-        if present { word.fetch_or(mask, Ordering::Release); }
-        else { word.fetch_and(!mask, Ordering::Release); }
-        true
-    }
-
-    fn snapshot(&self) -> Self {
-        Self(core::array::from_fn(|i| AtomicUsize::new(self.0[i].load(Ordering::Acquire))))
+}
+unsafe fn release(addr: usize) {
+    unsafe {
+        let mut link = &raw mut FREE_HALF;
+        while *link != 0 {
+            if *link == addr ^ HALF {
+                *link = (*link as *const usize).read();
+                memory::free_page(addr & !(PAGE - 1));
+                return;
+            }
+            link = *link as *mut usize;
+        }
+        (addr as *mut usize).write(FREE_HALF);
+        FREE_HALF = addr;
     }
 }
 
-// The allocator packs sets into kernel pages. Only non-full pages are linked.
-// A handle cannot be sent to another thread outside scheduler protection.
-// Its borrowed bitmap, however, can be read concurrently.
-struct Slot { refs: Cell<usize>, data: Bitmap }
-struct Header { free: u128, next: usize }
+pub struct Map(AtomicPtr<Values>);
+impl Map {
+    fn values(&self) -> Option<&Values> {
+        unsafe { self.0.load(Acquire).as_ref() }
+    }
+    #[inline(always)]
+    pub fn lookup(&self, key: usize) -> Option<usize> {
+        let value = self.values()?.get(key)?.load(Acquire);
+        (value != 0).then_some(value)
+    }
+    // Safety: initial allocation requires scheduler exclusion. After
+    // publication independent writers may update entries concurrently.
+    pub unsafe fn publish(&self, key: usize, value: usize) -> bool {
+        if key >= ROUTE_KEYS {
+            return false;
+        }
+        if let Some(values) = self.values() {
+            values[key].store(value, Release);
+        } else if value != 0 {
+            let Some(ptr) = (unsafe { allocate() }) else {
+                return false;
+            };
+            unsafe {
+                (*ptr)[key].store(value, Relaxed);
+            }
+            self.0.store(ptr, Release);
+        }
+        true
+    }
+}
+
+// Metadata has a separate slab so a refcount never displaces a value.
+struct Slot {
+    refs: Cell<usize>,
+    data: Map,
+}
+struct Header {
+    next: usize,
+    used: usize,
+    recycled: usize,
+    fresh: usize,
+}
 const COUNT: usize = (PAGE - size_of::<Header>()) / size_of::<Slot>();
-const _: () = assert!(COUNT > 0 && COUNT < u128::BITS as usize && PAGE.is_power_of_two());
-const EMPTY: u128 = (1 << COUNT) - 1;
 static mut PARTIAL: usize = 0;
 struct Set(NonNull<Slot>);
-
 impl Set {
-    fn new(data: Bitmap) -> Option<Self> {
+    fn new() -> Option<Self> {
         unsafe {
             if PARTIAL == 0 {
                 PARTIAL = memory::alloc_page()?;
-                (PARTIAL as *mut Header).write(Header { free: EMPTY, next: 0 });
+                (PARTIAL as *mut Header).write(Header {
+                    next: 0,
+                    used: 0,
+                    recycled: 0,
+                    fresh: 0,
+                });
             }
             let page = PARTIAL as *mut Header;
-            let i = (*page).free.trailing_zeros() as usize;
-            (*page).free &= (*page).free - 1;
-            if (*page).free == 0 { PARTIAL = (*page).next; }
-            let slot = page.add(1).cast::<Slot>().add(i);
-            slot.write(Slot { refs: Cell::new(1), data });
+            let slot = if (*page).recycled != 0 {
+                let slot = (*page).recycled as *mut usize;
+                (*page).recycled = slot.read();
+                slot.cast::<Slot>()
+            } else {
+                let slot = page.add(1).cast::<Slot>().add((*page).fresh);
+                (*page).fresh += 1;
+                slot
+            };
+            (*page).used += 1;
+            if (*page).used == COUNT {
+                PARTIAL = (*page).next;
+            }
+            slot.write(Slot {
+                refs: Cell::new(1),
+                data: Map(AtomicPtr::new(core::ptr::null_mut())),
+            });
             Some(Set(NonNull::new_unchecked(slot)))
         }
     }
-
-    fn data(&self) -> &Bitmap { unsafe { &self.0.as_ref().data } }
+    fn data(&self) -> &Map {
+        unsafe { &self.0.as_ref().data }
+    }
+    fn snapshot(&self) -> Option<Self> {
+        let copy = Self::new()?;
+        if let Some(src) = self.data().values() {
+            let dst = unsafe { allocate()? };
+            for (k, v) in src.iter().enumerate() {
+                unsafe { (*dst)[k].store(v.load(Acquire), Relaxed) }
+            }
+            copy.data().0.store(dst, Release);
+        }
+        Some(copy)
+    }
 }
-
 impl Clone for Set {
     fn clone(&self) -> Self {
         let refs = unsafe { &self.0.as_ref().refs };
@@ -70,31 +149,40 @@ impl Clone for Set {
         Set(self.0)
     }
 }
-
 impl Drop for Set {
     fn drop(&mut self) {
         unsafe {
             let refs = &self.0.as_ref().refs;
             refs.set(refs.get() - 1);
-            if refs.get() != 0 { return }
+            if refs.get() != 0 {
+                return;
+            }
+            let values = self.data().0.load(Acquire);
+            if !values.is_null() {
+                release(values as usize)
+            }
             let addr = self.0.as_ptr() as usize;
             let base = addr & !(PAGE - 1);
             let page = base as *mut Header;
-            let i = (addr - base - size_of::<Header>()) / size_of::<Slot>();
-            if (*page).free == 0 {
+            if (*page).used == COUNT {
                 (*page).next = PARTIAL;
                 PARTIAL = base;
             }
-            (*page).free |= 1 << i;
-            if (*page).free != EMPTY { return }
+            (addr as *mut usize).write((*page).recycled);
+            (*page).recycled = addr;
+            (*page).used -= 1;
+            if (*page).used != 0 {
+                return;
+            }
             let mut link = &raw mut PARTIAL;
-            while *link != base { link = &raw mut (*(*link as *mut Header)).next; }
+            while *link != base {
+                link = &raw mut (*(*link as *mut Header)).next;
+            }
             *link = (*page).next;
             memory::free_page(base);
         }
     }
 }
-
 #[derive(Clone, Copy)]
 pub enum Inherit {
     Share,
@@ -111,7 +199,9 @@ pub struct Bindings([Option<Set>; MEMBER_SETS]);
 impl Bindings {
     pub fn new(modes: &[Inherit]) -> Option<Self> {
         let mut out = Self([const { None }; MEMBER_SETS]);
-        for slot in out.0.get_mut(..modes.len())? { *slot = Some(Set::new(Bitmap::empty())?); }
+        for slot in out.0.get_mut(..modes.len())? {
+            *slot = Some(Set::new()?);
+        }
         Some(out)
     }
 
@@ -120,7 +210,11 @@ impl Bindings {
     pub fn exec(&self, modes: &[Inherit]) {
         for (i, mode) in modes.iter().enumerate() {
             if matches!(mode, Inherit::Rebuild) {
-                for word in &self.get(i).unwrap().0 { word.store(0, Ordering::Release); }
+                if let Some(values) = self.get(i).unwrap().values() {
+                    for word in values {
+                        word.store(0, core::sync::atomic::Ordering::Release);
+                    }
+                }
             }
         }
     }
@@ -130,15 +224,15 @@ impl Bindings {
         for (i, mode) in modes.iter().enumerate() {
             match mode {
                 Inherit::Share => {}
-                Inherit::Snapshot => child.0[i] = Some(Set::new(self.get(i)?.snapshot())?),
-                Inherit::Rebuild => child.0[i] = Some(Set::new(Bitmap::empty())?),
+                Inherit::Snapshot => child.0[i] = Some(self.0.get(i)?.as_ref()?.snapshot()?),
+                Inherit::Rebuild => child.0[i] = Some(Set::new()?),
             }
         }
         Some(child)
     }
 
     #[inline(always)]
-    pub fn get(&self, slot: usize) -> Option<&Bitmap> {
+    pub fn get(&self, slot: usize) -> Option<&Map> {
         self.0.get(slot)?.as_ref().map(Set::data)
     }
 }

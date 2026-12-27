@@ -87,6 +87,7 @@ impl Endpoint {
         regs[13] = core::mem::take(&mut p.hooks[DEADLINE]);
         // An earlier forward or requeue may have left a continuation.
         regs[14] = core::mem::take(&mut p.hooks[HANDOFF]);
+        regs[15] = core::mem::take(&mut p.hooks[calls::PAYLOAD]);
         p.hooks[DELIVERED] = 1;
         self.recent = Some((p.hooks[TICKET], caller));
         self.receiving = false;
@@ -217,7 +218,7 @@ pub enum Routes {
     Listed(&'static [usize]),
     Tagged(usize,usize),
     All,
-    Member { fallback: Option<(usize, usize)>, set: usize, numbers: &'static [usize], arg: usize, mask: usize, tag: usize },
+    Member { set: usize, numbers: &'static [usize], arg: usize, mask: usize, tag: usize },
 }
 
 // Brings the calls of a group with a FILTER word to a server before the rest
@@ -262,21 +263,14 @@ impl Handler for Forward {
         match self.1 {
             Routes::Tagged(mask, tag) if unsafe { (*process(call.caller)).hooks[HANDOFF] } & mask != tag => return Verdict::Next,
             Routes::Listed(numbers) if !numbers.contains(&call.number) => return Verdict::Next,
-            Routes::Member { fallback, set, numbers, arg, mask, tag } => {
+            Routes::Member { set, numbers, arg, mask, tag } => {
                 let Some(&value) = call.args.get(arg) else { return Verdict::Next };
                 let p = unsafe { &mut *process(call.caller) };
                 if !numbers.contains(&call.number) || p.hooks[HANDOFF] != 0 { return Verdict::Next }
-                if !p.sets.get(set).is_some_and(|s| s.contains(value & mask)) {
-                    // A publisher finishing a lifecycle notice may not have
-                    // installed a key yet. Ask it to classify this miss.
-                    if let Some((owner, check)) = fallback {
-                        let publisher = &scheduler.servers[owner];
-                        if publisher.pending_notices != 0 || publisher.noticed || publisher.lost {
-                            p.hooks[HANDOFF] = check;
-                        }
-                    }
+                let Some(payload) = p.sets.get(set).and_then(|s| s.lookup(value & mask)) else {
                     return Verdict::Next
-                }
+                };
+                p.hooks[calls::PAYLOAD] = payload;
                 p.hooks[HANDOFF] = tag;
             }
             _ => {}
@@ -456,10 +450,10 @@ impl Handler for Mailbox {
         }
         if call.number == ipc::SET_MEMBER {
             let slot = frame.regs[3];
-            let found = index == 1 && token != 0 && address <= 1
+            let found = index == 1 && token != 0
                 && scheduler.group_records(token).next().is_some_and(|base| {
                     let p = unsafe { &*process(base) };
-                    p.sets.get(slot).is_some_and(|set| set.publish(result, address != 0))
+                    p.sets.get(slot).is_some_and(|set| unsafe { set.publish(result, address) })
                 });
             frame.regs[0] = found as usize;
             return Verdict::Done;
@@ -591,6 +585,7 @@ impl Handler for Mailbox {
                 // The next endpoint receives the server's continuation word.
                 unsafe {
                     (*process(base)).hooks[HANDOFF] = result;
+                    (*process(base)).hooks[calls::PAYLOAD] = address;
                     (*process(base)).hooks[calls::FILTER_STATE] = 0;
                 }
                 return Some(base)

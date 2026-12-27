@@ -54,6 +54,17 @@ int main(int argc,char **argv){
      CHECK(dup2(78,80)==80 && write(80,"y",1)==1 && read(79,&b,1)==1 && b=='y');
      puts("exec CLOEXEC reuse passed");return 0;
     }
+    // Ancestors stay live, occupying earlier VFS rows during the timed section.
+    int depth=argc>3 && !strcmp(argv[1],"bench") ? atoi(argv[3]) : 0;
+    while(depth-->0){
+        int child=fork();CHECK(child>=0);
+        if(child!=0){
+            int st;
+            CHECK(waitpid(child,&st,0)==child);
+            _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 3);
+        }
+        CHECK(fcntl(1,F_GETFD)>=0);
+    }
     CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,unixpair));
     int l=socket(AF_INET,SOCK_STREAM,0), c=socket(AF_INET,SOCK_STREAM,0);
     CHECK(l>=0 && c>=0);
