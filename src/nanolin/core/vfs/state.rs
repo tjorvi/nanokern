@@ -14,6 +14,8 @@ impl Vfs {
         self.boot=word(&mut p) as i64;
         self.ticks=counter();
         self.alone=word(&mut p)!=0;
+        self.internet_available=word(&mut p)!=0;
+        self.internet_scoped=word(&mut p)!=0;
         if self.alone {
             unsafe { CACHE=LARGE_CACHE; PATHS=(LARGE_PATHS,LARGE_NAMES); }
             self.log_boot();
@@ -181,6 +183,11 @@ impl Vfs {
         self.tables[t]=UNUSED;
         self.tables[t].slots[..3].fill(1);
         self.tables[t].group=group;
+        if self.internet_available && !self.internet_scoped && group==self.init_group {
+            // In VM-wide mode retain the VFS fallback even if allocation fails.
+            abi::bind_set(group,crate::routes::INTERNET);
+            self.tables[t].internet=Some(NetworkContext::INITIAL);
+        }
         #[cfg(feature = "internet")]
         if self.alone && group&THREAD_FS==0 { self.origins.root(t,group); }
         self.tables[t].mask=0o22;

@@ -1083,10 +1083,7 @@ extern "C" fn kernel(num_cpus: usize, cpu_id: usize, redistributor: usize, contr
             unsafe { (*saved(base)).frame.regs[0] = 1; } // host client
         }
         if let Some(image) = find_image(|kind, name| kind == 3 && name.is_empty()) {
-            scheduler.start_endpoint(1, image);
-        }
-        if let Some(image) = find_image(|kind, name| kind == limits::native::NETWORK_PERSONALITY && name.is_empty()) {
-            scheduler.start_endpoint(2, image);
+            scheduler.start_endpoint(1, image).unwrap();
         }
         smp::signal_ready();
     } else {

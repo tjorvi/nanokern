@@ -37,7 +37,10 @@ pub static LINUX_EL0: Personality = Personality {
                     arg: 0, mask: u32::MAX as usize, tag: routes::MEMBER_TAG,
                 }),
                 &server::Forward(1, Listed(routes::FILES)),
-                &server::Forward(2, server::Routes::Tagged(routes::TAG_MASK, routes::TO_NET)),
+                &server::Forward(2, server::Routes::Launch {
+                    mask: routes::TAG_MASK, tag: routes::TO_NET,
+                    kind: limits::native::NETWORK_PERSONALITY, failure: (-12isize) as usize,
+                }),
                 &server::Forward(1, server::Routes::Tagged(routes::TAG_MASK, routes::INSTALL)),
                 &server::Forward(0, All), &server::Forward(1, All), &server::Forward(0, All)],
     supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94, server_exits: true,

@@ -43,6 +43,15 @@ func installBytes(_ bytes: Data, at destination: UnsafeMutableRawPointer, payloa
     }
 }
 
+func hasServerImage(_ file: String, section: String) -> Bool {
+    if bundled {
+        var size: UInt = 0
+        return nano_payload(section, &size) != nil && size > 0
+    }
+    let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+    return FileManager.default.fileExists(atPath: directory.appendingPathComponent(file).path)
+}
+
 func serverImage(_ file: String, section: String) -> Data {
     if bundled { return guestImage(section) }
     let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()

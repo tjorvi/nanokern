@@ -255,8 +255,10 @@ struct Table {
     slots: [u16; FDS],
     mask: usize,
     net: NetworkContext,
+    // None disables internet. Some(INITIAL) follows the normal namespace.
+    internet: Option<NetworkContext>,
 }
-const UNUSED: Table = Table {group:0,dispatcher:0,job:0,detached:false,creds:credentials::ROOT,slots:[0;FDS],mask:0,net:NetworkContext::INITIAL};
+const UNUSED: Table = Table {group:0,dispatcher:0,job:0,detached:false,creds:credentials::ROOT,slots:[0;FDS],mask:0,net:NetworkContext::INITIAL,internet:None};
 impl Table {
     fn free(&self, low:usize) -> Result<usize,i64> {
         (low..FDS).find(|&i| self.slots[i]==0).ok_or(-24)
@@ -356,6 +358,8 @@ struct Vfs {
     caller:(usize,usize), // The request's descriptor table and filesystem table
     mount_id:u32,
     init_group:usize,     // The initial process, whose exit ends the VM
+    internet_available:bool,
+    internet_scoped:bool,
     alone:bool,           // No host service: local IPC is served here
     ipc:ipc::State,
     // A redirect Python left for this call's path arguments: canonical

@@ -646,7 +646,7 @@ impl Vfs {
     // Publish only routing hints. The VFS still resolves the actual object.
     pub(super) fn publish_socket(&self,t:usize,fd:usize,present:bool) {
         const _: () = assert!(FDS <= crate::limits::native::ROUTE_KEYS);
-        if self.alone && self.socket_index(t,fd,INET).is_some() {
+        if self.alone && self.tables[t].internet.is_some() && self.socket_index(t,fd,INET).is_some() {
             self.publish_route(t,fd,present);
         }
     }
@@ -1103,6 +1103,7 @@ impl Vfs {
         let me=self.tables[t].creds.fs.0;
         if me!=0 && me!=self.tables[tt].creds.fs.0 { return Err(EPERM) }
         let src_i=self.tables[tt].index(targetfd)?;
+        if !self.may_receive(t,src_i) {return Err(EPERM)}
         let fd=self.tables[t].free(0)?;
         if src_i>2 { self.files[src_i].refs+=1; }
         self.tables[t].slots[fd]=src_i as u16|CLOEXEC;

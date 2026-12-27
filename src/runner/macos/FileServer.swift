@@ -22,6 +22,8 @@ func fileServer() -> App {
     }
     put(UInt64(Date().timeIntervalSince1970 * 1e9))
     put(hostLinuxService ? 0 : 1)
+    put(internetAvailable ? 1 : 0)
+    put(scopedNetwork ? 1 : 0)
     // Kind and backend index match kind_backend in vfs.rs. Every record
     // has the same shape so all providers can use the same overlay path.
     var records: [(spec: MountSpec, kind: Int, mode: Int, address: UInt64, size: UInt64)] = []
@@ -65,7 +67,8 @@ func fileServer() -> App {
         grant(0x8000_0000, 0x2000_0000, 16384)
         grant(0x9000_0000, 0x1000_0000, 0x0a00_0000 / pageSize)
         // Leave the TCP rings and packet pump private to networking.
-        grant(0x9e20_0000, 0x1e20_0000, 0x01e0_0000 / pageSize)
+        if internetAvailable { grant(0x9e20_0000, 0x1e20_0000, 0x8000 / pageSize) }
+        grant(0x9f80_0000, 0x1f80_0000, 0x0080_0000 / pageSize)
         grant(0xa000_0000, UInt64(pageSize), 1)
         // The rest of the window caches mapped files and shared memory.
         grant(0xb000_0000, 0x3000_0000, 81920)

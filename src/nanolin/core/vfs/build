@@ -4,7 +4,12 @@ set -eu
 cd "$(dirname "$0")/../../../.."
 build=${BUILD_DIR:-build}
 mkdir -p "$build/vfs-cargo"
-for server in files network; do
+case ${NANO_INTERNET:-1} in
+    0) servers=files; rm -f "$build/network.nano" "$build/withnetwork" ;;
+    1) servers="files network" ;;
+    *) echo "NANO_INTERNET must be 0 or 1" >&2; exit 2 ;;
+esac
+for server in $servers; do
 set --
 if [ "$server" = files ]; then set -- --no-default-features; fi
 mise exec rust@1.98.1 -- cargo rustc "$@" --quiet --locked --release \
@@ -13,3 +18,7 @@ mise exec rust@1.98.1 -- cargo rustc "$@" --quiet --locked --release \
     -C link-arg="-T$PWD/src/nanolin/core/vfs/vfs.ld"
 cp "$build/vfs-cargo/aarch64-unknown-none-softfloat/release/files" "$build/$server.nano"
 done
+if [ "${NANO_INTERNET:-1}" = 1 ]; then
+    mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -static -Os -s \
+        src/nanolin/core/withnetwork.c -o "$build/withnetwork"
+fi

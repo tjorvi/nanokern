@@ -170,13 +170,14 @@ impl Scheduler {
         self.notice(0, ipc::EXITED, [id, status, 0, 0]);
     }
 
-    pub fn start_endpoint(&mut self, index: usize, image: Image) {
+    pub fn start_endpoint(&mut self, index: usize, image: Image) -> Option<()> {
         let devices = image.devices;
-        let base = Self::allocate_process(image, usize::MAX - index, 0, 0).unwrap();
+        let base = Self::allocate_process(image, usize::MAX - index, 0, 0)?;
         self.servers[index].base = base;
         assert!(self.devices_free(devices));
         self.own_devices(base, devices);
         self.enqueue(base);
+        Some(())
     }
 
     pub(crate) fn device_notice(&mut self, owner: usize, index: usize) -> bool {
@@ -217,6 +218,9 @@ impl Scheduler {
 pub enum Routes {
     Listed(&'static [usize]),
     Tagged(usize,usize),
+    // Only a matching handoff can launch this private image. The registering
+    // personality defines the result if no resources are available.
+    Launch { mask:usize, tag:usize, kind:u8, failure:usize },
     All,
     Member { set: usize, numbers: &'static [usize], arg: usize, mask: usize, tag: usize },
 }
@@ -259,8 +263,21 @@ fn submit(scheduler: &mut Scheduler, index: usize, frame: &mut Frame, call: &Cal
 pub struct Forward(pub usize, pub Routes);
 impl Handler for Forward {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
-        if self.0 != 0 && scheduler.servers[self.0].base == 0 { return Verdict::Next }
+        // A tagged handoff may start an optional endpoint on first use.
+        if self.0 != 0 && scheduler.servers[self.0].base == 0 && !matches!(self.1, Routes::Launch {..}) { return Verdict::Next }
         match self.1 {
+            Routes::Launch { mask, tag, kind, failure } => {
+                let p = unsafe { &mut *process(call.caller) };
+                if p.hooks[HANDOFF] & mask != tag { return Verdict::Next }
+                if scheduler.servers[self.0].base == 0
+                    && find_image(|id,name| id == kind && name.is_empty())
+                        .and_then(|image| scheduler.start_endpoint(self.0, image)).is_none() {
+                    p.hooks[HANDOFF] = 0;
+                    p.hooks[calls::PAYLOAD] = 0;
+                    frame.regs[0] = failure;
+                    return Verdict::Done
+                }
+            }
             Routes::Tagged(mask, tag) if unsafe { (*process(call.caller)).hooks[HANDOFF] } & mask != tag => return Verdict::Next,
             Routes::Listed(numbers) if !numbers.contains(&call.number) => return Verdict::Next,
             Routes::Member { set, numbers, arg, mask, tag } => {
@@ -282,11 +299,11 @@ impl Handler for Forward {
             accounts::answer(accounts::GIVEN);
             return Verdict::Done
         }
-        scheduler.reserve_child(call.number);
         if scheduler.servers[self.0].base == 0 {
             let image = find_image(|kind, name| kind == 2 && name.is_empty()).unwrap();
-            scheduler.start_endpoint(self.0, image);
+            scheduler.start_endpoint(self.0, image).unwrap();
         }
+        scheduler.reserve_child(call.number);
         submit(scheduler, self.0, frame, call);
         Verdict::Pending
     }
@@ -446,6 +463,21 @@ impl Handler for Mailbox {
         if call.number == ipc::POST {
             let [a, b, c, d, ..] = frame.regs;
             if index < 2 { scheduler.notice(1 - index, ipc::NOTICE, [a, b, c, d]); }
+            return Verdict::Done;
+        }
+        if call.number == ipc::BIND_SET {
+            let slot = result;
+            let bound = index == 1 && token != 0 && scheduler.group_records(token).next().is_some_and(|base| {
+                let p = unsafe { &mut *process(base) };
+                let Some(life) = calls::lifecycle(p) else { return false };
+                if p.sets.activate(slot, life.sets).is_none() { return false }
+                let source = p.sets.clone();
+                for other in scheduler.group_records(token) {
+                    if other != base { unsafe { (*process(other)).sets.attach(slot, &source); } }
+                }
+                true
+            });
+            frame.regs[0] = bound as usize;
             return Verdict::Done;
         }
         if call.number == ipc::SET_MEMBER {

@@ -9,8 +9,35 @@ to benchmark in a child with 128 live ancestors occupying earlier VFS rows.
 
 The branch is for experiments only. The guest dispatcher internet test fails
 with EOPNOTSUPP. The worker lacks policy, full namespace topology and canonical
-process and exec provenance. The build always creates both images. Use the
-original implementation where those guarantees are needed.
+process and exec provenance.
+
+## Opting in
+
+The default build uses a separate worker. Run `NANO_INTERNET=0 ./boot` for a
+guest without it. The launcher omits the worker image under `--no-network`.
+The loose runner checks for network.nano alongside its executable. The bundle
+checks for the embedded network section. Both use the same kernel and VFS.
+
+With `--scoped-network`, guest syscall 3901 requests the predefined binding
+for the caller's group. The VFS asks EL1 to attach it to existing threads.
+The launcher replaces itself with the requested executable. Fork creates
+a private binding for each enabled child. The VFS rebuilds routes from its
+copied descriptor table and republishes surviving descriptors after exec.
+Exit releases the binding. The worker starts on the first forwarded internet
+socket request and remains available until VM exit. The rules are statically
+registered. A guest cannot supply arbitrary hook code or a target PID.
+
+Each independently enabled group gets private loopback, inherited by its
+descendants. Nested opt-in within a tree is idempotent. This is a cooperative
+feature. Any offline group can request its own tree. Disabled groups cannot
+import an internet socket via SCM_RIGHTS or pidfd_getfd. Enabled groups can
+still explicitly exchange descriptors. The shared experimental counters
+are visible across enabled groups.
+
+The scope probe checks the offline parent, a sibling, an enabled descendant
+after exec, rejected descriptor transfer and simultaneous listeners on the
+same port in separate trees. The zero build checks EAFNOSUPPORT, rejected
+opt-in and working Unix sockets.
 
 ## Lazy dense routes
 
@@ -38,7 +65,7 @@ metadata, excluding task records and the shared window:
 
 The bitmap allocator used 144 KiB for 1024 bindings. Dense routing adds an
 8-byte payload field per task. Reserved space and resident memory differ.
-The dense kernel is 85032 bytes, 112 bytes smaller than the bitmap build.
+The dense kernel before opt-in was 85032 bytes, 112 bytes smaller than the bitmap build. With process-scoped activation both builds measured 85576 bytes.
 
 Single-vCPU 64-byte echo in ns, medians of six alternating pairs after
 one warmup pair. Only the leaf process does timed I/O.
@@ -75,8 +102,7 @@ binary. The image crosses the fifth 16 KiB executable page boundary.
 
 ## Before merging
 
-1. Support only internet-off and split networking in the build and packaging.
-   Gate the diagnostic syscall and exercise both modes in CI.
+1. Gate the diagnostic syscall and exercise both build modes in CI.
 2. Pin socket identity across queued and blocked operations. Define ordering
    for last close, descriptor reuse, generation wrap, fork and exec. Add
    deterministic races, readiness and signal restart tests. Stress notification

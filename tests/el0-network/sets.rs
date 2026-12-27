@@ -99,10 +99,30 @@ fn main() {
     drop((p, thread, fresh, child));
     assert_eq!(live(), 0);
     println!("full-width publication, thread sharing, fork, exec, allocation failure passed");
+    fn enabled() -> Bindings {
+        let mut group = Bindings::new(&[Rebuild]).unwrap();
+        group.activate(0, &[Rebuild]).unwrap();
+        group
+    }
+    let mut offline = Bindings::new(&[Rebuild]).unwrap();
+    let sibling = offline.clone();
+    let mut thread = offline.clone();
+    assert!(offline.fork(&[Rebuild]).unwrap().get(0).is_none());
+    offline.exec(&[Rebuild]);
+    assert_eq!(live(), 0);
+    assert!(offline.activate(1, &[Rebuild]).is_none());
+    assert!(offline.activate(0, &[Rebuild]).is_some());
+    thread.attach(0, &offline);
+    assert!(std::ptr::eq(
+        thread.get(0).unwrap(),
+        offline.get(0).unwrap()
+    ));
+    assert!(sibling.get(0).is_none());
+    assert!(offline.fork(&[Rebuild]).unwrap().get(0).is_some());
+    drop((offline, sibling, thread));
+    assert_eq!(live(), 0);
     for active in [0, 1, 2, 10, 100, 1024] {
-        let mut groups: Vec<_> = (0..1024)
-            .map(|_| Bindings::new(&[Rebuild]).unwrap())
-            .collect();
+        let mut groups: Vec<_> = (0..1024).map(|_| enabled()).collect();
         for g in groups.iter().take(active) {
             unsafe { assert!(g.get(0).unwrap().publish(0, 1)) }
         }
@@ -117,7 +137,7 @@ fn main() {
             i % 2 == 0
         });
         for _ in 0..512 {
-            let g = Bindings::new(&[Rebuild]).unwrap();
+            let g = enabled();
             unsafe { assert!(g.get(0).unwrap().publish(1023, usize::MAX)) }
             assert_eq!(g.get(0).unwrap().lookup(0), None);
             groups.push(g);

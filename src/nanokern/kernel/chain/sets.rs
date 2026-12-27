@@ -199,10 +199,28 @@ pub struct Bindings([Option<Set>; MEMBER_SETS]);
 impl Bindings {
     pub fn new(modes: &[Inherit]) -> Option<Self> {
         let mut out = Self([const { None }; MEMBER_SETS]);
-        for slot in out.0.get_mut(..modes.len())? {
-            *slot = Some(Set::new()?);
+        for (slot, mode) in out.0.get_mut(..modes.len())?.iter_mut().zip(modes) {
+            if !matches!(mode, Inherit::Rebuild) {
+                *slot = Some(Set::new()?);
+            }
         }
         Some(out)
+    }
+
+    // Rebuild slots start unbound. The publisher selects which process
+    // trees use them. Existing threads share the newly attached set.
+    pub fn activate(&mut self, i: usize, modes: &[Inherit]) -> Option<()> {
+        if !matches!(modes.get(i), Some(Inherit::Rebuild)) {
+            return None;
+        }
+        let slot = self.0.get_mut(i)?;
+        if slot.is_none() {
+            *slot = Some(Set::new()?);
+        }
+        Some(())
+    }
+    pub fn attach(&mut self, i: usize, source: &Self) {
+        self.0[i] = source.0[i].clone();
     }
 
     // After sibling threads stop, before the new image runs. Rebuild
@@ -210,7 +228,7 @@ impl Bindings {
     pub fn exec(&self, modes: &[Inherit]) {
         for (i, mode) in modes.iter().enumerate() {
             if matches!(mode, Inherit::Rebuild) {
-                if let Some(values) = self.get(i).unwrap().values() {
+                if let Some(values) = self.get(i).and_then(Map::values) {
                     for word in values {
                         word.store(0, core::sync::atomic::Ordering::Release);
                     }
@@ -225,7 +243,11 @@ impl Bindings {
             match mode {
                 Inherit::Share => {}
                 Inherit::Snapshot => child.0[i] = Some(self.0.get(i)?.as_ref()?.snapshot()?),
-                Inherit::Rebuild => child.0[i] = Some(Set::new()?),
+                Inherit::Rebuild => {
+                    if self.0[i].is_some() {
+                        child.0[i] = Some(Set::new()?);
+                    }
+                }
             }
         }
         Some(child)

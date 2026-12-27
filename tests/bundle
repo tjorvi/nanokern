@@ -82,12 +82,21 @@ trap 'rm -rf "$tmp"' EXIT
 grep -q 'no profile in guest RAM' spin-trace
 
 rc=0
-run "$build/borderguard/release/nano-borderguard" --sessions "$tmp/sessions" gateway \
-    "$runner" --bundled --mount "$tmp/programs:/bin:ro" @gateway -- /bin/linux-hello > linux 2> trace || rc=$?
+payloads="kernel.bin files.nano linux.bin"
+if [ -s "$build/network.nano" ]; then
+    payloads="$payloads network.nano gateway"
+    run "$build/borderguard/release/nano-borderguard" --sessions "$tmp/sessions" gateway \
+        "$runner" --bundled --mount "$tmp/programs:/bin:ro" @gateway -- /bin/linux-hello > linux 2> trace || rc=$?
+else
+    if run "$runner" --bundled @gateway -- /bin/linux-hello 2> error; then exit 1; fi
+    grep -q '@gateway requires VM-wide split networking' error
+    if otool -l "$runner" | grep -E 'sectname __(network|gateway)$'; then exit 1; fi
+    run "$runner" --bundled --mount "$tmp/programs:/bin:ro" /bin/linux-hello > linux 2> trace || rc=$?
+fi
 cat trace
 test "$rc" = 42
 printf 'hello\n' | diff -u - linux
-for payload in kernel.bin files.nano linux.bin gateway; do
+for payload in $payloads; do
     grep -F "nano: $payload mapped " trace | grep -Eq 'mapped [1-9][0-9]* of'
 done
 # A runner built without __GUEST must fail closed in bundled mode.

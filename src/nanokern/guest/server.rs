@@ -58,6 +58,16 @@ pub fn set_member(group: usize, set: usize, key: usize, value: usize) -> bool {
     ok != 0
 }
 
+#[allow(dead_code)]
+pub fn bind_set(group: usize, slot: usize) -> bool {
+    let ok: usize;
+    unsafe {
+        asm!("svc {op}", op = const ipc::BIND_SET, inlateout("x0") group => ok,
+             in("x1") slot, options(nostack));
+    }
+    ok != 0
+}
+
 pub fn receive() -> Message {
     exchange::<{ ipc::REPLY_RECEIVE }>(0, 0, 0)
 }

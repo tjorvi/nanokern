@@ -33,7 +33,7 @@ func check(_ result: hv_return_t, _ operation: String) {
     fail("\(operation) failed: \(reason) (\(result))")
 }
 
-let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N][:ro|rw|overlay]] [--virtio-blk driver=image[:ro|rw]] [--git repo:rev:path[:ro|rw|overlay]] [--mount dir:path[:ro|rw|overlay] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... (kernel.bin | --bundled) [name=]app [-- arg ... [--]] ..."
+let usage = "usage: nano [-it] [--cpus N [--oversubscribe]] [--host-linux-service] [--no-network | --scoped-network] [--http app=window,events] [--nanofs image:path[:ro|rw|overlay]] [--nanofs-durable] [--nanofs-no-prefetch] [--nanofs-shared image:path:socket] [--guest-tmpfs path[:size=N][:ro|rw|overlay]] [--virtio-blk driver=image[:ro|rw]] [--git repo:rev:path[:ro|rw|overlay]] [--mount dir:path[:ro|rw|overlay] | --image img:path | --overlay dir:path[:ro|rw] | --overlay-image img:path | --tmpfs path[:size=N[K|M|G]][:ro|rw] | --hole path]... (kernel.bin | --bundled) [name=]app [-- arg ... [--]] ..."
 var cliArgs = Array(CommandLine.arguments.dropFirst())[...]
 #if BUNDLED
 cliArgs = publicCommand(cliArgs)
@@ -57,6 +57,8 @@ var nanofsCow = false
 var nanofsDurable = false
 var nanofsPrefetch = true
 var hostLinuxService = false
+var noNetwork = false
+var scopedNetwork = false
 var service: ServiceSlot?
 
 func takeValue(_ flag: String, _ inline: Substring?) -> String {
@@ -118,6 +120,8 @@ func parseTmpfs(_ spec: String) -> MountSpec {
 while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
     cliArgs.removeFirst()
     if arg == "--bundled" { bundled = true; continue }
+    if arg == "--no-network" { noNetwork = true; continue }
+    if arg == "--scoped-network" { scopedNetwork = true; continue }
     if arg == "--workload-argv" { workloadArgv = true; continue }
     if arg == "-it" {
         interactive = true
@@ -209,6 +213,8 @@ while let arg = cliArgs.first, arg.hasPrefix("-"), arg != "-", arg != "--" {
 
 guard !cliArgs.isEmpty else { fail(usage) }
 if interactive { enableInteractiveTerminal() }
+if noNetwork && scopedNetwork { fail("conflicting network options") }
+if hostLinuxService && (noNetwork || scopedNetwork) { fail("network options require the in-guest Linux service") }
 if bundled && hostLinuxService { fail("--bundled requires the in-guest Linux service") }
 let image: Data
 if bundled { image = guestImage("__kernel") }
@@ -275,6 +281,9 @@ for (argument, extra) in specs {
     let guestPath = (!mounts.isEmpty || guestRoot) && rawPath.hasPrefix("/")
     let app: App
     if gateway {
+        guard !noNetwork && !scopedNetwork && hasServerImage("network.nano", section: "__network") else {
+            fail("@gateway requires VM-wide split networking")
+        }
         app = App(linux: true, regions: [])
         linuxApps.append(LinuxApp(name: label, path: rawPath, arguments: [label] + extra, embedded: guestImage("__gateway")))
     } else if bundled && (rawPath == "@parent" || rawPath == "@child" || rawPath == "@immediate") {
@@ -368,10 +377,12 @@ for spec in nanofsSpecs {
     nanofsImages.append(image)
 }
 let nanofsImage = nanofsImages.first
+let internetAvailable = guestFiles && !hostLinuxService && !noNetwork && hasServerImage("network.nano", section: "__network")
+if scopedNetwork && !internetAvailable { fail("--scoped-network requires network.nano") }
 if guestFiles {
     guard initialLinux else { fail("guest mounts require a Linux initial application") }
     let needsDevice = !exports.isEmpty || nanofsCoord != nil || nanofsDurable
-    if !hostLinuxService {
+    if internetAvailable {
         var network = nativeELF(serverImage("network.nano", section: "__network"))
         let base = withUnsafeBytes(of: (sharedMemoryBase + 0x1a00_0000).littleEndian) { Data($0) }
         network.regions.append(Region(address: 0x9a00_0000, pages: 0x0420_8000 / pageSize, flags: 8, bytes: base))
@@ -431,7 +442,7 @@ func appendImage(_ name: Data, _ app: App, kind: UInt32) {
     // Use that space to align the next ELF segment after its header. The
     // RAM reservation is already zeroed. No padding outside records and
     // no change to the catalog reader. If it cannot fit, copy as usual.
-    let payload: String? = bundled ? (personality == 2 ? "linux.bin" : personality == 3 ? "files.nano" : nil) : nil
+    let payload: String? = bundled ? (personality == 2 ? "linux.bin" : personality == 3 ? "files.nano" : personality == 5 ? "network.nano" : nil) : nil
     var size = 12 + name.count
     var lengths = [Int]()
     for (i, region) in app.regions.enumerated() {

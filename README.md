@@ -410,6 +410,34 @@ The main suite needs neither Docker nor provider accounts. Initial tool and
 dependency downloads require network access. The interactive shell needs a
 running Docker daemon to build its Alpine root the first time.
 
+### Optional guest networking (experimental)
+
+There are two builds. `NANO_INTERNET=0 ./boot` omits smoltcp and the
+`withnetwork` guest executable. The corresponding bundle also omits the DNS
+and TCP gateway. The default `./boot` builds a separate EL0 network service.
+Both builds keep Unix sockets. Run `tests/el0-network/run` after either build.
+
+In the split build, guest networking is VM-wide by default. Use
+`--no-network` to leave the service out at launch. With `--scoped-network`,
+each process starts offline unless it inherits an enabled binding. To run a
+program from a guest disk under the wrapper, use the loose runner as follows.
+
+```sh
+build/nano --scoped-network --nanofs root.nfs:/:ro build/kernel.bin \
+    withnetwork=build/withnetwork -- /bin/my-program
+```
+
+For selective opt-in inside a guest, put `build/withnetwork` on the disk
+as `/bin/withnetwork` and run `withnetwork PROGRAM [ARG ...]` from an
+unwrapped parent. Each independently enabled tree has private loopback.
+A child inherits the binding across fork and exec. Any guest group can
+opt itself in under this launch option. Use the zero build or
+`--no-network` when opt-in must be impossible.
+
+These options apply to the standalone in-guest Linux service. The guest
+dispatcher still lacks policy integration. The gateway requires VM-wide
+networking. See [routing tests and limitations](tests/el0-network/README.md).
+
 ### Kubernetes smoke test
 
 Run `just test-k8s` after `mise install`. The first run downloads about

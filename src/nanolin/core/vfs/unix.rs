@@ -827,6 +827,8 @@ impl Vfs {
             let (n,mut k)=(control.n,0);
             let cloexec=if flags&MSG_CMSG_CLOEXEC!=0 {CLOEXEC} else {0};
             while k<n.min(space) {
+                // An unbound receiver cannot import internet via SCM_RIGHTS.
+                if !self.may_receive(c.t,control.files[k] as usize) {break}
                 let Ok(fd)=self.tables[c.t].free(0) else { break };
                 if let Err(e)=put(token,address+used+16+4*k,&(fd as u32).to_le_bytes()) {
                     control.files.copy_within(k..n,0);

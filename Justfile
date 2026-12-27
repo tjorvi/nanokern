@@ -25,7 +25,7 @@ boot:
 # Build the VM, NanoFS tools, guest gateway and Borderguard.
 build: boot
     ./src/nanofs/coord/build
-    ./src/nanogate/gateway/build --locked
+    if [ -s "${BUILD_DIR:-build}/network.nano" ]; then ./src/nanogate/gateway/build --locked; fi
     ./src/borderguard/provider/build --locked
 
 # Link guest images into a single signed runner at build/nanokern.

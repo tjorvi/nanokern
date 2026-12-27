@@ -19,6 +19,10 @@ impl NetworkContext {
 
     pub fn id(self) -> u32 { self.0 }
 
+    pub fn subtree(group:usize) -> Option<Self> {
+        (group <= (!TAG) as usize).then_some(Self(PRIVATE | group as u32))
+    }
+
     pub fn is_private(id: u32) -> bool { id & TAG == PRIVATE }
 }
 

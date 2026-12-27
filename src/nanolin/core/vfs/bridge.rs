@@ -31,6 +31,13 @@ pub(super) fn ack() {
     shared().pulse.store(0, Release)
 }
 impl Vfs {
+    pub(super) fn may_receive(&self, t: usize, file: usize) -> bool {
+        let f = &self.files[file];
+        self.tables[t].internet.is_some()
+            || f.backend != Backend::Ipc
+            || ipc::decode(f.ino).0 != ipc::INET
+    }
+
     pub(super) fn share_flags(&self, file: usize) {
         if self.files[file].backend == Backend::Ipc {
             if let (ipc::INET, Some(i), _) = ipc::decode(self.files[file].ino) {
@@ -54,7 +61,27 @@ impl Vfs {
     }
     pub(super) fn network_route(&mut self, t: usize, r: &Request) -> Option<Message> {
         let n = r.number;
+        if n == WITH_NETWORK {
+            let result = if !self.internet_available {
+                -97
+            } else if self.tables[t].dispatcher != 0 {
+                -95
+            } else if self.tables[t].internet.is_some() {
+                0
+            } else if let Some(context) = NetworkContext::subtree(r.group)
+                && abi::bind_set(r.group, INTERNET)
+            {
+                self.tables[t].internet = Some(context);
+                0
+            } else {
+                EAGAIN
+            };
+            return Some(r.token.reply_and_receive(result as usize, &[]));
+        }
         if n == 3900 {
+            if self.tables[t].internet.is_none() {
+                return Some(r.token.reply_and_receive((-38isize) as usize, &[]));
+            }
             let s = shared();
             let value = match r.args[0] {
                 0 => &s.direct,
@@ -95,12 +122,19 @@ impl Vfs {
             || ((n == 200 || INPUT.contains(&n) || OUTPUT.contains(&n) || CONTROL.contains(&n))
                 && self.socket_index(t, r.args[0], ipc::INET).is_some())
         {
+            let Some(context) = self.tables[t].internet else {
+                return Some(r.token.reply_and_receive((-97isize) as usize, &[]));
+            };
             if self.tables[t].dispatcher != 0 || (create && matches!(r.args[2], 1 | 58)) {
                 return Some(r.token.reply_and_receive((-95isize) as usize, &[]));
             }
             let c = self.tables[t].creds;
             let arg = if create {
-                self.network(t, r.tid).id() as usize
+                if context == NetworkContext::INITIAL {
+                    self.network(t, r.tid).id() as usize
+                } else {
+                    context.id() as usize
+                }
             } else {
                 c.fs.0 as usize | ((c.caps as usize & 1024) << 32)
             };
