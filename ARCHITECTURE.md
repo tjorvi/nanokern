@@ -199,9 +199,19 @@ interprets neither socket addresses nor iovecs. The same mechanism lets
 [withhostname](src/nanolin/core/withhostname.c) answer calls for a subtree
 with no networking image.
 
-Private loopback works independently in each worker. The split path lacks
-the guest dispatcher's topology, policy and per-exec provenance integration.
-It cannot yet replace managed networking for Kubernetes. See the
+Each worker supports private loopback on its own. The installer can exec
+[withnetns](src/nanolin/core/withnetns) to manage that worker. The Python
+guest dispatcher starts the application beneath it and publishes routes
+and rule changes through the [VFS](src/nanolin/core/vfs/management.rs).
+The VFS checks the inherited binding, scopes namespace IDs to the manager
+and tracks the process and executable ancestry of socket creators,
+connectors and acceptors. Descendants inherit access to the worker.
+
+With rules active, the worker keeps the original ticket and asks the
+dispatcher about a new flow. It can still serve other sockets. A verdict
+resumes that ticket and the worker applies the translation to subsequent
+packets. The dispatcher never relays the payload. The same composition
+runs the [Kubernetes node test](tests/run-k8s.py). See the
 [coverage and measurements](tests/el0-network/README.md).
 
 The log behind `/dev/kmsg` and the pseudoterminals (`src/nanolin/core/vfs/kmsg.rs`, `src/nanolin/core/vfs/pty.rs`) are further kinds of description there, so they share those waits and wakeups. The VFS decides which process group a terminal's signal is for, and the supervisor, which owns signals, delivers it. The kernel only carries the notice between the two servers and gives it no meaning.

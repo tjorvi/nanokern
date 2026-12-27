@@ -194,13 +194,14 @@ controls and first-touch faults. It has no private server mailbox operations.
 | 3910 write | ticket, client address, source, size, zero | Copy output without completing the request |
 | 3911 snapshot | ticket, optional inode, source, size, kind | Complete openat with immutable bytes (0) or an empty listing (1) |
 | 3912 install indexed | listener, image, mask pointer, creation call, values | Install a descriptor selector on the calling group |
-| 3913 reply fd | ticket, key, optional status index plus one, flags, initial readiness | VFS allocates the fd on the client's behalf |
+| 3913 reply fd | ticket, key, optional status index plus one, flags, initial readiness or catalog exchange address | VFS allocates the fd on the client's behalf |
 | 3914 ready | key, status | Update readiness. A zero key asks VFS to recheck exported words |
 | 3915 arm | ticket, absolute counter deadline | Retain for a supervisor check or timer. All bits set disables the timer |
 | 3916 live | ticket | Return 1 if still delivered to this owner, otherwise 0 |
 | 3917 interrupt | ticket, −EINTR or −EPIPE | Return an interrupted request to the Linux supervisor or apply SIGPIPE rules |
 | 3918 export | base, number of words | Publish one array of aligned status words for this mailbox |
 | 3919 reply and receive | ticket, result | Consume the ticket and enter blocking receive in one transition |
+| 3920 report | ticket, kind, key, address, size | Send a personality-defined report about a live client to the descriptor broker |
 
 A positive ticket names one delivered request in this mailbox. A wake
 redelivers the same ticket, original arguments, tag and key. Event 1 is a
@@ -209,7 +210,9 @@ A failed reply in 3919 leaves receive unarmed. When x0 is zero, x1 instead
 reports a revocation (0, recheck retained tickets), notice (1) or lost
 notices (2). Notice arguments in x4–x7 are `[key,0,0,0]` for last close,
 `[key,1,flags,0]` for changed file status flags or `[0,2,0,0]` for the
-first blocking readiness observer.
+first blocking readiness observer. A managed worker gets
+`[0,3,manager_group,0]` when the manager exits. It refuses unanswered
+policy questions with −EACCES and keeps rule checks enabled if active.
 
 ### Transfer bounds
 
@@ -266,6 +269,18 @@ form without a catalog image. [withnetwork](src/nanolin/core/withnetwork.c)
 requests a new `smoltcp` instance. VFS still mediates bind credentials,
 descriptor ownership, readiness waits and rights transfer. The diagnostic
 call 3900 returns per-worker counters in the experimental build.
+
+For the smoltcp image, x4 of 3913 points to two u64 words in the worker.
+The first input word is the listener key for accept, or zero for socket.
+VFS returns the inode in the first word and the network ID and filesystem
+uid in the low and high halves of the second. An accepted socket keeps its
+listener's network. Other providers still pass readiness in x4.
+
+The VFS accepts 3920 only from the client's active network provider, for
+one of its own live keys. The ticket identifies the calling process. Kinds
+1 and 2 record a connection or disconnect on a connect request. Kind 3
+passes a 48-byte flow question to the guest dispatcher. A success completes
+the report and leaves the client's original ticket with the worker.
 
 ## Private driver port
 
@@ -811,17 +826,38 @@ handles TCP and UDP over private loopback. With VM-wide networking,
 the initial tree inherits one service. In scoped mode each `withnetwork`
 tree gets a fresh service. Without a matching service IPv4 and IPv6 socket
 creation fails with −EAFNOSUPPORT. Unix sockets remain available in VFS.
-Only 127.0.0.0/8 and ::1 exist in this view. The unspecified address
+The basic stack has only 127.0.0.0/8 and ::1. The unspecified address
 connects to loopback. An IPv6 socket also accepts mapped IPv4 addresses
 unless IPV6_V6ONLY is set. The 1024 sockets per worker include connections
 awaiting accept and closed ones with bytes still to deliver. A full table
 returns −ENOBUFS. Local ports come from 32768–60999.
 
-**Dispatcher limitation.** The split worker has no integration with the
-guest dispatcher's managed topology, packet policy or process and executable
-lineage. Internet fd creation under that dispatcher returns −EOPNOTSUPP.
-The earlier provenance and NAT controls 25 and 26 are unavailable in this
-configuration. See [the experiment notes](tests/el0-network/README.md).
+**Managed networking.** `withnetwork withnetns PROGRAM` adds Linux
+namespace management and packet policy to the inherited stack. The first
+wrapper installs a descriptor service and execs the second. The second
+runs the Python guest dispatcher, binds its child and registers as manager
+before releasing it. The installer can register once. A forked descendant
+can use the service but cannot claim management over its siblings.
+The general dispatcher can also attach to its automatic VM-wide stack.
+A dispatcher without management still serves its other Linux calls.
+
+Operation 27 of private fcntl command 0x4e505243 registers the manager.
+It checks the bound child, the installer's canonical group and the common
+inherited service. No service ID comes from the caller. The result is the
+manager's group number. With key zero an unavailable stack or non-owner
+returns zero. With key one these cases return −ENODEV or −EPERM.
+Operation 13 lists Internet sockets in the requested network for procfs.
+
+The VFS retains the creator of a socket, the process initiating a connection
+or accepting it, and their ancestry. Each image records the canonical group,
+exec generation, device and inode. Fork captures the parent's image at that
+time. Exec replaces only the caller's current image. An accepted socket
+keeps the listener's creator. Operation 25 looks up an fd in a bound group.
+Operation 26 uses the pending flow key, including its description serial and
+service key checks. Both return three zero-terminated arrays of four u64
+words per entry for creator, connection and caller, each actor first.
+Length zero queries the size. Missing image history returns −ENOMEM.
+See [the manager tests](tests/el0-network/managed.py).
 
 Packets cross the link inside the call that sends them, with no checksums, delayed acknowledgements or Nagle delay, so the stack needs no timer, and a finished connection has no TIME_WAIT. listen (201) keeps up to 64 connections for accept (202, 242), one more than its backlog; connecting to a full listener waits, or returns -EINPROGRESS. TCP has 32 KiB of buffer each way. A waiting write or send returns once all its bytes are in, and MSG_WAITALL waits for all of its own. Closing with bytes unread, or with SO_LINGER at zero, resets the connection, and a peer sees -ECONNRESET once, then end of file. Datagrams hold up to 32 KiB (-EMSGSIZE), and ones that find their receiver's buffer or its 64 entries full are dropped. A datagram to a port nobody has makes a connected sender's next call return -ECONNREFUSED. SO_RCVTIMEO and SO_SNDTIMEO work, SO_REUSEADDR and SO_REUSEPORT relax port conflicts, and buffer sizes and most other options are accepted without effect; unknown ones return -ENOPROTOOPT. sendmmsg (269) and recvmmsg (243) work on Unix sockets too. With IP_PKTINFO or IPV6_RECVPKTINFO recvmsg tells which address and interface a datagram came to, and sendmsg takes the same message to choose the source (-EINVAL for an address the namespace does not have). Hop limits and traffic classes in control messages change nothing. There are no other control messages, raw or ICMP sockets, or multicast, and interface ioctls need the dispatcher. listen is in `routes::FILES` only for these sockets; with the service it goes on to Python.
 
@@ -883,23 +919,41 @@ A process tree under `guest.py` can make, share and enter namespaces with clone 
 - **PID** namespaces are the supervisor's (`src/nanolin/core/supervisor/pids.rs`), at most 256 and three levels deep below the first. The kernel's number is a task's number in the first namespace, and the supervisor translates the numbers programs see. The VFS reads them from the window for terminals, locks and socket credentials. The first process is init there: it takes orphans, is spared signals it has no handler for, and takes the namespace with it when it exits. `/proc` shows the namespace it was mounted in.
 - **UTS, IPC, user and cgroup** namespaces are the dispatcher's (`src/nanolin/ext/process/guest_namespaces.py`). The ID maps of user namespaces are kept, but permission checks use the caller's IDs as they are.
 
-- **Network** namespaces are numbers that the VFS's sockets carry (`src/nanolin/core/vfs/networks.rs`), zero for the first, with no limit on how many. Internet sockets only meet, and only conflict over ports, within one, and so do abstract Unix names; a socket stays in the one it was made in. A process has one, its threads may have others, and a child gets its parent thread's. A descriptor or a bind mount of `/proc/<pid>/ns/net` enters one. In a new namespace the loopback is down, with no addresses: binding an address returns -EADDRNOTAVAIL and connecting -ENETUNREACH until it is up. The first one's is always up. When no thread, socket, descriptor or mount refers to a namespace any more, it goes, and its links with it; the dispatcher looks on each netlink message and when a process outside the first one exits.
+- **Network** namespaces have local u32 IDs within each managed stack, zero for the first. The VFS pairs the local ID with the manager's canonical group for abstract Unix names and netlink ports. Netlink descriptor transfers across manager scopes fail the receiver's ownership check. Internal `/proc/.ns/net/` handles include that group in the upper 32 bits so independently numbered managers can coexist. Internet sockets only meet, and only conflict over ports, within one, and so do abstract Unix names; a socket stays in the one it was made in. A process has one, its threads may have others, and a child gets its parent thread's. A descriptor or a bind mount of `/proc/<pid>/ns/net` enters one. In a new namespace the loopback is down, with no addresses: binding an address returns -EADDRNOTAVAIL and connecting -ENETUNREACH until it is up. The first one's is always up. When no thread, socket, descriptor or mount refers to a namespace any more, it goes, and its links with it; the dispatcher looks on each netlink message and when a process outside the first one exits.
 
 The dispatcher edits namespaces with private fcntl command 0x4e534e53: detach a process into a copy of its mounts (1), copy (2), join (3), forget (4), and move a thread to a network (5). clone names its child's network 0xD0000000 plus the child's PID, in a notice (19) that the VFS gets before the child runs.
 
 **Route netlink without the service.** Under the dispatcher, socket (198) with AF_NETLINK, SOCK_RAW or SOCK_DGRAM and NETLINK_ROUTE makes a netlink socket (and NETLINK_NETFILTER one for nftables, below); other protocols return -EPROTONOSUPPORT, and outside the dispatcher the family does not exist. The VFS has the socket: a channel of messages, so receiving, MSG_PEEK, MSG_TRUNC, poll and epoll need nothing else. A send of up to 4080 bytes goes to the dispatcher as writes to `/proc` do, under the name `/netlink`, with the socket's port and namespace, the protocol and zero (a u32 each) before the message. `src/nanolin/ext/net/guest_netlink.py` has the host service's `Netlink` answer from the same model of links, addresses and routes (`src/nanolin/ext/net/vnet.py`), checks for CAP_NET_ADMIN before a change, and puts the answers in the channel with operation 17 of command 0x4e505243, in datagrams of up to 4 KiB, before the send returns. Every message of a send is answered, with an acknowledgement only for an error or NLM_F_ACK. Binding takes the process's number as the port, or one from the top if that is taken. veth, bridge and dummy links can be made, moved between namespaces and given addresses and routes. No changes are broadcast to groups.
 
-The same model answers interface ioctls (29, requests 0x8900–0x89ff) on internet and Unix sockets: SIOCGIFNAME, SIOCGIFINDEX, SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFHWADDR, SIOCGIFMTU and SIOCGIFTXQLEN, and for a caller with CAP_NET_ADMIN SIOCSIFNAME, SIOCSIFFLAGS, SIOCSIFMTU, SIOCSIFHWADDR and the bridge calls SIOCBRADDBR, SIOCBRDELBR, SIOCBRADDIF and SIOCBRDELIF. SIOCGIFCONF, SIOCSIFADDR and SIOCSIFNETMASK return -EOPNOTSUPP.
+The same model answers interface ioctls (29, requests 0x8900–0x89ff) on internet and Unix sockets: SIOCGIFNAME, SIOCGIFINDEX, SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFHWADDR, SIOCGIFMTU and SIOCGIFTXQLEN, and for a caller with CAP_NET_ADMIN SIOCSIFNAME, SIOCSIFFLAGS, SIOCSIFMTU, SIOCSIFHWADDR and the bridge calls SIOCBRADDBR, SIOCBRDELBR, SIOCBRADDIF and SIOCBRDELIF. The worker answers SIOCGIFCONF on Internet sockets using the published interfaces. The supervisor snapshots the indirect buffer bounds before transfer. SIOCSIFADDR and SIOCSIFNETMASK return -EOPNOTSUPP.
 
-**Traffic between network namespaces.** The dispatcher works out of its model which links share a wire: the two ends of a veth pair, or everything on a bridge. After each change it gives the VFS a list of 64-byte records with operation 19 of command 0x4e505243, which replaces the last one (`src/nanolin/core/vfs/topology.rs`). A record has a u8 kind, a u8 prefix length, two zero bytes, a u32 namespace, a u32 wire (zero for a loopback), a u32 link number for an address, and three 16-byte addresses: the address or destination, the gateway, and the source to use. IPv4 is mapped into IPv6, with 96 added to the prefix length. The kinds are an address of a link that is up (0), a route over one (1), sorted longest prefix first and then by metric, and a namespace that forwards (2), with 1 for IPv4 and 2 for IPv6 in the prefix. There is room for 4096 (-ENOBUFS, and the VFS keeps the last list that fitted). Operation 20 returns whether anything in the VFS refers to a network namespace.
+**Traffic between network namespaces.** The dispatcher works out of its model which links share a wire: the two ends of a veth pair, or everything on a bridge. After each change the dispatcher sends its worker, through the VFS, a list of 64-byte records with operation 19 of command 0x4e505243, which replaces the last one (`src/nanolin/core/vfs/topology.rs`). A record has a u8 kind, a u8 prefix length, two zero bytes, a u32 namespace, a u32 wire (zero for a loopback), a u32 link number for an address, and three 16-byte addresses: the address or destination, the gateway, and the source to use. IPv4 is mapped into IPv6, with 96 added to the prefix length. The kinds are an address of a link that is up (0), a route over one (1), sorted longest prefix first and then by metric, and a namespace that forwards (2), with 1 for IPv4 and 2 for IPv6 in the prefix. There is room for 4096 (-ENOBUFS, and the worker keeps the last complete list). Operation 20 checks for references in both VFS and worker.
 
 A packet goes from its socket's namespace to the one that has the address: the same one, or over the best route's wire to the owner of the address or of the gateway, which sends it on if it forwards, for at most 64 hops. Hops cost a look through the records, not a copy. A socket takes the source address of the route, unless it is bound; bound to a loopback address it can only reach its own host (-EINVAL). With no route, connecting or sending returns -ENETUNREACH; with nobody at the next hop, or one that does not forward, connecting returns -EHOSTUNREACH at once, and a datagram is lost, which a connected sender hears as that error. `net.ipv4.ip_forward` and `net.ipv6.conf.all.forwarding` start at 0 in each namespace. A connection whose route goes away loses its packets, and they are not sent again until the next change of a link, address or route. There is no ICMP, ARP or policy routing, and no way out of the guest.
 
 **nftables without the service.** Under the dispatcher a NETLINK_NETFILTER socket takes what `nft`, `iptables-nft` and `kube-proxy` send, from callers with CAP_NET_ADMIN, and keeps each namespace's rules in `src/nanolin/ext/net/nfnetlink.py`. A message may have 4 MiB (-EMSGSIZE). One too long for a staging slot waits in the page cache: the last word of the 16 bytes before it is then its length, and operation 22 of command 0x4e505243 reads it from there. Answers that the channel has no room for go with operation 23, each after a u32 length, and wait in the page cache too, for up to 32 sockets (-ENOBUFS, and they are lost). There are no iptables-legacy sockets.
 
-Rules act on connections and on exchanges of datagrams, not on packets. While any namespace has rules (operation 24 says so, with key 1), connect on a TCP socket, and the first datagram from one address to another, ask `src/nanolin/ext/net/guest_nat.py` under the name `/nat`: a u32 namespace, a u32 that is 1 for UDP, then 20 bytes for the source and for the destination, each an address, a u16 port and two zero bytes. It runs the chains of every namespace on the way, as `src/nanolin/ext/net/nftables.py` does them: OUTPUT or PREROUTING, INPUT or FORWARD, and POSTROUTING, of types nat and filter. Operation 21 brings the answer, an i32 that is 1 if anything changes, 0 if not or an error, a u32 namespace where it arrives, and the two ends as seen there, and the call starts over. DROP fails a connection at once with -ETIMEDOUT, where Linux tries for two minutes, and loses a datagram; REJECT is -ECONNREFUSED.
+Rules apply to connections and exchanges of datagrams. Operation 28 of
+0x4e505243 announces whether any namespace has rules. Operation 24 remains
+the read-only mount query. With rules active, a TCP connection and the first
+datagram between two endpoints ask `src/nanolin/ext/net/guest_nat.py`
+for a decision. The VFS stages a u32 network ID, a u32 UDP flag and two
+endpoints, each a 16-byte address, u16 port and two zero bytes. The
+supervisor queues a service message (14) with the staging key in word 3
+and caller group in word 9. The dispatcher reads the question with
+operation 7. It runs OUTPUT or PREROUTING, INPUT or FORWARD, and POSTROUTING
+for nat and filter across the namespaces on the route.
 
-The VFS keeps the answer as a flow and rewrites each packet by it, both ways, so a socket sees the address it asked for and the other end the one it was given. A source port that somebody else already uses towards the same address is changed. A connection's flow ends with the socket that connected, whatever happens to the rules; a datagram's is forgotten when nobody receives it, when the rules change if it changed nothing, or when it is the oldest and all 2048 are in use. Matches on the source, ports, marks, interface names and new connections are decided; a rule that depends on anything else may translate, but not drop or reject. Counters stay at zero and the conntrack table is empty.
+Operation 21 supplies a 48-byte answer with an i32 status, u32 destination
+network and the two endpoints as seen there. Status 1 indicates translation,
+0 means unchanged and a negative value is an error. DROP fails a connection
+immediately with −ETIMEDOUT and loses a datagram. REJECT yields −ECONNREFUSED.
+The worker serves other requests while retaining the client's ticket and
+deadline. A verdict resumes only that live ticket with its original socket
+key. It never restarts a syscall by looking up the descriptor number again.
+
+The worker keeps the answer as a flow and rewrites packets in both directions.
+A source port that somebody else already uses towards the same address is changed. A connection's flow ends with the socket that connected, whatever happens to the rules; a datagram's is forgotten when nobody receives it, when the rules change if it changed nothing, or when it is the oldest and all 2048 are in use. Matches on the source, ports, marks, interface names and new connections are decided; a rule that depends on anything else may translate, but not drop or reject. Counters stay at zero and the conntrack table is empty.
 
 ### Cgroups without the service
 

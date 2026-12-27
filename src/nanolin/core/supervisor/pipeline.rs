@@ -52,7 +52,7 @@ pub fn automatic(req: &Request) -> bool {
             calls: allowed(),
             image: SMOLTCP,
             open: 198,
-            context: usize::MAX,
+            context: network_owner(req.group, true),
             ..Spec::default()
         },
     ) == abi::ATTACHED
@@ -63,7 +63,7 @@ pub fn configure(req: Request) -> Message {
     let mut bytes = [[0u8; 8]; SELECTOR_WORDS];
     let status = if (listener == 0) == (image == 0)
         || open > u32::MAX as usize
-        || (3903..=3919).contains(&open)
+        || (3903..=3920).contains(&open)
         || values == 0
     {
         EINVAL
@@ -83,7 +83,7 @@ pub fn configure(req: Request) -> Message {
         {
             EINVAL
         } else {
-            let context = if image == SMOLTCP { 0 } else { GENERIC };
+            let context = if image == SMOLTCP { network_owner(req.group, false) } else { GENERIC };
             match install(
                 &req,
                 Spec {

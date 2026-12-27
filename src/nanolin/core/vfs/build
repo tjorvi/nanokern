@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../../../.."
 build=${BUILD_DIR:-build}
 mkdir -p "$build/vfs-cargo"
 case ${NANO_INTERNET:-1} in
-    0) servers=files; rm -f "$build/network.nano" "$build/withnetwork" ;;
+    0) servers=files; rm -f "$build/network.nano" "$build/withnetwork" "$build/withnetns" ;;
     1) servers="files network" ;;
     *) echo "NANO_INTERNET must be 0 or 1" >&2; exit 2 ;;
 esac
@@ -23,4 +23,5 @@ mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -static -Os -s \
 if [ "${NANO_INTERNET:-1}" = 1 ]; then
     mise exec zig@0.17.0 -- zig cc -target aarch64-linux-musl -static -Os -s \
         src/nanolin/core/withnetwork.c -o "$build/withnetwork"
+    install -m 755 src/nanolin/core/withnetns "$build/withnetns"
 fi

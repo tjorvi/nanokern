@@ -2,10 +2,10 @@
 about connections and datagrams.
 
 nfnetlink.py keeps each network namespace's rules and nftables.py runs its
-chains. Once there are any, the guest VFS (linux/vfs/inet.rs) asks here about
+chains. Once there are any, the inherited smoltcp worker asks here about
 each new connection, and about the first datagram between two addresses. The
 answer is where it ends up and what both sides see of it, after the chains of
-every namespace on the way. The VFS remembers that and translates the rest.
+every namespace on the way. The worker remembers that and translates the rest.
 """
 import ctypes
 import errno
@@ -19,7 +19,6 @@ from fs import guest_nodes, proc
 from net import guest_netlink, nfnetlink, nftables, vnet
 from core import namespaces
 
-NODE = "/nat"  # What the VFS calls the question in place of a node
 PRE_ROUTING, LOCAL_IN, FORWARD, LOCAL_OUT, POST_ROUTING = range(5)
 QUESTION = struct.Struct("<2I16sH2x16sH2x")  # network, UDP, from, to
 ANSWER = struct.Struct("<iI16sH2x16sH2x")    # 1 if translated or an error, network, from, to as seen there
@@ -41,12 +40,12 @@ def request(netns, port, group, data):
 
 
 def changed():
-    """The VFS asks only while there are rules, and asks again about what it
+    """The worker asks only while there are rules, and asks again about what it
     was told needs no translation."""
     global active
     active = any(chain.rules for netns in namespaces._net_namespaces
                  for table in nfnetlink.namespace(netns).ruleset.tables for chain in table.chains.values())
-    guest_netlink.tell(24, int(active))
+    guest_netlink.tell(28, int(active))
 
 
 def wide(address):
@@ -81,8 +80,8 @@ def provenance(group, *, key=None, fd=None):
     return Provenance(lineage(), lineage(), lineage())
 
 
-def handle(call, group, key):
-    """One question. The call that met it starts over when it has the answer."""
+def decide(group, key):
+    """Reply to one suspended flow in the inherited worker."""
     buffer = ctypes.create_string_buffer(QUESTION.size)
     guest_nodes.control(group.tgid, 7, key, buffer, QUESTION.size)
     net, udp, source, sport, destination, port = QUESTION.unpack(buffer.raw)
@@ -95,11 +94,9 @@ def handle(call, group, key):
         answer = ANSWER.pack(tuple(seen) != asked, guest_netlink.number(at),
                              wide(seen[0]), seen[1], wide(seen[2]), seen[3])
     guest_nodes.control(group.tgid, 21, key, ctypes.create_string_buffer(answer, len(answer)), len(answer))
-    return -guest_netlink.service.ERESTARTSYS
 
 
 guest_netlink.nat_hooks = (lambda: active, changed, request)
-guest_nodes.node_handlers[NODE] = handle
 
 
 def travel(netns, proto, source, sport, destination, port):

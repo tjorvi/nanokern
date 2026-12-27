@@ -3,7 +3,7 @@
 // the head, never a record already held by a child or socket. Only the VFS
 // event loop writes these records. No process table lookups in smoltcp.
 use super::*;
-use crate::limits::net::{ORIGINS, SOCKETS};
+use crate::limits::net::ORIGINS;
 
 // Index plus one. Zero ends a chain. A missing record is never a root.
 type Link = u32;
@@ -32,7 +32,7 @@ pub(super) struct Provenance {
     free: Link,
     generation: u64,
     current: [Link; GROUPS],
-    sockets: [Origin; SOCKETS],
+    sockets: [Origin; DESCRIPTIONS],
 }
 
 impl Provenance {
@@ -134,9 +134,9 @@ impl Provenance {
 
     // Only the bound dispatcher may ask. Emit creator, connection and
     // current owner in one snapshot. Each list ends in a zero group.
-    pub fn describe(&self, t: usize, i: usize, active: bool, token: Token, addr: usize, len: usize) -> Reply {
+    pub fn describe(&self, t: usize, i: usize, token: Token, addr: usize, len: usize) -> Reply {
         let socket = self.sockets[i];
-        let connection = if active { socket.connection } else { 0 };
+        let connection = socket.connection;
         if socket.creator == 0 || self.current[t] == 0 { return Err(ENOMEM) }
         let mut used = 0;
         for mut link in [socket.creator, connection, self.current[t]] {

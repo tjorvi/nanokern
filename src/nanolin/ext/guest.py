@@ -28,6 +28,7 @@ _syscall.restype = ctypes.c_long
 TIMER_SIGNAL, SIGNAL_STATE, METADATA, RECEIVE_IMAGE, AREAS = 10, 11, 12, 13, 14
 ADOPT, MOURN, SECCOMP, CGROUP, SET_IDS, LIMITS = 16, 17, 18, 19, 20, 21
 DROP_NAMESPACES = 22
+SERVICE_MESSAGE = 14
 PR_NANO = 0x4e414e4f
 BIND, RECEIVE, REPLY, READ, WRITE, BIND_TREE, BIND_ASYNC, BIND_LIFECYCLE, BIND_SERVICE = range(1, 10)
 CALL, FORK, EXIT, CANCEL, TIMEOUT, THREAD, THREAD_EXIT, EXEC, INTERRUPT, IO_READY, IO_INTERRUPTED, JOB_CHANGE, REAPED = range(1, 14)
@@ -638,6 +639,19 @@ def serve(pid, root_ns):
                 if child == pid:
                     status = result
             continue
+        if kind == SERVICE_MESSAGE:
+            # The provider retained the original ticket and can continue
+            # processing other calls. A cancelled client needs no answer.
+            group = service.groups.get(packet[9])
+            if group is not None:
+                try:
+                    guest_nat.decide(group, packet[3])
+                except OSError as error:
+                    # The VFS may have retired the binding (EPERM) before
+                    # this dispatcher's ordered EXIT notice arrived.
+                    if error.errno not in (errno.ENOENT, errno.ESRCH, errno.EPERM):
+                        raise
+            continue
         if kind in (IO_READY, IO_INTERRUPTED):
             sequence, tid, number, value = packet[:4]
             if kind == IO_INTERRUPTED:
@@ -658,7 +672,7 @@ def serve(pid, root_ns):
             call.reply(result)
 
 
-def run(argv, *, uts=None, private_network=False):
+def run(argv, *, uts=None, private_network=False, require_network=False):
     # Hold the child until BIND so even its loader sees the same chain.
     read, write = os.pipe()
     pid = os.fork()
@@ -673,6 +687,8 @@ def run(argv, *, uts=None, private_network=False):
     try:
         control(BIND_SERVICE, pid)
         root_ns = guest_namespaces.provision(_syscall, pid, uts, private_network)
+        if not private_network:
+            guest_netlink.attach(_syscall, pid, require_network)
         if root_ns.fixed_flags:
             control(DROP_NAMESPACES, pid, root_ns.fixed_flags)
         os.write(write, b'!')

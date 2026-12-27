@@ -7,12 +7,23 @@ The benchmark reports ns per 64-byte echo and MiB/s for the bulk transfer.
 The host test stresses the dense route map and allocator. Set `DEPTH=128`
 to benchmark in a child with 128 live ancestors occupying earlier VFS rows.
 
-The branch is for experiments only. The guest dispatcher internet test fails
-with EOPNOTSUPP. The worker lacks policy, full namespace topology and canonical
-process and exec provenance. On the reference and this version,
-the Kubernetes node test fails at `ip link set eth0 up`. BusyBox cannot
-open its AF_INET6 datagram socket under the dispatcher. Creating the
-dummy link and assigning the address via netlink both succeed.
+Run `just test-netns` to build a disposable Alpine guest and exercise
+`withnetwork withnetns PROGRAM` on one and four vCPUs. The
+[manager checks](managed.py) run two independent trees under an offline
+parent. They reuse an IP address, TCP port, abstract Unix name and netlink
+port. The parent cannot import their netlink descriptors. Another check
+creates a socket, connects from a child after exec, and verifies the
+creator, connector and acceptor after that child exits.
+A delayed decision forces a send timeout and descriptor reuse before the
+verdict returns. A child can still use a parent's stack if it runs its own
+dispatcher, but it cannot claim management or list the parent's sockets.
+The suite also runs [namespace and policy tests](../python-networks.py)
+and [socket tests](../python-inet.py). It repeats the socket tests without
+a manager and checks the automatic and private loopback launch modes.
+The same compiled [probe](probe.c) checks that attaching a manager leaves
+the TCP data path direct when the ruleset is empty.
+`just test-k8s` uses the same launchers to boot a node and test workloads,
+service routing and DNS.
 
 ## Opting in
 
@@ -40,6 +51,15 @@ have fixed mailboxes. The worker exports atomic readiness words. VFS can
 sample a word and subscribe to change notifications. The final client
 retires the worker once in-flight work drains. A new worker can start its
 local key sequence afresh because its service identity is never recycled.
+
+The installer can exec `/bin/withnetns`, a script that runs the Python
+guest dispatcher and its other Linux handlers. The installer alone can
+attach the manager. A bound dispatcher in a descendant cannot reconfigure
+the inherited stack. A manager sends topology and policy updates through
+the VFS to its own worker. The VFS scopes namespace IDs, abstract Unix
+names and netlink ports to that manager. TCP and UDP stay in the worker.
+When rules are present it asks for a decision on the first exchange and
+keeps the caller's ticket until the reply. The basic stack needs no Python.
 
 The [C provider test](provider.c) exercises the other installation form.
 A regular parent opens a listener and its child installs the inherited
@@ -117,6 +137,47 @@ snapshots, backed only on first access. Each worker has 8 KiB of private
 status words. The previous shared 32 KiB-per-worker slice is gone.
 The optional `withhostname` guest binary is 19,584 bytes.
 
+### Cost of adding the manager
+
+The following comparison uses the public worker above as the baseline.
+It measures the new builds on Apple silicon with Rust 1.98.1. The timing
+table above predates these changes.
+
+| Image | File bytes | Change in loadable bytes | Change in zero-fill bytes |
+|---|---:|---:|---:|
+| EL1 kernel.bin | 94,480 | +32 | — |
+| EL0 linux.bin | 639,840 | +1,088 | 0 |
+| EL0 files.nano | 542,720 | +7,776 | +417,808 |
+| EL0 network.nano | 670,336 | +7,912 | +659,456 |
+
+The kernel is a flat binary. ELF file sizes include alignment padding.
+Zero-fill includes process history in the VFS and the worker's routing
+tables and suspended calls. Those pages are backed on demand. The two
+build modes produced byte-identical kernel, supervisor and VFS images.
+Only the network build supplies the worker and network launchers. The
+manager needs guest Python and the Linux dispatcher files on the guest
+disk, which are separate from these image sizes.
+
+### Loopback with and without the manager
+
+Both runs used the same scoped build and `/bin/probe bench verify 0` on
+one Alpine disk. The managed run added `/bin/withnetns` immediately after
+`withnetwork`. We discarded one warmup pair and took medians of six pairs,
+alternating the order. All runs reported 96,192 direct data calls and zero
+fallbacks.
+
+| vCPUs | Launcher | TCP read/write µs | TCP send/recv µs | Unix read/write µs | TCP bulk MiB/s |
+|---:|---|---:|---:|---:|---:|
+| 1 | withnetwork | 4.340 | 4.149 | 3.487 | 1653.5 |
+| 1 | withnetwork withnetns | 4.350 | 4.132 | 3.471 | 1658.5 |
+| 4 | withnetwork | 4.401 | 4.202 | 3.526 | 1656.0 |
+| 4 | withnetwork withnetns | 4.414 | 4.222 | 3.510 | 1655.5 |
+
+The median differences are below 0.5%. One managed four-vCPU send/recv
+run took 5.68 µs and is included. These measurements cover established
+connections with an empty ruleset. The timers exclude Python startup,
+connection setup and policy decisions on new flows.
+
 ## Lazy dense routes
 
 One map per group covers all selected fd calls. A zero entry falls through. EL1
@@ -185,7 +246,6 @@ binary. The image crosses the fifth 16 KiB executable page boundary.
    for last close, descriptor reuse, generation wrap, fork and exec. Add
    deterministic close races alongside the readiness and signal tests. Stress notification
    saturation with on-demand worker queues and 4096-entry boot rings.
-3. Restore dispatcher policy, namespace isolation and process ancestry across
-   exec and descriptor transfer. Verify ICMP, compound calls and proc visibility.
+3. Check provenance across descriptor transfer, compound calls and proc
+   visibility. Raw and ICMP sockets remain unsupported.
 4. Slim down worker state, measure resident memory and recheck Unix sockets.
-   Run the full default and Kubernetes suites before enabling this by default.

@@ -400,6 +400,10 @@ pub mod ipc {
     // Pending work is retried until stable. A full table returns EAGAIN.
     // Each change to a channel tries every waiting call again, so time grows
     // with how many wait.
+    // Network requests use the same bound per worker. A pending policy
+    // question costs another 56 bytes per slot including alignment.
+    // The worker reserves 176 KiB of zero-fill. One scan per wake,
+    // EAGAIN if all slots are busy.
     pub const WAITING_CALLS: usize = super::processes::THREADS;
     // How long a ppoll, pselect6 or epoll_pwait with no timeout waits when a
     // signal is pending that its mask might let through. The supervisor ends
@@ -429,9 +433,13 @@ pub mod net {
     // layout is checked at compile time. Exhausted backing faults the worker.
     pub const PACKET_END: usize = 0x9e20_0000;
     // VFS origin records: 40 bytes per retained process image plus 4 bytes
-    // per group and 8 per socket. O(1) capture, O(depth) query or last drop.
+    // per group and 8 per file description. A dispatcher also keeps one
+    // 8-byte service identity per group slot until exit. Capturing a link
+    // takes O(1) after looking up the description, query or last drop O(depth).
     // Exhaustion makes affected origin queries fail with ENOMEM, never a
     // partial lineage. Existing socket I/O does not require a policy query.
+    // The scope of a local network adds a u32 to each thread override,
+    // descriptor table and Unix socket. Comparison remains constant time.
     pub const ORIGINS: usize = 8 * super::processes::PROCESSES;
     // Counting connections not yet accepted and closed ones with bytes left.
     // RAM: 6.8 KB each, nearly all DATAGRAMS. Window: two BUFFER_BYTES each,
@@ -448,8 +456,9 @@ pub mod net {
     pub const BACKLOG: usize = 64;
     // Addresses and routes of links that are up, in all network namespaces,
     // and namespaces that forward. One with a loopback and a veth pair has
-    // seven or so. RAM: 64 bytes each. Time, per packet that is not for a
-    // loopback: about four looks through those in use for each hop. Past it
+    // seven or so. RAM: 64 bytes each plus 64 for atomic replacement
+    // staging (256 KiB per table, faulted on first use). A packet outside
+    // loopback makes about four scans of the used records per hop. Past it
     // a change over netlink is -ENOBUFS, and no later ones count until
     // enough links are gone.
     pub const RECORDS: usize = 4096;

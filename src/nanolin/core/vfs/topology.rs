@@ -50,15 +50,21 @@ pub(super) fn loopback(a:IpAddress)->bool {
     match a { IpAddress::Ipv4(a)=>a.is_loopback(), IpAddress::Ipv6(a)=>a.is_loopback() }
 }
 
-// Replaces the records. The dispatcher's memory is not a program's, so
-// there is no half of a list to fall back from.
+// Replaces the records only after a complete bounded transfer.
 pub(super) fn replace(token:Token,address:usize,len:usize)->Reply {
     if !len.is_multiple_of(SIZE) { return Err(EINVAL) }
     if len>RECORDS*SIZE { return Err(ENOBUFS) }
-    unsafe { USED=0; }
-    let raw=unsafe { core::slice::from_raw_parts_mut((&raw mut TABLE).cast::<u8>(),len) };
+    // Do not partially install invalid snapshots. The worker is single
+    // threaded and swaps the routing view between requests.
+    static mut STAGED: [Record;RECORDS] = [NONE;RECORDS];
+    let raw=unsafe { core::slice::from_raw_parts_mut((&raw mut STAGED).cast::<u8>(),len) };
     copy(token,address,raw,false)?;
-    unsafe { USED=len/SIZE; }
+    let next=unsafe { &(&*(&raw const STAGED))[..len/SIZE] };
+    if next.iter().any(|r| !matches!(r.kind,ADDRESS|ROUTE|FORWARDS) || r.prefix>128) { return Err(EINVAL) }
+    unsafe {
+        (&mut *(&raw mut TABLE))[..next.len()].copy_from_slice(next);
+        USED=next.len();
+    }
     Ok(0)
 }
 

@@ -7,7 +7,7 @@
 // socket here goes by its namespace first, packets on the link are marked
 // with the one they come from, and topology.rs says where they arrive.
 // nftables rules are the dispatcher's. While there are any, a connection or
-// the first datagram between two addresses waits for its word (inet_ask),
+// the first datagram between two addresses waits for its word (worker.rs),
 // and what that changes of the addresses is a flow here, which every packet
 // between them then goes by.
 //
@@ -129,7 +129,7 @@ fn flows()->&'static mut Flows { unsafe { &mut *(&raw mut FLOW) } }
 // What the dispatcher gets and gives: net and UDP, then an address, its port
 // and two zero bytes for each end; and an error or whether anything changes,
 // and net, then the same as the other end sees it.
-const QUESTION: usize = 48;
+const QUESTION: usize = crate::routes::FLOW_BYTES;
 
 impl Flows {
     fn all(&self)->&[Flow] { &self.list[..self.n] }
@@ -719,9 +719,9 @@ fn told(token:Token,address:usize,len:usize,s:&Socket)->Result<Option<IpAddress>
 
 impl Vfs {
     // socket(2) for the families here. Others go on as before.
-    pub(super) fn inet_socket(&mut self,t:usize,args:[usize;6],context:NetworkContext)->Result<Option<Step>,i64> {
+    pub(super) fn inet_socket(&mut self,args:[usize;6])->Reply {
         let [domain,kind,protocol,..]=args;
-        if !matches!(domain,2|10) { return Ok(None) }
+        if !matches!(domain,2|10) { return Err(EAFNOSUPPORT) }
         if kind&!(0xf|O_NONBLOCK|O_CLOEXEC)!=0 { return Err(EINVAL) }
         let (udp,icmp)=match (kind&0xf,protocol) {
             (1,0|6)=>(false,false),
@@ -733,21 +733,24 @@ impl Vfs {
             _=>return Err(ESOCKTNOSUPPORT),
         };
         let icmp_rx=if icmp { Some(self.channel(true)? as u16) } else { None };
-        let s=Socket{udp,six:domain==10,uid:self.tables[t].creds.fs.0,net:context.id(),icmp,icmp_rx,..UNUSED};
+        let s=Socket{udp,six:domain==10,icmp,icmp_rx,..UNUSED};
         let Some(i)=inet().add(s) else {
             if let Some(ch)=icmp_rx { self.ipc.free_channel(ch as usize); }
             return Err(ENOBUFS)
         };
-        match self.inet_install(t,i,kind) {
-            Ok(fd)=>{ self.origins.created(i,t); Ok(Some(Step::Reply(fd))) },
-            Err(e)=>{
-                if let Some(ch)=icmp_rx { self.ipc.free_channel(ch as usize); }
-                Err(e)
-            }
+        Ok(i as i64)
+    }
+
+    // No request for the new key can be processed until this completes.
+    pub(super) fn published(&mut self,i:usize,info:[usize;2],accepted:bool) {
+        self.files[i].ino=info[0] as i64;
+        let s=&mut inet().list[i];
+        if !accepted {
+            s.net=info[1] as u32;
+            s.uid=(info[1]>>32) as u32;
         }
     }
 
-    fn inet_install(&mut self,_:usize,i:usize,_:usize)->Reply { Ok(i as i64) }
     pub(super) fn inet_ioctl(&mut self,net:u32,cmd:usize,token:Token,addr:usize)->Reply {
         if cmd==0x8912 {
             // SIOCGIFCONF: struct ifconf { i32 ifc_len; pad; u64 ifc_buf; }
@@ -806,50 +809,23 @@ impl Vfs {
     }
 
     pub(super) fn inet_release(&mut self,i:usize) {
-        self.origins.closed(i);
         if let Some(ch)=inet().list[i].icmp_rx.take() { self.ipc.free_channel(ch as usize); }
         inet().close(i);
         self.pump();
     }
 
-    // Hands a question to the dispatcher. The call starts over with the
-    // answer in the socket.
-    pub(super) fn inet_ask(&mut self,r:&Request,i:usize)->Result<Step,i64> {
-        let s=self.slot(r.tid,r.group).ok_or(EAGAIN)?;
-        area(slot_base(s)+PATH,QUESTION).copy_from_slice(&flows().question);
-        self.synthetic_send(r,i,QUESTION,b"/nat")
-    }
+    pub(super) fn question(&self)->[u8;QUESTION] { flows().question }
 
-    // The staged open file, even if the caller has since reused the fd.
-    pub(super) fn inet_pending(&self,s:usize)->Option<usize> {
-        let h=head(s);
-        let file=self.files[h[4] as usize];
-        let (kind,i,_)=decode(file.ino);
-        i.filter(|_|file.refs>0 && file.serial==h[5] as u32 && file.backend==Backend::Ipc && kind==INET)
-    }
-
-    pub(super) fn inet_origin(&self,t:usize,i:usize,r:&Request)->Reply {
-        let socket=&inet().list[i];
-        // An asynchronous TCP attempt can have failed since connect.
-        let active=socket.udp || socket.icmp || !matches!(socket.phase,Phase::Open|Phase::Listening);
-        self.origins.describe(t,i,active,r.token,r.args[4],r.args[5])
-    }
-
-    pub(super) fn inet_answer(&mut self,token:Token,s:usize,address:usize)->Reply {
-        let mut raw=[0u8;QUESTION];
-        if !token.read(address,&mut raw) { return Err(EFAULT) }
-        let q=area(slot_base(s)+PATH,QUESTION);
+    // Only installed for the duration of the matching ticket's retry.
+    pub(super) fn inet_answer(&mut self,i:usize,q:&[u8;QUESTION],raw:&[u8;QUESTION]) {
         let number=|b:&[u8]|u32::from_le_bytes(b[..4].try_into().unwrap());
-        let pending=self.inet_pending(s);
-        head(s)[0]=0;
-        // Another thread may have closed the descriptor meanwhile.
-        let Some(i)=pending else { return Ok(0) };
-        let status=number(&raw) as i32;
+        let status=number(raw) as i32;
         inet().list[i].answer=Some(Flow{net:number(q),at:number(&raw[4..]),udp:q[4]!=0,plain:status<=0,
             owner:(q[4]==0).then_some(i),order:0,error:status.min(0) as i64,from:get_end(&q[8..]),to:get_end(&q[28..]),
             seen_from:get_end(&raw[8..]),seen_to:get_end(&raw[28..])});
-        Ok(0)
     }
+
+    pub(super) fn forget_answer(&self,i:usize) { inet().list[i].answer=None; }
 
     // Links or routes have changed. What was lost on the way may go out
     // again now, and what waits for nothing can end.
@@ -906,7 +882,7 @@ impl Vfs {
                 (Phase::Queued,_)=>2,
                 _=>7,
             };
-            let ino=if s.orphan || s.parent.is_some() {0} else {inode(encode(INET,Some(i),None))};
+            let ino=if s.orphan || s.parent.is_some() {0} else {self.files[i].ino as u64};
             let mut out=[0u8;64];
             out[..8].copy_from_slice(&ino.to_le_bytes());
             let flags=s.udp as u32|(s.six as u32)<<1;
@@ -961,8 +937,7 @@ impl Vfs {
                 let Some(child)=inet().ready(i) else { return Err(if wait(0) {BLOCK} else {EAGAIN}) };
                 let peer=inet().list[child].peer.unwrap();
                 return_address(token,b,cc,s.six,Some(peer.addr),peer.port)?;
-                let fd=self.inet_install(c.t,child,how)?;
-                self.origins.accepted(child,i,c.t);
+                let fd=child as i64;
                 inet().list[child].parent=None;
                 inet().room=true;
                 inet().marks.add(i);
@@ -1069,6 +1044,12 @@ impl Vfs {
         }
     }
 
+    fn record_connection(&self,c:&Call,i:usize,event:usize) {
+        // Last close may have already released the description. The broker
+        // can only update a live key belonging to this ticket's provider.
+        crate::abi::provider::report(c.token.0,event,self.files[i].route.1,&[]);
+    }
+
     fn inet_connect(&mut self,c:&Call,i:usize,s:Socket,wait:bool)->Reply {
         let net=inet();
         if !s.udp {
@@ -1081,7 +1062,7 @@ impl Vfs {
             }
         }
         let Some((address,port))=read_address(c.token,c.args[1],c.args[2],&s)? else {
-            if s.udp { self.origins.disconnected(i); net.list[i].peer=None; net.list[i].address=s.bound.and_then(|b|b.0); }
+            if s.udp { self.record_connection(c,i,crate::routes::DISCONNECTED); net.list[i].peer=None; net.list[i].address=s.bound.and_then(|b|b.0); }
             return Ok(0)
         };
         // Any address means this host.
@@ -1096,14 +1077,14 @@ impl Vfs {
         if s.icmp {
             if s.port==0 { net.list[i].port=(i as u16).wrapping_add(1024); }
             net.list[i].peer=Some(to);
-            self.origins.connected(i,c.t);
+            self.record_connection(c,i,crate::routes::CONNECTED);
             net.list[i].address=Some(here);
             return Ok(0)
         }
         if s.port==0 { net.bind(i,None,0)?; }
         if s.udp {
             net.list[i].peer=Some(to);
-            self.origins.connected(i,c.t);
+            self.record_connection(c,i,crate::routes::CONNECTED);
             net.list[i].address=Some(here);
             return Ok(0)
         }
@@ -1111,7 +1092,7 @@ impl Vfs {
         if net.list.iter().any(|o|o.used && o.net==s.net && !o.udp && o.port==local && o.peer==Some(to) && o.address==Some(here)) {
             return Err(EADDRNOTAVAIL)
         }
-        if flows().rules && !NetworkContext::is_private(s.net) && self.tables[c.t].dispatcher!=0 {
+        if flows().rules && !NetworkContext::is_private(s.net) {
             let Some(f)=net.answered(i,IpEndpoint::new(here,local),to) else { return Err(ASK) };
             if f.error<0 { net.failed(i); return Err(f.error) }
             if !f.plain { net.remember(f); }
@@ -1123,7 +1104,7 @@ impl Vfs {
         let started=net.start(i);
         self.pump();
         started?;
-        self.origins.connected(i,c.t);
+        if inet().list[i].phase!=Phase::Open { self.record_connection(c,i,crate::routes::CONNECTED); }
         let s=&mut inet().list[i];
         match s.phase {
             Phase::Connected=>{ s.told=true; Ok(0) }
@@ -1288,7 +1269,7 @@ impl Vfs {
         let from=IpEndpoint::new(here,net.list[i].port);
         // Linux hears of these from ICMP, and tells connected sockets.
         let mut said=None;
-        if flows().rules && !NetworkContext::is_private(s.net) && self.tables[c.t].dispatcher!=0 && !flows().all().iter().any(|f|f.udp
+        if flows().rules && !NetworkContext::is_private(s.net) && !flows().all().iter().any(|f|f.udp
             && (f.net==s.net && f.from==from && f.to==to || f.at==s.net && f.seen_to==from && f.seen_from==to)) {
             let Some(f)=net.answered(i,from,to) else { return Err(ASK) };
             if f.error<0 { said=Some(f.error); } else { net.remember(f); }

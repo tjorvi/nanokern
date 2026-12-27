@@ -119,12 +119,12 @@ struct Socket {
     pass:bool,             // SO_PASSCRED
     error:i64,
     generation:u32,
-    net:u32,               // Where its abstract name is known
+    net:NetworkContext,    // Where its abstract name is known
     timeouts:[i64;2],      // Receive and send, in microseconds; zero for none
 }
 const UNUSED: Socket = Socket{used:false,kind:0,phase:Phase::Open,rx:None,tx:None,name:UNNAMED,bound:false,node:None,
     peer:None,peer_name:UNNAMED,parent:None,order:0,backlog:0,creds:[0;3],peer_creds:[0;3],shut_rd:false,shut_wr:false,
-    pass:false,error:0,generation:0,net:0,timeouts:[0;2]};
+    pass:false,error:0,generation:0,net:NetworkContext::INITIAL,timeouts:[0;2]};
 
 // What a message carries beside its bytes.
 pub(super) struct Control { creds:Option<Creds>, n:usize, files:[u16;MOST_FILES] }
@@ -151,8 +151,8 @@ struct Table {
 // All zero, which every field can be: no socket is used and no note held.
 static mut TABLE: core::mem::MaybeUninit<Table> = core::mem::MaybeUninit::zeroed();
 
-pub(super) fn net_at(i:usize)->u32 { unix().list[i].net }
-pub(super) fn net_used(net:u32)->bool { unix().list.iter().any(|s|s.used && s.net==net) }
+pub(super) fn net_at(i:usize)->NetworkContext { unix().list[i].net }
+pub(super) fn net_used(net:NetworkContext)->bool { unix().list.iter().any(|s|s.used && s.net==net) }
 
 fn unix()->&'static mut Table { unsafe { (&mut *(&raw mut TABLE)).assume_init_mut() } }
 
@@ -201,7 +201,7 @@ impl Vfs {
     // A datagram socket's channel has no end of file, so it counts itself
     // as a writer.
     fn unix_add(&mut self,t:usize,context:NetworkContext,kind:u8)->Result<usize,i64> {
-        let i=unix().add(Socket{kind,creds:self.creds(t),net:context.id(),..UNUSED})?;
+        let i=unix().add(Socket{kind,creds:self.creds(t),net:context,..UNUSED})?;
         if kind==DATAGRAM {
             match self.channel(true) {
                 Ok(c)=>{
@@ -334,7 +334,7 @@ impl Vfs {
 
     // The sockets /proc/net/unix lists, for the dispatcher, 144 bytes each:
     // inode, type, references, state, flags and the name with its length.
-    pub(super) fn list_unix(&self,token:Token,address:usize,room:usize,net:u32)->Reply {
+    pub(super) fn list_unix(&self,token:Token,address:usize,room:usize,net:NetworkContext)->Reply {
         let mut used=0;
         for f in self.files.iter().filter(|f|f.refs>0 && f.backend==Backend::Ipc && decode(f.ino).0==SOCKET) {
             let s=&unix().list[decode(f.ino).1.unwrap()];

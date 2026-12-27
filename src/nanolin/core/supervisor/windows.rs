@@ -74,6 +74,11 @@ fn shape(req: &Request, p: &Peer) -> Option<&'static Shape> {
     s.stamp = (0, 0);
     let [_, b, c, _, e, f] = p.args;
     let (address, count) = match p.number {
+        29 => {
+            if !p.read(c, &mut s.header[..16]) { return None; }
+            s.room = i32::from_le_bytes(s.header[..4].try_into().unwrap()).max(0) as usize;
+            (0, 0)
+        }
         65 | 66 => (b, c),
         211 | 212 => {
             if !p.read(b, &mut s.header) {
@@ -117,6 +122,17 @@ fn allows(req: &Request, p: &Peer, address: usize, len: usize, write: bool) -> b
     let [a, b, c, d, e, f] = p.args;
     match (p.number, write) {
         (64, false) | (63, true) => within(b, c),
+        // The VFS has already validated the dispatcher and the binding.
+        (25, _) if b == crate::network_routes::CONTROL_FCNTL => {
+            use crate::network_routes::*;
+            matches!((c, write), (SOCKETS_VIEW, true) | (TOPOLOGY | VERDICT, false)) && within(e, f)
+        }
+        (29, true) if matches!(b, 0x5411 | 0x541b) => within(c, 4),
+        (29, _) if matches!(b, 0x8910 | 0x8913 | 0x8915 | 0x891b | 0x8921 | 0x8933) => within(c, 40),
+        (29, _) if b == 0x8912 => {
+            let Some(s) = shape(req, p) else { return false };
+            within(c, 16) || write && within(word(&s.header, 8), s.room)
+        }
         (200 | 203, false) => within(b, c.min(128)),
         (206, false) => within(b, c) || within(e, f.min(128)),
         (207, true) if within(b, c) && e == 0 => true,

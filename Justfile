@@ -59,6 +59,10 @@ check:
 test: setup build check test-fs test-network test-nanostore
     ./tests/metrics
 
+# Test inherited network managers with only the pinned Alpine fixtures.
+test-netns: setup boot
+    build/host-python/bin/python tests/run-k8s.py --netns
+
 # Boot a disposable Kubernetes node with cached, pinned Linux ARM64 fixtures.
 test-k8s: setup boot
     build/host-python/bin/python tests/run-k8s.py

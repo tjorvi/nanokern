@@ -1,0 +1,16 @@
+#!/usr/bin/python3
+"""Run a command with Linux network namespaces on the inherited stack."""
+import errno
+import sys
+
+sys.path.insert(0, "/linux/service")
+import guest
+
+if len(sys.argv) == 1:
+    sys.exit("usage: withnetwork withnetns PROGRAM [ARG ...]")
+try:
+    sys.exit(guest.run(sys.argv[1:], require_network=True))
+except OSError as error:
+    if error.filename != "withnetns" or error.errno not in (errno.ENODEV, errno.EPERM):
+        raise
+    sys.exit("withnetns needs the stack installed by withnetwork in this process")

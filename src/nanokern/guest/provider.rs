@@ -75,8 +75,14 @@ pub fn reply(ticket: usize, value: usize) -> bool {
 pub fn export(words: &'static [core::sync::atomic::AtomicUsize]) -> bool {
     call(3918, words.as_ptr() as usize, words.len(), 0, 0, 0) == 0
 }
-pub fn descriptor(ticket: usize, key: usize, flags: usize, index: usize) -> bool {
-    call(3913, ticket, key, index + 1, flags, 0) == 0
+// A provider can exchange description metadata with the personality at
+// publication. The personality defines the record for its catalog image.
+pub fn descriptor(ticket: usize, key: usize, flags: usize, index: usize, record: usize) -> bool {
+    call(3913, ticket, key, index + 1, flags, record) == 0
+}
+// The broker derives the caller and routing authority from this ticket.
+pub fn report(ticket: usize, kind: usize, key: usize, data: &[u8]) -> isize {
+    call(3920, ticket, kind, key, data.as_ptr() as usize, data.len()) as isize
 }
 // Notify the publisher of changed status words. A nonzero return
 // leaves the subscription active until the next update.

@@ -73,6 +73,11 @@ static inline long nano_reply_fd(long ticket, unsigned long key, unsigned long f
     return nano_buffer(3913, ticket, key, 0, flags, ready);
 }
 static inline long nano_ready(unsigned long key, unsigned long bits) { return nano_control(3914, key, bits); }
+// A personality-defined report on a delivered ticket. Unsupported kinds
+// or providers fail. The caller identity comes from the ticket.
+static inline long nano_report(long ticket, long kind, unsigned long key, const void *data, unsigned long len) {
+    return nano_buffer(3920, ticket, kind, (const void *)key, (unsigned long)data, len);
+}
 // A blocking observer sends a notice with args [0,2]. Keep the atomic
 // words live. Send nano_ready(0,0) after that notice and on changes until
 // it returns zero. A new subscription will send another notice.

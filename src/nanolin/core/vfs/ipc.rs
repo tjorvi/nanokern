@@ -627,7 +627,10 @@ impl Vfs {
         } else if matches!(kind,INET|SERVICE) {
             #[cfg(feature = "internet")]
             self.inet_release(rx.unwrap());
-            #[cfg(not(feature="internet"))] bridge::close(f.route);
+            #[cfg(not(feature="internet"))] {
+                if kind == INET { self.origins.closed(i); }
+                bridge::close(f.route);
+            }
         } else if kind==SOCKET {
             self.unix_release(rx.unwrap());
         } else if kind==NETLINK {
@@ -656,7 +659,13 @@ impl Vfs {
     }
 
     pub(super) fn may_receive(&self,t:usize,file:usize)->bool {
-        let (owner,key)=self.files[file].route;
+        let f=&self.files[file];
+        // A netlink port belongs to its original dispatcher. Never let
+        // another manager give that port's local network ID a new meaning.
+        if f.backend==Backend::Ipc && decode(f.ino).0==NETLINK {
+            return f.handle==self.tables[t].net.scope() as i64
+        }
+        let (owner,key)=f.route;
         if key==0 {return true}
         let (active,_,ready)=abi::binding(self.tables[t].group,crate::routes::DESCRIPTORS);
         ready && active==owner
@@ -712,17 +721,18 @@ impl Vfs {
         if matches!(n,64|66|206|211) && self.socket_index(t,a,NETLINK).is_some() {
             return self.netlink_send(t,r,self.ipc_index(t,a).unwrap()).map(Some)
         }
-        #[cfg(not(feature = "internet"))]
-        let net=on_unix.map(unix::net_at);
-        // Interfaces are the dispatcher's, whatever the socket is.
-        #[cfg(feature = "internet")]
-        let net=on_inet.map(inet::net_at).or(on_unix.map(unix::net_at));
-        #[cfg(feature = "internet")]
-        if let Some(net)=net && n==29 && b==0x8912 {
-            return self.inet_ioctl(net,b,r.token,r.args[2]).map(|v|Some(Step::Reply(v)))
+        // The VFS description holds the network captured by the socket.
+        // An interface operation after setns still refers to that network.
+        if n==29 && b==0x5421 && on_inet.is_some() {
+            return self.set_nonblock(self.ipc_index(t,a).ok_or(EBADF)?,r.token,r.args[2]).map(|v|Some(Step::Reply(v)))
         }
-        if let Some(net)=net && n==29 && b>>8==0x89 && self.tables[t].dispatcher!=0 {
-            return self.interface_ioctl(r,self.ipc_index(t,a).unwrap(),net).map(Some)
+        if n==29 && b>>8==0x89 && self.tables[t].dispatcher!=0 {
+            let net=on_inet.map(|i| self.tables[t].net.with_id(self.files[i].handle as u32))
+                .or_else(||on_unix.map(unix::net_at));
+            if let Some(net)=net {
+                if net.scope()!=self.tables[t].net.scope() { return Err(EPERM) }
+                return self.interface_ioctl(r,self.ipc_index(t,a).unwrap(),net.id()).map(Some)
+            }
         }
         let mut result=match n {
             63|65 if self.tables[t].index(a)==Ok(1) && terminal()!=0 && self.tables[t].dispatcher!=0=>self.console_read(&call),
@@ -730,9 +740,6 @@ impl Vfs {
             116=>self.syslog(&call),
             198 if a==1=>self.unix_socket(t,r,self.network(t,r.tid)),
             198 if a==16 && self.tables[t].dispatcher!=0=>self.netlink_socket(t,r,self.network(t,r.tid)),
-            #[cfg(feature = "internet")]
-            198=>return self.inet_socket(t,r.args,self.network(t,r.tid)),
-            #[cfg(not(feature = "internet"))]
             198=>return if matches!(a,2|10) { Err(-97) } else { Ok(None) }, // EAFNOSUPPORT
             199=>self.socketpair(t,r,self.network(t,r.tid)),
             200 if on_unix.is_some()=>self.unix_bind(t,r,on_unix.unwrap()),
@@ -782,8 +789,6 @@ impl Vfs {
             }
             Err(BACKGROUND_IO)=>Ok(Some(Step::Snapshot(self.background_word(&call)))),
             Err(SIGNAL_READ)=>Ok(Some(Step::Snapshot(self.signalfd_handoff(t,r.tid,self.ipc_index(t,a).ok_or(EBADF)?)?))),
-            #[cfg(feature = "internet")]
-            Err(ASK)=>self.inet_ask(r,self.ipc_index(t,a).ok_or(EBADF)?).map(Some),
             Ok(v)=>Ok(Some(Step::Reply(v))),
             Err(e)=>Err(e),
         }

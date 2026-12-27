@@ -220,8 +220,8 @@ const EMPTY_ROOT:Location=Location{fs:Backend::None,ino:0};
 #[path = "topology.rs"] mod topology;    // Which namespace a packet goes to
 #[path = "network_context.rs"] mod network_context;
 use network_context::NetworkContext;
-#[cfg(feature = "internet")]
 #[path = "provenance.rs"] mod provenance;
+#[path = "management.rs"] mod management;
 #[path = "networks.rs"] mod networks;    // Network namespaces and netlink sockets
 use {mount::*, inotify::*};
 
@@ -353,7 +353,6 @@ struct Vfs {
     threads_fs:usize,     // How many threads have their own
     real_access:bool,
     nets:network_context::Networks,
-    #[cfg(feature = "internet")]
     origins:provenance::Provenance,
     checked:usize, // The thread whose mount target the dispatcher just found fit
     caller:(usize,usize), // The request's descriptor table and filesystem table
@@ -494,6 +493,7 @@ pub fn run()->! {
         msg=match msg {
             // These operations address a ticket, so even a service with
             // no Linux fd table of its own can answer a Linux caller.
+            Message::Request(r) if fs.alone && r.number == crate::routes::REPORT => fs.report(r),
             Message::Request(r) if fs.alone && matches!(r.number, 3911 | 3913 | 3914) => {
                 let result = if r.number == 3911 { fs.reply_file(&r) } else { fs.descriptor_service(&r) };
                 let status = result.unwrap_or_else(|e| e);

@@ -181,7 +181,6 @@ impl Vfs {
         self.tables[t]=UNUSED;
         self.tables[t].slots[..3].fill(1);
         self.tables[t].group=group;
-        #[cfg(feature = "internet")]
         if self.alone && group&THREAD_FS==0 { self.origins.root(t,group); }
         self.tables[t].mask=0o22;
         store(cwd(t),b"/");
@@ -294,7 +293,11 @@ impl Vfs {
     }
 
     pub(super) fn stage(&mut self,r:&Request)->Result<usize,i64> {
-        let s=self.slot(r.tid,r.group).ok_or(EAGAIN)?;
+        self.stage_for(r.tid, r.group)
+    }
+
+    pub(super) fn stage_for(&mut self,tid:usize,group:usize)->Result<usize,i64> {
+        let s=self.slot(tid,group).ok_or(EAGAIN)?;
         self.seq=self.seq.wrapping_add(1);
         *head(s)=[0;32];
         head(s)[1]=-1;
@@ -388,7 +391,6 @@ impl Vfs {
                 self.tables[child]=self.tables[t];
                 self.tables[child].group=arg;
                 self.inherit_network(t,kind,child);
-                #[cfg(feature = "internet")]
                 if self.alone { self.origins.fork(t,child,arg); }
                 self.exe[child]=self.exe[t];
                 self.next_exe[child]=(Backend::None,0,false);
@@ -410,7 +412,6 @@ impl Vfs {
             2|3 => {
                 // An exec's program is the one it staged, if any.
                 self.exe[t]=if op==2 {self.next_exe[t]} else {(Backend::None,0,false)};
-                #[cfg(feature = "internet")]
                 if self.alone && op==2 {
                     let (fs,ino,_)=self.exe[t];
                     self.origins.exec(t,group,self.dev(fs),ino);
@@ -431,8 +432,7 @@ impl Vfs {
                     self.unlock_owner(POSIX,group,None);
                     self.drop_groups(t);
                     self.forget_nets(group,None);
-                    #[cfg(feature = "internet")]
-                    if self.alone { self.origins.exit(t); }
+                    if self.alone { self.stop_manager(t); self.origins.exit(t); }
                     self.tables[t]=UNUSED;
                     self.release_ns(self.tns[t] as usize);
                     self.tns[t]=0;

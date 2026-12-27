@@ -289,7 +289,7 @@ impl Handler for Services {
                 frame.regs[0] = if p.services.listener() == 0
                     || s.servers[source].service_id != a
                     || b >= calls::CHECK
-                    || (self.0..=self.0 + 16).contains(&b)
+                    || (self.0..=self.0 + 17).contains(&b)
                 {
                     INVALID
                 } else if s.servers[source].base == 0 {
@@ -455,7 +455,7 @@ impl Handler for Services {
                 }
             }
             // Only the personality brokers handle buffers and descriptors.
-            5..=11 | 14 => return Verdict::Next,
+            5..=11 | 14 | 17 => return Verdict::Next,
             _ => {
                 let mut at = core::mem::take(&mut p.services.cursor);
                 if at == 0 {

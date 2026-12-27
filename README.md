@@ -392,7 +392,7 @@ mise exec -- just test
 ```
 
 [.tool-versions](.tool-versions) pins the tools. Setup installs the Rust targets
-and prepares a host Python environment with uv. Both `just test` and
+and prepares a host Python environment with uv. `just test`, `just test-netns` and
 `just test-k8s` run setup automatically. With mise activated in your
 shell you can use `just` directly. Otherwise prefix the commands below with
 `mise exec --`. Run `just` to list the [recipes](Justfile).
@@ -410,6 +410,7 @@ child exited with 42
 | `just build` | Boot and build NanoFS tools, nanogate and Borderguard |
 | `just check` | Run host Python checks without a VM |
 | `just test` | Build, check and run filesystem, inherited-service, networking, Borderguard, NanoStore and metrics tests |
+| `just test-netns` | Test scoped networking, namespace isolation, policy and process provenance on one and four vCPUs |
 | `just test-k8s` | Boot a single-node Kubernetes cluster and exercise pods, DNS, services, scaling and rollout |
 | `just test-fs` / `just test-network` | Run a focused group of VM tests |
 | `just bench` | Run the NanoFS microbenchmark |
@@ -453,8 +454,8 @@ See also the [native Rust API](src/nanokern/guest/services.rs),
 
 ### Optional guest networking (experimental)
 
-There are two builds. `NANO_INTERNET=0 ./boot` omits smoltcp and the
-`withnetwork` guest executable. The corresponding bundle also omits the DNS
+There are two builds. `NANO_INTERNET=0 ./boot` omits smoltcp and both
+network launchers. The corresponding bundle also omits the DNS
 and TCP gateway. The default `./boot` builds a separate EL0 network service.
 Both builds keep Unix sockets. Run `tests/el0-network/run` after either build.
 
@@ -488,15 +489,35 @@ its own fresh stack. The service API cannot select a running stack by ID.
 Use the zero build or `--no-network` to omit the supplied stack entirely.
 An ordinary guest can still implement a device or protocol in its own tree.
 
-These options apply to the standalone in-guest Linux service. The guest
-dispatcher still lacks policy integration. The gateway requires VM-wide
-networking. See [routing tests and limitations](tests/el0-network/README.md).
+### Adding network namespaces
+
+For loopback TCP and UDP, `withnetwork` is enough. It works without Python.
+To give a process tree its own Linux network namespaces, interfaces, routes
+and nftables rules, add [withnetns](src/nanolin/core/withnetns).
+
+```sh
+build/nano --scoped-network --nanofs root.nfs:/:ro build/kernel.bin \
+    withnetwork=build/withnetwork -- /bin/withnetns /bin/my-program
+```
+
+The guest disk needs `build/withnetns` at `/bin/withnetns`, Linux ARM64
+Python at `/usr/bin/python3` and `src/nanolin/ext` at `/linux/service`.
+With both wrappers on the disk, run `withnetwork withnetns PROGRAM`.
+
+`withnetwork` installs a fresh stack and execs `withnetns` in the same
+process. That process can manage the stack it installed. A forked child
+inherits use of the stack and cannot take over its management. The wrapper
+runs the existing Python guest dispatcher, including its other Linux
+handlers, and starts the program beneath it. The separate smoltcp worker
+moves data and consults the dispatcher for new flows when rules are active.
+
+Two such trees can reuse the same addresses, ports and abstract Unix socket
+names. Neither gets a route outside the guest. The gateway still requires
+VM-wide networking. `just test-netns` builds a disposable guest using only
+the pinned Alpine packages from [the fixture list](tests/k8s.lock).
+See the [routing tests and limitations](tests/el0-network/README.md).
 
 ### Kubernetes smoke test
-
-On this experimental branch the dispatcher cannot yet open Internet
-sockets through the separate worker. The node test currently stops while
-bringing up `eth0`. See the [network experiment notes](tests/el0-network/README.md).
 
 Run `just test-k8s` after `mise install`. The first run downloads about
 567 MiB of [pinned Linux ARM64 fixtures](tests/k8s.lock) into
@@ -505,9 +526,9 @@ fetch only missing or damaged files. No Docker daemon, host Kubernetes
 installation or kubeconfig is needed.
 
 The [node test](tests/python-node.py) creates a fresh 4 GiB sparse NanoFS
-disk and a temporary service-account key. After network setup it should
-boot Kubernetes 1.31.2, wait for the node to become ready, run workloads
-through containerd and runc, then check CoreDNS and a rolling deployment. Look for
+disk and a temporary service-account key. It runs under `withnetwork withnetns`,
+boots Kubernetes 1.31.2, waits for the node to become ready, runs workloads
+through containerd and runc, then checks CoreDNS and a rolling deployment. Look for
 `node checks passed`. The test removes its disk and key on exit.
 
 ### Bundle the guest runtime

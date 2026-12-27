@@ -24,6 +24,9 @@ pub const SYNTHETIC: usize = 1 << 46;
 pub const ENTROPY: usize = 1 << 45;
 pub const VALUE: usize = (1 << 48) - 1;
 pub const READY: usize = 0x5244 << 48;
+// A ticket remains with its provider. Only the validated staging key
+// travels through the supervisor's ordered dispatcher mailbox.
+pub const SERVICE_MESSAGE: usize = 0x5356 << 48;
 pub const SNAPSHOT: usize = 0x4644 << 48;
 pub const INTERRUPTED: usize = 0x5349 << 48;
 // A call to check against seccomp filters first. The value is the policy,

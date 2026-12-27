@@ -1,8 +1,7 @@
 // Network namespaces, and the netlink sockets that describe them. A
-// namespace is a number that sockets carry, zero for the first: inet.rs and
-// unix.rs only let sockets with the same one meet. The dispatcher makes up
-// the numbers and has the interfaces, addresses and routes. What the VFS
-// needs of those is in topology.rs.
+// namespace is local to a manager. A worker handles only that manager's
+// Internet sockets. Here we also retain the manager identity to distinguish
+// identical netlink ports and abstract Unix names in separate trees.
 //
 // A netlink socket, of the route or the netfilter kind, is a channel of
 // messages. What a program sends goes to the dispatcher, which puts its
@@ -48,13 +47,11 @@ fn netlink_port(token:Token,address:usize,size:usize)->Result<u32,i64> {
 
 impl Vfs {
     // Whether a process, a socket or a descriptor or mount of it is left.
-    pub(super) fn net_used(&self,net:u32)->bool {
-        #[cfg(feature = "internet")]
-        if inet::net_used(net) { return true }
+    pub(super) fn net_used(&self,net:NetworkContext)->bool {
         self.network_bound(net) || unix::net_used(net)
-            || self.files.iter().any(|f|f.refs>0 && f.backend==Backend::Ipc && decode(f.ino).0==NETLINK && f.cursor>>32==net as usize)
+            || self.files.iter().any(|f|f.refs>0 && f.backend==Backend::Ipc && decode(f.ino).0==NETLINK && f.cursor>>32==net.id() as usize && f.handle==net.scope() as i64)
             || synthetic::named(|name|name.strip_prefix(b"/proc/.ns/net/")
-                .is_some_and(|n|n.iter().fold(0u64,|v,&d|v.wrapping_mul(10).wrapping_add(d.wrapping_sub(b'0') as u64))==net as u64))
+                .is_some_and(|n|n.iter().fold(0u64,|v,&d|v.wrapping_mul(10).wrapping_add(d.wrapping_sub(b'0') as u64))==net.handle()))
     }
 
     // The description keeps the port in the low half of its cursor and the
@@ -72,6 +69,7 @@ impl Vfs {
             Ok(fd)=>{
                 let i=self.tables[t].index(fd as usize)?;
                 self.files[i].cursor=(context.id() as usize)<<32;
+                self.files[i].handle=context.scope() as i64;
             }
             Err(_)=>self.netlink_release(c),
         }
@@ -90,7 +88,7 @@ impl Vfs {
         let net=self.files[i].cursor>>32;
         let netfilter=decode(self.files[i].ino).2.is_some();
         let taken=|port:u32|self.files.iter().any(|f|f.refs>0 && f.backend==Backend::Ipc
-            && decode(f.ino).0==NETLINK && decode(f.ino).2.is_some()==netfilter && f.cursor==net<<32|port as usize);
+            && f.handle==self.files[i].handle && decode(f.ino).0==NETLINK && decode(f.ino).2.is_some()==netfilter && f.cursor==net<<32|port as usize);
         let port=if port!=0 {
             if taken(port) { return Err(EADDRINUSE) }
             port

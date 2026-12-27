@@ -10,18 +10,21 @@ const NETS_OF: u32 = 0xd000_0000;
 const PRIVATE: u32 = 0xe000_0000;
 const TAG: u32 = 0xf000_0000;
 
-#[repr(transparent)]
+// A manager numbers its own networks. VFS-local objects (abstract Unix
+// names, netlink ports and namespace handles) also need the manager's
+// identity, since two independent workers both have a network zero.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct NetworkContext(pub(super) u32);
+pub(super) struct NetworkContext { scope: u32, id: u32 }
 
 impl NetworkContext {
-    pub const INITIAL: Self = Self(0);
+    pub const INITIAL: Self = Self { scope: 0, id: 0 };
 
-    pub fn id(self) -> u32 { self.0 }
+    pub fn managed(scope:u32) -> Self { Self { scope, id: 0 } }
+    pub fn scope(self) -> u32 { self.scope }
+    pub fn with_id(self, id:u32) -> Self { Self { id, ..self } }
+    pub fn handle(self) -> u64 { (self.scope as u64) << 32 | self.id as u64 }
 
-    pub fn subtree(group:usize) -> Option<Self> {
-        (group <= (!TAG) as usize).then_some(Self(PRIVATE | group as u32))
-    }
+    pub fn id(self) -> u32 { self.id }
 
     pub fn is_private(id: u32) -> bool { id & TAG == PRIVATE }
 }
@@ -34,6 +37,7 @@ struct Binding {
 }
 
 pub(super) struct Networks {
+    pub(super) managers: [usize; GROUPS], // endpoint owned by a dispatcher, never inherited
     // Only threads that moved away from the group default need a record.
     threads: [Binding; THREADS],
     n: usize,
@@ -47,7 +51,7 @@ impl Vfs {
         if group > (!TAG) as usize { return Err(EAGAIN) }
         let id = PRIVATE | group as u32;
         self.forget_nets(group, None);
-        self.tables[t].net = NetworkContext(id);
+        self.tables[t].net = NetworkContext::INITIAL.with_id(id);
         Ok(id as i64)
     }
 
@@ -64,7 +68,7 @@ impl Vfs {
 
     // Sent after the descriptor table copy, before the new process runs.
     pub(super) fn new_network(&mut self, child: usize, group: usize) {
-        self.tables[child].net = NetworkContext(NETS_OF + group as u32);
+        self.tables[child].net = self.tables[child].net.with_id(NETS_OF + group as u32);
     }
 
     pub(super) fn forget_nets(&mut self, group: usize, tid: Option<usize>) {
@@ -85,7 +89,7 @@ impl Vfs {
             return Err(EPERM)
         }
         let group = self.tables[t].group;
-        let network = NetworkContext(id);
+        let network = self.tables[t].net.with_id(id);
         self.forget_nets(group, Some(tid));
         if alone {
             self.tables[t].net = network;
@@ -97,8 +101,7 @@ impl Vfs {
         Ok(0)
     }
 
-    pub(super) fn network_bound(&self, id: u32) -> bool {
-        let net = NetworkContext(id);
+    pub(super) fn network_bound(&self, net: NetworkContext) -> bool {
         self.tables.iter().any(|t| t.group != 0 && t.net == net)
             || self.nets.threads[..self.nets.n].iter().any(|b| b.network == net)
     }

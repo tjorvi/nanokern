@@ -50,6 +50,7 @@ const IO_READY: usize = 10;
 const IO_INTERRUPTED: usize = 11;
 const JOB_CHANGE: usize = 12;
 const REAPED: usize = 13;
+const SERVICE_MESSAGE: usize = 14;
 const EINTR: usize = (-4isize) as usize;
 const ERESTARTSYS: usize = (-512isize) as usize;
 const ECHILD: usize = (-10isize) as usize;
@@ -277,9 +278,9 @@ impl Link {
                 }, None),
             };
             self.turn = Turn::start(what, queued);
-            if matches!(kind, CALL | INTERRUPT | CANCEL | IO_READY | IO_INTERRUPTED) {
+            if matches!(kind, CALL | INTERRUPT | CANCEL | IO_READY | IO_INTERRUPTED | SERVICE_MESSAGE) {
                 let slot = call.unwrap();
-                if kind == CANCEL {
+                if matches!(kind, CANCEL | SERVICE_MESSAGE) {
                     *slot = FREE;
                 } else if kind == CALL && slot.interrupt.is_some() {
                     // A check arrived before the dispatcher saw the call.
@@ -769,6 +770,24 @@ pub fn control(req: Request) -> Message {
         return token.reply_and_receive(0, &[[standalone::NOTIFY_SECOND, handoff::NOTE_DELEGATE, child, 0], job_notice(child)])
     }
     token.reply_and_receive(result, &[])
+}
+
+// A service can post one question about its own blocked client through
+// the descriptor broker. The dispatcher answers the provider separately.
+// Do not hold the provider itself until Python receives or replies.
+pub fn message(req: Request) -> Message {
+    let Some(peer) = req.token.peer().filter(|_| req.handoff & !handoff::VALUE == handoff::SERVICE_MESSAGE)
+        else { return req.token.reply_and_receive(EINVAL, &[]) };
+    let child = root(peer.group);
+    let Some(link) = links().iter_mut().find(|l| l.child == child && l.service)
+        else { return req.token.reply_and_receive(ESRCH, &[]) };
+    let Some(call) = calls().iter_mut().find(|c| c.child == 0)
+        else { return req.token.reply_and_receive(EAGAIN, &[]) };
+    call.child = child;
+    call.kind = SERVICE_MESSAGE;
+    call.packet = [sequence(), peer.tid, peer.number, req.handoff & handoff::VALUE, 0, 0, 0, 0, 0, peer.group];
+    link.deliver();
+    req.token.reply_and_receive(0, &[])
 }
 
 // The VFS holds blocked I/O until readiness or a check. Successful

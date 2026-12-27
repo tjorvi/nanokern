@@ -1,9 +1,8 @@
 """Network namespaces and route netlink under the guest dispatcher.
 
-The guest VFS (linux/vfs/networks.rs) has the sockets and hands over what is
-sent on a netlink one. The interfaces, addresses and routes are vnet's, and
-Netlink answers about them. The VFS carries packets by the records made of
-them here (linux/vfs/topology.rs).
+The guest VFS owns netlink sockets and forwards their messages here.
+Netlink answers from vnet's interfaces, addresses and routes. The inherited
+smoltcp worker forwards packets using the records we publish to topology.rs.
 """
 import ctypes
 import errno
@@ -20,6 +19,15 @@ NODE = "/netlink"         # What the VFS calls the socket in place of a node
 CAP_NET_ADMIN = 12
 service = None
 nat_hooks = None  # Registered by guest_nat: (is_active, changed, request)
+
+
+def attach(syscall, pid, required):
+    """Claim the inherited stack before the application can create sockets."""
+    result = syscall(25, pid, guest_nodes.CONTROL, 27, int(required), 0, 0)
+    if result < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, "cannot manage inherited network", "withnetns")
+    guest_namespaces.network_scope = result
 
 
 def serve(main):
@@ -139,11 +147,10 @@ published = b""
 
 
 def publish():
-    """Tells the VFS of what has changed. 0 or an error number."""
+    """Update the worker when its view changes. Return zero or a negative errno."""
     global published
-    # The private loopback lives entirely in the VFS. Even a netlink
-    # dump here must leave other launchers' topology intact.
-    if not service.root_ns.net.managed:
+    # A dump under another launcher must leave its topology intact.
+    if not guest_namespaces.network_scope:
         return 0
     data = records()
     if data == published:
@@ -215,7 +222,7 @@ def messages(data):
 
 
 def can_configure(thread, netns):
-    return netns.managed and credentials.has_cap(thread, CAP_NET_ADMIN)
+    return bool(guest_namespaces.network_scope) and netns.managed and credentials.has_cap(thread, CAP_NET_ADMIN)
 
 
 def answer(thread, netns, port, header, message):

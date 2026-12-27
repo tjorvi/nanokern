@@ -36,8 +36,8 @@ pub static LINUX_EL0: Personality = Personality {
 pub static SERVICE: Personality = Personality {
     decode,
     handlers: &[&calls::FirstTouch, &services::Services(3903),
-                &server::Forward(1, Listed(&[3911, 3913, 3914])),
-                &server::Forward(0, Listed(&[3908, 3909, 3910, 3917]))],
+                &server::Forward(1, Listed(&[3911, 3913, 3914, 3920])),
+                &server::Forward(0, Listed(&[3908, 3909, 3910, 3917, 3920]))],
     supervised: None,
 };
 

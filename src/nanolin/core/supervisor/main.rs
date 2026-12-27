@@ -9,6 +9,7 @@ mod handoff;
 pub mod abi;
 #[path = "../../../nanokern/abi/routes.rs"]
 pub mod routes;
+#[allow(dead_code)] // Shared with the VFS broker and network worker.
 #[path="../network_routes.rs"] mod network_routes;
 #[path="../../../nanokern/abi/plan.rs"] mod plan;
 mod pipeline;
@@ -38,6 +39,7 @@ fn handle(futexes: &mut futex::Futexes, req: abi::Request) -> abi::Message {
         _ => {}
     }
     match req.number {
+        network_routes::REPORT if standalone::alone() => delegate::message(req),
         3908..=3910 | 3917 if standalone::alone() => windows::handle(req),
         pipeline::CONTROL_CALL if standalone::alone() => pipeline::configure(req),
         routes::GETPID if req.context != 0 => req.token.reply_and_receive(req.context, &[]),

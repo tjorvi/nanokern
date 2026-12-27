@@ -21,6 +21,7 @@ MOUNTS_OF = 0xC0000000  # linux/handoff.rs
 NETS_OF = 0xD0000000  # linux/vfs/networks.rs
 service = None
 networks = None  # net/guest_netlink.py
+network_scope = 0  # Disambiguates dispatcher-local IDs in VFS namespace handles.
 control = None  # guest.py's control(op, pid, ...)
 
 # Every namespace a link in /proc has named, by kind and number: a
@@ -41,14 +42,22 @@ class MountNamespace:
 def name(handle):
     """The path components a node for a namespace goes by."""
     known[handle.kind, handle.ns.id] = handle.ns
-    return ["proc", ".ns", handle.kind, str(handle.ns.id)]
+    value = handle.ns.id
+    if handle.kind == "net":
+        value |= network_scope << 32
+    return ["proc", ".ns", handle.kind, str(value)]
 
 
 def named(parts):
     """The handle for such components, or None."""
     if len(parts) != 4 or parts[:2] != ["proc", ".ns"] or not parts[3].isdigit():
         return None
-    ns = known.get((parts[2], int(parts[3])))
+    value = int(parts[3])
+    if parts[2] == "net":
+        if value >> 32 != network_scope:
+            return None
+        value &= 0xffffffff
+    ns = known.get((parts[2], value))
     return namespaces.NsHandle(parts[2], ns) if ns is not None else None
 
 
