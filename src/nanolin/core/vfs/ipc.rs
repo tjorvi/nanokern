@@ -104,7 +104,7 @@ pub(super) struct Epoll { used:bool, n:usize, list:[Interest;INTERESTS] }
 // zero to answer at once, usize::MAX for none. `done` bytes of a terminal
 // write went out before it had to wait.
 #[derive(Clone,Copy)]
-pub(super) struct Call { pub token:Token, pub t:usize, pub tid:usize, pub number:usize, pub args:[usize;6], pub deadline:usize, pub wake:usize, done:usize }
+pub(super) struct Call { pub token:Token, pub t:usize, pub tid:usize, pub number:usize, pub args:[usize;6], pub deadline:usize, pub wake:usize, pub done:usize }
 
 pub(super) struct State {
     pub channels:[Channel;CHANNELS],
@@ -392,7 +392,7 @@ fn hz()->u64 {
 }
 
 // A relative timeout in nanoseconds as a deadline; negative means none.
-fn deadline(ns:i128)->usize {
+pub(super) fn deadline(ns:i128)->usize {
     if ns<0 { return usize::MAX }
     if ns==0 { return 0 }
     let ticks=(ns as u128*hz() as u128).div_ceil(1_000_000_000);
@@ -590,6 +590,7 @@ impl Vfs {
         let fd=self.tables[t].free(0)?;
         let i=self.describe(Description{backend:Backend::Ipc,ino,handle:-1,flags,refs:1,..EMPTY})?;
         self.tables[t].slots[fd]=i as u16|if cloexec {CLOEXEC} else {0};
+        self.publish_socket(t,fd,true);
         let mut own=[0;40];
         store(fd_path(i),if name.is_empty() {label(ino,&mut own)} else {name});
         let (kind,rx,tx)=decode(ino);
@@ -614,6 +615,7 @@ impl Vfs {
         } else if kind==INET {
             #[cfg(feature = "internet")]
             self.inet_release(rx.unwrap());
+            #[cfg(not(feature="internet"))] bridge::close(rx.unwrap());
         } else if kind==SOCKET {
             self.unix_release(rx.unwrap());
         } else if kind==NETLINK {
@@ -641,7 +643,14 @@ impl Vfs {
         (self.files[i].backend==Backend::Ipc).then_some(i)
     }
 
-    // The socket a descriptor is, by its family's kind.
+    // Publish only routing hints. The VFS still resolves the actual object.
+    pub(super) fn publish_socket(&self,t:usize,fd:usize,present:bool) {
+        const _: () = assert!(FDS <= crate::limits::native::MEMBER_WORDS * usize::BITS as usize);
+        if self.alone && self.socket_index(t,fd,INET).is_some() {
+            self.publish_route(t,fd,present);
+        }
+    }
+
     pub(super) fn socket_index(&self,t:usize,fd:usize,family:i64)->Option<usize> {
         let (kind,s,_)=decode(self.files[self.ipc_index(t,fd)?].ino);
         s.filter(|_|kind==family)
@@ -1097,6 +1106,7 @@ impl Vfs {
         let fd=self.tables[t].free(0)?;
         if src_i>2 { self.files[src_i].refs+=1; }
         self.tables[t].slots[fd]=src_i as u16|CLOEXEC;
+        self.publish_socket(t,fd,true);
         Ok(fd as i64)
     }
 
@@ -1122,7 +1132,7 @@ impl Vfs {
         let mut v=[0u8;4];
         if !token.read(address,&mut v) { return Err(EFAULT) }
         let flags=&mut self.files[i].flags;
-        *flags=*flags&!O_NONBLOCK|if u32::from_le_bytes(v)!=0 {O_NONBLOCK} else {0};
+        *flags=*flags&!O_NONBLOCK|if u32::from_le_bytes(v)!=0 {O_NONBLOCK} else {0}; self.share_flags(i);
         Ok(0)
     }
 
@@ -1256,6 +1266,7 @@ impl Vfs {
             PTM|PTS=>return self.ipc.ptys[rx.unwrap()].generation,
             #[cfg(feature = "internet")]
             INET=>return self.inet_generation(rx.unwrap()),
+            #[cfg(not(feature="internet"))] INET=>return (bridge::ready(rx.unwrap())>>32) as u32,
             SOCKET=>return self.unix_generation(rx.unwrap()),
             EVENT=>return f.parent as u32,
             SIGNAL_FD|PID_FD=>return self.ipc.signal_gen,
@@ -1281,6 +1292,7 @@ impl Vfs {
         if matches!(kind,PTM|PTS) { return self.pty_ready(kind,rx.unwrap()) }
         #[cfg(feature = "internet")]
         if kind==INET { return self.inet_ready(rx.unwrap()) }
+        #[cfg(not(feature="internet"))] if kind==INET {return bridge::ready(rx.unwrap()) as u32}
         if kind==SOCKET { return self.unix_ready(rx.unwrap()) }
         if kind==NETLINK { return self.netlink_ready(rx.unwrap()) }
         if kind==EVENT {

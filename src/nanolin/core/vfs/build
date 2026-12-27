@@ -4,13 +4,12 @@ set -eu
 cd "$(dirname "$0")/../../../.."
 build=${BUILD_DIR:-build}
 mkdir -p "$build/vfs-cargo"
-case ${NANO_INTERNET:-1} in
-    1) set -- ;;
-    0) set -- --no-default-features ;;
-    *) echo 'NANO_INTERNET must be 0 or 1' >&2; exit 2 ;;
-esac
+for server in files network; do
+set --
+if [ "$server" = files ]; then set -- --no-default-features; fi
 mise exec rust@1.98.1 -- cargo rustc "$@" --quiet --locked --release \
     --manifest-path src/nanolin/core/vfs/Cargo.toml \
     --target aarch64-unknown-none-softfloat --target-dir "$build/vfs-cargo" -- \
     -C link-arg="-T$PWD/src/nanolin/core/vfs/vfs.ld"
-cp "$build/vfs-cargo/aarch64-unknown-none-softfloat/release/files" "$build/files.nano"
+cp "$build/vfs-cargo/aarch64-unknown-none-softfloat/release/files" "$build/$server.nano"
+done

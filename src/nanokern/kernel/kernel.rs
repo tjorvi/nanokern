@@ -28,6 +28,7 @@ use queue::Queue;
 #[path = "sched/pipes.rs"] mod pipes;
 #[path = "sched/accounts.rs"] mod accounts;
 #[path = "../guest/metrics.rs"] mod metrics;
+#[path = "chain/sets.rs"] mod sets;
 #[path = "chain/calls.rs"] mod calls;
 #[path = "chain/profile.rs"] mod profile;
 #[path = "chain/supervisor.rs"] mod supervisor;
@@ -90,7 +91,7 @@ static mut SCHEDULER: Scheduler = Scheduler {
     sleeping: Queue::EMPTY, timer_cpu: 0, capacity: capacity::Capacity::INITIAL,
     waiting: [0; 3], idle_cpus: 0, waking_cpus: 0, handoff: false,
     retry_host: false, host_pending: false, last_request: 0, last_id: 0,
-    servers: [server::Endpoint::new(0), server::Endpoint::new(1)], pipes: pipes::Table::new(),
+    servers: [server::Endpoint::new(0), server::Endpoint::new(1), server::Endpoint::new(2)], pipes: pipes::Table::new(),
 };
 
 #[inline]
@@ -281,7 +282,7 @@ const _: () = assert!(core::mem::offset_of!(Saved, fp) == 288);
 
 // Process metadata is only accessed with the shared lock held. Keeping
 // this separate avoids aliasing a local switch while walking the list.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Process {
     waiter: usize,
     id: usize,
@@ -301,6 +302,7 @@ struct Process {
     call: usize,     // Call number of the pending request.
     check: bool,     // Consult the supervisor before returning to EL0.
     lane: u8,        // CPU + 1 if running or on a local queue, zero otherwise.
+    sets: sets::Bindings,
     hooks: [usize; calls::HOOK_WORDS],
 }
 
@@ -344,7 +346,7 @@ struct Scheduler {
     host_pending: bool, // The last host poll stopped before the runner ran dry.
     last_request: usize,
     last_id: usize,
-    servers: [server::Endpoint; 2],
+    servers: [server::Endpoint; limits::native::ENDPOINTS],
     pipes: pipes::Table,
 }
 
@@ -374,6 +376,7 @@ impl Scheduler {
                 if cpu.payer == base { cpu.payer = 0; }
             });
         }
+        unsafe { process(base).drop_in_place(); }
         records::free(base);
     }
 
@@ -521,6 +524,11 @@ impl Scheduler {
 
     fn allocate_process(image: Image, id: usize, owner: usize, waiter: usize) -> Option<usize> {
         let base = records::alloc()?;
+        let modes = calls::PERSONALITIES[image.personality as usize].supervised.as_ref().map_or(&[][..], |l| l.sets);
+        let Some(sets) = sets::Bindings::new(modes) else {
+            records::free(base);
+            return None;
+        };
         let Some(root) = load_image(image) else {
             records::free(base);
             return None;
@@ -538,7 +546,7 @@ impl Scheduler {
             process(base).write(Process { personality: image.personality, request: 0, waiter,
                 id, owner, exit_status: None, wait: None, inbox_head: 0, inbox_len: 0, root,
                 link: 0, group: id, reserved: 0, budget: usize::MAX, zombie: false, call: 0,
-                check: supervised, lane: 0, hooks: [0; calls::HOOK_WORDS] });
+                check: supervised, lane: 0, sets, hooks: [0; calls::HOOK_WORDS] });
         }
         Some(base)
     }
@@ -729,7 +737,7 @@ impl Scheduler {
         self.flush_fp(parent);
         unsafe {
             self.share_slice(parent);
-            let mut child = *process(parent);
+            let mut child = (*process(parent)).clone();
             let mut state = *saved(parent);
             state.local_root = 0;
             state.frame.regs[0] = 0;
@@ -763,7 +771,11 @@ impl Scheduler {
         if id == 0 { return None }
         let source = unsafe { (*process(parent)).root };
         let base = if self.notices_full() { None } else { records::alloc() };
-        let root = base.and_then(|_| memory::copy_space(source));
+        let sets = base.and_then(|_| {
+            let p = unsafe { &*process(parent) };
+            p.sets.fork(calls::lifecycle(p)?.sets)
+        });
+        let root = sets.as_ref().and_then(|_| memory::copy_space(source));
         memory::flush_asid(source);
         let (Some(base), Some(root)) = (base, root) else {
             if let Some(base) = base { records::free(base); }
@@ -776,7 +788,7 @@ impl Scheduler {
         self.flush_fp(parent);
         unsafe {
             self.share_slice(parent);
-            let mut child = *process(parent);
+            let mut child = (*process(parent)).clone();
             let mut state = *saved(parent);
             state.local_root = 0;
             state.frame.regs[0] = 0;
@@ -785,6 +797,7 @@ impl Scheduler {
             child.id = id;
             state.cpu_ticks = 0;
             child.group = id;
+            child.sets = sets.unwrap();
             state.account = 0;
             child.root = root;
             child.owner = 0;
@@ -839,6 +852,7 @@ impl Scheduler {
             // it runs in its place.
             let state = &mut *saved(caller);
             if state.frame.pc == Frame::initial().pc { memory::pass_service(p.root, fresh)?; } else { self.release_devices(caller); }
+            if let Some(lifecycle) = calls::lifecycle(p) { p.sets.exec(lifecycle.sets); }
             p.id = group;
             let old = core::mem::replace(&mut p.root, fresh);
             // Leave the old tables before freeing them if they are active.
@@ -993,7 +1007,7 @@ extern "C" fn dispatch(frame: &mut Frame, syndrome: usize) {
     accounts::locked(match syndrome {
         usize::MAX => accounts::SITE_IRQ,
         s if s >> 26 == 0x07 => accounts::SITE_FP,
-        s if s >> 26 == 0x15 && cur != 0 && matches!(unsafe { (*process(cur)).personality }, 2 | 3) => accounts::SITE_SERVER,
+        s if s >> 26 == 0x15 && cur != 0 && matches!(unsafe { (*process(cur)).personality }, 2 | 3 | limits::native::NETWORK_PERSONALITY) => accounts::SITE_SERVER,
         s if s >> 26 == 0x15 => accounts::SITE_APP,
         _ => accounts::SITE_FAULT,
     }, spin);
@@ -1070,6 +1084,9 @@ extern "C" fn kernel(num_cpus: usize, cpu_id: usize, redistributor: usize, contr
         }
         if let Some(image) = find_image(|kind, name| kind == 3 && name.is_empty()) {
             scheduler.start_endpoint(1, image);
+        }
+        if let Some(image) = find_image(|kind, name| kind == limits::native::NETWORK_PERSONALITY && name.is_empty()) {
+            scheduler.start_endpoint(2, image);
         }
         smp::signal_ready();
     } else {

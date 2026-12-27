@@ -23,6 +23,14 @@
 
 // The kernel's own objects, for native programs and servers.
 pub mod native {
+    // Each binding costs one pointer per task. No bindings above this count.
+    // One backing slot per set, shared on clone. Creation and snapshot fail
+    // on page exhaustion. A 16 KiB slab holds 120 slots of 136 bytes.
+    pub const MEMBER_SETS: usize = 2;
+    // 128 bytes per set for 1024 keys. One atomic load per lookup and
+    // one atomic word update after finding a group. Larger keys miss.
+    // Fork copies MEMBER_WORDS per snapshot and shares the other sets.
+    pub const MEMBER_WORDS: usize = 16;
     // Host hello test only. One watchdog, one stage string, and one requested
     // vCPU exit per sample. Stop a stuck probe at the deadline (status 124).
     // Normal workloads have no timer. Mirrored in Diagnostics.swift.
@@ -71,7 +79,9 @@ pub mod native {
     // RAM: 40 bytes each, 320 KiB for both servers, of which macOS commits
     // what the longest queue so far took. Past it they are dropped and the
     // server is told: the VFS cannot go on without them, and stops the VM.
-    pub const SERVER_NOTICES: usize = 4096;
+    pub const SERVER_NOTICES: usize = 2560; // Three 100 KiB rings in the existing window.
+    pub const ENDPOINTS: usize = 3; // One extra scheduler mailbox. No fourth image.
+    pub const NETWORK_PERSONALITY: u8 = 5; // Catalog ABI for the network worker.
     pub const EXIT_NOTICES: usize = super::processes::PROCESSES;
     // Answers of the VFS's that the kernel gives again by itself: that there
     // is no such file, or that it is no symlink. RAM: 128 bytes each, 128 KiB.
@@ -368,6 +378,8 @@ pub mod ipc {
     // message sent is cut. Stack: 16 bytes each.
     pub const BUFFERS_PER_CALL: usize = 64;
     // Calls blocked in the VFS. A thread has one, so this cannot run out.
+    // The separate network worker reserves another Call and key per thread.
+    // Pending work is retried until stable. A full table returns EAGAIN.
     // Each change to a channel tries every waiting call again, so time grows
     // with how many wait.
     pub const WAITING_CALLS: usize = super::processes::THREADS;
@@ -389,6 +401,12 @@ pub mod ipc {
 
 // TCP and UDP without the host service.
 pub mod net {
+    // The network worker also tracks dirty sockets in three bytes per socket,
+    // one entry per slot. Each changed socket is published once per batch.
+    // 14 MiB window shared only by the two trusted EL0 services in this experiment.
+    // One word per FD plus readiness and identity per socket. Build fails if full.
+    pub const BRIDGE: usize = 0x9e20_0000;
+    pub const END: usize = 0x9f00_0000;
     // VFS origin records: 40 bytes per retained process image plus 4 bytes
     // per group and 8 per socket. O(1) capture, O(depth) query or last drop.
     // Exhaustion makes affected origin queries fail with ENOMEM, never a

@@ -11,7 +11,7 @@ pub static LINUX: Personality = Personality {
     decode,
     handlers: &[&profile::Profile, &supervisor::Filter, &Yield, &calls::CopyOnWrite,
                 &server::Forward(0, Listed(routes::ROUTES)), &server::Forward(1, Listed(routes::FILES)), &supervisor::Supervisor],
-    supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94, server_exits: false }),
+    supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94, server_exits: false, sets: &[] }),
 };
 
 // Linux with no host service: the guest VFS, when the runner started one,
@@ -23,9 +23,25 @@ pub static LINUX: Personality = Personality {
 // program that the catalog grants a device.
 pub static LINUX_EL0: Personality = Personality {
     decode: |syndrome, frame| if syndrome & 0xffff == 16 { Some((calls::DEVICE_WAIT, [0; 2])) } else { decode(syndrome, frame) },
-    handlers: &[&profile::Profile, &server::Filter(0), &Yield, &calls::DeviceWait, &calls::FirstTouch, &calls::CopyOnWrite, &server::Forward(1, Listed(routes::FILES)),
+    handlers: &[&profile::Profile, &server::Filter(0), &Yield, &calls::DeviceWait, &calls::FirstTouch, &calls::CopyOnWrite,
+                &server::Forward(2, server::Routes::Member {
+                    fallback: None, numbers: routes::INPUT, set: routes::INTERNET,
+                    arg: 0, mask: u32::MAX as usize, tag: routes::MEMBER_TAG,
+                }),
+                &server::Forward(2, server::Routes::Member {
+                    fallback: None, numbers: routes::OUTPUT, set: routes::INTERNET,
+                    arg: 0, mask: u32::MAX as usize, tag: routes::MEMBER_TAG,
+                }),
+                &server::Forward(2, server::Routes::Member {
+                    fallback: None, numbers: routes::CONTROL, set: routes::INTERNET,
+                    arg: 0, mask: u32::MAX as usize, tag: routes::MEMBER_TAG,
+                }),
+                &server::Forward(1, Listed(routes::FILES)),
+                &server::Forward(2, server::Routes::Tagged(routes::TAG_MASK, routes::TO_NET)),
+                &server::Forward(1, server::Routes::Tagged(routes::TAG_MASK, routes::INSTALL)),
                 &server::Forward(0, All), &server::Forward(1, All), &server::Forward(0, All)],
-    supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94, server_exits: true }),
+    supervised: Some(Lifecycle { clone: 220, exit: 93, exit_group: 94, server_exits: true,
+        sets: &[sets::Inherit::Rebuild] }),
 };
 
 // Linux calls are SVC #0 with the number in x8. Any other SVC is a fault.

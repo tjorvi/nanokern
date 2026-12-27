@@ -12,7 +12,7 @@ const TAG: u32 = 0xf000_0000;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct NetworkContext(u32);
+pub(super) struct NetworkContext(pub(super) u32);
 
 impl NetworkContext {
     pub const INITIAL: Self = Self(0);

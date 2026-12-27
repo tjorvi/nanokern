@@ -25,6 +25,7 @@ impl Vfs {
                 }else{self.tables[t].free(if r.number==25{c}else{0})?};
                 self.files[i].refs+=1;
                 self.tables[t].slots[new]=i as u16|if (r.number==24&&c!=0)||(r.number==25&&b==1030){CLOEXEC}else{0};
+                self.publish_socket(t,new,true);
                 Ok(new as i64)
             }
             25=>match b {
@@ -32,7 +33,7 @@ impl Vfs {
                 2=>{self.tables[t].slots[fd]=i as u16 | ((c&1) as u16)*CLOEXEC;Ok(0)}
                 3=>Ok((f.flags&!0o2001700&!VIA_RO&!shared::SEAL_BITS) as i64),
                 1033|1034=>self.seal(i,b,c),
-                4=>{self.files[i].flags=(f.flags&!0o6000)|(c&0o6000);Ok(0)}
+                4=>{self.files[i].flags=(f.flags&!0o6000)|(c&0o6000);self.share_flags(i);Ok(0)}
                 5|6|7|36|37|38=>return self.fcntl_lock(t,r,i),
                 _=>Err(-22)
             },

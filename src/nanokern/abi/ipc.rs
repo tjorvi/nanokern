@@ -48,6 +48,9 @@ pub const FORGET: usize = 24;
 // The bytes of x1 pages from x0 on, as in RECALL, are about to change. No
 // program maps them. EL1 cleans them again before they next run as code.
 pub const CHANGED: usize = 25;
+// Private publisher. x0 = group, x1 = key, x2 = membership (0 or 1), x3 = set slot.
+pub const SET_MEMBER: usize = 26;
+pub const POST_TO: usize = 27;
 // With token zero, x1 says what a receive returned instead of a request.
 pub const REVOKED: usize = 0; // Recheck retained tokens.
 pub const NOTICE: usize = 1;  // A supervisor's notice in x5-x8.

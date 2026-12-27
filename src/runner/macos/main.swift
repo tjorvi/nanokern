@@ -371,6 +371,12 @@ let nanofsImage = nanofsImages.first
 if guestFiles {
     guard initialLinux else { fail("guest mounts require a Linux initial application") }
     let needsDevice = !exports.isEmpty || nanofsCoord != nil || nanofsDurable
+    if !hostLinuxService {
+        var network = nativeELF(serverImage("network.nano", section: "__network"))
+        let base = withUnsafeBytes(of: (sharedMemoryBase + 0x1a00_0000).littleEndian) { Data($0) }
+        network.regions.append(Region(address: 0x9a00_0000, pages: 0x0500_0000 / pageSize, flags: 8, bytes: base))
+        appendImage(Data(), network, kind: 5)
+    }
     appendImage(Data(), fileServer(),
                 kind: needsDevice ? 0x103 : 3)
 }
@@ -414,7 +420,7 @@ func appendImage(_ name: Data, _ app: App, kind: UInt32) {
     let personality = kind & 0xff
     if personality != 1 && personality != 4 {
         let owner = !name.isEmpty ? String(decoding: name, as: UTF8.self)
-            : personality == 2 ? "supervisor" : personality == 3 ? "vfs" : "driver"
+            : personality == 2 ? "supervisor" : personality == 3 ? "vfs" : personality == 5 ? "network" : "driver"
         app.regions.append(metricsRegion(owner: owner))
     }
     func put<T: FixedWidthInteger>(_ value: T) {

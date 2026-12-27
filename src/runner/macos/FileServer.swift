@@ -63,7 +63,9 @@ func fileServer() -> App {
         // The supervisor uses the low half for its catalog and app images.
         // Give tmpfs separate backing, sharing only the console and VFS state.
         grant(0x8000_0000, 0x2000_0000, 16384)
-        grant(0x9000_0000, 0x1000_0000, 16384)
+        grant(0x9000_0000, 0x1000_0000, 0x0a00_0000 / pageSize)
+        // Leave the TCP rings and packet pump private to networking.
+        grant(0x9e20_0000, 0x1e20_0000, 0x01e0_0000 / pageSize)
         grant(0xa000_0000, UInt64(pageSize), 1)
         // The rest of the window caches mapped files and shared memory.
         grant(0xb000_0000, 0x3000_0000, 81920)

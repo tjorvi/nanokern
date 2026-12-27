@@ -18,8 +18,8 @@ pub static SERVER: Personality = Personality {
 use limits::native::SERVER_NOTICES as NOTICES;
 #[repr(C)]
 struct Notice { kind: usize, words: [usize; 4] }
-const _: () = assert!(2 * NOTICES * size_of::<Notice>() <= 0x5_0000); // Room at __notices.
-unsafe extern "C" { static mut __notices: [[Notice; NOTICES]; 2]; }
+const _: () = assert!(limits::native::ENDPOINTS * NOTICES * size_of::<Notice>() <= 0x5_0000); // Room at __notices.
+unsafe extern "C" { static mut __notices: [[Notice; NOTICES]; limits::native::ENDPOINTS]; }
 
 pub struct Endpoint {
     pub(super) base: usize,
@@ -213,7 +213,12 @@ impl Scheduler {
 
 // Which calls a Forward endpoint sends to its server: the listed ones, or
 // every call, checks and faults included, for a chain the server ends.
-pub enum Routes { Listed(&'static [usize]), All }
+pub enum Routes {
+    Listed(&'static [usize]),
+    Tagged(usize,usize),
+    All,
+    Member { fallback: Option<(usize, usize)>, set: usize, numbers: &'static [usize], arg: usize, mask: usize, tag: usize },
+}
 
 // Brings the calls of a group with a FILTER word to a server before the rest
 // of the chain sees them, as supervisor::Filter does for the host. The
@@ -254,7 +259,28 @@ pub struct Forward(pub usize, pub Routes);
 impl Handler for Forward {
     fn enter(&self, scheduler: &mut Scheduler, frame: &mut Frame, call: &mut Call) -> Verdict {
         if self.0 != 0 && scheduler.servers[self.0].base == 0 { return Verdict::Next }
-        if let Routes::Listed(numbers) = self.1 && !numbers.contains(&call.number) { return Verdict::Next }
+        match self.1 {
+            Routes::Tagged(mask, tag) if unsafe { (*process(call.caller)).hooks[HANDOFF] } & mask != tag => return Verdict::Next,
+            Routes::Listed(numbers) if !numbers.contains(&call.number) => return Verdict::Next,
+            Routes::Member { fallback, set, numbers, arg, mask, tag } => {
+                let Some(&value) = call.args.get(arg) else { return Verdict::Next };
+                let p = unsafe { &mut *process(call.caller) };
+                if !numbers.contains(&call.number) || p.hooks[HANDOFF] != 0 { return Verdict::Next }
+                if !p.sets.get(set).is_some_and(|s| s.contains(value & mask)) {
+                    // A publisher finishing a lifecycle notice may not have
+                    // installed a key yet. Ask it to classify this miss.
+                    if let Some((owner, check)) = fallback {
+                        let publisher = &scheduler.servers[owner];
+                        if publisher.pending_notices != 0 || publisher.noticed || publisher.lost {
+                            p.hooks[HANDOFF] = check;
+                        }
+                    }
+                    return Verdict::Next
+                }
+                p.hooks[HANDOFF] = tag;
+            }
+            _ => {}
+        }
         let server = &scheduler.servers[self.0];
         if self.0 == 1 && server.pending_notices == 0 && !server.noticed && !server.lost
             && let Some(result) = answers::find(call.caller, call.number, &frame.regs) {
@@ -411,14 +437,31 @@ impl Handler for Mailbox {
             };
             return Verdict::Done;
         }
-        let index = unsafe { (*process(call.caller)).personality as usize } - 2;
+        let index = match unsafe { (*process(call.caller)).personality } {
+            limits::native::NETWORK_PERSONALITY => 2, p => p as usize - 2,
+        };
+        if call.number == ipc::POST_TO {
+            let [a,b,c,d,to,..] = frame.regs;
+            if matches!((index,to),(1,2)|(2,1)) { scheduler.notice(to,ipc::NOTICE,[a,b,c,d]); }
+            return Verdict::Done;
+        }
         if call.number == ipc::NUDGE {
             frame.regs[0] = (index == 0 && scheduler.nudge(token)) as usize;
             return Verdict::Done;
         }
         if call.number == ipc::POST {
             let [a, b, c, d, ..] = frame.regs;
-            scheduler.notice(1 - index, ipc::NOTICE, [a, b, c, d]);
+            if index < 2 { scheduler.notice(1 - index, ipc::NOTICE, [a, b, c, d]); }
+            return Verdict::Done;
+        }
+        if call.number == ipc::SET_MEMBER {
+            let slot = frame.regs[3];
+            let found = index == 1 && token != 0 && address <= 1
+                && scheduler.group_records(token).next().is_some_and(|base| {
+                    let p = unsafe { &*process(base) };
+                    p.sets.get(slot).is_some_and(|set| set.publish(result, address != 0))
+                });
+            frame.regs[0] = found as usize;
             return Verdict::Done;
         }
         let client = scheduler.servers[index].client(token, scheduler.processes());

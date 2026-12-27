@@ -119,7 +119,7 @@ const LARGE_NAMES: usize = LARGE_PATHS + DESCRIPTIONS*PATH;
 #[cfg(feature = "internet")]
 const _: () = assert!(LARGE_NAMES + DESCRIPTIONS*256 <= GRANT + net::MEMORY);
 #[cfg(not(feature = "internet"))]
-const _: () = assert!(LARGE_NAMES + DESCRIPTIONS*256 <= GRANT + ipc::BUFFERS);
+const _: () = assert!(LARGE_NAMES + DESCRIPTIONS*256 <= 0x9a00_0000);
 // Each table in the grant ends before the next begins, and the numbers
 // stored elsewhere fit their fields.
 const _: () = {
@@ -560,3 +560,7 @@ struct Resolved { fs:Backend, view:Option<overlay::View>, mount:Option<usize>, l
 const NOWHERE: Resolved = Resolved{fs:Backend::Host,view:None,mount:None,len:0,trusted:0,parent:0,node:None,raw:true,slash:false,ro:false,mode:0};
 
 enum Step { Reply(i64), Snapshot(usize), Proxy(Backend,Option<usize>), Wait, Until(usize) }
+
+#[path="bridge.rs"] mod bridge;
+#[cfg(feature="internet")] #[path="worker.rs"] mod worker;
+#[cfg(feature="internet")] pub fn network_run()->! { worker::run() }

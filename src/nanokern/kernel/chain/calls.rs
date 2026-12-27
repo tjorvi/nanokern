@@ -42,6 +42,7 @@ pub const DEVICE_WAIT: usize = 0x1004; // A wait for a device the process was gr
 // new thread's ID before it exists, and exit and exit_group end the caller
 // or its whole thread group once applied.
 pub struct Lifecycle {
+    pub sets: &'static [sets::Inherit],
     pub clone: usize,
     pub exit: usize,
     pub exit_group: usize,
@@ -60,7 +61,7 @@ pub struct Personality {
     pub supervised: Option<Lifecycle>,
 }
 
-pub static PERSONALITIES: [&Personality; 5] = [&native::NATIVE, &linux::LINUX, &server::SERVER, &server::SERVER, &linux::LINUX_EL0];
+pub static PERSONALITIES: [&Personality; 6] = [&native::NATIVE, &linux::LINUX, &server::SERVER, &server::SERVER, &linux::LINUX_EL0, &server::SERVER];
 
 // Words of per-process data handlers may keep, assigned here.
 pub const HOOK_WORDS: usize = 14;

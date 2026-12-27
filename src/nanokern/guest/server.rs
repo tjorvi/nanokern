@@ -47,6 +47,16 @@ impl Token {
 // write to it.
 static mut MISSING: (usize, usize, bool) = (0, 0, false);
 
+#[allow(dead_code)]
+pub fn set_member(group: usize, set: usize, key: usize, present: bool) -> bool {
+    let ok: usize;
+    unsafe {
+        asm!("svc {op}", op = const ipc::SET_MEMBER, inlateout("x0") group => ok,
+             in("x1") key, in("x2") present as usize, in("x3") set, options(nostack));
+    }
+    ok != 0
+}
+
 pub fn receive() -> Message {
     exchange::<{ ipc::REPLY_RECEIVE }>(0, 0, 0)
 }
@@ -251,6 +261,14 @@ pub fn changed(physical: usize) {
 
 // Posts a notice to the other private server, which receives the words as
 // they are, in order with the notices and requests that reach it.
+#[allow(dead_code)]
+pub fn post_to(other:usize, words:[usize;4]) {
+    unsafe {
+        asm!("svc {op}", op = const ipc::POST_TO, inlateout("x0") words[0] => _, in("x1") words[1],
+             in("x2") words[2], in("x3") words[3], in("x4") other, options(nostack));
+    }
+}
+
 #[allow(dead_code)]
 pub fn post(words: [usize; 4]) {
     unsafe {

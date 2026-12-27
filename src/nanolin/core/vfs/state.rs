@@ -211,6 +211,7 @@ impl Vfs {
 
     pub(super) fn close(&mut self,t:usize,fd:usize)->Reply {
         let i=self.tables[t].index(fd)?;
+        self.publish_socket(t,fd,false);
         self.tables[t].slots[fd]=0;
         if i<=2 { return Ok(0) }
         let f=self.files[i];
@@ -328,6 +329,7 @@ impl Vfs {
     }
 
     pub(super) fn notice(&mut self,[group,op,arg,kind]:[usize;4]) {
+        if group==0 && op==usize::MAX {bridge::ack(); self.ipc_touch(); return}
         if op==0 && group==0 {
             self.nanofs_events();
             return
@@ -385,9 +387,14 @@ impl Vfs {
                 store(cwd(child),stored(cwd(from)));
                 store(root_path(child),stored(root_path(from)));
                 if !named { self.set_ns(child,self.tns[from] as usize); }
-                for &slot in &self.tables[t].slots {
+                // The parent's descriptors can change between EL1 fork and this
+                // notice. Publish from the child's actual table at the copy.
+                for (fd,&slot) in self.tables[child].slots.iter().enumerate() {
                     let i=(slot & !CLOEXEC) as usize;
-                    if i>2 { self.files[i].refs+=1; }
+                    if i>2 {
+                        self.files[i].refs+=1;
+                        self.publish_socket(child,fd,true);
+                    }
                 }
             }
             2|3 => {
@@ -402,6 +409,7 @@ impl Vfs {
                 for fd in 0..FDS {
                     let slot=self.tables[t].slots[fd];
                     if slot!=0 && (op==3 || slot&CLOEXEC!=0) { let _=self.close(t,fd); }
+                    else if slot!=0 { self.publish_socket(t,fd,true); }
                 }
                 if op==3 {
                     for c in 0..GROUPS {

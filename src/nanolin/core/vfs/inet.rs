@@ -190,16 +190,16 @@ struct Inet {
 }
 
 // Sockets to look at, each once.
-struct Marks { set:[bool;SOCKETS], list:[u16;SOCKETS], n:usize }
+pub(super) struct Marks { set:[bool;SOCKETS], list:[u16;SOCKETS], n:usize }
 
 impl Marks {
-    const NONE: Marks = Marks{set:[false;SOCKETS],list:[0;SOCKETS],n:0};
+    pub(super) const NONE: Marks = Marks{set:[false;SOCKETS],list:[0;SOCKETS],n:0};
 
-    fn add(&mut self,i:usize) {
+    pub(super) fn add(&mut self,i:usize) {
         if !core::mem::replace(&mut self.set[i],true) { self.list[self.n]=i as u16; self.n+=1; }
     }
 
-    fn take(&mut self)->Option<usize> {
+    pub(super) fn take(&mut self)->Option<usize> {
         self.n=self.n.checked_sub(1)?;
         let i=self.list[self.n] as usize;
         self.set[i]=false;
@@ -439,7 +439,7 @@ impl Inet {
     // became of each socket it reached. True if any socket's state changed.
     fn pump(&mut self)->bool {
         loop {
-            while let Some(i)=self.marks.take() {
+            while let Some(i)=self.marks.take() { worker::dirty(i);
                 self.stack.mark(self.list[i].net);
                 if self.list[i].used && self.list[i].made && self.stack.egress(i) {
                     self.marks.add(i);
@@ -747,12 +747,7 @@ impl Vfs {
         }
     }
 
-    fn inet_install(&mut self,t:usize,i:usize,flags:usize)->Reply {
-        let fd=self.install(t,encode(INET,Some(i),None),2|flags&O_NONBLOCK,flags&O_CLOEXEC!=0,b"");
-        if fd.is_err() && inet().list[i].parent.is_none() { inet().free(i); }
-        fd
-    }
-
+    fn inet_install(&mut self,_:usize,i:usize,_:usize)->Reply { Ok(i as i64) }
     pub(super) fn inet_ioctl(&mut self,net:u32,cmd:usize,token:Token,addr:usize)->Reply {
         if cmd==0x8912 {
             // SIOCGIFCONF: struct ifconf { i32 ifc_len; pad; u64 ifc_buf; }
