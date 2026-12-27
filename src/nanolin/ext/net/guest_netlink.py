@@ -17,7 +17,6 @@ from core import namespaces
 from process import credentials, guest_namespaces
 
 NODE = "/netlink"         # What the VFS calls the socket in place of a node
-NETWORK = 5               # edit_ns in linux/vfs/namespaces.rs
 CAP_NET_ADMIN = 12
 service = None
 nat_hooks = None  # Registered by guest_nat: (is_active, changed, request)
@@ -35,7 +34,7 @@ def serve(main):
 
 def number(netns):
     """What the VFS calls a namespace."""
-    return 0 if netns is service.root_ns.net else netns.id
+    return 0 if netns is service.root_ns.net and netns.managed else netns.id
 
 
 def still(netns):
@@ -57,7 +56,7 @@ def begin(netns):
 
 def enter(thread, netns):
     """Tells the VFS that a thread is in another namespace now."""
-    return guest_namespaces.edit(thread.group, NETWORK, thread.tid, number(netns))
+    return guest_namespaces.edit(thread.group, guest_namespaces.NETWORK, thread.tid, number(netns))
 
 
 LOCAL = ((vnet.AF_INET, bytes((127, 0, 0, 1)), 8), (vnet.AF_INET6, bytes(15) + b"\1", 128))
@@ -142,6 +141,10 @@ published = b""
 def publish():
     """Tells the VFS of what has changed. 0 or an error number."""
     global published
+    # The private loopback lives entirely in the VFS. Even a netlink
+    # dump here must leave other launchers' topology intact.
+    if not service.root_ns.net.managed:
+        return 0
     data = records()
     if data == published:
         return 0
@@ -211,6 +214,10 @@ def messages(data):
         at += header[0] + 3 & ~3
 
 
+def can_configure(thread, netns):
+    return netns.managed and credentials.has_cap(thread, CAP_NET_ADMIN)
+
+
 def answer(thread, netns, port, header, message):
     """The messages that answer one request."""
     _, kind, flags, sequence, _ = header
@@ -218,7 +225,7 @@ def answer(thread, netns, port, header, message):
         return []
     link = sockets.Netlink(netns)
     link.pid = port
-    if kind & 3 != 2 and not credentials.has_cap(thread, CAP_NET_ADMIN):
+    if kind & 3 != 2 and not can_configure(thread, netns):
         return [link._ack(-errno.EPERM, sequence, port, message[:16])]
     calls = SimpleNamespace(files=Descriptors(thread.group))
     length = link.handle_request(message, port, SimpleNamespace(notify=lambda: None), calls)
@@ -263,7 +270,7 @@ CHANGES = (sockets.SIOCSIFFLAGS, sockets.SIOCSIFADDR, sockets.SIOCSIFNETMASK, so
 def ioctl(call, thread, netns):
     """Interfaces by ioctl, as C libraries still look up their names."""
     request, argument = call.args[1:3]
-    if request in CHANGES and not credentials.has_cap(thread, CAP_NET_ADMIN):
+    if request in CHANGES and not can_configure(thread, netns):
         return -errno.EPERM
     # Addresses take netlink; a list of them does not fit in one record.
     if request in (sockets.SIOCSIFADDR, sockets.SIOCSIFNETMASK, sockets.SIOCGIFCONF):
@@ -280,7 +287,9 @@ def ioctl(call, thread, netns):
 
 
 def find(net):
-    return service.root_ns.net if net == 0 else next((ns for ns in namespaces._net_namespaces if ns.id == net), None)
+    if net == number(service.root_ns.net):
+        return service.root_ns.net
+    return next((ns for ns in namespaces._net_namespaces if ns.id == net), None)
 
 
 def handle(call, group, key):
@@ -290,7 +299,8 @@ def handle(call, group, key):
     buffer = ctypes.create_string_buffer(8192)
     length = guest_nodes.control(group.tgid, 7, key, buffer, len(buffer))
     if call.number == 29:
-        return ioctl(call, thread, find(struct.unpack_from("<I", buffer.raw)[0]))
+        netns = find(struct.unpack_from("<I", buffer.raw)[0])
+        return ioctl(call, thread, netns) if netns is not None else -errno.EINVAL
     port, net, protocol, long = struct.unpack_from("<4I", buffer.raw)
     data = buffer.raw[16:length]
     if long:
@@ -301,7 +311,7 @@ def handle(call, group, key):
     if netns is None:
         return -errno.EINVAL
     if protocol == sockets.NETLINK_NETFILTER:
-        if not credentials.has_cap(thread, CAP_NET_ADMIN):
+        if not can_configure(thread, netns):
             return -errno.EPERM
         packets = nat_hooks[2](netns, port, group, data) if nat_hooks else []
     else:

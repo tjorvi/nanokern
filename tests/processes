@@ -248,6 +248,11 @@ if [ -x "$build_dir/python-root/usr/bin/python3.12" ]; then
         /linux/service/guest.py --fixed-hostname orchard /usr/bin/python3.12 /namespaces-test.py fixed > "$tmp/fixed"
     printf '%s\n' "fixed hostname checks passed" | diff -u - "$tmp/fixed"
 
+    perl -e 'alarm 30; exec @ARGV' "$build_dir/nano" --nanofs "$tmp/python-volume:/:ro" \
+        --guest-tmpfs /tmp "$build_dir/kernel.bin" "python3=/usr/bin/python3.12" -- \
+        /networks-test.py launch > "$tmp/private"
+    printf '%s\n' "private network checks passed" | diff -u - "$tmp/private"
+
     # Lookups the kernel answers for the VFS, which the metrics count, while
     # files, mounts, roots and users change: on tmpfs, then on the image too.
     cp "$tmp/python-volume" "$tmp/lookups-volume"

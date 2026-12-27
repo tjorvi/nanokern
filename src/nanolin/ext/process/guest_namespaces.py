@@ -8,6 +8,7 @@ network namespaces apart; net/guest_netlink.py has the rest of those.
 import contextlib
 import ctypes
 import errno
+import os
 
 from fs import guest_cgroups
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 from core import namespaces
 
 CONTROL = 0x4e534e53  # edit_ns in linux/vfs/namespaces.rs
-DETACH, COPY, JOIN, GONE = 1, 2, 3, 4
+DETACH, COPY, JOIN, GONE, NETWORK, PRIVATE_NETWORK = 1, 2, 3, 4, 5, 6
 MOUNTS_OF = 0xC0000000  # linux/handoff.rs
 NETS_OF = 0xD0000000  # linux/vfs/networks.rs
 service = None
@@ -56,6 +57,18 @@ def edit(group, op, tid, key=0):
     if service.memory.syscall(25, group.tgid, CONTROL, op, tid, ctypes.c_ulong(key), alone) == -1:
         return -ctypes.get_errno()
     return 0
+
+
+def provision(syscall, pid, uts, private_network):
+    """Choose the root views while the bound child is waiting to exec."""
+    net = None
+    if private_network:
+        number = syscall(25, pid, CONTROL, PRIVATE_NETWORK, pid, 0, 1)
+        if number == -1:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), "private loopback")
+        net = namespaces.NetNamespace(private_id=number)
+    return namespaces.Namespaces(uts=uts, net=net, mnt=MountNamespace(MOUNTS_OF + pid))
 
 
 def number(pns, task, numbers):

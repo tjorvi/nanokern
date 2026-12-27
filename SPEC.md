@@ -717,8 +717,25 @@ handle. Clone and unshare with CLONE_NEWUTS return ENOSYS, including when
 combined with other namespace flags. Other namespace kinds remain available.
 Without this option the dispatcher provides mutable Linux UTS namespaces.
 
+With `guest.py --private-network PROGRAM [ARG ...]`, each launch gets its
+own loopback network. It can be combined with `--fixed-hostname NAME`.
+TCP and UDP ports and abstract Unix names are local to that network.
+Pathname Unix sockets still follow the filesystem. Descriptors opened
+before launch or transferred later keep their original context. A launcher
+that needs isolation must also control which descriptors the child receives.
+
+The private loopback starts up with IPv4 and IPv6. Programs can inspect it
+but cannot configure links, forwarding or netfilter. The net namespace
+handle is absent and clone and unshare reject CLONE_NEWNET with ENOSYS.
+VFS namespace operation 6 provisions the bound child before exec and
+returns an ID with tag 0xe and the canonical group in the low 28 bits.
+It fails with EAGAIN if the ID would truncate. Private networks need no
+entries in the shared route table. Their identity lives on the group and
+its sockets, including those that outlive the group.
+
 Before releasing the child, the dispatcher calls PR_NANO operation 22
-(DROP_NAMESPACES) with the bound root PID and CLONE_NEWUTS. Only the
+(DROP_NAMESPACES) with the bound root PID and the selected flags from
+CLONE_NEWUTS and CLONE_NEWNET. Only the
 dispatcher for that tree may remove namespace creation flags. The supervisor
 rejects those flags before fork. The dispatcher handles unshare and setns.
 

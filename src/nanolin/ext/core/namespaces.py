@@ -114,9 +114,10 @@ def remove_stale_abstract_directories():
 class NetNamespace:
     """Network namespace state (abstract Unix sockets, Unix peer creds, interfaces)."""
 
-    def __init__(self, loopback_only=False):
-        self.id = _alloc_id()
-        self.loopback_only = loopback_only
+    def __init__(self, loopback_only=False, *, private_id=None):
+        self.managed = private_id is None
+        self.id = _alloc_id() if self.managed else private_id
+        self.loopback_only = loopback_only or not self.managed
         # Abstract Unix names live as sockets in a private host directory per netns.
         self.abstract_lock = threading.RLock()
         self.abstract_names = {}  # host_path -> Linux name (without leading NUL)
@@ -423,6 +424,12 @@ class Namespaces:
         self.pid = pid if pid is not None else PidNamespace()
         self.pid_for_children = pid_for_children if pid_for_children is not None else self.pid
         self.cgroup = cgroup if cgroup is not None else CgroupNamespace()
+
+    @property
+    def fixed_flags(self):
+        """Inherited views for which no Linux management API is installed."""
+        return ((0 if self.uts.managed else CLONE_NEWUTS) |
+                (0 if self.net.managed else CLONE_NEWNET))
 
     def clone(self, new_mnt=False, new_net=False, new_ipc=False, new_uts=False,
               new_user=False, owner_uid=0, owner_gid=0,

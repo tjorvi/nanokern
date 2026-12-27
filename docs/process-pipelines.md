@@ -1101,6 +1101,18 @@ needed for this experiment.
    or peek leaves it queued. Readiness distinguishes an empty datagram from
    an empty queue. Linux flags, guest pointers, descriptors, port selection
    and policy remain in the adapter. TCP and UDP share the packet pump.
+5. **Hide TCP sockets.** The [stream provider](../src/nanolin/core/vfs/tcp.rs)
+   opens outbound and inbound streams, reports state and queue sizes,
+   and handles FIN and reset. Copy callbacks borrow a contiguous portion of
+   a ring. A failed copy commits zero bytes. The adapter decides when to
+   retry, what Linux error to report and which events to deliver.
+6. **Provision private loopback at launch.** Two sibling launchers can each
+   run `guest.py --private-network PROGRAM`. The VFS assigns each tree
+   its own context before the first exec. Neither dispatcher needs to
+   replace the VM's shared routing table. The [launch test](../tests/python-networks.py)
+   binds identical TCP, UDP and abstract Unix addresses concurrently and
+   verifies communication with each tree's own descendants across exec.
+   One launcher also fixes its hostname. The other leaves UTS mutable.
 
 **Provenance travels separately.** The [VFS](../src/nanolin/core/vfs/provenance.rs)
 retains the image that created an Internet socket and the one that connected
@@ -1127,11 +1139,10 @@ move behind interfaces.
 
 **Internet stack.** The [VFS crate](../src/nanolin/core/vfs/Cargo.toml)
 links smoltcp directly. [net.rs](../src/nanolin/core/vfs/net.rs) wraps the
-loopback link and socket sets, but [inet.rs](../src/nanolin/core/vfs/inet.rs)
-also borrows raw sockets, drives the packet pump, inspects TCP states and
-implements Linux socket behaviour. [topology.rs](../src/nanolin/core/vfs/topology.rs)
-uses smoltcp addresses. Moving one file would leave both the dependency
-and the ownership problem in the VFS.
+loopback link and socket sets. [inet.rs](../src/nanolin/core/vfs/inet.rs)
+still drives the packet pump, maintains the listen backlog and implements
+Linux socket behaviour. It and [topology.rs](../src/nanolin/core/vfs/topology.rs)
+still use smoltcp wire addresses.
 
 1. Define a small in-process provider interface around socket operations
    and readiness changes. Move transport state, packet pumping, clock input
@@ -1148,15 +1159,11 @@ and the ownership problem in the VFS.
    Prototype asynchronous readiness and batched data transfer. Avoid an IPC
    round trip for each internal packet or TCP state transition.
 
-**Namespace application.** In parallel, separate creation and selection
-of inherited views from the Linux API that exposes them. Start with the
-UTS test and define the lifetime of a network context with the provider.
-Use [the current dispatcher](../src/nanolin/ext/process/guest_namespaces.py)
-and [VFS network state](../src/nanolin/core/vfs/networks.rs) as the behaviour
-baseline. A launcher should be able to provision an isolated view even
-when descendants have no namespace-management API. Test the Linux adapter
-separately with clone, unshare, setns and namespace handles. Include
-abstract Unix socket names even when Internet networking is omitted.
+**Namespace application.** Fixed UTS and private loopback now share a
+mask of disabled Linux creation flags. The [dispatcher](../src/nanolin/ext/process/guest_namespaces.py)
+still loads the management code. The next step is to make that code
+optional while retaining [network inheritance](../src/nanolin/core/vfs/network_context.rs).
+Keep abstract Unix names isolated even when Internet networking is omitted.
 
 **Joint acceptance test.** Bind the same loopback address and port in two
 independent network contexts. Show that connections reach the correct peer.

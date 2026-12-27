@@ -65,6 +65,7 @@ pub(super) fn replace(token:Token,address:usize,len:usize)->Reply {
 // Whether an address is one of the namespace's own. All of 127/8 is, with
 // the loopback up, and the first namespace's always is.
 pub(super) fn local(net:u32,a:IpAddress)->bool {
+    if NetworkContext::is_private(net) { return loopback(a) }
     if loopback(a) && net==0 { return true }
     let one=if loopback(a) && matches!(a,IpAddress::Ipv4(_)) { IpAddress::v4(127,0,0,1) } else { a };
     let one=octets(one);
@@ -73,11 +74,13 @@ pub(super) fn local(net:u32,a:IpAddress)->bool {
 
 // The number of the link that has an address; the loopback's is 1.
 pub(super) fn link(net:u32,a:IpAddress)->u32 {
+    if NetworkContext::is_private(net) { return 1 }
     let one=octets(a);
     records(ADDRESS).find(|r|r.net==net && r.to==one).map_or(1,|r|r.link)
 }
 
 fn route(net:u32,to:&[u8;16])->Option<&'static Record> {
+    if NetworkContext::is_private(net) { return None }
     let value=u128::from_be_bytes(*to);
     records(ROUTE).find(|r|{
         let mask=if r.prefix==0 {0} else {!0u128<<(128-r.prefix as u32)};
@@ -143,6 +146,7 @@ fn record_iface(r:&Record)->Iface {
 // Visits every ADDRESS record in `net` (with a built-in `lo` for net 0 before
 // the dispatcher publishes its topology).
 pub(super) fn each_iface(net:u32,mut f:impl FnMut(Iface)) {
+    if NetworkContext::is_private(net) { return f(default_lo()) }
     let mut any=false;
     for r in records(ADDRESS).filter(|r|r.net==net) {
         any=true;

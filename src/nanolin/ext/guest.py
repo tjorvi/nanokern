@@ -493,14 +493,14 @@ def dispatch(call):
     return service.dispatch(call, guest_backend)
 
 
-def serve(pid, uts=None):
+def serve(pid, root_ns):
     guest_namespaces.service, guest_namespaces.control = service, control
     guest_namespaces.networks = guest_netlink
     guest_cgroups.service, guest_cgroups.notify = service, guest_nodes.notify
     guest_cgroups.enforce = lambda sub, a, b: control(CGROUP, pid, sub, a, b)
     guest_cgroups.move(pid, guest_cgroups.root)
     service.control.install = install_filter
-    service.root_ns = service.linux_ns.Namespaces(uts=uts, mnt=guest_namespaces.MountNamespace(guest_namespaces.MOUNTS_OF + pid))
+    service.root_ns = root_ns
     guest_netlink.serve(service)
     me = os.getpid()
     root = service.groups[pid] = service.Group(pid)
@@ -587,7 +587,7 @@ def serve(pid, uts=None):
                 moved = None
             service.lifecycle.exec_threads(thread)
             if moved:
-                guest_namespaces.edit(thread.group, guest_netlink.NETWORK, moved, guest_netlink.number(thread.ns.net))
+                guest_namespaces.edit(thread.group, guest_namespaces.NETWORK, moved, guest_netlink.number(thread.ns.net))
             # The guest dispatcher is single-threaded. Rust owns the image
             # and mappings, so only reset the Python bookkeeping here.
             intervals = {k: v for k, v in thread.group.timers.items() if k < 0}
@@ -658,7 +658,7 @@ def serve(pid, uts=None):
             call.reply(result)
 
 
-def run(argv, *, uts=None):
+def run(argv, *, uts=None, private_network=False):
     # Hold the child until BIND so even its loader sees the same chain.
     read, write = os.pipe()
     pid = os.fork()
@@ -672,12 +672,13 @@ def run(argv, *, uts=None):
     os.close(read)
     try:
         control(BIND_SERVICE, pid)
-        if uts is not None and not uts.managed:
-            control(DROP_NAMESPACES, pid, service.linux_ns.CLONE_NEWUTS)
+        root_ns = guest_namespaces.provision(_syscall, pid, uts, private_network)
+        if root_ns.fixed_flags:
+            control(DROP_NAMESPACES, pid, root_ns.fixed_flags)
         os.write(write, b'!')
     finally:
         os.close(write)
-    result = serve(pid, uts)
+    result = serve(pid, root_ns)
     status = os.waitstatus_to_exitcode(result if result is not None else os.waitpid(pid, 0)[1])
     return status if status >= 0 else 128 - status
 
@@ -685,8 +686,16 @@ def run(argv, *, uts=None):
 if __name__ == '__main__':
     argv = sys.argv[1:]
     uts = None
-    if argv[:1] == ["--fixed-hostname"]:
-        if len(argv) < 3 or not 0 < len(os.fsencode(argv[1])) <= 64 or "\n" in argv[1]:
-            sys.exit("usage: guest.py --fixed-hostname NAME PROGRAM [ARG ...] (1-64 bytes)")
-        uts, argv = FixedNames(argv[1]), argv[2:]
-    sys.exit(run(argv, uts=uts))
+    private = False
+    while argv:
+        if argv[0] == "--private-network":
+            private, argv = True, argv[1:]
+        elif argv[0] == "--fixed-hostname":
+            if len(argv) < 2 or not 0 < len(os.fsencode(argv[1])) <= 64 or "\n" in argv[1]:
+                sys.exit("--fixed-hostname requires a name of 1-64 bytes")
+            uts, argv = FixedNames(argv[1]), argv[2:]
+        else:
+            break
+    if not argv:
+        sys.exit("usage: guest.py [--private-network] [--fixed-hostname NAME] PROGRAM [ARG ...]")
+    sys.exit(run(argv, uts=uts, private_network=private))

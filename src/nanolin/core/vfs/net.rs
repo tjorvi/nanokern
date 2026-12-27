@@ -12,9 +12,10 @@ use super::*;
 use core::mem::MaybeUninit;
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp;
+#[path = "tcp.rs"] mod streams;
+pub(super) use streams::TcpState;
 use smoltcp::time::Instant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
 
 pub(super) use crate::limits::net::{BUFFER_BYTES as BUFFER, SOCKETS};
 #[path = "udp.rs"] mod datagrams;
@@ -118,22 +119,7 @@ impl Stack {
         Stack{iface,sets,nobody:SocketSet::new(&mut [][..]),handles:[None;SOCKETS],link}
     }
 
-    pub fn add_tcp(&mut self,i:usize) {
-        let mut s=tcp::Socket::new(tcp::SocketBuffer::new(buffer(i,0)),tcp::SocketBuffer::new(buffer(i,1)));
-        // Nothing drives the stack later, so nothing may wait.
-        s.set_ack_delay(None);
-        s.set_nagle_enabled(false);
-        self.handles[i]=Some(self.sets[i].add(s));
-    }
-
     pub fn remove(&mut self,i:usize) { if let Some(h)=self.handles[i].take() { self.sets[i].remove(h); } }
-    pub fn tcp(&self,i:usize)->&tcp::Socket<'static> { self.sets[i].get(self.handles[i].unwrap()) }
-    pub fn tcp_mut(&mut self,i:usize)->&mut tcp::Socket<'static> { self.sets[i].get_mut(self.handles[i].unwrap()) }
-    pub fn connect(&mut self,i:usize,to:IpEndpoint,from:IpListenEndpoint)->bool {
-        let h=self.handles[i].unwrap();
-        self.sets[i].get_mut::<tcp::Socket>(h).connect(self.iface.context(),to,from).is_ok()
-    }
-
     pub fn waiting(&self)->bool { self.link.count>0 }
 
     // The next packet's, unless it is neither TCP nor UDP.

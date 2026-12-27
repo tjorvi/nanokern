@@ -664,6 +664,86 @@ def many():
     for _ in range(300): run(lambda: Netlink().set(1, True), NET)
 
 
+def provisioned():
+    """Two concurrent launchers and their parent all use the same addresses."""
+    python = "/usr/bin/python3.12"
+    abstract = "\0private-service"
+    if sys.argv[1] == "launch":
+        outside = socket.create_server(HERE)
+        children = []
+        for name in ("apple", "pear"):
+            parent, child = socket.socketpair()
+            pid = os.fork()
+            if not pid:
+                child.set_inheritable(True)
+                options = ["--fixed-hostname", name] if name == "apple" else []
+                os.execv(python, [python, "/linux/service/guest.py", "--private-network", *options,
+                                  python, __file__, "server", name, str(child.fileno())])
+            child.close()
+            children.append((pid, parent))
+        for _, channel in children:
+            assert channel.recv(1) == b"!"
+        # Explicitly granting a socket still grants its original network.
+        for _, channel in children:
+            with socket.socket() as grant:
+                socket.send_fds(channel, [b"+"], [grant.fileno()])
+        assert {outside.accept()[0].recv(16) for _ in children} == {b"apple", b"pear"}
+        for pid, _ in children:
+            assert os.waitpid(pid, 0) == (pid, 0)
+        assert not select.select([outside], [], [], 0)[0]
+        print("private network checks passed")
+        return
+
+    name = sys.argv[2]
+    if name == "pear" and sys.argv[1] == "server":
+        socket.sethostname(name)
+    assert os.uname().nodename == name
+    assert "net" not in os.listdir("/proc/self/ns")
+    fails(errno.ENOENT, network)
+    fails(errno.ENOSYS, unshare, NET | USER)
+    fails(errno.ENOSYS, call, 220, NET | CHLD, 0, 0, 0, 0)
+    assert set(Netlink().links()) == {"lo"}
+    fails(errno.EPERM, Netlink().set, 1, False)
+    with open("/proc/sys/net/ipv4/ip_forward", "wb", buffering=0) as forwarding:
+        fails(errno.EPERM, forwarding.write, b"1")
+    fails(errno.ENETUNREACH, socket.socket().connect, ("192.0.2.1", 80))
+    udp = socket.socket(type=socket.SOCK_DGRAM)
+    unix = socket.socket(socket.AF_UNIX)
+    if sys.argv[1] == "client":
+        with socket.create_connection(HERE) as tcp:
+            assert tcp.recv(16) == name.encode()
+        with socket.create_connection(("::1", HERE[1])) as tcp:
+            assert tcp.recv(16) == name.encode()
+        udp.sendto(name.encode(), HERE)
+        unix.connect(abstract)
+        assert unix.recv(16) == name.encode()
+        return
+    tcp = socket.create_server(HERE)
+    tcp6 = socket.create_server(("::1", HERE[1]), family=socket.AF_INET6)
+    udp.bind(HERE)
+    unix.bind(abstract)
+    unix.listen()
+    assert lines("tcp") == lines("udp") == 1
+    channel = socket.socket(fileno=int(sys.argv[3]))
+    channel.sendall(b"!")
+    fd, = socket.recv_fds(channel, 1, 1)[1]
+    with socket.socket(fileno=fd) as grant:
+        grant.connect(HERE)
+        grant.sendall(name.encode())
+    pid = os.fork()
+    if not pid:
+        os.execv(python, [python, __file__, "client", name])
+    tcp.accept()[0].sendall(name.encode())
+    tcp6.accept()[0].sendall(name.encode())
+    assert udp.recv(16) == name.encode()
+    unix.accept()[0].sendall(name.encode())
+    assert os.waitpid(pid, 0) == (pid, 0)
+
+
+if len(sys.argv) > 1 and sys.argv[1] in ("launch", "server", "client"):
+    provisioned()
+    sys.exit(0)
+
 for check in (separate, transfer, threads, execs, names, permission, devices, pair, bridges, translated, ioctls, replaced, sockets, many):
     if len(sys.argv) < 2 or check.__name__ in sys.argv[1:]: run(check)
 print("network checks passed")

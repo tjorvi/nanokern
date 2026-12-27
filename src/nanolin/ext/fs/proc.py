@@ -870,7 +870,7 @@ def thread_files(group, tid, *, include_task=False):
             "ns": lambda parts: Node(parts, DIR, children=lambda: {
                 kind: ns_link(group, kind, tid)
                 for kind in ("mnt", "uts", "ipc", "net", "user", "pid", "pid_for_children", "cgroup")
-                if kind != "uts" or group.ns.uts.managed}),
+                if not linux_ns.NS_FLAGS[kind] & group.ns.fixed_flags}),
             "fd": lambda parts: Node(parts, DIR, children=lambda: {
                 str(fd): fd_link(group, fd) for fd in fd_numbers(group)}),
             "fdinfo": lambda parts: Node(parts, DIR, children=lambda: {
@@ -1178,6 +1178,8 @@ def _sysctl_file(key, default="0"):
         def write_val(data):
             netns = _caller_netns()
             if netns is not None:
+                if not netns.managed:
+                    return -1  # EPERM
                 try:
                     text_val = data.decode("ascii").strip()
                 except UnicodeDecodeError:

@@ -24,8 +24,8 @@ use super::ipc::*;
 use super::net::{self, BUFFER, SOCKETS, Stack};
 use super::topology::{self, loopback};
 use crate::limits::net::FLOWS;
-use smoltcp::socket::tcp::State as Tcp;
-use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
+use super::net::TcpState as Tcp;
+use smoltcp::wire::{IpAddress, IpEndpoint};
 
 const EPIPE: i64 = -32;
 const EINVAL: i64 = -22;
@@ -161,6 +161,9 @@ pub(super) fn set_rules(any:bool) {
 
 // Where a packet arrives, and between which addresses.
 fn passage(net:u32,udp:bool,from:IpEndpoint,to:IpEndpoint)->Result<(u32,IpEndpoint,IpEndpoint),i64> {
+    if NetworkContext::is_private(net) {
+        return topology::travel(net,to.addr).map(|at|(at,from,to))
+    }
     for f in flows().all().iter().filter(|f|f.udp==udp && !f.plain) {
         if f.net==net && f.from==from && f.to==to {
             return topology::travel(net,f.seen_to.addr).map(|_|(f.at,f.seen_from,f.seen_to))
@@ -237,7 +240,6 @@ impl Socket {
         }
     }
 
-    fn local(&self)->IpListenEndpoint { IpListenEndpoint{addr:self.address,port:self.port} }
 }
 
 impl Inet {
@@ -272,7 +274,7 @@ impl Inet {
     }
 
     fn state(&self,i:usize)->Tcp {
-        if self.list[i].made { self.stack.tcp(i).state() } else { Tcp::Closed }
+        if self.list[i].made { self.stack.tcp_status(i).state } else { Tcp::Closed }
     }
 
     // The listener for a destination: one bound to the address itself
@@ -370,11 +372,11 @@ impl Inet {
         let target=self.target(i).inspect_err(|_|self.failed(i))?;
         self.list[i].phase=Phase::Queued;
         if target.is_some_and(|l|self.full(l)) { return Ok(()) }
-        self.stack.add_tcp(i);
+        let local=self.list[i];
         self.list[i].made=true;
         self.list[i].phase=Phase::Connecting;
         self.marks.add(i);
-        if self.stack.connect(i,to,self.list[i].local()) { Ok(()) } else { self.failed(i); Err(EADDRNOTAVAIL) }
+        if self.stack.connect_tcp(i,local.address.map(Into::into),local.port,to.into()) { Ok(()) } else { self.failed(i); Err(EADDRNOTAVAIL) }
     }
 
     fn failed(&mut self,i:usize) {
@@ -408,8 +410,7 @@ impl Inet {
             parent:Some(l),generation:0,seen:0,error:0,backlog:0,..self.list[l]};
         let i=self.add(child).ok_or(())?;
         self.list[i].made=true;
-        self.stack.add_tcp(i);
-        self.stack.tcp_mut(i).listen(IpListenEndpoint::from(h.to)).map_err(|_|())?;
+        if !self.stack.listen_tcp(i,h.to.into()) { self.free(i); return Err(()) }
         Ok(Some(i))
     }
 
@@ -479,8 +480,8 @@ impl Inet {
             let (bytes,readable)=self.stack.udp_queue(i);
             (bytes as u64)<<1 | readable as u64
         } else {
-            let t=self.stack.tcp(i);
-            (t.recv_queue() as u64)<<32 | (t.send_queue() as u64)<<8 | t.state() as u64 | 0x80
+            let t=self.stack.tcp_status(i);
+            (t.rx as u64)<<32 | (t.tx as u64)<<8 | t.state as u64 | 0x80
         };
         if seen!=s.seen {
             self.list[i].seen=seen;
@@ -492,14 +493,14 @@ impl Inet {
 
     // Takes a connection's state from the stack's.
     fn follow(&mut self,i:usize) {
-        if self.list[i].ending && self.stack.tcp(i).send_queue()==0 {
+        if self.list[i].ending && self.stack.tcp_status(i).tx==0 {
             self.list[i].ending=false;
-            self.stack.tcp_mut(i).close();
+            self.stack.finish_tcp(i);
             self.marks.add(i);
         }
         let s=self.list[i];
-        let t=self.stack.tcp(i);
-        let (state,unread,gone)=(t.state(),t.recv_queue(),t.remote_endpoint().is_none());
+        let t=self.stack.tcp_status(i);
+        let (state,unread,gone)=(t.state,t.rx,t.detached);
         // A child whose peer took its attempt back listens again.
         if s.parent.is_some() && state==Tcp::Listen { return self.free(i) }
         if s.orphan {
@@ -509,7 +510,7 @@ impl Inet {
                 Tcp::Closed if gone=>self.free(i),
                 Tcp::Closed=>self.marks.add(i),
                 // Nobody will read this, which the peer hears as a reset.
-                _ if unread>0=>{ self.stack.tcp_mut(i).abort(); self.marks.add(i); }
+                _ if unread>0=>{ self.stack.reset_tcp(i); self.marks.add(i); }
                 // Nor can what is left reach the peer any more.
                 _ if s.peer.zip(s.address).is_some_and(|(p,a)|passage(s.net,false,IpEndpoint::new(a,s.port),p).is_err())=>self.free(i),
                 _=>(),
@@ -537,16 +538,16 @@ impl Inet {
     // peer's leads, smoltcp ignores that the peer has room again, and the
     // rest of the bytes would stay here. So they go first.
     fn end(&mut self,i:usize) {
-        let t=self.stack.tcp_mut(i);
-        if t.state()==Tcp::CloseWait && t.send_queue()>0 { self.list[i].ending=true; } else { t.close(); }
+        let t=self.stack.tcp_status(i);
+        if t.state==Tcp::CloseWait && t.tx>0 { self.list[i].ending=true; } else { self.stack.finish_tcp(i); }
     }
 
     fn close(&mut self,i:usize) {
         let s=self.list[i];
         if s.phase==Phase::Listening { self.unlisten(i); }
         if !s.made || s.udp { return self.free(i) }
-        let t=self.stack.tcp_mut(i);
-        if t.recv_queue()>0 || s.linger==Some(0) { t.abort(); } else { self.end(i); }
+        let t=self.stack.tcp_status(i);
+        if t.rx>0 || s.linger==Some(0) { self.stack.reset_tcp(i); } else { self.end(i); }
         self.list[i].orphan=true;
         self.marks.add(i);
     }
@@ -557,7 +558,7 @@ impl Inet {
             if !self.list[i].used || self.list[i].parent!=Some(l) { continue }
             self.list[i].parent=None;
             self.list[i].orphan=true;
-            self.stack.tcp_mut(i).abort();
+            self.stack.reset_tcp(i);
             self.marks.add(i);
         }
         self.list[l].phase=Phase::Open;
@@ -577,12 +578,12 @@ impl Inet {
             Phase::Listening=>if self.ready(i).is_some() {r|IN|RDNORM} else {r},
             Phase::Queued|Phase::Connecting=>r,
             Phase::Connected=>{
-                let t=self.stack.tcp(i);
+                let t=self.stack.tcp_status(i);
                 let ended=s.fin || s.reset;
                 r|=shut;
-                if t.can_recv() || ended { r|=IN|RDNORM; }
+                if t.rx!=0 || ended { r|=IN|RDNORM; }
                 if ended { r|=RDHUP; }
-                if s.shut_wr || s.reset || (t.send_capacity()-t.send_queue())*3>=t.send_capacity() { r|=OUT|WRNORM; }
+                if s.shut_wr || s.reset || (t.capacity-t.tx)*3>=t.capacity { r|=OUT|WRNORM; }
                 if s.reset || (s.fin||s.shut_rd) && s.shut_wr { r|=HUP; }
                 r
             }
@@ -899,9 +900,9 @@ impl Vfs {
                 (Phase::Listening,_)=>{ rx=net.children(i).count(); 10 }
                 (_,true) if s.udp=>{ rx=net.stack.udp_queue(i).0; if s.peer.is_some() {1} else {7} }
                 (_,true)=>{
-                    let t=net.stack.tcp(i);
-                    (rx,tx)=(t.recv_queue(),t.send_queue());
-                    match t.state() {
+                    let t=net.stack.tcp_status(i);
+                    (rx,tx)=(t.rx,t.tx);
+                    match t.state {
                         Tcp::Established=>1, Tcp::SynSent=>2, Tcp::SynReceived=>3, Tcp::FinWait1=>4,
                         Tcp::FinWait2=>5, Tcp::TimeWait=>6, Tcp::CloseWait=>8, Tcp::LastAck=>9,
                         Tcp::Listen=>10, Tcp::Closing=>11, Tcp::Closed=>7,
@@ -1060,10 +1061,10 @@ impl Vfs {
                     if s.phase==Phase::Listening { return Err(EINVAL) }
                     let n=if !s.made {0}
                         else if s.udp { inet().stack.peek_udp(i).map_or(0,|p|p.bytes.len()) }
-                        else { inet().stack.tcp(i).recv_queue() };
+                        else { inet().stack.tcp_status(i).rx };
                     put(token,cc,&(n as u32).to_le_bytes())
                 }
-                0x5411=>put(token,cc,&if !s.made || s.udp {0} else {inet().stack.tcp(i).send_queue() as u32}.to_le_bytes()),
+                0x5411=>put(token,cc,&if !s.made || s.udp {0} else {inet().stack.tcp_status(i).tx as u32}.to_le_bytes()),
                 0x5421=>self.set_nonblock(file,token,cc),
                 0x8910|0x8912|0x8913|0x8915|0x891b|0x8921|0x8933=>self.inet_ioctl(s.net,b,token,cc),
                 _=>Err(ENOTTY),
@@ -1115,7 +1116,7 @@ impl Vfs {
         if net.list.iter().any(|o|o.used && o.net==s.net && !o.udp && o.port==local && o.peer==Some(to) && o.address==Some(here)) {
             return Err(EADDRNOTAVAIL)
         }
-        if flows().rules && self.tables[c.t].dispatcher!=0 {
+        if flows().rules && !NetworkContext::is_private(s.net) && self.tables[c.t].dispatcher!=0 {
             let Some(f)=net.answered(i,IpEndpoint::new(here,local),to) else { return Err(ASK) };
             if f.error<0 { net.failed(i); return Err(f.error) }
             if !f.plain { net.remember(f); }
@@ -1145,25 +1146,23 @@ impl Vfs {
         if message&MSG_PEEK!=0 {
             if s.made {
                 let out=net::staging();
-                let n=inet().stack.tcp_mut(i).peek_slice(&mut out[..iovs.total.min(BUFFER)]).unwrap_or(0);
+                let n=inet().stack.peek_tcp(i,&mut out[..iovs.total.min(BUFFER)]);
                 if n>0 { iovs.scatter(token,0,&out[..n])?; return Ok((n,n,None)) }
             }
         } else if s.made {
             while done<iovs.total {
                 let net=inet();
-                let t=net.stack.tcp_mut(i);
+                let t=net.stack.tcp_status(i);
                 // The peer was told of at least this much room, so only
                 // making more than twice that is news to it.
-                if t.recv_queue()>BUFFER/2 { net.marks.add(i); }
-                if !t.can_recv() {
+                if t.rx>BUFFER/2 { net.marks.add(i); }
+                if t.rx==0 {
                     self.pump(); // More may follow now there is room.
-                    if !inet().stack.tcp(i).can_recv() { break }
+                    if inet().stack.tcp_status(i).rx==0 { break }
                     continue
                 }
-                let taken=t.recv(|bytes|{
-                    let n=bytes.len().min(iovs.total-done);
-                    match iovs.scatter(token,done,&bytes[..n]) { Ok(())=>(n,Ok(n)), Err(e)=>(0,Err(e)) }
-                }).map_err(|_|ENOTCONN)?;
+                let taken=net.stack.receive_tcp(i,iovs.total-done,
+                    |bytes|iovs.scatter(token,done,bytes)).ok_or(ENOTCONN)?;
                 match taken { Ok(n)=>{ done+=n; net.list[i].seen=TAKEN; } Err(e) if done==0=>return Err(e), Err(_)=>break }
             }
             self.pump();
@@ -1202,16 +1201,13 @@ impl Vfs {
                 _=>(),
             }
             if done==iovs.total { return Ok(done as i64) }
-            let t=net.stack.tcp_mut(i);
-            if !t.can_send() {
+            if !net.stack.can_send_tcp(i) {
                 if !wait && done>0 { return Ok(done as i64) }
                 self.ipc.progress=done;
                 return Err(BLOCK)
             }
-            let sent=t.send(|room|{
-                let n=room.len().min(iovs.total-done);
-                match iovs.gather(token,done,&mut room[..n]) { Ok(n)=>(n,Ok(n)), Err(e)=>(0,Err(e)) }
-            }).map_err(|_|EPIPE)?;
+            let sent=net.stack.send_tcp(i,iovs.total-done,
+                |room|iovs.gather(token,done,room)).ok_or(EPIPE)?;
             match sent { Ok(n)=>done+=n, Err(e)=>return failed(done,e) }
             net.marks.add(i);
             self.pump();
@@ -1297,7 +1293,7 @@ impl Vfs {
         let from=IpEndpoint::new(here,net.list[i].port);
         // Linux hears of these from ICMP, and tells connected sockets.
         let mut said=None;
-        if flows().rules && self.tables[c.t].dispatcher!=0 && !flows().all().iter().any(|f|f.udp
+        if flows().rules && !NetworkContext::is_private(s.net) && self.tables[c.t].dispatcher!=0 && !flows().all().iter().any(|f|f.udp
             && (f.net==s.net && f.from==from && f.to==to || f.at==s.net && f.seen_to==from && f.seen_from==to)) {
             let Some(f)=net.answered(i,from,to) else { return Err(ASK) };
             if f.error<0 { said=Some(f.error); } else { net.remember(f); }
